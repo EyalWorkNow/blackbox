@@ -129,7 +129,7 @@ func (d dbDecider) Allowed(ctx context.Context, issuer, subject, tenant, asset, 
 	if err != nil || mem == "" {
 		return false, err
 	}
-	return d.lc.AccessAllowed(ctx, tenant, asset, mem, action)
+	return d.lc.AccessAllowedAs(ctx, tenant, issuer, subject, asset, mem, action) // the grant digest binds the token's identity
 }
 
 func (d dbDecider) Revoke(ctx context.Context, tenant, grant string) (string, error) {
@@ -233,7 +233,7 @@ func ServerTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 }
 
 func serve(ctx context.Context, log *slog.Logger) error {
-	e, err := need("BBKD_LISTEN", "BBKD_TLS_CERT", "BBKD_TLS_KEY", "BBKD_CA", "BBKD_APP_DSN", "BBKD_LEDGER_DSN", "BBKD_LEDGER_KEY", "BBKD_SCOPE_KEY")
+	e, err := need("BBKD_LISTEN", "BBKD_TLS_CERT", "BBKD_TLS_KEY", "BBKD_CA", "BBKD_APP_DSN", "BBKD_LEDGER_DSN", "BBKD_LEDGER_STATE_KEY", "BBKD_SCOPE_KEY")
 	if err != nil {
 		return err
 	}
@@ -241,10 +241,10 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// The ledger key verifies the online revocation authority's answers at every
-	// key-release decision (DATA-04 revocation-recovery.md): without it every
-	// decision fails closed.
-	lk, err := hexKey("BBKD_LEDGER_KEY", e["BBKD_LEDGER_KEY"])
+	// The ledger STATE key verifies the online revocation authority's answers at
+	// every key-release decision (revocation-recovery.md): without it every
+	// decision fails closed. It is not the receipt key the main database holds.
+	lsk, err := hexKey("BBKD_LEDGER_STATE_KEY", e["BBKD_LEDGER_STATE_KEY"])
 	if err != nil {
 		return err
 	}
@@ -262,7 +262,7 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, Key: lk}}
+	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, StateKey: lsk}}
 	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: Handler(dbDecider{lc: lc}, log), TLSConfig: tc,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {

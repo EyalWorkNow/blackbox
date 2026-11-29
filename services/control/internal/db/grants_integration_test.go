@@ -6,9 +6,12 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // DATA-05 grant lifecycle: a grant authorizes only with a grant.create entry
@@ -58,6 +62,45 @@ func (l *lc) dba(t *testing.T, tenant string, stmts ...string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// super runs statements as the PostgreSQL superuser on the test database (RLS
+// and every trigger bypassable): the strongest DBA.
+func (l *lc) asSuper(t *testing.T, stmts ...string) {
+	t.Helper()
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, onDB(t, l.dsn, l.dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if err := pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
+		for _, s := range stmts {
+			if _, err := tx.Exec(ctx, s); err != nil {
+				return fmt.Errorf("%s: %w", s, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// markLegacy makes a pending row look as if it existed before migration 0006
+// (TestGrantLegacyMigration covers the real migration path).
+func (l *lc) markLegacy(t *testing.T, grant string) {
+	t.Helper()
+	l.asSuper(t, `ALTER TABLE bb.grants DISABLE TRIGGER USER`,
+		fmt.Sprintf(`UPDATE bb.grants SET legacy = true, staged_xact = NULL WHERE id = '%s' AND created_seq IS NULL`, grant),
+		`ALTER TABLE bb.grants ENABLE TRIGGER USER`)
+}
+
+// legacyGrant inserts a pending view grant as the owner and marks it legacy.
+func (l *lc) legacyGrant(t *testing.T, tenant, asset, mem string) (id string) {
+	t.Helper()
+	l.query(t, tenant, []any{&id}, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}') RETURNING id::text`, tenant, asset, mem)
+	l.markLegacy(t, id)
+	return
 }
 
 func (l *lc) dbNow(t *testing.T) (now time.Time) {
@@ -103,7 +146,7 @@ func (l *lc) grantRowOf(t *testing.T, tenant, id string) grantRow {
 	t.Helper()
 	var g grantRow
 	if err := l.sc.InTenant(context.Background(), l.owner.Pool, tenant, func(tx pgx.Tx) (err error) {
-		g, err = scanGrant(tx.QueryRow(context.Background(), grantCols+` WHERE id = $1`, id))
+		g, err = scanGrant(tx.QueryRow(context.Background(), grantCols+` WHERE g.id = $1`, id))
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -506,15 +549,17 @@ func TestGrantClockSkew(t *testing.T) {
 	phantom.afterAppend = failing // ledger entry written, DB commit lost: DB and ledger disagree on expiry
 	defer func(c func() time.Time) { hostClock = c }(hostClock)
 
-	t.Run("host clock skewed: expiry still judged by the DB clock", func(t *testing.T) {
+	t.Run("host clock skewed: expired by EITHER clock denies", func(t *testing.T) {
 		for _, c := range []struct {
 			name       string
 			hostSkew   time.Duration
 			ledgerExp  time.Duration // ledger-only expiry, relative to the DB clock
 			wantAccess bool
 		}{
-			{"host 2h BEHIND, ledger expiry passed 1s ago", -2 * time.Hour, -time.Second, false},
-			{"host 2h AHEAD, ledger expiry in 1h", 2 * time.Hour, time.Hour, true},
+			{"host 2h BEHIND, expiry passed 1s ago by the DB clock", -2 * time.Hour, -time.Second, false},
+			{"host 2h AHEAD, expiry in 1h by the DB clock (passed by the host clock)", 2 * time.Hour, time.Hour, false},
+			{"control: host 2h BEHIND, expiry in 1h", -2 * time.Hour, time.Hour, true},
+			{"control: host 2h AHEAD, expiry in 3h", 2 * time.Hour, 3 * time.Hour, true},
 		} {
 			asset := l.bareAsset(t, a)
 			g, err := app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}})
@@ -533,8 +578,41 @@ func TestGrantClockSkew(t *testing.T) {
 			if err != nil || ok != c.wantAccess {
 				t.Fatalf("%s: allowed=%v err=%v, want %v", c.name, ok, err, c.wantAccess)
 			}
-			t.Logf("%s: allowed=%v (DB clock)", c.name, ok)
+			t.Logf("%s: allowed=%v", c.name, ok)
 		}
+	})
+
+	t.Run("a role-level search_path cannot shadow now() in the decision", func(t *testing.T) {
+		// A DBA plants evil.now() (a day behind) first in the app role's search path.
+		l.asSuper(t, `CREATE SCHEMA evil`, `CREATE FUNCTION evil.now() RETURNS timestamptz LANGUAGE sql AS $$ SELECT pg_catalog.now() - interval '1 day' $$`,
+			`GRANT USAGE ON SCHEMA evil TO `+l.appRole, `ALTER ROLE `+l.appRole+` SET search_path = evil, pg_catalog`)
+		defer l.asSuper(t, `ALTER ROLE `+l.appRole+` RESET search_path`, `DROP SCHEMA evil CASCADE`)
+		p, err := NewPool(ctx, withUser(t, l.dsn, l.dbName, l.appRole, l.appPass, "pool_max_conns=2"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		var shadowed time.Time
+		if err := p.QueryRow(ctx, `SELECT now()`).Scan(&shadowed); err != nil || time.Since(shadowed) < 23*time.Hour {
+			t.Fatalf("setup: unqualified now() must be shadowed for this role (%v, %v)", shadowed, err)
+		}
+		lz := app
+		lz.Pool = p
+		asset := l.bareAsset(t, a)
+		g, err := app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := phantom.ShortenGrant(ctx, a.id, g, l.dbNow(t).Add(-time.Second)); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("setup: %v", err)
+		}
+		hostClock = func() time.Time { return time.Now().Add(-2 * time.Hour) } // host behind too: only a true DB clock can deny
+		ok, err := lz.AccessAllowed(ctx, a.id, asset, a.mem, "view")
+		hostClock = time.Now
+		if err != nil || ok {
+			t.Fatalf("shadowed now(): allowed=%v err=%v", ok, err)
+		}
+		t.Log("app role search_path = evil, pg_catalog (evil.now() a day behind) + host 2h behind: DENY (pinned path, pg_catalog.now())")
 	})
 
 	t.Run("a client with a skewed clock cannot extend a grant", func(t *testing.T) {
@@ -587,8 +665,7 @@ func TestGrantClockSkew(t *testing.T) {
 		}
 		// a creation recorded by a ledger clock a year ahead, replayed into a pending row
 		asset3 := l.bareAsset(t, a)
-		id := randUUID(t, l)
-		l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions) VALUES($1,$2,$3,$4,'{view}')`, a.id, id, asset3, a.mem)
+		id := l.legacyGrant(t, a.id, asset3, a.mem)
 		l.appendAt(t, a.id, ledger.GrantCreate, id, grantDigest(a.id, l.grantRowOf(t, a.id, id)), time.Now().Add(yr))
 		rep, err := l.rec.Run(ctx)
 		if err != nil || len(rep.Conflicts) != 0 {
@@ -745,8 +822,7 @@ func TestGrantConcurrency(t *testing.T) {
 
 	t.Run("concurrent adoption of one pending row: exactly one create entry", func(t *testing.T) {
 		asset := l.bareAsset(t, a)
-		id := randUUID(t, l)
-		l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions) VALUES($1,$2,$3,$4,'{view}')`, a.id, id, asset, a.mem)
+		id := l.legacyGrant(t, a.id, asset, a.mem)
 		var changes, conflicts atomic.Int64
 		var wg sync.WaitGroup
 		for range 6 {
@@ -814,8 +890,7 @@ func TestGrantReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid := randUUID(t, l)
-	l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions) VALUES($1,$2,$3,$4,'{view}')`, a.id, pid, pending, a.mem)
+	pid := l.legacyGrant(t, a.id, pending, a.mem)
 
 	backup := l.dbName + "_gbk"
 	mustExec(t, l.super, fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='%s' AND pid<>pg_backend_pid()`, l.dbName))
@@ -876,4 +951,265 @@ func TestGrantReplay(t *testing.T) {
 		t.Fatal("after replay: adopted grant allows; revoked denies; lost row denies")
 	}
 	t.Log("restored DB: adoption + shortening replayed in seq order; revoked grant stays revoked; a grant created after the backup is lost (fail closed, reported as a conflict)")
+}
+
+// Independent review of PR #21 (F1-F6): each case fails without its fix.
+func TestGrantReviewR1(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const iss = "https://idp.test"
+	member := func(sub string) string { // a membership of a.id for subject sub
+		var sid, mem string
+		if err := l.app.Pool.QueryRow(ctx, `SELECT bb.resolve_subject($1, $2)::text`, iss, sub).Scan(&sid); err != nil {
+			t.Fatal(err)
+		}
+		l.query(t, a.id, []any{&mem}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, a.id, sid)
+		return mem
+	}
+	as := func(sub, asset, mem string) bool {
+		t.Helper()
+		ok, err := l.app.AccessAllowedAs(ctx, a.id, iss, sub, asset, mem, "view")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	t.Run("F1 a main-DB owner with the receipt key cannot forge a state answer", func(t *testing.T) {
+		var kr []byte // what a main-DB owner can read
+		if err := l.owner.Pool.QueryRow(ctx, `SELECT key FROM bb.ledger_key WHERE id = 1`).Scan(&kr); err != nil {
+			t.Fatal(err)
+		}
+		var holds bool
+		if err := l.owner.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bb.ledger_key WHERE key = $1)`, l.stateKey).Scan(&holds); err != nil || holds {
+			t.Fatalf("the main DB must not hold the state key (%v)", err)
+		}
+		// The DBA forges a grant row ...
+		asset := l.bareAsset(t, a)
+		id := randUUID(t, l)
+		l.dba(t, a.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','%s','{view}',1)`, a.id, id, asset, a.mem))
+		digest := grantDigest(a.id, l.grantRowOf(t, a.id, id))
+		// ... and, from a network position on the control→ledger link, answers
+		// with a ledger it controls, which "records" the creation and signs with kr.
+		evil := l.ledgerDB + "_evil"
+		mustExec(t, l.super, "CREATE DATABASE "+evil)
+		t.Cleanup(func() { _, _ = l.super.Exec(ctx, "DROP DATABASE IF EXISTS "+evil+" WITH (FORCE)") })
+		ec, err := pgx.Connect(ctx, onDB(t, l.dsn, evil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.Init(ctx, ec); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{
+			`INSERT INTO ledger_key VALUES (1, decode(repeat('11', 32), 'hex'))`,
+			fmt.Sprintf(`INSERT INTO ledger_state_key VALUES (1, decode('%x', 'hex'))`, kr),
+			fmt.Sprintf(`INSERT INTO entries VALUES (1, '%s', 'grant.create', '%s', '%s', now(), decode(repeat('00',32),'hex'), decode(repeat('01',32),'hex'), decode(repeat('02',32),'hex'))`, a.id, id, digest),
+		} {
+			if _, err := ec.Exec(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ec.Close(ctx)
+		ep, err := pgxpool.New(ctx, onDB(t, l.dsn, evil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ep.Close()
+		forged := l.app
+		forged.Ledger = ledger.Store{Pool: ep, StateKey: kr}
+		if ok, err := forged.AccessAllowed(ctx, a.id, asset, a.mem, "view"); err != nil || !ok {
+			t.Fatalf("control: a verifier keyed with the main DB's key accepts the forgery (the pre-fix design): %v %v", ok, err)
+		}
+		genuine := l.app
+		genuine.Ledger = ledger.Store{Pool: ep, Key: l.ledgerKey, StateKey: l.stateKey}
+		ok, err := genuine.AccessAllowed(ctx, a.id, asset, a.mem, "view")
+		if ok || !errors.Is(err, ErrAuthzPending) {
+			t.Fatalf("FORGED state answer accepted: allowed=%v err=%v", ok, err)
+		}
+		t.Logf("forged answer MACed with the main DB's receipt key: rejected (%v)", err)
+	})
+
+	t.Run("F2 re-pointing a membership or editing a subject does not move a grant", func(t *testing.T) {
+		victim, asset := member("victim-"+randHex(4)), l.bareAsset(t, a)
+		var vsub string
+		l.query(t, a.id, []any{&vsub}, `SELECT subject FROM bb.grantee($1)`, victim)
+		if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: victim, Actions: []string{"view"}}); err != nil {
+			t.Fatal(err)
+		}
+		if !l.decide(t, a.id, asset, victim, "view") || !as(vsub, asset, victim) || as("someone-else", asset, victim) {
+			t.Fatal("control: the grant serves exactly its grantee")
+		}
+		var attacker string
+		if err := l.app.Pool.QueryRow(ctx, `SELECT bb.resolve_subject($1, $2)::text`, iss, "attacker-1").Scan(&attacker); err != nil {
+			t.Fatal(err)
+		}
+		l.asSuper(t, `ALTER TABLE bb.memberships DISABLE TRIGGER USER`,
+			fmt.Sprintf(`UPDATE bb.memberships SET subject_id = '%s' WHERE id = '%s'`, attacker, victim), `ALTER TABLE bb.memberships ENABLE TRIGGER USER`)
+		if !l.dbOnly(t, a.id, asset, victim, "view") {
+			t.Fatal("setup: the re-pointed membership must make the DB allow on its own")
+		}
+		if l.decide(t, a.id, asset, victim, "view") || as("attacker-1", asset, victim) {
+			t.Fatal("RE-POINTED membership: the grant served another person")
+		}
+		t.Log("memberships.subject_id re-pointed: DB alone ALLOW → AccessAllowed DENY, AccessAllowedAs(attacker) DENY")
+
+		v2, asset2 := member("victim2-"+randHex(4)), l.bareAsset(t, a)
+		if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset2, Membership: v2, Actions: []string{"view"}}); err != nil {
+			t.Fatal(err)
+		}
+		l.asSuper(t, fmt.Sprintf(`UPDATE bb.subjects SET subject = 'attacker-2' WHERE id = (SELECT subject_id FROM bb.memberships WHERE id = '%s')`, v2))
+		if !l.dbOnly(t, a.id, asset2, v2, "view") {
+			t.Fatal("setup: the edited subject must make the DB allow on its own")
+		}
+		if l.decide(t, a.id, asset2, v2, "view") || as("attacker-2", asset2, v2) {
+			t.Fatal("EDITED subject: the grant served another person")
+		}
+		t.Log("bb.subjects.subject edited: DB alone ALLOW → AccessAllowed DENY, AccessAllowedAs(attacker) DENY")
+	})
+
+	t.Run("F4 only legacy rows can be adopted, and only while their targets are active", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		var forged string
+		l.query(t, a.id, []any{&forged}, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}') RETURNING id::text`, a.id, asset, a.mem)
+		for name, lz := range map[string]Lifecycle{"owner": l.owner, "app": l.app} {
+			if res, err := lz.AdoptGrant(ctx, a.id, forged); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("%s adopted a post-migration pending row: %q %v", name, res, err)
+			}
+		}
+		if n := len(l.facts(t, forged)); n != 0 || l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatalf("forged pending row: %d ledger entries", n)
+		}
+		removed := member("leaver-" + randHex(4))
+		lr := l.legacyGrant(t, a.id, l.bareAsset(t, a), removed)
+		if _, err := l.app.SetMembershipStatus(ctx, a.id, removed, "removed"); err != nil {
+			t.Fatal(err)
+		}
+		var expired string
+		l.query(t, a.id, []any{&expired}, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions,expires_at) VALUES($1,$2,$3,'{view}',now()-interval '1 minute') RETURNING id::text`, a.id, l.bareAsset(t, a), a.mem)
+		l.markLegacy(t, expired)
+		for name, g := range map[string]string{"legacy row of a removed member": lr, "expired legacy row": expired} {
+			if _, err := l.owner.AdoptGrant(ctx, a.id, g); !errors.Is(err, ErrWrongState) {
+				t.Fatalf("%s: want ErrWrongState, got %v", name, err)
+			}
+		}
+		ok := l.legacyGrant(t, a.id, l.bareAsset(t, a), a.mem)
+		if res, err := l.owner.AdoptGrant(ctx, a.id, ok); err != nil || res != "change" {
+			t.Fatalf("control: a valid legacy row is adopted: %q %v", res, err)
+		}
+	})
+
+	t.Run("F5 a create whose ledger append errored is abandoned", func(t *testing.T) {
+		down, err := pgxpool.New(ctx, onDB(t, l.ledgerDSN, "no_such_ledger"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer down.Close()
+		lz := l.app
+		lz.Ledger = ledger.Store{Pool: down}
+		asset := l.bareAsset(t, a)
+		_, err = lz.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}})
+		if !errors.Is(err, ErrOutcomeUnknown) || !strings.Contains(err.Error(), "abandon") {
+			t.Fatalf("append error on create must be an unknown outcome with an abandon attempt: %v", err)
+		}
+		t.Logf("append error on create → %v", err)
+	})
+
+	t.Run("F6 SQL/Go digest disagreement is refused before the ledger", func(t *testing.T) {
+		var def string
+		if err := l.owner.Pool.QueryRow(ctx, `SELECT pg_get_functiondef('bb.grant_row_digest(uuid)'::regprocedure)`).Scan(&def); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.owner.Pool.Exec(ctx, `CREATE OR REPLACE FUNCTION bb.grant_row_digest(p_id uuid) RETURNS text LANGUAGE sql STABLE
+			SET search_path = pg_catalog, pg_temp AS $$ SELECT pg_catalog.repeat('a', 32) $$`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := l.owner.Pool.Exec(ctx, def); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		all, _ := l.ledger.Since(ctx, 0, nil)
+		_, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: l.bareAsset(t, a), Membership: a.mem, Actions: []string{"view"}})
+		after, _ := l.ledger.Since(ctx, 0, nil)
+		if err == nil || !strings.Contains(err.Error(), "disagree") || len(after) != len(all) {
+			t.Fatalf("digest disagreement: err=%v, %d new ledger entries", err, len(after)-len(all))
+		}
+	})
+}
+
+// F4: the real migration path. Rows that exist when 0006 runs become legacy;
+// rows inserted afterwards never are, for any role, and the flag is immutable.
+func TestGrantLegacyMigration(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t) // only for its server connection and role cleanup
+	owner, pass, dbn := "bb_lgm_"+randHex(4), randHex(16), "bb_lgm_"+randHex(6)
+	mustExec(t, f.super, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS", owner, pass))
+	mustExec(t, f.super, fmt.Sprintf("CREATE DATABASE %s OWNER %s", dbn, owner))
+	f.extra = append(f.extra, owner)
+	t.Cleanup(func() { _, _ = f.super.Exec(ctx, "DROP DATABASE IF EXISTS "+dbn+" WITH (FORCE)") })
+	oc, err := pgx.Connect(ctx, withUser(t, f.dsn, dbn, owner, pass, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oc.Close(ctx)
+	if _, err := oc.Exec(ctx, `CREATE TABLE public.bb_schema_migrations (name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatal(err)
+	}
+	names, _ := fs.Glob(migrations, "migrations/*.sql")
+	sort.Strings(names)
+	for _, n := range names {
+		if n >= "migrations/0006" {
+			break
+		}
+		sql, _ := migrations.ReadFile(n)
+		sum := sha256.Sum256(sql)
+		if _, err := oc.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("%s: %v", n, err)
+		}
+		if _, err := oc.Exec(ctx, `INSERT INTO public.bb_schema_migrations(name, sha256) VALUES ($1, $2)`, n, hex.EncodeToString(sum[:])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sc, err := pgx.Connect(ctx, onDB(t, f.dsn, dbn)) // superuser: rows of a pre-0006 deployment
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close(ctx)
+	insertGrant := func() (id string) {
+		t.Helper()
+		err := sc.QueryRow(ctx, `WITH t AS (INSERT INTO bb.tenants(id,slug,product) VALUES(gen_random_uuid(),'lg-'||substr(md5(random()::text),1,8),'data_pool') RETURNING id),
+			s AS (INSERT INTO bb.subjects(issuer,subject) VALUES('https://idp.test', md5(random()::text)) RETURNING id),
+			m AS (INSERT INTO bb.memberships(tenant_id,subject_id,role) SELECT t.id, s.id, 'owner' FROM t, s RETURNING id, tenant_id),
+			w AS (INSERT INTO bb.workspaces(tenant_id,name) SELECT id, 'w' FROM t RETURNING id, tenant_id),
+			a AS (INSERT INTO bb.assets(tenant_id,workspace_id,owner_id) SELECT w.tenant_id, w.id, m.id FROM w, m RETURNING id, tenant_id)
+			INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions,expires_at) SELECT a.tenant_id, a.id, m.id, '{view}', now() + interval '1 day' FROM a, m RETURNING id::text`).Scan(&id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	pre := insertGrant()
+	if err := Migrate(ctx, oc); err != nil {
+		t.Fatal(err)
+	}
+	post := insertGrant() // superuser, triggers on
+	var preLegacy, postLegacy, preInit bool
+	if err := sc.QueryRow(ctx, `SELECT (SELECT legacy FROM bb.grants WHERE id=$1), (SELECT legacy FROM bb.grants WHERE id=$2),
+		(SELECT expires_at_initial = expires_at AND created_seq IS NULL FROM bb.grants WHERE id=$1)`, pre, post).Scan(&preLegacy, &postLegacy, &preInit); err != nil {
+		t.Fatal(err)
+	}
+	if !preLegacy || postLegacy || !preInit {
+		t.Fatalf("pre-0006 row legacy=%v (initial expiry kept, pending=%v); post-0006 row legacy=%v", preLegacy, preInit, postLegacy)
+	}
+	for _, s := range []string{fmt.Sprintf(`UPDATE bb.grants SET legacy = true WHERE id = '%s'`, post), fmt.Sprintf(`UPDATE bb.grants SET legacy = false WHERE id = '%s'`, pre)} {
+		if _, err := sc.Exec(ctx, s); pgCode(err) != "42501" {
+			t.Fatalf("%s: legacy flag must be immutable for every role (triggers on), got %v", s, err)
+		}
+	}
+	t.Log("0006 on a populated DB: existing row legacy=true, later inserts legacy=false, flag immutable even for the superuser (triggers on)")
 }

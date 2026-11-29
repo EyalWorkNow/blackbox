@@ -31,7 +31,8 @@ type lc struct {
 	ledgerDB   string
 	ledgerDSN  string // writer credentials
 	ledgerOwn  string // ledger owner DSN (tests that simulate a skewed ledger clock)
-	ledgerKey  []byte
+	ledgerKey  []byte // receipt key (the main DB holds it too)
+	stateKey   []byte // state key: ledger DB + decision process only
 	ledgerID   string
 	ledger     ledger.Store
 	appPool    *pgxpool.Pool
@@ -60,8 +61,8 @@ func setupLifecycle(t *testing.T) *lc {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.ledgerKey = []byte(randHex(32))
-	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, l.ledgerKey), ledger.GrantWriter(ctx, c, writer)); err != nil {
+	l.ledgerKey, l.stateKey = []byte(randHex(32)), []byte(randHex(32))
+	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, l.ledgerKey), ledger.SetStateKey(ctx, c, l.stateKey), ledger.GrantWriter(ctx, c, writer)); err != nil {
 		t.Fatal(err)
 	}
 	c.Close(ctx)
@@ -80,7 +81,7 @@ func setupLifecycle(t *testing.T) *lc {
 		t.Fatal(err)
 	}
 	t.Cleanup(lp.Close)
-	l.ledger = ledger.Store{Pool: lp, Key: l.ledgerKey}
+	l.ledger = ledger.Store{Pool: lp, Key: l.ledgerKey, StateKey: l.stateKey}
 	if l.ledgerID, err = l.ledger.ID(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -90,11 +91,13 @@ func setupLifecycle(t *testing.T) *lc {
 	t.Cleanup(l.appPool.Close)
 	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger}
 	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger}
-	// The seed inserted one grant per tenant as the owner (a pending row, as for
-	// any pre-0006 grant): adopt it, i.e. ledger its creation (DATA-05).
+	// The seed inserted one grant per tenant as the owner, after the migrations:
+	// a pending, non-legacy row. Mark it legacy as if it predated 0006
+	// (superuser, triggers off) and adopt it, i.e. ledger its creation (DATA-05).
 	for _, tn := range []tenantRows{f.a, f.b} {
 		var g string
 		l.query(t, tn.id, []any{&g}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, tn.asset)
+		l.markLegacy(t, g)
 		if _, err := l.owner.AdoptGrant(ctx, tn.id, g); err != nil {
 			t.Fatalf("adopt seeded grant: %v", err)
 		}
