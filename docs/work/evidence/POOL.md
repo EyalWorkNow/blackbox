@@ -92,3 +92,18 @@ Killing tests: M16/M17 → `TestPoolRedeemR1Adversarial` (forged/replayed cases)
 - Address keys: TCP peer, or the forwarded client behind `BLACKBOX_TRUSTED_PROXY_CIDRS` (see review fixes). Clients behind one NAT share a bucket. `pool.rate_take` lets a SQL caller as `bb_app` drain any key (DoS only).
 - A failure after the ledger append (response read, COMMIT) is reported as 503 outcome unknown; for a new asset with a retention floor the reconciler then records a conflict for a rolled-back asset.
 - Keycloak mode not re-run; CI has not run this branch yet.
+
+## Independent review of PR #8: fixes (2026-11-30)
+| # | Finding | Fix | Killing test / mutation |
+|---|---|---|---|
+| 1 MED | auth-failure bucket peeked before verification: failures lock out valid users behind one NAT/proxy | only failed verifications consume the bucket (429 once empty); valid tokens never touch it. `BLACKBOX_TRUSTED_PROXY_CIDRS`: behind a listed proxy the client is the right-most untrusted `X-Forwarded-For` hop | `TestDataPoolE2E` "rate limits" (valid token from the exhausted address → 200), `TestPoolAuthFailureLimitBehindTrustedProxy`, `TestClientAddrTrustedProxies` (unit); M27, M28 |
+| 2 MED | guest limiter inside the open tenant tx takes a second connection → pool starvation | guest limit checked before the request transaction (short role read first) | `TestPoolGuestLimiterDoesNotStarveThePool` (2-connection pool, 16 concurrent guest requests: `map[200:16]`); M29 (`16.75s` FAIL = 503s after limiter timeouts) |
+| 3 MED | no allow audit for room.document_add/remove, folder.create, answer.create | audits added; the e2e audit test takes the action list from the router (`MutatingActions`); unit test: every POST route has an action | `TestDataPoolE2E` audit, `TestEveryMutatingRouteHasAnAuditAction`; M30 |
+| 4 LOW | redeem lookups without explicit tenant predicate; owner role not asserted | 0103: `tenant_id = inv.tenant_id` on every lookup; `control migrate` refuses SUPERUSER/BYPASSRLS owners | `TestMigrateRefusesPrivilegedOwner`; M33. The predicates themselves have no killing test: RLS under the self-signed scope enforces the same (defence in depth). |
+| 5 LOW | createAsset into a dataset hidden from the member reveals it | target dataset must satisfy `datasetVisible` | `TestDataPoolE2E` (analyst → hidden dataset 404); M31 |
+| 6 LOW | fallible SELECT+audit after `CreateGrantTx` contradicted the comment | rule documented (grant creation exception); grants of a failed request are abandoned | `TestPoolFailedGrantRequestAbandonsTheGrant` (injected audit failure → 503, ledger `grant.create, grant.revoke`, no access); M32 |
+| 7 LOW | email compared with PostgreSQL `lower()` | exact compare of Go canonical forms (`canonicalEmail`: trim, ASCII A-Z only) stored and asserted | `TestCanonicalEmail` (unit); existing e2e invitation tests |
+| 8 info | bb_app UPDATE on bb.invitations | only `UPDATE (redeemed_at)` remains (needed for the revocation row lock; no effective write) | `TestPoolRedeemR1Adversarial` (bb_app marking an invitation redeemed → 42501); M34 |
+| + | scope token vs principal assertion | not interchangeable | `TestPoolScopeAndPrincipalAreNotInterchangeable` |
+
+Mutation run after the fixes: **34/34 KILLED** (M22 and M29 first reported ERROR because the mutation did not compile; corrected and re-run: both KILLED). SQL-body mutations now target `0103_pool_review.sql`, the live definition of `pool.redeem_invitation`.
