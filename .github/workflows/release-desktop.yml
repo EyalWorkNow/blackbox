@@ -128,7 +128,9 @@ jobs:
       - run: rustup toolchain install && rustc -vV
       - run: npm ci
       - run: bash scripts/stage-helper.sh
-      - run: npx tauri build --ci --bundles msi
+      # --no-binary-patching: keep the exe byte-identical so the signature applied in
+      # sign-windows-exes survives packaging.
+      - run: npx tauri build --ci --bundles msi --no-binary-patching
       - name: collect unsigned executables
         run: |
           mkdir -p "$RUNNER_TEMP/exes"
@@ -205,7 +207,7 @@ jobs:
           mkdir -p src-tauri/target/release src-tauri/binaries
           cp "$RUNNER_TEMP/exes/blackbox-viewer.exe" "$RUNNER_TEMP/exes/bbhelper.exe" src-tauri/target/release/
           cp "$RUNNER_TEMP/exes/bbhelper.exe" "src-tauri/binaries/bbhelper-$triple.exe"
-          npx tauri bundle --ci --bundles msi
+          npx tauri bundle --ci --bundles msi --no-binary-patching
           mkdir -p "$RUNNER_TEMP/msi" && cp src-tauri/target/release/bundle/msi/*.msi "$RUNNER_TEMP/msi/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

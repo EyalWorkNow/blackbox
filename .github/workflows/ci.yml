@@ -142,8 +142,11 @@ jobs:
       - name: capture-exclusion observation on this runner
         working-directory: apps/desktop/src-tauri
         run: cargo test --locked --lib capture -- --nocapture
+      # --no-binary-patching: Tauri otherwise rewrites the main exe per bundle type, which
+      # would invalidate a signature applied before packaging (release split pipeline) and
+      # make installer payloads differ from the built exe. The updater plugin is not used.
       - name: tauri build (NSIS + MSI)
-        run: npx tauri build --ci
+        run: npx tauri build --ci --no-binary-patching
       # No signing secrets in pull_request CI (they live only in the signing jobs of
       # release-desktop.yml). This exercises the skip path, the payload verifier and the
       # split-pipeline repack that the release workflow relies on.
@@ -159,7 +162,7 @@ jobs:
         run: |
           t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
           mapfile -t files < <(find "$t/bundle" -type f \( -name '*.msi' -o -name '*-setup.exe' \))
-          set +e; out="$(bash scripts/verify-windows-payload.sh installer "$RUNNER_TEMP/payload" "${files[@]}")"; rc=$?; set -e
+          set +e; out="$(BB_VERIFY_LIST=1 bash scripts/verify-windows-payload.sh installer "$RUNNER_TEMP/payload" "${files[@]}")"; rc=$?; set -e
           echo "$out"; echo "verifier exit $rc"
           test "$rc" = 1
           for f in "${files[@]}"; do
@@ -183,7 +186,7 @@ jobs:
             cp "$RUNNER_TEMP/repack/$f" "$t/$f"
           done
           cp "$RUNNER_TEMP/repack/bbhelper.exe" "src-tauri/binaries/bbhelper-$triple.exe"
-          npx tauri bundle --ci --bundles msi
+          npx tauri bundle --ci --bundles msi --no-binary-patching
           msi="$(find "$t/bundle/msi" -name '*.msi' | head -1)"; echo "repacked: $msi"
           set +e; out="$(bash scripts/verify-windows-payload.sh installer "$RUNNER_TEMP/repack" "$msi")"; rc=$?; set -e
           echo "$out"; test "$rc" = 1

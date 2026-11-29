@@ -40,7 +40,8 @@ check() { # file label
   echo "signed ($th) $2"
 }
 
-sha() { sha256sum "$1" | cut -d' ' -f1; }
+# stdin form: sha256sum escapes names containing '\' (Windows paths) with a leading '\'.
+sha() { sha256sum <"$1" | cut -c1-64; }
 
 extract() { # installer outdir: 7-Zip, then any embedded CAB (MSI media)
   if [ -z "$sevenzip" ]; then echo "EXTRACTION FAILED: 7-Zip not found"; bad=1; return; fi
@@ -72,6 +73,7 @@ case "$mode" in
       declare -A have=()
       while IFS= read -r -d '' f; do have["$(sha "$f")"]="$f"; done < <(find "$out" -type f -print0)
       echo "extracted ${#have[@]} files from $name"
+      [ "${BB_VERIFY_LIST:-0}" = 1 ] && find "$out" -type f -printf '  %P (%s bytes)\n' | head -40
       for w in "${want[@]}"; do
         h="$(sha "$w")"
         if [ -z "${have[$h]:-}" ]; then
