@@ -1,0 +1,44 @@
+package db
+
+import "fmt"
+
+// Runtime privileges for schema pool (migration 0100, workstream D). Revoked
+// first, then granted exactly. No DELETE anywhere. pool.invitation_tokens and
+// pool.subject_tenants get nothing: they are reachable only through the
+// SECURITY DEFINER functions below. Column-level UPDATE grants keep immutable
+// columns immutable even before the guard triggers run.
+var poolPrivileges = map[string]string{
+	"datasets":        "SELECT, INSERT",
+	"folders":         "SELECT, INSERT",
+	"asset_meta":      "SELECT, INSERT",
+	"room_meta":       "SELECT, INSERT",
+	"room_folders":    "SELECT, INSERT",
+	"room_versions":   "SELECT, INSERT (tenant_id, room_id, seq), UPDATE (published_at, published_by)",
+	"room_items":      "SELECT, INSERT (tenant_id, room_id, room_version_id, asset_id, room_folder_id), UPDATE (removed_at, room_folder_id)",
+	"nda_acceptances": "SELECT", // written only by pool.redeem_invitation
+	"questions":       "SELECT, INSERT (tenant_id, room_id, asset_id, asked_by, body)",
+	"answers":         "SELECT, INSERT (tenant_id, question_id, author_id, body), UPDATE (approved_by, approved_at)",
+}
+
+// PoolFunctions are the SECURITY DEFINER entry points of schema pool the runtime may call.
+var PoolFunctions = []string{
+	"pool.subject_tenant_ids(uuid)",
+	"pool.redeem_invitation(bytea, uuid, text, boolean, boolean, text)",
+}
+
+func init() {
+	extraAppGrants = append(extraAppGrants, func(r string) []string {
+		s := []string{
+			"REVOKE ALL ON ALL TABLES IN SCHEMA pool FROM " + r,
+			"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pool FROM " + r,
+			"GRANT USAGE ON SCHEMA pool TO " + r,
+		}
+		for _, fn := range PoolFunctions {
+			s = append(s, "GRANT EXECUTE ON FUNCTION "+fn+" TO "+r)
+		}
+		for tbl, priv := range poolPrivileges {
+			s = append(s, fmt.Sprintf("GRANT %s ON pool.%s TO %s", priv, tbl, r))
+		}
+		return s
+	})
+}

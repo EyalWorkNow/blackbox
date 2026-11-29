@@ -45,3 +45,42 @@ func TestLoad(t *testing.T) {
 		t.Fatal("missing addr must fail")
 	}
 }
+
+func TestLoadDataPool(t *testing.T) {
+	base := func(extra map[string]string) map[string]string {
+		m := map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_LISTEN_ADDR": "127.0.0.1:1", "BLACKBOX_DATAPOOL": "enabled",
+			"BLACKBOX_PG_DSN": "postgres://x@127.0.0.1/db", "BLACKBOX_SCOPE_KEY_FILE": "/k",
+			"BLACKBOX_OIDC_ISSUER": "http://127.0.0.1:1/realms/blackbox", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
+			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal, bb-desktop"}
+		for k, v := range extra {
+			if v == "-" {
+				delete(m, k)
+			} else {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	c, err := Load(env(base(nil)))
+	if err != nil || c.DataPool == nil || len(c.DataPool.AllowedAZP) != 2 {
+		t.Fatalf("valid config rejected: %v %+v", err, c.DataPool)
+	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_DATAPOOL": "-"}))); err != nil || c.DataPool != nil {
+		t.Fatalf("disabled by default: %v", err)
+	}
+	for name, extra := range map[string]map[string]string{
+		"bogus switch":        {"BLACKBOX_DATAPOOL": "yes"},
+		"missing dsn":         {"BLACKBOX_PG_DSN": "-"},
+		"missing key":         {"BLACKBOX_SCOPE_KEY_FILE": "-"},
+		"missing issuer":      {"BLACKBOX_OIDC_ISSUER": "-"},
+		"missing audience":    {"BLACKBOX_OIDC_AUDIENCE": "-"},
+		"empty azp":           {"BLACKBOX_OIDC_ALLOWED_AZP": " , "},
+		"relative issuer":     {"BLACKBOX_OIDC_ISSUER": "/realms/x"},
+		"http issuer in prod": {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
+		"no tls dsn in prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b"},
+	} {
+		if _, err := Load(env(base(extra))); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -21,6 +22,17 @@ const (
 type Config struct {
 	Env        Env
 	ListenAddr string
+	DataPool   *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
+}
+
+// DataPool configures the Data Pool / data room API (workstream D). When
+// enabled, every value is required; nothing falls back to a default.
+type DataPool struct {
+	PGDSN        string   // runtime role (bb_app), never the owner
+	ScopeKeyFile string   // hex, >= 32 bytes; same key as bb.scope_key
+	OIDCIssuer   string   // exact issuer URL
+	OIDCAudience string   // resource-server client id (bb-control)
+	AllowedAZP   []string // client ids allowed to call the API
 }
 
 // Load reads from lookup (os.LookupEnv in production, a map in tests).
@@ -42,6 +54,25 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if c.ListenAddr != "" {
 		errs = append(errs, checkAddr(c.Env, c.ListenAddr))
+	}
+	switch v, _ := lookup("BLACKBOX_DATAPOOL"); strings.TrimSpace(v) {
+	case "", "disabled":
+	case "enabled":
+		d := &DataPool{
+			PGDSN:        req("BLACKBOX_PG_DSN"),
+			ScopeKeyFile: req("BLACKBOX_SCOPE_KEY_FILE"),
+			OIDCIssuer:   req("BLACKBOX_OIDC_ISSUER"),
+			OIDCAudience: req("BLACKBOX_OIDC_AUDIENCE"),
+		}
+		for _, z := range strings.Split(req("BLACKBOX_OIDC_ALLOWED_AZP"), ",") {
+			if z = strings.TrimSpace(z); z != "" {
+				d.AllowedAZP = append(d.AllowedAZP, z)
+			}
+		}
+		errs = append(errs, checkDataPool(c.Env, d))
+		c.DataPool = d
+	default:
+		errs = append(errs, errors.New("BLACKBOX_DATAPOOL must be enabled|disabled"))
 	}
 	return c, errors.Join(errs...)
 }
@@ -70,4 +101,24 @@ func checkAddr(env Env, addr string) error {
 		return errors.New("BLACKBOX_LISTEN_ADDR must bind a loopback IP in dev")
 	}
 	return nil
+}
+
+func checkDataPool(env Env, d *DataPool) error {
+	var errs []error
+	if d.OIDCIssuer != "" {
+		u, err := url.Parse(d.OIDCIssuer)
+		switch {
+		case err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "":
+			errs = append(errs, errors.New("BLACKBOX_OIDC_ISSUER must be an absolute URL"))
+		case u.Scheme != "https" && !(env == EnvDev && u.Scheme == "http"):
+			errs = append(errs, errors.New("BLACKBOX_OIDC_ISSUER must be https outside dev"))
+		}
+	}
+	if len(d.AllowedAZP) == 0 && d.OIDCAudience != "" {
+		errs = append(errs, errors.New("BLACKBOX_OIDC_ALLOWED_AZP must list at least one client"))
+	}
+	if d.PGDSN != "" && env != EnvDev && !strings.Contains(d.PGDSN, "sslmode=verify-full") {
+		errs = append(errs, errors.New("BLACKBOX_PG_DSN must use sslmode=verify-full outside dev"))
+	}
+	return errors.Join(errs...)
 }
