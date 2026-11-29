@@ -34,9 +34,13 @@ type fixture struct {
 	app       *pgxpool.Pool // max 1 connection: reuse is deterministic
 	ownerRole string
 	appRole   string
-	appDSN    string // for multi-connection pools (DATA-03)
 	sc        Scoper
 	a, b      tenantRows
+	super     *pgx.Conn // throwaway-server superuser, only for creating extra roles in tests
+	dsn       string
+	dbName    string
+	appPass   string
+	extra     []string // roles created by individual tests; dropped after the database
 }
 
 func randHex(n int) string { b := make([]byte, n); _, _ = rand.Read(b); return hex.EncodeToString(b) }
@@ -78,8 +82,12 @@ func setup(t *testing.T) *fixture {
 	} {
 		mustExec(t, super, s)
 	}
+	f.super, f.dsn, f.dbName, f.appPass = super, dsn, dbName, appPass
 	t.Cleanup(func() {
 		_, _ = super.Exec(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
+		for _, r := range f.extra {
+			_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+r)
+		}
 		_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+f.appRole)
 		_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+f.ownerRole)
 		super.Close(ctx)
@@ -114,7 +122,6 @@ func setup(t *testing.T) *fixture {
 	f.a = f.seed(t, "tenant-a")
 	f.b = f.seed(t, "tenant-b")
 
-	f.appDSN = withUser(t, dsn, dbName, f.appRole, appPass, "application_name=bb-it") // always has a query string
 	if f.app, err = NewPool(ctx, withUser(t, dsn, dbName, f.appRole, appPass, "pool_max_conns=1")); err != nil {
 		t.Fatal(err)
 	}
@@ -186,13 +193,19 @@ func pgCode(err error) string {
 	return ""
 }
 
-// countAll returns per-table (own, foreign) row counts visible under the given raw scope value.
-func (f *fixture) counts(t *testing.T, scope string) (own, foreign map[string]int) {
+// counts returns per-table (own, foreign) row counts visible under the raw scope
+// value built for this transaction's binding (backend pid, transaction start).
+func (f *fixture) counts(t *testing.T, scope func(pid uint32, xs int64) string) (own, foreign map[string]int) {
 	t.Helper()
 	ctx := context.Background()
 	own, foreign = map[string]int{}, map[string]int{}
 	err := pgx.BeginFunc(ctx, f.app, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, scope); err != nil {
+		var pid uint32
+		var xs int64
+		if err := tx.QueryRow(ctx, bindingSQL).Scan(&pid, &xs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, scope(pid, xs)); err != nil {
 			return err
 		}
 		for _, tbl := range append([]string{"tenants"}, tenantTables...) {
@@ -252,18 +265,22 @@ func TestTenantIsolation(t *testing.T) {
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
+			case "outbox_relay": // role oids of relay roles, readable by design (policy input)
 			default:
 				if !rls || !force || !restrictive {
 					t.Errorf("%s: rls=%v force=%v restrictive=%v", name, rls, force, restrictive)
 				}
 			}
 		}
-		if seen != len(tenantTables)+3 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+3, seen)
+		if seen != len(tenantTables)+4 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+4, seen)
 		}
 	})
 
-	tokA, _ := f.sc.Token(f.a.id)
+	bound := func(sc Scoper, tenant string) func(uint32, int64) string {
+		return func(pid uint32, xs int64) string { tok, _ := sc.tokenFor(tenant, pid, xs); return tok }
+	}
+	tokA := bound(f.sc, f.a.id)
 
 	t.Run("positive control: A sees its own rows in every table and nothing foreign", func(t *testing.T) {
 		own, foreign := f.counts(t, tokA)
@@ -275,19 +292,29 @@ func TestTenantIsolation(t *testing.T) {
 	})
 
 	// Every one of these must yield zero rows in every table.
-	expired, _ := Scoper{Key: f.sc.Key, TTL: time.Minute, Now: func() time.Time { return time.Now().Add(-2 * time.Minute) }}.Token(f.a.id)
-	wrongKey, _ := Scoper{Key: []byte(strings.Repeat("k", 32)), TTL: time.Minute}.Token(f.b.id)
-	parts := strings.Split(tokA, ".")
-	swapped := f.b.id + "." + parts[1] + "." + parts[2]
-	for name, scope := range map[string]string{
-		"unset":                         "",
-		"raw tenant id (old scheme)":    f.b.id,
-		"B signed with wrong key":       wrongKey,
-		"A's signature on B's id":       swapped,
-		"expired A token":               expired,
-		"A token with altered expiry":   parts[0] + ".9999999999." + parts[2],
-		"garbage":                       "' OR 1=1 --",
-		"A token uppercase (non-canon)": strings.ToUpper(tokA),
+	expired := bound(Scoper{Key: f.sc.Key, TTL: time.Minute, Now: func() time.Time { return time.Now().Add(-2 * time.Minute) }}, f.a.id)
+	wrongKey := bound(Scoper{Key: []byte(strings.Repeat("k", 32)), TTL: time.Minute}, f.b.id)
+	edit := func(i int, v string) func(uint32, int64) string {
+		return func(pid uint32, xs int64) string {
+			p := strings.Split(tokA(pid, xs), ".")
+			p[i] = v
+			return strings.Join(p, ".")
+		}
+	}
+	unbound, _ := f.sc.Token(f.a.id)
+	for name, scope := range map[string]func(uint32, int64) string{
+		"unset":                          func(uint32, int64) string { return "" },
+		"raw tenant id (old scheme)":     func(uint32, int64) string { return f.b.id },
+		"unbound 0001-format A token":    func(uint32, int64) string { return unbound },
+		"B signed with wrong key":        wrongKey,
+		"A's signature on B's id":        edit(0, f.b.id),
+		"expired A token":                expired,
+		"A token with altered expiry":    edit(1, "9999999999"),
+		"A token for another backend":    func(pid uint32, xs int64) string { return tokA(pid+1, xs) },
+		"A token for another xact":       func(pid uint32, xs int64) string { return tokA(pid, xs-1) },
+		"A token with altered pid field": func(pid uint32, xs int64) string { return edit(2, "1")(pid, xs) },
+		"garbage":                        func(uint32, int64) string { return "' OR 1=1 --" },
+		"A token uppercase (non-canon)":  func(pid uint32, xs int64) string { return strings.ToUpper(tokA(pid, xs)) },
 	} {
 		t.Run("forged/invalid scope sees nothing: "+name, func(t *testing.T) {
 			own, foreign := f.counts(t, scope)

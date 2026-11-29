@@ -16,7 +16,7 @@
 --    closed by IAM/DEVICE write paths; docs/work/evidence/DATA-03.md).
 CREATE FUNCTION bb.guard_version() RETURNS trigger
   LANGUAGE plpgsql
-  SET search_path = pg_catalog, public
+  SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   IF NEW.version IS DISTINCT FROM OLD.version + 1 THEN
@@ -38,7 +38,7 @@ END $$;
 --    everyone but the table owner (privileged release path).
 CREATE FUNCTION bb.guard_asset_version() RETURNS trigger
   LANGUAGE plpgsql
-  SET search_path = pg_catalog, public
+  SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   IF OLD.published_at IS NOT NULL
@@ -59,7 +59,7 @@ CREATE TRIGGER asset_version_guard BEFORE UPDATE ON bb.asset_versions
 -- 3. Policy edit: CAS + policy.updated event.
 CREATE FUNCTION bb.update_policy(p_id uuid, p_expected integer, p_document jsonb) RETURNS integer
   LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-  SET search_path = pg_catalog, public
+  SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE v integer;
 BEGIN
@@ -84,7 +84,7 @@ END $$;
 --    ponytail: no seq ordering yet (seq 3 may publish before seq 1) — STORAGE-03.
 CREATE FUNCTION bb.publish_version(p_id uuid) RETURNS void
   LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-  SET search_path = pg_catalog, public
+  SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE r record;
 BEGIN

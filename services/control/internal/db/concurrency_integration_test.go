@@ -18,7 +18,7 @@ import (
 func TestTransactionBoundaries(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	pool, err := NewPool(ctx, f.appDSN+"&pool_max_conns=8")
+	pool, err := NewPool(ctx, withUser(t, f.dsn, f.dbName, f.appRole, f.appPass, "pool_max_conns=8"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,15 +325,20 @@ func TestTransactionBoundaries(t *testing.T) {
 func beginScoped(t *testing.T, f *fixture, pool *pgxpool.Pool, tenant string) pgx.Tx {
 	t.Helper()
 	ctx := context.Background()
-	tok, err := f.sc.Token(tenant)
-	if err != nil {
-		t.Fatal(err)
-	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	var pid uint32
+	var xs int64
+	if err := tx.QueryRow(ctx, bindingSQL).Scan(&pid, &xs); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := f.sc.tokenFor(tenant, pid, xs)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, tok); err != nil {
 		t.Fatal(err)
 	}
