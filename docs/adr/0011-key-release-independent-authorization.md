@@ -121,5 +121,5 @@ do anyway; in exchange the gateway stops being a key-release oracle.
   future proof, expired token, wrong audience, not DPoP-bound, wrong ath, other host, no proof; capability
   claims and binding).
 - Integration + adversarial: `make ent-demo` steps G0-G8, I6, U, 9, 10a-10d.
-- Mutation: `MUTANTS=M6,M7,M8,M9,M10,M11 make ent-mutation`; M6 (skip IdP signature verification) lets the
+- Mutation: `MUTANTS=M6,M7,M8,M9,M10,M1,M2 make ent-mutation`; M6 (skip IdP signature verification) lets the
   compromised gateway release a key, and the demo fails at G5.
