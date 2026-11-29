@@ -40,6 +40,7 @@ type fixture struct {
 	dsn       string
 	dbName    string
 	appPass   string
+	ownerPass string
 	extra     []string // roles created by individual tests; dropped after the database
 }
 
@@ -83,6 +84,7 @@ func setup(t *testing.T) *fixture {
 		mustExec(t, super, s)
 	}
 	f.super, f.dsn, f.dbName, f.appPass = super, dsn, dbName, appPass
+	f.ownerPass = ownerPass
 	t.Cleanup(func() {
 		_, _ = super.Exec(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
 		for _, r := range f.extra {
@@ -261,7 +263,7 @@ func TestTenantIsolation(t *testing.T) {
 				t.Errorf("%s: app role has DELETE", name)
 			}
 			switch name {
-			case "subjects", "scope_key":
+			case "subjects", "scope_key", "authz_state":
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
@@ -272,8 +274,8 @@ func TestTenantIsolation(t *testing.T) {
 				}
 			}
 		}
-		if seen != len(tenantTables)+4 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+4, seen)
+		if seen != len(tenantTables)+5 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+5, seen)
 		}
 	})
 
@@ -419,7 +421,7 @@ func TestTenantIsolation(t *testing.T) {
 		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {
 			t.Errorf("app released hold: got %q", c)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "23514" {
+		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "23514" && c != "42501" { // CHECK, or no column privilege since DATA-04
 			t.Errorf("purge while held: got %q", c)
 		}
 		inOwner := func(sql string, args ...any) error {

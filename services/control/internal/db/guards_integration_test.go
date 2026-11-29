@@ -95,7 +95,7 @@ func TestSecuritySensitiveUpdates(t *testing.T) {
 			t.Errorf("opaque after mode off: want ErrNotPublishable, got %v", err)
 		}
 		must("scanner verdict", exec(f.owner, `UPDATE bb.asset_versions SET scan_state='clean' WHERE id=$1`, pending))
-		must("tombstone", exec(f.owner, `UPDATE bb.assets SET lifecycle='tombstoned', version=version+1 WHERE id=$1`, f.a.asset))
+		must("tombstone", exec(f.owner, `SELECT bb.tombstone_asset($1)`, f.a.asset))
 		if err := f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error { return PublishVersion(ctx, tx, pending) }); !errors.Is(err, ErrNotPublishable) {
 			t.Errorf("publish into tombstoned asset: want ErrNotPublishable, got %v", err)
 		}

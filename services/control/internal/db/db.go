@@ -85,9 +85,9 @@ var appPrivileges = map[string]string{
 	"workspaces":     "SELECT, INSERT (tenant_id, id, name), UPDATE (name)", // ingestion_mode: owner only (DATA-03)
 	"memberships":    "SELECT, INSERT, UPDATE",
 	"devices":        "SELECT, INSERT, UPDATE",
-	"assets":         "SELECT, INSERT, UPDATE",
-	"asset_versions": "SELECT, INSERT (tenant_id, id, asset_id, seq, object_key, sha256, size_bytes, scan_state), UPDATE (scan_state)", // publication only via bb.publish_version
-	"policies":       "SELECT, INSERT",                                                                                                 // edits only via bb.update_policy (DATA-03)
+	"assets":         "SELECT, INSERT (tenant_id, id, workspace_id, owner_id, classification, retain_until), UPDATE (classification, legal_hold, retain_until, version)", // lifecycle only via functions (DATA-04)
+	"asset_versions": "SELECT, INSERT (tenant_id, id, asset_id, seq, object_key, sha256, size_bytes, scan_state), UPDATE (scan_state)",                                   // publication only via bb.publish_version
+	"policies":       "SELECT, INSERT",                                                                                                                                   // edits only via bb.update_policy (DATA-03)
 	"rooms":          "SELECT, INSERT, UPDATE",
 	"grants":         "SELECT, INSERT, UPDATE",
 	"invitations":    "SELECT, INSERT, UPDATE",
@@ -104,7 +104,8 @@ func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 		"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA bb FROM " + r,
 		"DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM " + strings.ReplaceAll(r, "'", "''") + "', current_database()); END $$",
 		"GRANT USAGE ON SCHEMA bb TO " + r,
-		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid) TO " + r,
+		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid), " +
+			"bb.tombstone_asset(uuid), bb.restore_asset(uuid), bb.begin_purge(uuid), bb.purge_target(uuid), bb.confirm_object_deleted(uuid), bb.access_allowed(uuid, uuid, text) TO " + r,
 	}
 	for tbl, priv := range appPrivileges {
 		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))
