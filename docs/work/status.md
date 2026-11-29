@@ -14,7 +14,7 @@ Roles: ARCH,OPS · Prerequisites: none
 |---|---|---|---|---|
 | FOUND-01 | Inventory repository and upstream candidates | Fresh checkout inventory matches actual files. | LOCALLY_TESTED · AI_REVIEWED | FOUND-01.md |
 | FOUND-02 | Bootstrap reproducible toolchain | Clean checkout builds without undocumented manual edits. | LOCALLY_TESTED · AI_REVIEWED (findings fixed) | FOUND-02.md |
-| FOUND-03 | Establish CI and review | A deliberately failing check blocks merge. | IN_PROGRESS — first push to EyalWorkNow/blackbox | FOUND-03.md |
+| FOUND-03 | Establish CI and review | A deliberately failing check blocks merge. | INTEGRATION_TESTED (GitHub) · human approval impossible (OPEN-002) | FOUND-03.md |
 | FOUND-04 | Define contracts and ADRs | Contract validation runs in CI. | LOCALLY_TESTED · AI_REVIEWED (findings fixed) | FOUND-04.md |
 
 ## THREAT — Threat model and security invariants
@@ -42,8 +42,8 @@ Roles: BE,SEC · Prerequisites: FOUND,THREAT
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| DATA-01 | Design schema | ERD and migrations enforce tenant-scoped foreign keys. | INTEGRATION_TESTED (local PG 18.7) · awaiting AI review + human SEC | DATA-01-02.md |
-| DATA-02 | Enforce tenant scope | Two-tenant negative tests for every query and mutation. | INTEGRATION_TESTED (local PG 18.7) · awaiting AI review + human SEC | DATA-01-02.md |
+| DATA-01 | Design schema | ERD and migrations enforce tenant-scoped foreign keys. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-01-02.md |
+| DATA-02 | Enforce tenant scope | Two-tenant negative tests for every query and mutation. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-01-02.md |
 | DATA-03 | Implement transaction boundaries | Concurrent updates do not lose policy changes. | NOT_STARTED | — |
 | DATA-04 | Design deletion lifecycle | Legal hold blocks purge and restore does not resurrect revoked access. | NOT_STARTED | — |
 
