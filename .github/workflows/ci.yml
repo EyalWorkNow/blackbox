@@ -3,15 +3,17 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 4 * * *" # daily: new advisories can turn the build red without code changes
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Required check. Linux runs the full gate; Windows proves the first-class
-  # desktop target compiles and passes the same unit/contract tests.
+  # Linux runs the full gate; Windows (first-class desktop target) runs the
+  # same unit/contract tests and builds the Windows binary.
   go:
     strategy:
       fail-fast: false
@@ -48,6 +50,34 @@ jobs:
         shell: bash
         run: go build -trimpath -o bin/control.exe ./services/control/cmd/control
 
+  # Real dependencies in ephemeral service containers (no mocks). Credentials are
+  # throwaway values scoped to this job's private network.
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18.7-bookworm
+        env:
+          POSTGRES_USER: bb_owner
+          POSTGRES_PASSWORD: ci-only-not-a-secret
+          POSTGRES_DB: blackbox
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U bb_owner -d blackbox"
+          --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      BLACKBOX_TEST_PG_OWNER_DSN: postgres://bb_owner:ci-only-not-a-secret@127.0.0.1:5432/blackbox?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: integration tests (real PostgreSQL)
+        run: go test -count=1 -tags integration ./...
+
   secrets:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -62,3 +92,13 @@ jobs:
       # Built from source with checksum-db verification; no third-party action.
       - name: gitleaks (full history)
         run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --exit-code 1 .
+
+  # Single stable context for branch protection; matrix job names vary.
+  ci-ok:
+    if: always()
+    needs: [go, integration, secrets]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: all required jobs succeeded
+        run: |
+          [ "${{ needs.go.result }}" = success ] && [ "${{ needs.integration.result }}" = success ] && [ "${{ needs.secrets.result }}" = success ]

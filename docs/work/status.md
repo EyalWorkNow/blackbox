@@ -1,7 +1,9 @@
 # Engineering status
 
 Generated from `docs/plan/BLACKBOX_CLAUDE_ENGINEERING_MASTER_PLAN.md` (sha256 883b5659…), then maintained by hand.
-States: NOT_STARTED, READY, IN_PROGRESS, REVIEW, VERIFIED, BLOCKED. VERIFIED requires an evidence file with executed commands and a review.
+Workflow states: NOT_STARTED, READY, IN_PROGRESS, BLOCKED.
+Evidence levels (cumulative, product-owner directive 2026-11-29): IMPLEMENTED → LOCALLY_TESTED → INTEGRATION_TESTED → AI_REVIEWED → HUMAN_REVIEWED → VERIFIED → RELEASE_APPROVED.
+AI review is never human review. A clean vulnerability scan is not evidence of security. VERIFIED requires HUMAN_REVIEWED for security-sensitive tasks.
 
 Packages: 23 · Tasks: 92
 
@@ -10,29 +12,29 @@ Roles: ARCH,OPS · Prerequisites: none
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| FOUND-01 | Inventory repository and upstream candidates | Fresh checkout inventory matches actual files. | NOT_STARTED | — |
-| FOUND-02 | Bootstrap reproducible toolchain | Clean checkout builds without undocumented manual edits. | NOT_STARTED | — |
-| FOUND-03 | Establish CI and review | A deliberately failing check blocks merge. | NOT_STARTED | — |
-| FOUND-04 | Define contracts and ADRs | Contract validation runs in CI. | NOT_STARTED | — |
+| FOUND-01 | Inventory repository and upstream candidates | Fresh checkout inventory matches actual files. | LOCALLY_TESTED · AI_REVIEWED | FOUND-01.md |
+| FOUND-02 | Bootstrap reproducible toolchain | Clean checkout builds without undocumented manual edits. | LOCALLY_TESTED · AI_REVIEWED (findings fixed) | FOUND-02.md |
+| FOUND-03 | Establish CI and review | A deliberately failing check blocks merge. | IN_PROGRESS — first push to EyalWorkNow/blackbox | FOUND-03.md |
+| FOUND-04 | Define contracts and ADRs | Contract validation runs in CI. | LOCALLY_TESTED · AI_REVIEWED (findings fixed) | FOUND-04.md |
 
 ## THREAT — Threat model and security invariants
 Roles: SEC,ARCH · Prerequisites: FOUND
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| THREAT-01 | Map assets and trust boundaries | Every asset has owner location retention and trust classification. | NOT_STARTED | — |
-| THREAT-02 | Analyze adversaries | Each threat has mitigation residual risk and test reference. | NOT_STARTED | — |
-| THREAT-03 | Define assurance tiers | UI and API cannot misrepresent tier. | NOT_STARTED | — |
-| THREAT-04 | Define abuse and recovery rules | Unauthorized attempts never cause permanent data loss. | NOT_STARTED | — |
+| THREAT-01 | Map assets and trust boundaries | Every asset has owner location retention and trust classification. | IMPLEMENTED (doc) · AI_AUTHORED; awaiting human SEC | THREAT-01.md |
+| THREAT-02 | Analyze adversaries | Each threat has mitigation residual risk and test reference. | IMPLEMENTED (doc) · AI_AUTHORED; awaiting human SEC | THREAT-02.md |
+| THREAT-03 | Define assurance tiers | UI and API cannot misrepresent tier. | IMPLEMENTED (doc) · AI_AUTHORED; acceptance needs API-01 enums | THREAT-03.md |
+| THREAT-04 | Define abuse and recovery rules | Unauthorized attempts never cause permanent data loss. | IMPLEMENTED (doc) · AI_AUTHORED; awaiting human SEC | THREAT-04.md |
 
 ## OSS — Upstream qualification
 Roles: SEC,ARCH,BE · Prerequisites: FOUND,THREAT
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| OSS-01 | Qualify OpenTDF | Record source references and run actual encrypt decrypt interoperability tests. | NOT_STARTED | — |
+| OSS-01 | Qualify OpenTDF | Record source references and run actual encrypt decrypt interoperability tests. | IN_PROGRESS — desk research | — |
 | OSS-02 | Prove policy and revocation | Document actual behavior and any adapter gap; reject if core invariants fail. | NOT_STARTED | — |
-| OSS-03 | Qualify supporting components | SBOM and fit-gap matrix with pinned versions and alternatives. | NOT_STARTED | — |
+| OSS-03 | Qualify supporting components | SBOM and fit-gap matrix with pinned versions and alternatives. | IN_PROGRESS — storage+PG desk-qualified; identity/keys/desktop in progress | docs/oss/ |
 | OSS-04 | Decide build versus buy | SEC approves algorithm and library selection before production work. | NOT_STARTED | — |
 
 ## DATA — Persistence and tenancy
@@ -40,8 +42,8 @@ Roles: BE,SEC · Prerequisites: FOUND,THREAT
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| DATA-01 | Design schema | ERD and migrations enforce tenant-scoped foreign keys. | NOT_STARTED | — |
-| DATA-02 | Enforce tenant scope | Two-tenant negative tests for every query and mutation. | NOT_STARTED | — |
+| DATA-01 | Design schema | ERD and migrations enforce tenant-scoped foreign keys. | INTEGRATION_TESTED (local PG 18.7) · awaiting AI review + human SEC | DATA-01-02.md |
+| DATA-02 | Enforce tenant scope | Two-tenant negative tests for every query and mutation. | INTEGRATION_TESTED (local PG 18.7) · awaiting AI review + human SEC | DATA-01-02.md |
 | DATA-03 | Implement transaction boundaries | Concurrent updates do not lose policy changes. | NOT_STARTED | — |
 | DATA-04 | Design deletion lifecycle | Legal hold blocks purge and restore does not resurrect revoked access. | NOT_STARTED | — |
 

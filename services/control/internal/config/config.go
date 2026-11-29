@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 )
 
@@ -37,16 +38,36 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	switch c.Env {
 	case EnvDev, EnvStaging, EnvProd, "":
 	default:
-		errs = append(errs, fmt.Errorf("BLACKBOX_ENV %q not one of dev|staging|prod", c.Env))
+		errs = append(errs, errors.New("BLACKBOX_ENV must be one of dev|staging|prod"))
 	}
 	if c.ListenAddr != "" {
-		host, _, err := net.SplitHostPort(c.ListenAddr)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("BLACKBOX_LISTEN_ADDR: %w", err))
-		} else if c.Env == EnvDev && host != "127.0.0.1" && host != "::1" && host != "localhost" {
-			// Dev must never be reachable from the network.
-			errs = append(errs, errors.New("BLACKBOX_LISTEN_ADDR must bind loopback in dev"))
-		}
+		errs = append(errs, checkAddr(c.Env, c.ListenAddr))
 	}
 	return c, errors.Join(errs...)
+}
+
+func checkAddr(env Env, addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("BLACKBOX_LISTEN_ADDR: %w", err)
+	}
+	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+		return errors.New("BLACKBOX_LISTEN_ADDR: port must be 1-65535")
+	}
+	if host == "" {
+		if env == EnvDev {
+			return errors.New("BLACKBOX_LISTEN_ADDR must bind a loopback IP in dev")
+		}
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		// Hostnames are resolved by the system resolver at Listen time and could
+		// map anywhere (e.g. a hosts-file entry for "localhost"); require literals.
+		return errors.New("BLACKBOX_LISTEN_ADDR host must be an IP literal")
+	}
+	if env == EnvDev && !ip.IsLoopback() {
+		return errors.New("BLACKBOX_LISTEN_ADDR must bind a loopback IP in dev")
+	}
+	return nil
 }

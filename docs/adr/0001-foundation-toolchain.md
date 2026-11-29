@@ -9,7 +9,7 @@
 Master plan proposes Go control plane, Rust/Tauri desktop, React/TS web. We need a reproducible build from a clean checkout on macOS ARM64 dev and Linux/Windows CI.
 
 ## Decision
-1. One Go module at repo root (`github.com/hh3466-byte/blackbox`), `go 1.27.4`. Split into modules only when a service needs an independent release cadence.
+1. One Go module at repo root (`github.com/EyalWorkNow/blackbox`), `go 1.27.4`. Split into modules only when a service needs an independent release cadence.
 2. Dev tools pinned through the go.mod `tool` directive (staticcheck v0.8.2, govulncheck v1.10.0) — versions and checksums live in go.mod/go.sum, no separate installer.
 3. Rust pinned by `rust-toolchain.toml` (1.100.1). Node pinned by `.nvmrc` (24.5.0). Both are inert until DESKTOP/FE packages begin; lockfiles arrive with the first package.
 4. `make ci` = lint + race tests + govulncheck + real-binary smoke. CI runs the same targets.

@@ -9,11 +9,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"syscall"
 	"time"
 
-	"github.com/hh3466-byte/blackbox/services/control/internal/apierr"
-	"github.com/hh3466-byte/blackbox/services/control/internal/config"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/apierr"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/config"
 )
 
 func main() {
@@ -25,7 +26,7 @@ func main() {
 	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           Routes(),
+		Handler:           Routes(log),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -34,41 +35,65 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(sctx)
+		if err := srv.Shutdown(sctx); err != nil {
+			log.Error("shutdown incomplete", "err", err)
+		}
 	}()
 	log.Info("control listening", "addr", cfg.ListenAddr, "env", cfg.Env)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("server failed", "err", err)
 		os.Exit(1)
 	}
+	<-drained // ListenAndServe returns immediately on Shutdown; wait for in-flight requests.
 }
 
-// Routes is the full public surface. Anything not registered is NOT_FOUND
-// in the standard error shape (no default mux HTML, no enumeration hints).
-func Routes() http.Handler {
+// Routes is the full public surface. Anything not registered exactly is NOT_FOUND
+// in the standard error shape: no ServeMux redirects, no 405 (avoids route
+// enumeration; revisit when CORS preflight is needed), no default HTML.
+func Routes(log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	return withCorrelation(mux)
+	return guard(mux, log)
 }
 
-func withCorrelation(mux *http.ServeMux) http.Handler {
+func guard(mux *http.ServeMux, log *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Always server-generated: client-supplied IDs are untrusted.
 		b := make([]byte, 16)
 		_, _ = rand.Read(b)
 		id := hex.EncodeToString(b)
-		w.Header().Set("X-Correlation-ID", id)
+		h := w.Header()
+		h.Set("X-Correlation-ID", id)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cache-Control", "no-store")
+
+		// Non-canonical paths would get a ServeMux 301; refuse them instead.
+		if r.URL.Path != path.Clean(r.URL.Path) {
+			apierr.Write(w, apierr.NotFound, id)
+			return
+		}
 		if _, pattern := mux.Handler(r); pattern == "" {
 			apierr.Write(w, apierr.NotFound, id)
 			return
 		}
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				log.Error("handler panic", "correlation_id", id, "panic", v)
+				apierr.Write(w, apierr.Internal, id)
+			}
+		}()
 		mux.ServeHTTP(w, r)
 	})
 }

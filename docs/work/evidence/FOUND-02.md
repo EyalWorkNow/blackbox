@@ -27,10 +27,10 @@ $ make clean && make ci
 go vet ./...
 go tool staticcheck ./...
 go test -count=1 -race ./...
-ok  	github.com/hh3466-byte/blackbox/packages/contracts	1.044s
-ok  	github.com/hh3466-byte/blackbox/services/control/cmd/control	1.046s
-ok  	github.com/hh3466-byte/blackbox/services/control/internal/apierr	1.044s
-ok  	github.com/hh3466-byte/blackbox/services/control/internal/config	1.017s
+ok  	github.com/EyalWorkNow/blackbox/packages/contracts	1.044s
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	1.046s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/apierr	1.044s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/config	1.017s
 go tool govulncheck ./...
 No vulnerabilities found.
 go build -trimpath -o bin/control ./services/control/cmd/control
