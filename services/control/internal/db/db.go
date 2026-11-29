@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -76,28 +77,35 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 }
 
 // appPrivileges is the complete runtime surface. No DELETE anywhere; no access
-// to bb.subjects (via bb.resolve_subject only) or bb.scope_key.
+// to bb.subjects (via bb.resolve_subject only) or bb.scope_key; policy edits and
+// version publication only through their SECURITY DEFINER functions. bb.outbox is
+// append-only for the app (audit delivery path); leasing is the relay's job (GrantRelay).
 var appPrivileges = map[string]string{
 	"tenants":        "SELECT",
-	"workspaces":     "SELECT, INSERT, UPDATE",
-	"memberships":    "SELECT, INSERT, UPDATE",
-	"devices":        "SELECT, INSERT, UPDATE",
-	"assets":         "SELECT, INSERT, UPDATE",
-	"asset_versions": "SELECT, INSERT, UPDATE",
-	"policies":       "SELECT, INSERT, UPDATE",
+	"workspaces":     "SELECT, INSERT (tenant_id, id, name), UPDATE (name)",                                                            // ingestion_mode: owner only (DATA-03)
+	"memberships":    "SELECT, INSERT, UPDATE (display_name, version)",                                                                 // status only via bb.apply_entry
+	"devices":        "SELECT, INSERT",                                                                                                 // state only via bb.apply_entry
+	"assets":         "SELECT, INSERT (tenant_id, id, workspace_id, owner_id, classification), UPDATE (classification, version)",       // lifecycle/hold/retention only via bb.apply_entry (DATA-04)
+	"asset_versions": "SELECT, INSERT (tenant_id, id, asset_id, seq, object_key, sha256, size_bytes, scan_state), UPDATE (scan_state)", // publication only via bb.publish_version
+	"policies":       "SELECT, INSERT",                                                                                                 // edits only via bb.update_policy (DATA-03)
 	"rooms":          "SELECT, INSERT, UPDATE",
-	"grants":         "SELECT, INSERT, UPDATE",
+	"grants":         "SELECT, INSERT", // revocation/expiry only via bb.apply_entry
 	"invitations":    "SELECT, INSERT, UPDATE",
-	"outbox":         "SELECT, INSERT, UPDATE",
+	"outbox":         "SELECT, INSERT",
 }
 
-// GrantApp grants the runtime role exactly appPrivileges. Re-run after every
-// migration. The role must be NOSUPERUSER NOBYPASSRLS and not a member of the owner.
+// GrantApp grants the runtime role exactly appPrivileges (earlier grants on bb
+// are revoked first). Re-run after every migration. The role must be NOSUPERUSER
+// NOBYPASSRLS and not a member of the owner.
 func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 	r := pgx.Identifier{role}.Sanitize()
 	stmts := []string{
+		"REVOKE ALL ON ALL TABLES IN SCHEMA bb FROM " + r,
+		"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA bb FROM " + r,
+		"DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM " + strings.ReplaceAll(r, "'", "''") + "', current_database()); END $$",
 		"GRANT USAGE ON SCHEMA bb TO " + r,
-		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text) TO " + r,
+		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid), " +
+			"bb.apply_entry(bigint, text, uuid, text, timestamptz, bytea, text), bb.purge_target(uuid), bb.access_allowed(uuid, uuid, text) TO " + r,
 	}
 	for tbl, priv := range appPrivileges {
 		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))
@@ -112,6 +120,17 @@ func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 	})
 }
 
+// SetLedgerKey installs the revocation-ledger MAC key (owner only). It must
+// equal the ledger database's key (ledger.SetKey); bb.apply_entry accepts a
+// tracked change only with a receipt MACed under it.
+func SetLedgerKey(ctx context.Context, owner *pgx.Conn, key []byte) error {
+	if len(key) < 32 {
+		return errors.New("ledger key must be at least 32 bytes")
+	}
+	_, err := owner.Exec(ctx, `INSERT INTO bb.ledger_key(id, key) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET key = EXCLUDED.key`, key)
+	return err
+}
+
 // SetScopeKey installs the scope-signing key (owner only). The same key is
 // given to the app process out of band (secret store), never via the database.
 func SetScopeKey(ctx context.Context, owner *pgx.Conn, key []byte) error {
@@ -122,8 +141,13 @@ func SetScopeKey(ctx context.Context, owner *pgx.Conn, key []byte) error {
 	return err
 }
 
-// NewPool returns a runtime pool that clears any tenant scope when a
-// connection is returned, and discards the connection if clearing fails.
+// NewPool returns a runtime pool that resets ALL session state when a
+// connection is returned (DISCARD ALL: settings, temp objects, SQL-level prepared
+// statements, LISTEN, advisory locks) and drops pgx's statement cache with it, so
+// nothing a transaction plants (e.g. a replaced prepared statement) reaches the
+// next tenant on that connection. The connection is discarded if the reset fails.
+// Requires direct connections or session pooling; with pgbouncer transaction
+// pooling the reset may run on a different server backend (see review-2 doc).
 func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -132,8 +156,10 @@ func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	cfg.AfterRelease = func(c *pgx.Conn) bool {
 		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := c.Exec(rctx, `RESET bb.scope`)
-		return err == nil
+		if _, err := c.Exec(rctx, `DISCARD ALL`); err != nil {
+			return false
+		}
+		return c.DeallocateAll(rctx) == nil // clears pgx's client-side statement cache
 	}
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
@@ -147,8 +173,10 @@ type Scoper struct {
 	Now func() time.Time
 }
 
-// Token returns "tenant.expiry.hmac" as verified by bb.current_tenant().
-func (s Scoper) Token(tenantID string) (string, error) {
+// bindingSQL returns what a scope token is bound to: this backend and this transaction.
+const bindingSQL = `SELECT pg_backend_pid(), (extract(epoch FROM transaction_timestamp()) * 1000000)::bigint`
+
+func (s Scoper) sign(tenantID string, binding string) (string, error) {
 	if !uuidRe.MatchString(tenantID) {
 		return "", errors.New("tenant id must be a lowercase canonical UUID")
 	}
@@ -159,24 +187,78 @@ func (s Scoper) Token(tenantID string) (string, error) {
 	if s.Now != nil {
 		now = s.Now
 	}
-	msg := tenantID + "." + strconv.FormatInt(now().Add(s.TTL).Unix(), 10)
+	msg := tenantID + "." + strconv.FormatInt(now().Add(s.TTL).Unix(), 10) + binding
 	m := hmac.New(sha256.New, s.Key)
 	m.Write([]byte(msg))
 	return msg + "." + hex.EncodeToString(m.Sum(nil)), nil
 }
 
+// Token returns an UNBOUND "tenant.expiry.hmac" token. Kept for API compatibility
+// only: since migration 0002 bb.current_tenant() accepts transaction-bound tokens
+// only (see InTenant), so this value grants nothing in the database.
+func (s Scoper) Token(tenantID string) (string, error) { return s.sign(tenantID, "") }
+
+// tokenFor returns "tenant.expiry.pid.xact_start_us.hmac", valid only inside the
+// transaction running on backend pid that started at xactStartMicros.
+func (s Scoper) tokenFor(tenantID string, pid uint32, xactStartMicros int64) (string, error) {
+	if pid == 0 || xactStartMicros <= 0 {
+		return "", errors.New("invalid transaction binding")
+	}
+	return s.sign(tenantID, "."+strconv.FormatUint(uint64(pid), 10)+"."+strconv.FormatInt(xactStartMicros, 10))
+}
+
 // InTenant runs fn in a transaction scoped to tenantID. The scope is
-// transaction-local; tenantID must come from verified membership (IAM), never
-// from a client-supplied value.
+// transaction-local and the token is bound to this transaction, so it cannot be
+// replayed in another one. tenantID must come from verified membership (IAM),
+// never from a client-supplied value.
 func (s Scoper) InTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, fn func(pgx.Tx) error) error {
-	tok, err := s.Token(tenantID)
-	if err != nil {
+	if _, err := s.sign(tenantID, ""); err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		var pid uint32
+		var xs int64
+		if err := tx.QueryRow(ctx, bindingSQL).Scan(&pid, &xs); err != nil {
+			return err
+		}
+		tok, err := s.tokenFor(tenantID, pid, xs)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, tok); err != nil {
 			return err
 		}
 		return fn(tx)
+	})
+}
+
+// GrantRelay makes role the outbox relay: it may read and lease (leased_until,
+// attempts, done_at) outbox rows of every tenant, and nothing else in bb. This is
+// the sanctioned cross-tenant worker path; never give a worker BYPASSRLS or the
+// owner role. The role must not also be the runtime role.
+func GrantRelay(ctx context.Context, owner *pgx.Conn, role string) error {
+	r := pgx.Identifier{role}.Sanitize()
+	return pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
+		var bad bool
+		if err := tx.QueryRow(ctx, `SELECT rolsuper OR rolbypassrls OR has_table_privilege(oid, 'bb.workspaces', 'SELECT')
+			FROM pg_roles WHERE rolname = $1`, role).Scan(&bad); err != nil {
+			return fmt.Errorf("relay role %q: %w", role, err)
+		}
+		if bad {
+			return fmt.Errorf("relay role %q must be NOSUPERUSER NOBYPASSRLS and hold no tenant-table privileges", role)
+		}
+		for _, s := range []string{
+			"REVOKE ALL ON ALL TABLES IN SCHEMA bb FROM " + r,
+			"DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM " + strings.ReplaceAll(r, "'", "''") + "', current_database()); END $$",
+			"GRANT USAGE ON SCHEMA bb TO " + r,
+			"GRANT EXECUTE ON FUNCTION bb.current_tenant() TO " + r, // evaluated by the outbox policies
+			"GRANT SELECT, UPDATE (leased_until, attempts, done_at) ON bb.outbox TO " + r,
+		} {
+			if _, err := tx.Exec(ctx, s); err != nil {
+				return fmt.Errorf("%s: %w", s, err)
+			}
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO bb.outbox_relay(role_oid) SELECT oid FROM pg_roles WHERE rolname = $1 ON CONFLICT DO NOTHING`, role)
+		return err
 	})
 }

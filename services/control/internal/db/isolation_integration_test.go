@@ -36,6 +36,12 @@ type fixture struct {
 	appRole   string
 	sc        Scoper
 	a, b      tenantRows
+	super     *pgx.Conn // throwaway-server superuser, only for creating extra roles in tests
+	dsn       string
+	dbName    string
+	appPass   string
+	ownerPass string
+	extra     []string // roles created by individual tests; dropped after the database
 }
 
 func randHex(n int) string { b := make([]byte, n); _, _ = rand.Read(b); return hex.EncodeToString(b) }
@@ -77,8 +83,13 @@ func setup(t *testing.T) *fixture {
 	} {
 		mustExec(t, super, s)
 	}
+	f.super, f.dsn, f.dbName, f.appPass = super, dsn, dbName, appPass
+	f.ownerPass = ownerPass
 	t.Cleanup(func() {
 		_, _ = super.Exec(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
+		for _, r := range f.extra {
+			_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+r)
+		}
 		_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+f.appRole)
 		_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+f.ownerRole)
 		super.Close(ctx)
@@ -105,6 +116,9 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.sc = Scoper{Key: key, TTL: time.Minute}
+	if err := SetLedgerKey(ctx, oc, []byte(randHex(32))); err != nil { // DATA-04 tests replace it with the ledger's key
+		t.Fatal(err)
+	}
 
 	if f.owner, err = pgxpool.New(ctx, ownerDSN); err != nil {
 		t.Fatal(err)
@@ -184,13 +198,19 @@ func pgCode(err error) string {
 	return ""
 }
 
-// countAll returns per-table (own, foreign) row counts visible under the given raw scope value.
-func (f *fixture) counts(t *testing.T, scope string) (own, foreign map[string]int) {
+// counts returns per-table (own, foreign) row counts visible under the raw scope
+// value built for this transaction's binding (backend pid, transaction start).
+func (f *fixture) counts(t *testing.T, scope func(pid uint32, xs int64) string) (own, foreign map[string]int) {
 	t.Helper()
 	ctx := context.Background()
 	own, foreign = map[string]int{}, map[string]int{}
 	err := pgx.BeginFunc(ctx, f.app, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, scope); err != nil {
+		var pid uint32
+		var xs int64
+		if err := tx.QueryRow(ctx, bindingSQL).Scan(&pid, &xs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, scope(pid, xs)); err != nil {
 			return err
 		}
 		for _, tbl := range append([]string{"tenants"}, tenantTables...) {
@@ -246,22 +266,26 @@ func TestTenantIsolation(t *testing.T) {
 				t.Errorf("%s: app role has DELETE", name)
 			}
 			switch name {
-			case "subjects", "scope_key":
+			case "subjects", "scope_key", "authz_state", "ledger_key", "ledger_applied":
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
+			case "outbox_relay", "purge_scheduler": // role oids, readable by design (policy input)
 			default:
 				if !rls || !force || !restrictive {
 					t.Errorf("%s: rls=%v force=%v restrictive=%v", name, rls, force, restrictive)
 				}
 			}
 		}
-		if seen != len(tenantTables)+3 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+3, seen)
+		if seen != len(tenantTables)+8 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+8, seen)
 		}
 	})
 
-	tokA, _ := f.sc.Token(f.a.id)
+	bound := func(sc Scoper, tenant string) func(uint32, int64) string {
+		return func(pid uint32, xs int64) string { tok, _ := sc.tokenFor(tenant, pid, xs); return tok }
+	}
+	tokA := bound(f.sc, f.a.id)
 
 	t.Run("positive control: A sees its own rows in every table and nothing foreign", func(t *testing.T) {
 		own, foreign := f.counts(t, tokA)
@@ -273,19 +297,29 @@ func TestTenantIsolation(t *testing.T) {
 	})
 
 	// Every one of these must yield zero rows in every table.
-	expired, _ := Scoper{Key: f.sc.Key, TTL: time.Minute, Now: func() time.Time { return time.Now().Add(-2 * time.Minute) }}.Token(f.a.id)
-	wrongKey, _ := Scoper{Key: []byte(strings.Repeat("k", 32)), TTL: time.Minute}.Token(f.b.id)
-	parts := strings.Split(tokA, ".")
-	swapped := f.b.id + "." + parts[1] + "." + parts[2]
-	for name, scope := range map[string]string{
-		"unset":                         "",
-		"raw tenant id (old scheme)":    f.b.id,
-		"B signed with wrong key":       wrongKey,
-		"A's signature on B's id":       swapped,
-		"expired A token":               expired,
-		"A token with altered expiry":   parts[0] + ".9999999999." + parts[2],
-		"garbage":                       "' OR 1=1 --",
-		"A token uppercase (non-canon)": strings.ToUpper(tokA),
+	expired := bound(Scoper{Key: f.sc.Key, TTL: time.Minute, Now: func() time.Time { return time.Now().Add(-2 * time.Minute) }}, f.a.id)
+	wrongKey := bound(Scoper{Key: []byte(strings.Repeat("k", 32)), TTL: time.Minute}, f.b.id)
+	edit := func(i int, v string) func(uint32, int64) string {
+		return func(pid uint32, xs int64) string {
+			p := strings.Split(tokA(pid, xs), ".")
+			p[i] = v
+			return strings.Join(p, ".")
+		}
+	}
+	unbound, _ := f.sc.Token(f.a.id)
+	for name, scope := range map[string]func(uint32, int64) string{
+		"unset":                          func(uint32, int64) string { return "" },
+		"raw tenant id (old scheme)":     func(uint32, int64) string { return f.b.id },
+		"unbound 0001-format A token":    func(uint32, int64) string { return unbound },
+		"B signed with wrong key":        wrongKey,
+		"A's signature on B's id":        edit(0, f.b.id),
+		"expired A token":                expired,
+		"A token with altered expiry":    edit(1, "9999999999"),
+		"A token for another backend":    func(pid uint32, xs int64) string { return tokA(pid+1, xs) },
+		"A token for another xact":       func(pid uint32, xs int64) string { return tokA(pid, xs-1) },
+		"A token with altered pid field": func(pid uint32, xs int64) string { return edit(2, "1")(pid, xs) },
+		"garbage":                        func(uint32, int64) string { return "' OR 1=1 --" },
+		"A token uppercase (non-canon)":  func(pid uint32, xs int64) string { return strings.ToUpper(tokA(pid, xs)) },
 	} {
 		t.Run("forged/invalid scope sees nothing: "+name, func(t *testing.T) {
 			own, foreign := f.counts(t, scope)
@@ -328,10 +362,10 @@ func TestTenantIsolation(t *testing.T) {
 		}{
 			{"insert row labelled B", `INSERT INTO bb.workspaces(tenant_id,name) VALUES($1,'x')`, []any{f.b.id}, []string{"42501"}},
 			{"A asset in B workspace", `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id) VALUES($1,$2,$3)`, []any{f.a.id, f.b.ws, f.a.mem}, []string{"23503"}},
-			{"A version of B asset", `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state) VALUES($1,$2,9,$3,decode(repeat('00',32),'hex'),0,'opaque_unscanned')`, []any{f.a.id, f.b.asset, randHex(32)}, []string{"23503"}},
+			{"A version of B asset", `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state) VALUES($1,$2,9,$3,decode(repeat('00',32),'hex'),0,'opaque_unscanned')`, []any{f.a.id, f.b.asset, randHex(32)}, []string{"23503", "42501"}}, // FK, or scan guard: B's workspace invisible
 			{"A grant to B member", `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.a.asset, f.b.mem}, []string{"23503"}},
 			{"A grant on B room", `INSERT INTO bb.grants(tenant_id,room_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.b.room, f.a.mem}, []string{"23503"}},
-			{"relabel own row to B", `UPDATE bb.assets SET tenant_id=$1 WHERE id=$2`, []any{f.b.id, f.a.asset}, []string{"42501"}},
+			{"relabel own row to B", `UPDATE bb.assets SET tenant_id=$1, version=version+1 WHERE id=$2`, []any{f.b.id, f.a.asset}, []string{"42501"}},
 			{"create tenant", `INSERT INTO bb.tenants(id,slug,product) VALUES(gen_random_uuid(),'rogue','enterprise')`, nil, []string{"42501"}},
 			{"change own tenant", `UPDATE bb.tenants SET product='enterprise'`, nil, []string{"42501"}},
 			{"read subjects", `SELECT count(*) FROM bb.subjects`, nil, []string{"42501"}},
@@ -381,16 +415,20 @@ func TestTenantIsolation(t *testing.T) {
 		inA := func(sql string, args ...any) error {
 			return f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, args...); return err })
 		}
-		if err := inA(`UPDATE bb.assets SET legal_hold=true WHERE id=$1`, f.a.asset); err != nil {
+		// Placing the hold is a tracked change (bb.apply_entry + ledger, DATA-04); here the owner places it directly.
+		if err := f.sc.InTenant(ctx, f.owner, f.a.id, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset)
+			return err
+		}); err != nil {
 			t.Fatal(err)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, lifecycle='purged' WHERE id=$1`, f.a.asset)); c != "42501" {
+		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {
 			t.Errorf("clear+purge in one statement: got %q", c)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false WHERE id=$1`, f.a.asset)); c != "42501" {
+		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {
 			t.Errorf("app released hold: got %q", c)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged' WHERE id=$1`, f.a.asset)); c != "23514" {
+		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "23514" && c != "42501" { // CHECK, or no column privilege since DATA-04
 			t.Errorf("purge while held: got %q", c)
 		}
 		inOwner := func(sql string, args ...any) error {
@@ -406,7 +444,7 @@ func TestTenantIsolation(t *testing.T) {
 			t.Errorf("owner deleted held asset: got %q", c)
 		}
 		// The privileged path (owner) may release the hold.
-		if err := inOwner(`UPDATE bb.assets SET legal_hold=false WHERE id=$1`, f.a.asset); err != nil {
+		if err := inOwner(`UPDATE bb.assets SET legal_hold=false, version=version+1 WHERE id=$1`, f.a.asset); err != nil {
 			t.Errorf("owner release failed: %v", err)
 		}
 	})

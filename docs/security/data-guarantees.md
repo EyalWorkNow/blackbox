@@ -1,0 +1,67 @@
+# Database-layer security guarantees (DATA-02 / DATA-03)
+
+Status: AI-authored, AI-reviewed; **not human-reviewed** (OPEN-003). Verified only against PostgreSQL 18.7 (local Colima + GitHub CI). Each guarantee names its test. A guarantee without a test is not listed.
+
+## 0. Who the guarantees hold against
+| Actor | Bound by these guarantees? |
+|---|---|
+| Runtime role `bb_app` (incl. SQL injection inside a scoped transaction) | **Yes**, all of §1–§6 |
+| Outbox relay role (`GrantRelay`) | Yes: reads/leases outbox only; cannot edit payload, re-open, rewind, insert, delete or read other tables (`TestReview2OutboxRelay`) |
+| Schema owner role (migrations, privileged paths) | **Partially.** Triggers bind it (version, revocation permanence, published immutability, outbox immutability, no TRUNCATE, legal-hold delete), but the owner can `ALTER TABLE … DISABLE TRIGGER`, `CREATE OR REPLACE FUNCTION`, drop policies, change grants. Owner actions are guarded only by who holds that credential |
+| PostgreSQL superuser / cloud DBA / anyone with disk or backup access | **No.** Superusers bypass RLS and can disable every trigger. Nothing in this document protects against a fully privileged database administrator. Confidentiality against them must come from encryption (CRYPTO/OpenTDF) and audit outside the DB |
+
+## 1. Tenant isolation (DATA-02, review 1+2)
+- Rows of another tenant are invisible and unwritable for `bb_app`: FORCE RLS + permissive and RESTRICTIVE policy on every tenant table, composite FKs (`TestTenantIsolation`).
+- The tenant scope is an HMAC token **bound to one transaction** (backend pid + xact start). A captured token is useless in another session or transaction (`TestReview2TokenReplay`). SQL injection can set settings but cannot forge a scope.
+- SECURITY DEFINER functions pin `search_path = pg_catalog, pg_temp`. Temp-schema shadowing (a temp DOMAIN that runs attacker code as the owner) is blocked, and a catalog test enforces the pin on every `bb` function (`TestReview2DefinerTempShadowing`, `TestReview2Catalog`). TEMPORARY is revoked, and CREATE on `public` is revoked.
+- Pooled connections are reset with `DISCARD ALL` and the statement cache is dropped (`TestReview2PoolStatementHijack`). **Limit:** this assumes direct connections or session pooling. pgbouncer transaction pooling is unsupported.
+- TRUNCATE is refused on every `bb` table for every non-superuser (`TestReview2OwnerTruncate`).
+
+## 2. Concurrent modification (DATA-03)
+- **Policy edits are compare-and-swap, enforced by privilege.** `bb_app` has no UPDATE on `bb.policies`; the only path is `bb.update_policy(id, expected, doc)`. A stale writer gets `ErrConflict` and emits no event. 8 writers × 5 edits on one row lose nothing (~170 conflicts retried) (`TestTransactionBoundaries`).
+- Every UPDATE of memberships/devices/assets/policies must set `version = OLD.version + 1`, for every role (`version guard holds for every role`).
+- **Limit:** on memberships/devices/assets `bb_app` still has UPDATE, so a deliberate `SET version = version + 1` without reading first can overwrite a concurrent change. Those tables need the policy pattern when IAM-03 / DEVICE-02 build their write paths.
+- **Rollback:** the state change and its outbox event are in one transaction. An error anywhere rolls back both (`rollback discards change and event together`).
+
+## 3. Revocation is permanent (DATA-03 final review)
+For **every role including the owner** (until it disables the trigger):
+- A revoked grant cannot be un-revoked or re-dated.
+- A grant cannot be widened (actions, target, member, policy) or lengthened (expiry); it can only be revoked or shortened.
+- A removed membership cannot be reinstated, and its subject cannot be swapped.
+- A revoked device cannot be re-approved; its key and assurance cannot be swapped.
+- Re-access always means a new row (new id, new audit trail). Test: `TestSecuritySensitiveUpdates`.
+- This is what a restore/reconciliation job relies on (DATA-04): re-applying a revocation is idempotent and nothing can undo it.
+
+## 4. Ingestion classification and quarantine (DATA-03 final review)
+- `bb_app` may insert versions only as `pending`, or as `opaque_unscanned` when the workspace is in `opaque` mode. It cannot insert or set `clean`. It can move scan_state only to `quarantined`.
+- The workspace mode is not writable by `bb_app` (column grants). Today the scanner verdict and the mode are set by the owner; a dedicated scanner role is INGEST-02.
+- Quarantine is terminal except for the owner.
+- Publication requires `clean`, or `opaque_unscanned` with the workspace *currently* in opaque mode. Switching the mode off makes the remaining opaque versions unpublishable.
+- Tests: `TestSecuritySensitiveUpdates/scan_state_and_opaque_mode`, `pending and quarantined versions are not publishable`, `app released quarantine`.
+- **Limit:** *who* may switch a workspace to opaque (an admin decision) is not modelled in the DB. Authorization of that action is ADMIN/POLICY work, and it must be audited.
+
+## 5. Publication
+- Happens exactly once (4 concurrent publishers → 1 winner).
+- Only via `bb.publish_version`; direct `SET published_at` or an INSERT of a pre-published row is refused.
+- Requires the asset to be `active`.
+- Lock order is asset → version, the same order as lifecycle changes.
+- After publication only scan_state may change, for every role. Tests: `publication is once, atomic and immutable`, `app cannot publish around the function`.
+- **Publish vs. revoke:** they touch different rows (versions vs. grants) and do not serialize against each other. That is correct here, because access is decided when a key is requested (POLICY-02/04), not when a version is published. A grant revoked at T is refused at any key request after its revoking transaction commits, if the KAS path reads committed state. The exposure window between revocation and a key already released is a POLICY-04 measurement, not a DB guarantee. **No claim of recalling plaintext already decrypted.**
+- **Limit:** there is no seq ordering (seq 3 can publish before seq 1; STORAGE-03).
+
+## 6. Outbox delivery: what is and is not guaranteed
+| Property | Status |
+|---|---|
+| Event written iff its state change commits | **Guaranteed** (same transaction) |
+| Event content immutable after write, all roles but superuser | **Guaranteed** (`outbox_guard`) |
+| No silent drop on idempotency-key reuse | **Guaranteed** for the `Enqueue` API: same payload = no-op, different = `ErrIdemMismatch` |
+| Delivery to a consumer | **At-least-once, demonstrated only up to the relay.** A crashed consumer's event is redelivered after the lease expires (`TestOutboxDelivery`) |
+| Exactly-once | **Not claimed.** Duplicates happen by design (redelivery); consumers must deduplicate on `(tenant_id, kind, idem_key)`. No consumer exists yet |
+| Ordering | **None globally.** `created_at` order within a claim does not reflect commit order. Consumers that need order use the entity `version` in the payload and discard stale events |
+| Retry exhaustion | After `MaxAttempts` leases an event is no longer claimed; `DeadLetters()` counts it. There is no alerting yet (OPS) |
+| Backpressure | `Batch` caps each claim; the relay does not claim more than it is given. There is no consumer-side rate limiting yet |
+| Lease correctness | Correct only if `Lease` is longer than the worst-case handling time. A slow consumer is double-processed (duplicates again, never loss) |
+
+## 7. Open items needing a human
+- Human SEC review of every SECURITY DEFINER function (`update_policy`, `publish_version`, `current_tenant`, `resolve_subject`): a bug there affects every tenant (OPEN-003).
+- Owner-credential custody and audit of owner actions (trigger disable, function replace): AUDIT-03 / OPS.
