@@ -153,7 +153,7 @@ func tlsChecks(d *demo, caFile string) {
 	d.check("T4", err == nil, "control: PostgreSQL TLS handshake as 'db' with the dev CA -> err=%s", errStr(err))
 
 	ctl := d.must("BB_CONTROL_URL")
-	body := `{"issuer":"x","subject":"x","tenant":"` + d.must("BB_TENANT_A") + `","asset":"` + d.must("BB_ASSET_A") + `","action":"view"}`
+	body := `{"capability":"not-a-capability"}`
 	post := func(c *http.Client, path, body string) (int, error) {
 		resp, err := c.Post(ctl+path, "application/json", strings.NewReader(body))
 		if err != nil {
@@ -162,21 +162,24 @@ func tlsChecks(d *demo, caFile string) {
 		resp.Body.Close()
 		return resp.StatusCode, nil
 	}
-	code, err := post(&http.Client{Timeout: 5 * time.Second}, "/v1/kas/decision", body)
+	code, err := post(&http.Client{Timeout: 5 * time.Second}, "/v1/kas/recheck", body)
 	d.check("T5", code == -1 && err != nil, "control plane without a client certificate -> %s", errStr(err))
 	// GetClientCertificate presents the rogue cert even though the server asks for dev-CA certs.
 	roguec := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &rcert, nil }}}}
-	code, err = post(roguec, "/v1/kas/decision", body)
+	code, err = post(roguec, "/v1/kas/recheck", body)
 	d.check("T5", code == -1 && err != nil, "client cert 'bb-ent-gateway' signed by a rogue CA -> %s", errStr(err))
 	admin := mtlsClient(t, caFile, d.must("BB_ADMIN_CERT"), d.must("BB_ADMIN_KEY"))
-	code, err = post(admin, "/v1/kas/decision", body)
-	d.check("T5", code == 403, "admin client cert on the decision endpoint -> HTTP %d err=%s", code, errStr(err))
+	code, err = post(admin, "/v1/kas/recheck", body)
+	d.check("T5", code == 403, "admin client cert on the re-check endpoint -> HTTP %d err=%s", code, errStr(err))
 	gwc := mtlsClient(t, caFile, d.must("BB_GATEWAY_CLIENT_CERT"), d.must("BB_GATEWAY_CLIENT_KEY"))
 	code, err = post(gwc, "/v1/admin/grants/revoke", `{"tenant":"`+d.must("BB_TENANT_A")+`","grant":"`+d.must("BB_GRANT_ALICE_A")+`"}`)
 	d.check("T5", code == 403, "gateway client cert on the revoke endpoint -> HTTP %d err=%s", code, errStr(err))
-	code, err = post(gwc, "/v1/kas/decision", body)
-	d.check("T5", code == 200, "control: gateway client cert on the decision endpoint (unknown subject) -> HTTP %d err=%s", code, errStr(err))
+	code, err = post(gwc, "/v1/kas/recheck", body)
+	d.check("T5", code == 401, "gateway client cert on the re-check endpoint WITHOUT a control-signed capability -> HTTP %d err=%s", code, errStr(err))
+	old := `{"issuer":"x","subject":"x","tenant":"` + d.must("BB_TENANT_A") + `","asset":"` + d.must("BB_ASSET_A") + `","action":"view"}`
+	code, err = post(gwc, "/v1/kas/decision", old)
+	d.check("T5", code == 404, "former gateway-asserted decision endpoint /v1/kas/decision -> HTTP %d err=%s", code, errStr(err))
 }
 
 func pkceChecks(d *demo, authEP, tokEP, aliceP string) {

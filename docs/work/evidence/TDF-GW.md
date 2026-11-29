@@ -9,9 +9,10 @@
 With the gateway compromised (its mTLS client identity, all traffic through it, direct reach to KAS) but no
 user's DPoP private key, no control-plane capability key, no KAS key and no IdP key, the attacker obtains no
 DEK share: every attempt in step G is refused, and capabilities it relays are unusable without the user's key.
-Residuals (ADR-0011 R1-R5): availability, a grant oracle on `/v1/kas/decision` (G7), metadata, relaying
-in-flight genuine requests (useless to it), skipping the re-check (a pre-revocation capability stays usable by
-**its user** ≤ 60 s). Not claimed: anything against a compromised control plane, KAS, IdP or client device.
+Residuals (ADR-0011 R1-R6, rev 2): availability; re-checks of capabilities it relayed (the gateway-asserted
+`/v1/kas/decision` is removed, G7/T5); metadata; forwarding/withholding genuine in-flight requests (no replay,
+useless to it); skipping the re-check (a pre-revocation capability stays usable by **its user** ≤ 60 s);
+asset-less policies on the direct-KAS path (R6). Not claimed: anything against a compromised control plane, KAS, IdP or client device.
 
 ## Commands
 ```
@@ -77,9 +78,68 @@ M3-M5 (ADR-0006 rev 2 mutants) were not re-run in this track; their guarded code
 Sources restored after every mutant (`git status` clean except the new evidence file).
 `make ent-mutation` (no MUTANTS) now runs M1-M10.
 
+## Rev 2 (independent review of PR #24, 2026-11-30)
+| Review item | Fix | Killing test |
+|---|---|---|
+| 1 MED decision endpoint trusts gateway identity, `resolve_subject` inserts | `/v1/kas/decision` removed; `/v1/kas/recheck` takes identity from a control-signed capability; read-only `bb.lookup_subject` (migration 0006) everywhere | `TestHandler` (foreign-signed capability 401, IdP token 401, old endpoint 404; U13), demo T5/G7, `TestTenantIsolation/lookup_subject_is_read-only` |
+| 2 MED kascap checks without killing tests | tests for typ, htm, empty jti, private JWK header, issuer, missing iat, MintAdmin client/role, azp, classification | unit mutants U1-U14 below |
+| 3 LOW-MED replay cache O(n), jti-only key | `(jkt, jti)` key, 10 s expiry buckets, 100 000 cap (fail closed), 60 proofs/key/10 s; same in gateway `dpop` | `TestReplayCache` (both modules), U10-U12, G-U4/G-U5 |
+| 4 LOW constant `bb_clearance` | clearance = asset classification from `bb.assets`; subject mappings for every level | `TestMintBindsUserKeyAndAsset`, `TestVerifyCapability`, demo G1 claim check |
+| 5 LOW `opentdf-standard` in capability, `/policy.*` uninspected | capability has no roles (rewrap allowed for `role:unknown`, casbin v1 csv:34); gateway forwards `/policy.*` only with a control admin token | `TestMintBindsUserKeyAndAsset`, `TestPolicyAPIAdminOnly` (G-U1), demo G1 policy-API 403 |
+| 6 LOW `preferred_username` in capability | removed | `TestMintBindsUserKeyAndAsset`, demo G1 |
+| 7 LOW no azp allow-list | `BBKD_IDP_CLIENTS`; admin token requires azp `bb-ent-admin` | `client not in azp allow-list` (U8), `TestAdmin` |
+| 8 LOW asset-less TDFs on direct-KAS path | documented residual R6 / F-B-9 (not configurable upstream) | — |
+| 9 key regenerated per start | documented in ADR consequences | — |
+
+Unit mutants (`go test ./services/control/internal/kascap/ ./services/control/cmd/bbkasdecide/`; script applies one change, runs, restores):
+```
+U1 typ check: KILLED  kascap_test.go:172: typ not dpop+jwt: err=<nil>, want "typ must be dpop+jwt"
+U2 htm check: KILLED  kascap_test.go:172: htm GET: err=<nil>, want "htm mismatch"
+U3 empty jti: KILLED  kascap_test.go:172: empty jti: err=<nil>, want "jti missing"
+U4 public JWK only: KILLED  kascap_test.go:172: private key in jwk header: err=<nil>, want "asymmetric public key"
+U5 IdP issuer: KILLED  kascap_test.go:172: token from another issuer (same key): err=<nil>, want "token rejected"
+U6 iat.IsZero: SURVIVED   (equivalent mutant: a zero iat always fails now-iat > ProofMaxAge; kept as explicit check)
+U7 MintAdmin client: KILLED  kascap_test.go:193: MintAdmin accepted a non-admin client holding the admin role
+U8 azp allow-list: KILLED  kascap_test.go:172: client not in azp allow-list: err=<nil>, want "not allowed"
+U9 known classification: KILLED  kascap_test.go:257: unknown classification minted
+U10 replay keyed by jkt: KILLED  kascap_test.go:214: same jti under another key must be independent
+U11 replay size bound: KILLED  kascap_test.go:220: full cache must fail closed
+U12 per-key rate limit: KILLED  kascap_test.go:224: per-key rate limit: <nil>
+U13 recheck verifies capability: KILLED  (TestHandler panics on the nil capability: the foreign-signed capability is no longer refused)
+U14 capability needs gateway cert: KILLED  main_test.go:163: capability with admin cert: 200 {"access_token":...}
+```
+(U4 first run was INVALID, a non-compiling mutant; re-run with a compiling one.) Gateway (`services/bbhelper`, `go test ./internal/gateway/ ./internal/dpop/`):
+```
+G-U1 policy API admin-only KILLED gateway_test.go:195: end-user capability on policy API: 200 upstream=1
+G-U2 policy asset == capability KILLED gateway_test.go:179: capability for another asset: 200 (want 403) upstream called=true
+G-U3 recheck deny honoured KILLED gateway_test.go:185: recheck deny: 200 upstream called=true
+G-U4 dpop replay keyed by jkt KILLED replay_test.go:19: same jti under another key must be independent
+G-U5 dpop replay bound KILLED replay_test.go:25: full cache must fail closed
+```
+G-U2 is the check whose demo-level mutant (M11) survived; it is now killed at unit level.
+
+Demo after rev 2 (`BB_ENT_NAME=bb-b BB_ENT_PORT_BASE=562 BB_ENT_WAIT_ITER=400 make ent-demo`, 93 PASS lines):
+```
+PASS [T5] gateway client cert on the re-check endpoint WITHOUT a control-signed capability -> HTTP 401 err=<nil>
+PASS [T5] former gateway-asserted decision endpoint /v1/kas/decision -> HTTP 404 err=<nil>
+PASS [G1] capability bb_clearance=confidential (the asset's registered classification), roles present=false, preferred_username present=false
+PASS [G1] alice's capability (her own key) on the gateway policy API (attribute enumeration) -> HTTP 403
+PASS [G1] control: the SAME capability used by alice (her key) -> HTTP 200 permit=true dek_share_bytes=32
+PASS [G7] attacker asks the former gateway-asserted decision endpoint about alice -> HTTP 404 404 page not found
+PASS [G7] attacker's self-minted 'capability' on the re-check endpoint -> HTTP 401 {"reason":"AUTH_REQUIRED"}
+PASS [G7] RESIDUAL (documented): re-check of a capability it RELAYED for alice -> HTTP 200 {"allow":true} (only users who sent it a proof; no key)
+ALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U).
+--- PASS: TestEnterpriseDemo (56.49s)
+ent-demo: exit 0
+```
+`make integration IT=bb-b-it IT_PG_PORT=56236 IT_S3_PORT=56238`: all packages ok (db 54 s, includes the catalog check that
+every SECURITY DEFINER function pins `search_path = pg_catalog, pg_temp`, which caught a first draft of migration 0006).
+
 ## Limitations / open
 - Replay caches are in-memory per process (gateway, control plane); multi-instance needs a shared `jti` store.
 - Capability signing key is in control-plane memory, regenerated per start; no HSM, no rotation.
-- `/v1/kas/decision` remains a grant oracle for the gateway identity (F-B-4 residual, G7).
+- The gateway can re-check capabilities it relayed (ADR-0011 R2); no chosen-subject oracle since rev 2.
+- Capability signing key regenerated per control-plane start: in-flight capabilities die, KAS re-fetches JWKS, no HA (CRYPTO-03).
+- Asset-less policies on the direct-KAS path (F-B-9, R6).
 - A user's valid capability works directly at KAS (10d, F-B-7); gateway profile checks/audit are skipped on that path.
 - No upstream OpenTDF change and no crypto change; RSA-OAEP-SHA-1 remains (OPEN-009, `opentdf-sha1.md`).

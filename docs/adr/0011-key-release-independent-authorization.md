@@ -1,7 +1,7 @@
 # ADR-0011: Key release needs an end-user-bound capability verified outside the gateway
 
 - Status: **proposed: requires human SEC approval** (F-B-1, SEC-Q11). Must not be marked accepted by an agent.
-- Date: 2026-11-29
+- Date: 2026-11-29; rev 2 2026-11-30 (independent review of PR #24: decision endpoint, claims, replay cache, policy API)
 - Deciders: SEC (approver), ARCH, BE. Drafted by a Claude agent (workstream B, track TDF-GW).
 - Tasks: F-B-1 (High), F-B-4 (Medium); amends ADR-0006 rev 2 (§Decision 2, 3, 5).
 - Evidence: `docs/work/evidence/TDF-GW.md`; code: `services/control/internal/kascap`, `services/control/cmd/bbkasdecide`, `services/bbhelper/internal/gateway`, `services/bbhelper/enttest/capability_test.go`.
@@ -59,17 +59,32 @@ Implement (a)+(b)+(c)+(d)+(e) together:
 2. `POST /v1/kas/capability` on the control plane requires **both** the gateway's mTLS identity
    (`bb-ent-gateway`, CN = DNS SAN, dev CA) **and** an end-user proof the control plane verifies itself:
    IdP token (Keycloak JWKS fetched by the control plane over TLS pinned to the dev CA; iss, aud
-   `bb-gateway`, exp, sub; RS256/ES256/PS256 only; `cnf.jkt` required) and a DPoP proof for
+   `bb-gateway`, exp, sub; RS256/ES256/PS256 only; `cnf.jkt` required; `azp` in an end-user client
+   allow-list `BBKD_IDP_CLIENTS`, so the admin service account cannot obtain capabilities) and a DPoP proof for
    `POST {gateway}/bb/v1/kas-capability/{tenant}/{asset}` (typ, asymmetric alg, embedded public JWK,
    `htu` naming the tenant and asset, `ath`, `iat` within 60 s / 5 s future skew, thumbprint = `cnf.jkt`,
-   `jti` unseen by the control plane). Then `bb.access_allowed(issuer-from-control-config, sub, tenant,
-   asset, view)`; `AUTHZ_PENDING` fails closed (503).
-3. The capability is an ES256 `at+jwt`: `iss` = control issuer, `aud bb-kas`, `sub`, `bb_tenant`,
-   `bb_asset`, `bb_clearance`, `jti`, `exp = iat + 60 s`, **`cnf.jkt` = the user's DPoP key**.
+   `(jkt, jti)` unseen by the control plane). Then `bb.access_allowed(issuer-from-control-config, sub,
+   tenant, asset, view)`; `AUTHZ_PENDING` fails closed (503). The subject is looked up read-only
+   (`bb.lookup_subject`, migration 0006); the decision service never creates `bb.subjects` rows.
+3. The capability is an ES256 `at+jwt`: `iss` = control issuer, `aud bb-kas`, `sub` (the IdP's opaque
+   subject id), `bb_tenant`, `bb_asset`, `bb_clearance` = **the asset's registered classification** from
+   the control-plane DB (so KAS's hierarchy ABAC compares it with the container's classification),
+   `jti`, `exp = iat + 60 s`, **`cnf.jkt` = the user's DPoP key**. It carries **no roles and no
+   `preferred_username`**: upstream casbin allows `kas.AccessService/Rewrap` to role-less tokens
+   (`role:unknown`, `casbin/v1/casbin_policy.csv:34`), and nothing else, so a capability cannot read the
+   policy API and no user-chosen name can collide with a casbin subject.
 4. The client (bbhelper) requests the capability via the gateway, then calls Rewrap with it, its own
    DPoP proof and its own SRT. The gateway pre-checks (capability against the control JWKS, DPoP,
    SRT signature, `profile.CheckPolicy`, policy tenant/asset == capability claims, execution-time
-   re-check `bb.access_allowed`) and forwards the request **unchanged**, preserving `Host`.
+   re-check) and forwards the request **unchanged**, preserving `Host`. The re-check is
+   `POST /v1/kas/recheck {"capability"}`: the control plane verifies its own signature and takes
+   subject, tenant and asset from the capability. The former gateway-asserted `POST /v1/kas/decision`
+   is **removed**.
+4a. The gateway forwards the upstream policy API (`/policy.*`) only with a control-plane admin token
+   (role `opentdf-admin`) and a valid DPoP proof; end-user capabilities and IdP tokens get 403.
+4b. DPoP replay caches (control plane and gateway) are keyed by `(key thumbprint, jti)`, expire by
+   10 s buckets (no full walk), hold at most 100 000 live entries (then **fail closed**) and limit
+   each key to 60 proofs per 10 s.
 5. The admin policy-API token is minted by the control plane the same way (admin service account's
    own token + DPoP proof; client `bb-ent-admin` + role `bb-grant-admin`).
 
@@ -83,15 +98,22 @@ capability for a revoked grant; use any capability it obtains (KAS requires a DP
 user's key); or redirect a wrapped key (the SRT carrying the ephemeral public key is user-signed).
 Demo step G, G0-G8. It **can**:
 - **R1** deny, delay or drop any user's requests (availability);
-- **R2** query `/v1/kas/decision` as a grant/membership oracle for chosen subjects (demo G7). A later
-  change should bind that endpoint to the capability too, or remove it;
+- **R2** ask the re-check endpoint about capabilities it **relayed** (users who sent it a fresh
+  proof); it can no longer ask about chosen subjects (the gateway-asserted endpoint is removed,
+  demo G7, T5);
 - **R3** see request metadata (who opens which asset when), the user's DPoP-bound IdP tokens (unusable
   without the user key), ciphertext containers, and wrapped key responses (encrypted to the client's
   ephemeral key);
-- **R4** relay a user's genuine in-flight request to the control plane early or twice within the `jti`
-  window it controls; the result is a capability only the user can use;
+- **R4** forward or withhold a user's genuine in-flight capability request (it cannot replay it: the
+  control-plane `(jkt, jti)` cache refuses a second use, demo G2); a forwarded request yields the
+  capability the user would get, usable only with the user's key;
 - **R5** skip the execution-time re-check, so a capability obtained before a revocation stays usable
   **by its user** at KAS until it expires (≤ 60 s). An honest gateway denies it (demo step 9).
+- **R6** (direct-KAS path, F-B-9) a container whose policy has **no asset attribute** (bbhelper never
+  writes one; the gateway's profile check refuses it) is released by KAS ABAC to any capability for
+  that tenant with sufficient clearance, because OpenTDF ABAC evaluates only attributes present in
+  the policy. Requiring an attribute upstream is not configurable at these versions. The
+  creator of such a container is the only party who could have made it.
 Outside this ADR: a compromised **client device** (user DPoP key) acts as that user within their
 grants; a compromised **control plane** mints any capability (it is now the key-release trust anchor
 together with KAS); a compromised **IdP** issues tokens for any user; the KAS private key decrypts
@@ -108,8 +130,10 @@ do anyway; in exchange the gateway stops being a key-release oracle.
 ## Consequences
 - + F-B-1: a compromised gateway no longer obtains keys (proved by G1-G6 and mutation M6).
 - + F-B-4: the capability decision no longer accepts a gateway-asserted subject.
-- − One extra round trip per open. Capability key is in control-plane memory (regenerated per start):
-  KAS must re-fetch JWKS after a control restart; HA needs a managed key + JWKS rotation (CRYPTO-03).
+- − One extra round trip per open. The capability signing key is in control-plane memory and is
+  **regenerated at every start**: capabilities in flight die on restart, KAS must re-fetch the JWKS
+  (unknown `kid`), and several control-plane instances cannot share it. HA needs a managed key in an
+  HSM/KMS with JWKS rotation (CRYPTO-03); open item.
 - − Replay caches are in-memory per process; multi-instance needs a shared `jti` store.
 - − The control plane is now the crypto-relevant trust anchor for key release (with KAS); it must not
   share a host or identity with the gateway, and its key belongs in an HSM/KMS in product.
@@ -117,9 +141,13 @@ do anyway; in exchange the gateway stops being a key-release oracle.
   device-bound keys (DEVICE-01) replace in-memory DPoP keys.
 
 ## Verification
-- Unit: `go test ./services/control/internal/kascap/` (forged identity, replay, other asset, expired /
-  future proof, expired token, wrong audience, not DPoP-bound, wrong ath, other host, no proof; capability
-  claims and binding).
+- Unit: `go test ./services/control/internal/kascap/ ./services/control/cmd/bbkasdecide/` (every check in
+  `verifyProof`/`verifyToken`, azp allow-list, admin client/role, replay keying/bound/rate, capability
+  claims, re-check verification, both factors on the endpoints); 13 of 14 unit mutants killed, the 14th
+  (`iat.IsZero`) is equivalent (a zero `iat` always fails the age bound). Gateway:
+  `go test ./internal/gateway/` in `services/bbhelper`. DB: `TestTenantIsolation/lookup_subject...`.
 - Integration + adversarial: `make ent-demo` steps G0-G8, I6, U, 9, 10a-10d.
 - Mutation: `MUTANTS=M6,M7,M8,M9,M10,M1,M2 make ent-mutation`; M6 (skip IdP signature verification) lets the
-  compromised gateway release a key, and the demo fails at G5.
+  compromised gateway release a key, and the demo fails at G5. M8 is caught by the layer assertion only
+  (the grant check still denies); results and the masked gateway asset-match mutant are in
+  `docs/work/evidence/TDF-GW.md`.

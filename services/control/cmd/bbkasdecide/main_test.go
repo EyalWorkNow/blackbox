@@ -2,17 +2,31 @@ package main
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v2/jws"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
 )
 
 type fake struct {
@@ -20,11 +34,16 @@ type fake struct {
 	err     error
 	calls   int
 	revoked int
+	who     string // subject the last decision was asked about
 }
 
-func (f *fake) Allowed(context.Context, string, string, string, string, string) (bool, error) {
+func (f *fake) Allowed(_ context.Context, _, sub, _, _, _ string) (bool, error) {
 	f.calls++
+	f.who = sub
 	return f.allow, f.err
+}
+func (f *fake) Classification(context.Context, string, string) (string, error) {
+	return "confidential", nil
 }
 func (f *fake) Revoke(context.Context, string, string) (string, error) {
 	f.revoked++
@@ -32,8 +51,10 @@ func (f *fake) Revoke(context.Context, string, string) (string, error) {
 }
 
 const (
-	tA = "a1a1a1a1-0000-4000-8000-00000000000a"
-	aA = "c3c3c3c3-0000-4000-8000-00000000000c"
+	tA    = "a1a1a1a1-0000-4000-8000-00000000000a"
+	aA    = "c3c3c3c3-0000-4000-8000-00000000000c"
+	idp   = "https://idp.test/realms/bb"
+	gwURL = "https://gw.test:18100"
 )
 
 func req(path, cn string, dns []string, body string) *http.Request {
@@ -52,39 +73,133 @@ func run(h http.Handler, r *http.Request) (int, string) {
 	return w.Code, strings.TrimSpace(string(b))
 }
 
+func key() jwk.Key {
+	p, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	k, _ := jwk.FromRaw(p)
+	_ = k.Set(jwk.AlgorithmKey, jwa.ES256)
+	return k
+}
+
+func thumb(k jwk.Key) string {
+	p, _ := jwk.PublicKeyOf(k)
+	tp, _ := p.Thumbprint(crypto.SHA256)
+	return base64.RawURLEncoding.EncodeToString(tp)
+}
+
+type env struct {
+	ca       *kascap.Authority
+	idpK, uK jwk.Key
+}
+
+func newEnv(t *testing.T) *env {
+	e := &env{idpK: key(), uK: key()}
+	_ = e.idpK.Set(jwk.KeyIDKey, "idp1")
+	pub, _ := jwk.PublicKeyOf(e.idpK)
+	set := jwk.NewSet()
+	_ = set.AddKey(pub)
+	ca, err := kascap.New(kascap.Config{IdPIssuer: idp, IdPAudience: "bb-gateway", Clients: []string{"bb-dev-cli"},
+		IdPKeys: func(context.Context) (jwk.Set, error) { return set, nil }, GatewayURL: gwURL, Issuer: "https://control.test",
+		Audience: "bb-kas", TTL: time.Minute, ProofMaxAge: time.Minute, Skew: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ca = ca
+	return e
+}
+
+func (e *env) userToken(sub string) string {
+	now := time.Now()
+	tok, _ := jwt.NewBuilder().Issuer(idp).Audience([]string{"bb-gateway"}).Subject(sub).IssuedAt(now).Expiration(now.Add(5*time.Minute)).
+		Claim("azp", "bb-dev-cli").Claim("cnf", map[string]any{"jkt": thumb(e.uK)}).Build()
+	h := jws.NewHeaders()
+	_ = h.Set(jws.KeyIDKey, "idp1")
+	out, _ := jwt.Sign(tok, jwt.WithKey(jwa.ES256, e.idpK, jws.WithProtectedHeaders(h)))
+	return string(out)
+}
+
+func (e *env) proof(htu, at string) string {
+	pub, _ := jwk.PublicKeyOf(e.uK)
+	h := jws.NewHeaders()
+	_ = h.Set(jws.TypeKey, "dpop+jwt")
+	_ = h.Set(jws.JWKKey, pub)
+	sum := sha256.Sum256([]byte(at))
+	var id [8]byte
+	_, _ = rand.Read(id[:])
+	tok, _ := jwt.NewBuilder().JwtID(base64.RawURLEncoding.EncodeToString(id[:])).IssuedAt(time.Now()).Claim("htm", "POST").Claim("htu", htu).
+		Claim("ath", base64.RawURLEncoding.EncodeToString(sum[:])).Build()
+	out, _ := jwt.Sign(tok, jwt.WithKey(jwa.ES256, e.uK, jws.WithProtectedHeaders(h)))
+	return string(out)
+}
+
+func (e *env) capBody(sub string) string {
+	at := e.userToken(sub)
+	b, _ := json.Marshal(map[string]string{"access_token": at, "dpop": e.proof(gwURL+kascap.CapabilityPath+"/"+tA+"/"+aA, at), "tenant": tA, "asset": aA})
+	return string(b)
+}
+
 func TestHandler(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	good := `{"issuer":"https://idp","subject":"s","tenant":"` + tA + `","asset":"` + aA + `","action":"view"}`
-	gw := []string{GatewayClient}
-	cases := []struct {
-		name, path, cn string
-		dns            []string
-		body           string
-		f              *fake
-		code           int
-		want           string
-		calls          int
-	}{
-		{"allow", "/v1/kas/decision", GatewayClient, gw, good, &fake{allow: true}, 200, `{"allow":true}`, 1},
-		{"deny", "/v1/kas/decision", GatewayClient, gw, good, &fake{}, 200, `{"allow":false}`, 1},
-		{"pending fails closed", "/v1/kas/decision", GatewayClient, gw, good, &fake{allow: true, err: db.ErrAuthzPending}, 503, "AUTHZ_PENDING", 1},
-		{"db error fails closed", "/v1/kas/decision", GatewayClient, gw, good, &fake{allow: true, err: io.ErrUnexpectedEOF}, 503, "DEPENDENCY_UNAVAILABLE", 1},
-		{"no client cert", "/v1/kas/decision", "", nil, good, &fake{allow: true}, 403, "ACCESS_DENIED", 0},
-		{"admin cert on decision", "/v1/kas/decision", AdminClient, []string{AdminClient}, good, &fake{allow: true}, 403, "ACCESS_DENIED", 0},
-		{"CN without matching SAN", "/v1/kas/decision", GatewayClient, []string{"other"}, good, &fake{allow: true}, 403, "ACCESS_DENIED", 0},
-		{"gateway cert on revoke", "/v1/admin/grants/revoke", GatewayClient, gw, `{"tenant":"` + tA + `","grant":"` + aA + `"}`, &fake{}, 403, "ACCESS_DENIED", 0},
-		{"bad tenant", "/v1/kas/decision", GatewayClient, gw, strings.Replace(good, tA, "A1", 1), &fake{allow: true}, 400, "INVALID_REQUEST", 0},
-		{"bad action", "/v1/kas/decision", GatewayClient, gw, strings.Replace(good, `"view"`, `"share"`, 1), &fake{allow: true}, 400, "INVALID_REQUEST", 0},
-		{"unknown field", "/v1/kas/decision", GatewayClient, gw, strings.Replace(good, `{`, `{"x":1,`, 1), &fake{allow: true}, 400, "INVALID_REQUEST", 0},
+	e := newEnv(t)
+	gw, adm := []string{GatewayClient}, []string{AdminClient}
+
+	// capability: both the gateway mTLS identity AND the verified user proof are required.
+	f := &fake{allow: true}
+	h := Handler(f, e.ca, idp, log)
+	code, body := run(h, req("/v1/kas/capability", GatewayClient, gw, e.capBody("alice")))
+	if code != 200 || !strings.Contains(body, "access_token") || f.who != "alice" {
+		t.Fatalf("control: capability: %d %s who=%q", code, body, f.who)
 	}
-	for _, c := range cases {
-		code, body := run(Handler(c.f, nil, "https://idp", log), req(c.path, c.cn, c.dns, c.body))
-		if code != c.code || !strings.Contains(body, c.want) || c.f.calls != c.calls {
-			t.Errorf("%s: got %d %s calls=%d; want %d %s calls=%d", c.name, code, body, c.f.calls, c.code, c.want, c.calls)
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.Unmarshal([]byte(body), &out)
+	for name, r := range map[string]*http.Request{
+		"admin cert":     req("/v1/kas/capability", AdminClient, adm, e.capBody("alice")),
+		"no cert":        req("/v1/kas/capability", "", nil, e.capBody("alice")),
+		"CN without SAN": req("/v1/kas/capability", GatewayClient, []string{"x"}, e.capBody("alice")),
+	} {
+		f.calls = 0
+		if code, body := run(h, r); code != 403 || f.calls != 0 {
+			t.Errorf("capability with %s: %d %s calls=%d", name, code, body, f.calls)
 		}
 	}
-	f := &fake{}
-	code, body := run(Handler(f, nil, "https://idp", log), req("/v1/admin/grants/revoke", AdminClient, []string{AdminClient}, `{"tenant":"`+tA+`","grant":"`+aA+`"}`))
+	if code, _ := run(Handler(&fake{}, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, e.capBody("bob"))); code != 403 {
+		t.Errorf("capability on deny: %d", code)
+	}
+	if code, _ := run(Handler(&fake{allow: true, err: db.ErrAuthzPending}, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, e.capBody("alice"))); code != 503 {
+		t.Errorf("capability pending: %d", code)
+	}
+
+	// recheck: identity only from a capability this process signed.
+	rc := func(c string) string { b, _ := json.Marshal(map[string]string{"capability": c}); return string(b) }
+	f = &fake{allow: true}
+	h = Handler(f, e.ca, idp, log)
+	if code, body := run(h, req("/v1/kas/recheck", GatewayClient, gw, rc(out.AccessToken))); code != 200 || body != `{"allow":true}` || f.who != "alice" {
+		t.Errorf("control: recheck: %d %s who=%q", code, body, f.who)
+	}
+	other := newEnv(t)
+	forged, _, _ := other.ca.MintKAS(&kascap.User{Subject: "mallory", JKT: "k"}, tA, aA, "confidential")
+	f.calls = 0
+	if code, _ := run(h, req("/v1/kas/recheck", GatewayClient, gw, rc(forged))); code != 401 || f.calls != 0 {
+		t.Errorf("recheck with a foreign-signed capability: %d calls=%d", code, f.calls)
+	}
+	if code, _ := run(h, req("/v1/kas/recheck", GatewayClient, gw, rc(e.userToken("alice")))); code != 401 {
+		t.Errorf("recheck with an IdP token: %d", code)
+	}
+	if code, _ := run(h, req("/v1/kas/recheck", AdminClient, adm, rc(out.AccessToken))); code != 403 {
+		t.Errorf("recheck with admin cert: %d", code)
+	}
+	// the gateway-asserted decision endpoint no longer exists.
+	old := `{"issuer":"` + idp + `","subject":"alice","tenant":"` + tA + `","asset":"` + aA + `","action":"view"}`
+	if code, _ := run(h, req("/v1/kas/decision", GatewayClient, gw, old)); code != 404 {
+		t.Errorf("/v1/kas/decision still served: %d", code)
+	}
+	// revoke: admin only.
+	if code, _ := run(h, req("/v1/admin/grants/revoke", GatewayClient, gw, `{"tenant":"`+tA+`","grant":"`+aA+`"}`)); code != 403 {
+		t.Errorf("gateway cert on revoke: %d", code)
+	}
+	f = &fake{}
+	code, body = run(Handler(f, e.ca, idp, log), req("/v1/admin/grants/revoke", AdminClient, adm, `{"tenant":"`+tA+`","grant":"`+aA+`"}`))
 	if code != 200 || !strings.Contains(body, "change") || f.revoked != 1 {
 		t.Errorf("admin revoke: %d %s revoked=%d", code, body, f.revoked)
 	}

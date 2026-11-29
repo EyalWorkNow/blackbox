@@ -16,7 +16,7 @@ MUTANTS_TABLE=$(cat <<'T'
 M1^DEC^		return false, ErrPending^		return true, nil^U^gateway execution-time re-check fails OPEN when the DB is not reconciled
 M2^GW^	case !ok:^	case !ok && false:^9^gateway execution-time re-check ignores a control-plane deny (revoked within capability lifetime)
 M3^GW^		if tenant != "" && (d.Tenant != tenant || d.Asset != asset) {^		if tenant != "" && asset != "" && false {^I4^gateway accepts several tenants/assets in one rewrap
-M4^CTL^		if clientID(r) != GatewayClient {^		if clientID(r) == "" {^T5^control plane accepts any dev-CA client cert for decisions
+M4^CTL^		if ca == nil || clientID(r) != GatewayClient {^		if ca == nil || clientID(r) == "" {^T5^control plane accepts any dev-CA client cert for the re-check
 M5^CTL^		res, err := d.Revoke(r.Context(), in.Tenant, in.Grant)^		res, err := "change", error(nil)^7^revoke endpoint reports success without the ledgered revocation
 M6^CAP^		jwt.WithKeySet(set, jws.WithInferAlgorithmFromKey(true)),^		jwt.WithKeySet(set, jws.WithInferAlgorithmFromKey(true)), jwt.WithVerify(false),^G5^control does not verify the end-user token signature (compromised gateway forges identity)
 M7^CAP^	if tok.JwtID() == "" || !a.replay.Use(tok.JwtID(), iat.Add(a.cfg.ProofMaxAge+a.cfg.Skew), now) {^	if tok.JwtID() == "" {^G2^control has no DPoP jti replay check

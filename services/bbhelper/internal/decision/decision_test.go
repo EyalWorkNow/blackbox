@@ -27,7 +27,7 @@ func TestAllowedFailsClosed(t *testing.T) {
 	}
 	for _, c := range cases {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/v1/kas/decision" || r.Method != http.MethodPost {
+			if r.URL.Path != "/v1/kas/recheck" || r.Method != http.MethodPost {
 				http.NotFound(w, r)
 				return
 			}
@@ -35,14 +35,14 @@ func TestAllowedFailsClosed(t *testing.T) {
 			_, _ = w.Write([]byte(c.body))
 		}))
 		cl := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
-		ok, err := cl.Allowed(context.Background(), Request{Issuer: "i", Subject: "s", Tenant: "t", Asset: "a", Action: "view"})
+		ok, err := cl.Allowed(context.Background(), "cap")
 		if ok != c.allow || (c.err == nil) != (err == nil) || (c.err != nil && !errors.Is(err, c.err)) {
 			t.Errorf("%s: got (%v, %v), want (%v, %v)", c.name, ok, err, c.allow, c.err)
 		}
 		srv.Close()
 	}
 	cl := &Client{BaseURL: "https://127.0.0.1:1", HTTP: http.DefaultClient}
-	if ok, err := cl.Allowed(context.Background(), Request{}); ok || !errors.Is(err, ErrUnavailable) {
+	if ok, err := cl.Allowed(context.Background(), ""); ok || !errors.Is(err, ErrUnavailable) {
 		t.Errorf("unreachable: got (%v, %v)", ok, err)
 	}
 }

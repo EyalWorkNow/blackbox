@@ -35,7 +35,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwa"
@@ -72,6 +71,7 @@ type KeySet func(ctx context.Context) (jwk.Set, error)
 type Config struct {
 	IdPIssuer   string        // iss of user tokens
 	IdPAudience string        // aud user tokens must carry (bb-gateway)
+	Clients     []string      // azp allow-list for capability requests (end-user clients only)
 	IdPKeys     KeySet        // IdP JWKS
 	GatewayURL  string        // client-visible gateway base URL: the htu origin of user proofs
 	Issuer      string        // iss of capabilities = the issuer KAS is configured to trust
@@ -102,7 +102,7 @@ type Authority struct {
 
 // New validates cfg and creates a fresh ES256 signing key.
 func New(cfg Config) (*Authority, error) {
-	if cfg.IdPIssuer == "" || cfg.IdPAudience == "" || cfg.IdPKeys == nil || cfg.GatewayURL == "" || cfg.Issuer == "" || cfg.Audience == "" ||
+	if cfg.IdPIssuer == "" || cfg.IdPAudience == "" || len(cfg.Clients) == 0 || cfg.IdPKeys == nil || cfg.GatewayURL == "" || cfg.Issuer == "" || cfg.Audience == "" ||
 		cfg.TTL <= 0 || cfg.TTL > 5*time.Minute || cfg.ProofMaxAge <= 0 || strings.HasSuffix(cfg.Issuer, "/") || strings.HasSuffix(cfg.GatewayURL, "/") {
 		return nil, errors.New("kascap: incomplete or invalid configuration")
 	}
@@ -133,12 +133,24 @@ func New(cfg Config) (*Authority, error) {
 	return &Authority{cfg: cfg, key: k, pub: set, replay: NewReplay(), now: time.Now}, nil
 }
 
-// VerifyUser verifies the user's IdP access token and the user's DPoP proof for
-// POST {GatewayURL}{path}. Every failure is ErrAuth (wrapped with a reason for logs).
+// VerifyUser verifies the user's IdP access token (azp in the end-user client allow-list)
+// and the user's DPoP proof for POST {GatewayURL}{path}. Every failure is ErrAuth.
 func (a *Authority) VerifyUser(ctx context.Context, token, proof, path string) (*User, error) {
+	return a.verifyUser(ctx, token, proof, path, a.cfg.Clients)
+}
+
+// VerifyAdmin is VerifyUser for the policy-admin service account (azp bb-ent-admin only).
+func (a *Authority) VerifyAdmin(ctx context.Context, token, proof string) (*User, error) {
+	return a.verifyUser(ctx, token, proof, AdminTokenPath, []string{AdminClient})
+}
+
+func (a *Authority) verifyUser(ctx context.Context, token, proof, path string, clients []string) (*User, error) {
 	u, err := a.verifyToken(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
+	}
+	if !slices.Contains(clients, u.ClientID) {
+		return nil, fmt.Errorf("%w: client %q not allowed here", ErrAuth, u.ClientID)
 	}
 	if err := a.verifyProof(proof, http.MethodPost, a.cfg.GatewayURL+path, token, u.JKT); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
@@ -251,21 +263,56 @@ func (a *Authority) verifyProof(proof, method, target, accessToken, wantJKT stri
 	if err != nil || wantJKT == "" || base64.RawURLEncoding.EncodeToString(tp) != wantJKT {
 		return errors.New("DPoP key does not match token cnf.jkt")
 	}
-	if tok.JwtID() == "" || !a.replay.Use(tok.JwtID(), iat.Add(a.cfg.ProofMaxAge+a.cfg.Skew), now) {
-		return errors.New("DPoP proof jti missing or replayed")
+	if tok.JwtID() == "" {
+		return errors.New("DPoP proof jti missing")
+	}
+	if err := a.replay.Use(wantJKT, tok.JwtID(), iat.Add(a.cfg.ProofMaxAge+a.cfg.Skew), now); err != nil {
+		return fmt.Errorf("DPoP proof refused: %w", err)
 	}
 	return nil
 }
 
 // MintKAS returns a capability for u on (tenant, asset), bound to u's DPoP key, and its jti.
-func (a *Authority) MintKAS(u *User, tenant, asset string) (string, string, error) {
+// clearance is the asset's classification from the control-plane DB, so KAS's
+// classification ABAC compares the container's classification with the registered one.
+// No roles and no username: KAS authorizes Rewrap for role-less tokens (casbin
+// role:unknown) and nothing else, so a capability cannot read the policy API, and no
+// user-chosen string can collide with a casbin subject.
+func (a *Authority) MintKAS(u *User, tenant, asset, clearance string) (string, string, error) {
+	if !slices.Contains(Classifications, clearance) {
+		return "", "", fmt.Errorf("kascap: unknown classification %q", clearance)
+	}
 	return a.mint(u, a.cfg.TTL, map[string]any{
-		"bb_tenant":          tenant,
-		"bb_asset":           asset,
-		"bb_clearance":       "restricted",
-		"preferred_username": u.Username,
-		"realm_access":       map[string]any{"roles": []string{"opentdf-standard"}},
+		"bb_tenant":    tenant,
+		"bb_asset":     asset,
+		"bb_clearance": clearance,
 	})
+}
+
+// Classifications are the control-plane classification levels (bb.assets.classification).
+var Classifications = []string{"public", "internal", "confidential", "restricted"}
+
+// Capability is a verified capability (for the execution-time re-check).
+type Capability struct{ Subject, Tenant, Asset string }
+
+// VerifyCapability verifies a capability this authority minted (signature, iss, aud,
+// exp/nbf) and returns its subject, tenant and asset.
+func (a *Authority) VerifyCapability(raw string) (*Capability, error) {
+	tok, err := jwt.Parse([]byte(raw), jwt.WithKeySet(a.pub, jws.WithInferAlgorithmFromKey(true)), jwt.WithValidate(true),
+		jwt.WithClock(jwt.ClockFunc(a.now)), jwt.WithIssuer(a.cfg.Issuer), jwt.WithAudience(a.cfg.Audience),
+		jwt.WithAcceptableSkew(a.cfg.Skew), jwt.WithRequiredClaim(jwt.ExpirationKey))
+	if err != nil {
+		return nil, fmt.Errorf("%w: capability: %v", ErrAuth, err)
+	}
+	c := &Capability{Subject: tok.Subject()}
+	t, _ := tok.Get("bb_tenant")
+	as, _ := tok.Get("bb_asset")
+	c.Tenant, _ = t.(string)
+	c.Asset, _ = as.(string)
+	if c.Subject == "" || c.Tenant == "" || c.Asset == "" {
+		return nil, fmt.Errorf("%w: capability without subject/tenant/asset", ErrAuth)
+	}
+	return c, nil
 }
 
 // MintAdmin returns a policy-API token for the admin service account (role opentdf-admin),
@@ -315,31 +362,6 @@ func (a *Authority) DiscoveryHandler(w http.ResponseWriter, _ *http.Request) {
 func (a *Authority) JWKSHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/jwk-set+json")
 	_ = json.NewEncoder(w).Encode(a.pub)
-}
-
-// Replay is an in-memory jti cache (single control-plane instance; a multi-instance
-// deployment needs a shared store, see ADR-0011 limitations).
-type Replay struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
-}
-
-func NewReplay() *Replay { return &Replay{seen: map[string]time.Time{}} }
-
-// Use records jti until exp and reports false if it was already seen.
-func (r *Replay) Use(jti string, exp, now time.Time) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for k, t := range r.seen {
-		if now.After(t) {
-			delete(r.seen, k)
-		}
-	}
-	if _, ok := r.seen[jti]; ok {
-		return false
-	}
-	r.seen[jti] = exp
-	return true
 }
 
 func ath(accessToken string) string {

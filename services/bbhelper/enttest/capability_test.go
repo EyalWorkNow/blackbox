@@ -170,8 +170,24 @@ func compromisedGateway(d *demo, a *attacker, gw, idpIss, aliceSub, tenantA, ass
 	cnf, _ := cl["cnf"].(map[string]any)
 	atp, _ := dpop.Thumbprint(aliceKey)
 	d.check("G1", cnf["jkt"] == atp && cl["iss"] == d.must("BB_CAP_ISSUER") && cl["bb_asset"] == assetA, "capability iss=%v sub=alice bb_tenant=%v bb_asset=%v cnf.jkt=alice's key exp-iat=%.0fs", cl["iss"], cl["bb_tenant"], cl["bb_asset"], cl["exp"].(float64)-cl["iat"].(float64))
+	_, hasRoles := cl["realm_access"]
+	_, hasName := cl["preferred_username"]
+	d.check("G1", cl["bb_clearance"] == "confidential" && !hasRoles && !hasName, "capability bb_clearance=%v (the asset's registered classification), roles present=%v, preferred_username present=%v", cl["bb_clearance"], hasRoles, hasName)
+	pu := gw + "/policy.attributes.AttributesService/ListAttributes"
+	pp, _ := dpop.Proof(aliceKey, http.MethodPost, pu, c.token)
+	preq, _ := http.NewRequest(http.MethodPost, pu, strings.NewReader("{}"))
+	preq.Header.Set("Content-Type", "application/json")
+	preq.Header.Set("Authorization", "DPoP "+c.token)
+	preq.Header.Set("DPoP", pp)
+	pc := -1
+	if presp, err := (&http.Client{Timeout: 10 * time.Second}).Do(preq); err == nil {
+		pc = presp.StatusCode
+		presp.Body.Close()
+	}
+	d.check("G1", pc == 403, "alice's capability (her own key) on the gateway policy API (attribute enumeration) -> HTTP %d", pc)
 	rr := a.release(c, box)
 	d.check("G1", !rr.permit && rr.keyLen == 0 && rr.status == 401, "attacker uses that capability at KAS with its own DPoP key + its own SRT/ephemeral key -> %s", rr)
+	g1cap := c.token
 	rr = rawRewrap(t, gw, c.token, aliceKey, box)
 	d.check("G1", rr.permit && rr.keyLen > 0, "control: the SAME capability used by alice (her key) -> %s", rr)
 	again := rr.again(a.kas)
@@ -216,16 +232,23 @@ func compromisedGateway(d *demo, a *attacker, gw, idpIss, aliceSub, tenantA, ass
 	c = a.capability(shortTok, sp, tenantA, assetA)
 	d.check("G6", c.status == 401 && c.token == "", "expired IdP token (bb-dev-short, past exp) with a fresh proof by its own key -> %s", c)
 
-	// Residual: the decision oracle.
-	ob, _ := json.Marshal(map[string]string{"issuer": idpIss, "subject": aliceSub, "tenant": tenantA, "asset": assetA, "action": "view"})
-	resp, err = a.c.Post(a.ctl+"/v1/kas/decision", "application/json", bytes.NewReader(ob))
-	body := ""
-	if err == nil {
+	// G7: no gateway-asserted decisions: the re-check needs a capability the control plane signed.
+	post := func(path string, v any) (int, string) {
+		b, _ := json.Marshal(v)
+		resp, err := a.c.Post(a.ctl+path, "application/json", bytes.NewReader(b))
+		if err != nil {
+			return -1, err.Error()
+		}
+		defer resp.Body.Close()
 		bb, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		body = strings.TrimSpace(string(bb))
+		return resp.StatusCode, strings.TrimSpace(string(bb))
 	}
-	d.check("G7", strings.Contains(body, `"allow":true`), "RESIDUAL (expected, documented): the attacker can still ask the re-check endpoint whether alice may view asset A -> %s (an authorization oracle, not a key)", body)
+	code, body := post("/v1/kas/decision", map[string]string{"issuer": idpIss, "subject": aliceSub, "tenant": tenantA, "asset": assetA, "action": "view"})
+	d.check("G7", code == 404, "attacker asks the former gateway-asserted decision endpoint about alice -> HTTP %d %s", code, body)
+	code, body = post("/v1/kas/recheck", map[string]string{"capability": ft})
+	d.check("G7", code == 401, "attacker's self-minted 'capability' on the re-check endpoint -> HTTP %d %s", code, body)
+	code, body = post("/v1/kas/recheck", map[string]string{"capability": g1cap})
+	d.check("G7", code == 200 && strings.Contains(body, `"allow":true`), "RESIDUAL (documented): re-check of a capability it RELAYED for alice -> HTTP %d %s (only users who sent it a proof; no key)", code, body)
 }
 
 // compromisedGatewayRevoked runs after alice's grant is revoked.

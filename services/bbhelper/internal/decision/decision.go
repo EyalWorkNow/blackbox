@@ -1,7 +1,7 @@
-// Package decision is the gateway's client for the control-plane key-release decision
-// (services/control/cmd/bbkasdecide, bb.access_allowed). It replaces the slice's former
+// Package decision is the gateway's client for the control plane (services/control/cmd/bbkasdecide):
+// the execution-time re-check of a capability (bb.access_allowed) and the relay of end-user proofs. It replaces the slice's former
 // JSON grant store: the gateway holds no grant state and no database credentials, only
-// an mTLS client certificate that the control plane accepts for this one endpoint.
+// an mTLS client certificate that the control plane accepts for these endpoints.
 // Every failure is a deny; ErrPending marks the fail-closed "not reconciled" state.
 package decision
 
@@ -24,18 +24,10 @@ var (
 	ErrUnavailable = errors.New("decision: control plane unavailable")
 )
 
-// Request is one key-release question.
-type Request struct {
-	Issuer  string `json:"issuer"`
-	Subject string `json:"subject"`
-	Tenant  string `json:"tenant"`
-	Asset   string `json:"asset"`
-	Action  string `json:"action"`
-}
-
-// Decider answers Request.
+// Decider answers the execution-time re-check for a capability (ADR-0011). The control
+// plane takes subject, tenant and asset from the capability it signed, not from the gateway.
 type Decider interface {
-	Allowed(ctx context.Context, r Request) (bool, error)
+	Allowed(ctx context.Context, capability string) (bool, error)
 }
 
 // Client calls POST {BaseURL}/v1/kas/decision over mTLS.
@@ -77,9 +69,9 @@ type Forwarder interface {
 }
 
 // Allowed returns true only for an explicit {"allow":true} with HTTP 200.
-func (c *Client) Allowed(ctx context.Context, r Request) (bool, error) {
-	b, _ := json.Marshal(r)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/kas/decision", bytes.NewReader(b))
+func (c *Client) Allowed(ctx context.Context, capability string) (bool, error) {
+	b, _ := json.Marshal(map[string]string{"capability": capability})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/kas/recheck", bytes.NewReader(b))
 	if err != nil {
 		return false, ErrUnavailable
 	}

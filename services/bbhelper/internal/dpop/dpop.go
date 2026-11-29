@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwa"
@@ -117,31 +116,6 @@ func NormalizeURL(s string) (string, error) {
 	return scheme + "://" + host + u.EscapedPath(), nil
 }
 
-// Replay is an in-memory jti replay cache (single process; see limitations in B-opentdf.md).
-type Replay struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
-}
-
-func NewReplay() *Replay { return &Replay{seen: map[string]time.Time{}} }
-
-// Use records jti until exp and reports false if it was already seen.
-func (r *Replay) Use(jti string, exp time.Time) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now()
-	for k, t := range r.seen {
-		if now.After(t) {
-			delete(r.seen, k)
-		}
-	}
-	if _, ok := r.seen[jti]; ok {
-		return false
-	}
-	r.seen[jti] = exp
-	return true
-}
-
 // Verified is the result of a successful proof verification.
 type Verified struct {
 	Key        jwk.Key // public key from the proof header
@@ -205,8 +179,11 @@ func Verify(proof, method, target, accessToken, wantJKT string, maxAge time.Dura
 	if wantJKT == "" || tp != wantJKT {
 		return nil, errors.New("DPoP key does not match token cnf.jkt")
 	}
-	if tok.JwtID() == "" || replay == nil || !replay.Use(tok.JwtID(), iat.Add(maxAge+5*time.Second)) {
-		return nil, errors.New("DPoP proof jti missing or replayed")
+	if tok.JwtID() == "" || replay == nil {
+		return nil, errors.New("DPoP proof jti missing")
+	}
+	if err := replay.Use(tp, tok.JwtID(), iat.Add(maxAge+5*time.Second), now); err != nil {
+		return nil, fmt.Errorf("DPoP proof refused: %w", err)
 	}
 	return &Verified{Key: pub, Thumbprint: tp}, nil
 }

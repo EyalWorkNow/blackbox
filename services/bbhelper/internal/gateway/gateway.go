@@ -70,6 +70,8 @@ const (
 	AdminRole = "bb-grant-admin"
 	// AdminClient is the only IdP client allowed to use the admin endpoints.
 	AdminClient = "bb-ent-admin"
+	// PolicyAdminRole is the role a control-plane admin token carries (upstream opentdf-admin).
+	PolicyAdminRole = "opentdf-admin"
 )
 
 // exact routes forwarded without inspection (besides method). Upstream treats these as public.
@@ -82,9 +84,11 @@ var passthrough = map[string]string{
 	"/grpc.health.v1.Health/Check":                                       http.MethodPost,
 }
 
-// adminPrefix routes are the upstream policy administration API. They need a gateway-issued
-// admin token (only minted for the admin service account), and upstream enforces its own
-// admin role. In the product they belong on a separate admin network.
+// adminPrefix routes are the upstream policy administration API. The gateway forwards them
+// only with a control-plane admin token (role opentdf-admin, minted only for the admin
+// service account) and its DPoP proof; upstream enforces its own admin role as well. End-user
+// capabilities are refused here, so users cannot enumerate attributes or subject mappings.
+// In the product these routes belong on a separate admin network.
 const adminPrefix = "/policy."
 
 // Config configures a Gateway.
@@ -152,6 +156,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == tokenPath && r.Method == http.MethodPost:
 		g.adminToken(w, r)
 	case strings.HasPrefix(path, adminPrefix) && r.Method == http.MethodPost:
+		if u, _, err := g.authenticate(r, g.cfg.Caps); err != nil || !u.HasRole(PolicyAdminRole) {
+			g.cfg.Log.Warn("policy API refused: not a control-plane admin token", "path", path)
+			connectError(w, http.StatusForbidden, "permission_denied", "policy API requires the admin service account")
+			return
+		}
 		g.proxy.ServeHTTP(w, r)
 	default:
 		if m, ok := passthrough[path]; ok {
@@ -257,7 +266,8 @@ func (g *Gateway) rewrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The BLACKBOX authorization decision: control plane, revocation-ledger aware, fail closed.
-	ok, err := g.cfg.Decider.Allowed(r.Context(), decision.Request{Issuer: g.cfg.Users.Issuer, Subject: user.Subject, Tenant: tenant, Asset: asset, Action: "view"})
+	// The control plane reads subject, tenant and asset from the capability it signed.
+	ok, err := g.cfg.Decider.Allowed(r.Context(), user.Raw)
 	switch {
 	case errors.Is(err, decision.ErrPending):
 		deny(http.StatusServiceUnavailable, "unavailable", "authorization state not reconciled", tenant, errs.DependencyUnavailable)

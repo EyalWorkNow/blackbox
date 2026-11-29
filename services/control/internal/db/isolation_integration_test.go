@@ -411,6 +411,28 @@ func TestTenantIsolation(t *testing.T) {
 		}
 	})
 
+	t.Run("lookup_subject is read-only: unknown subjects are never created (TDF-GW)", func(t *testing.T) {
+		count := func() (n int) {
+			if err := f.owner.QueryRow(ctx, `SELECT count(*) FROM bb.subjects`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		before := count()
+		var id *string
+		if err := f.app.QueryRow(ctx, `SELECT bb.lookup_subject('https://idp.test','never-seen-by-the-idp')::text`).Scan(&id); err != nil || id != nil {
+			t.Fatalf("lookup of an unknown subject: id=%v err=%v", id, err)
+		}
+		if after := count(); after != before {
+			t.Fatalf("lookup_subject created rows: %d -> %d", before, after)
+		}
+		var known, want string
+		_ = f.app.QueryRow(ctx, `SELECT bb.resolve_subject('https://idp.test','new-user')::text`).Scan(&want)
+		if err := f.app.QueryRow(ctx, `SELECT bb.lookup_subject('https://idp.test','new-user')::text`).Scan(&known); err != nil || known != want {
+			t.Fatalf("lookup of a known subject: %q want %q err=%v", known, want, err)
+		}
+	})
+
 	t.Run("legal hold", func(t *testing.T) {
 		inA := func(sql string, args ...any) error {
 			return f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, args...); return err })

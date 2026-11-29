@@ -21,7 +21,7 @@ func TestProofRoundTripAndNegatives(t *testing.T) {
 	if _, err := Verify(p, "POST", "http://LOCALHOST:18100/kas.AccessService/Rewrap", "tok", jkt, time.Minute, r); err != nil {
 		t.Fatalf("valid proof rejected: %v", err)
 	}
-	if _, err := Verify(p, "POST", u, "tok", jkt, time.Minute, r); err == nil || !strings.Contains(err.Error(), "replayed") {
+	if _, err := Verify(p, "POST", u, "tok", jkt, time.Minute, r); err == nil || !strings.Contains(err.Error(), "jti already used") {
 		t.Fatalf("replay not detected: %v", err)
 	}
 	other, _ := NewKey()

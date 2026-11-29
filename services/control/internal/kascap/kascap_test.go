@@ -53,7 +53,7 @@ func newFix(t *testing.T) *fix {
 	pub, _ := jwk.PublicKeyOf(f.idp)
 	set := jwk.NewSet()
 	_ = set.AddKey(pub)
-	a, err := New(Config{IdPIssuer: idpIss, IdPAudience: "bb-gateway", IdPKeys: func(context.Context) (jwk.Set, error) { return set, nil },
+	a, err := New(Config{IdPIssuer: idpIss, IdPAudience: "bb-gateway", Clients: []string{"bb-dev-cli"}, IdPKeys: func(context.Context) (jwk.Set, error) { return set, nil },
 		GatewayURL: gwURL, Issuer: "https://control.test:18104", Audience: "bb-kas", TTL: time.Minute, ProofMaxAge: time.Minute, Skew: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -65,8 +65,12 @@ func newFix(t *testing.T) *fix {
 
 // token signs an IdP-shaped access token with signer.
 func (f *fix) token(signer jwk.Key, sub, aud string, exp time.Duration, cnf string) string {
-	b := jwt.NewBuilder().Issuer(idpIss).Audience([]string{aud}).Subject(sub).IssuedAt(f.nowTime).Expiration(f.nowTime.Add(exp)).
-		Claim("azp", "bb-dev-cli").Claim("preferred_username", sub)
+	return f.tokenX(signer, idpIss, "bb-dev-cli", sub, aud, exp, cnf)
+}
+
+func (f *fix) tokenX(signer jwk.Key, iss, azp, sub, aud string, exp time.Duration, cnf string) string {
+	b := jwt.NewBuilder().Issuer(iss).Audience([]string{aud}).Subject(sub).IssuedAt(f.nowTime).Expiration(f.nowTime.Add(exp)).
+		Claim("azp", azp).Claim("preferred_username", sub)
 	if cnf != "" {
 		b = b.Claim("cnf", map[string]any{"jkt": cnf})
 	}
@@ -81,11 +85,32 @@ func (f *fix) token(signer jwk.Key, sub, aud string, exp time.Duration, cnf stri
 }
 
 func (f *fix) proof(k jwk.Key, htu, at string, iat time.Time, jti string) string {
+	return f.proofX(k, proofOpt{typ: "dpop+jwt", htm: "POST", htu: htu, at: at, iat: iat, jti: jti})
+}
+
+type proofOpt struct {
+	typ, htm, htu, at, jti string
+	iat                    time.Time
+	privateJWK             bool
+}
+
+func (f *fix) proofX(k jwk.Key, o proofOpt) string {
 	pub, _ := jwk.PublicKeyOf(k)
 	hdr := jws.NewHeaders()
-	_ = hdr.Set(jws.TypeKey, "dpop+jwt")
-	_ = hdr.Set(jws.JWKKey, pub)
-	tok, _ := jwt.NewBuilder().JwtID(jti).IssuedAt(iat).Claim("htm", "POST").Claim("htu", htu).Claim("ath", ath(at)).Build()
+	_ = hdr.Set(jws.TypeKey, o.typ)
+	if o.privateJWK {
+		_ = hdr.Set(jws.JWKKey, k)
+	} else {
+		_ = hdr.Set(jws.JWKKey, pub)
+	}
+	b := jwt.NewBuilder().Claim("htm", o.htm).Claim("htu", o.htu).Claim("ath", ath(o.at))
+	if o.jti != "" {
+		b = b.JwtID(o.jti)
+	}
+	if !o.iat.IsZero() {
+		b = b.IssuedAt(o.iat)
+	}
+	tok, _ := b.Build()
 	out, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256, k, jws.WithProtectedHeaders(hdr)))
 	if err != nil {
 		f.t.Fatal(err)
@@ -110,7 +135,7 @@ func TestVerifyUserAdversarial(t *testing.T) {
 		path         string
 		want         string
 	}{
-		{"replayed proof", good, f.proof(f.user, gwURL+capPath(asset), good, f.nowTime, "j-ok"), capPath(asset), "replayed"},
+		{"replayed proof", good, f.proof(f.user, gwURL+capPath(asset), good, f.nowTime, "j-ok"), capPath(asset), "jti already used"},
 		{"proof for another asset", good, f.proof(f.user, gwURL+capPath(asset), good, f.nowTime, "j2"), capPath(asset2), "htu mismatch"},
 		{"forged identity (token signed by attacker)", f.token(attacker, "alice", "bb-gateway", 5*time.Minute, jkt(attacker)),
 			"", capPath(asset), "token rejected"},
@@ -123,6 +148,13 @@ func TestVerifyUserAdversarial(t *testing.T) {
 		{"ath for another token", good, f.proof(f.user, gwURL+capPath(asset), "other-token", f.nowTime, "j6"), capPath(asset), "ath mismatch"},
 		{"proof for another host", good, f.proof(f.user, "https://evil.test"+capPath(asset), good, f.nowTime, "j7"), capPath(asset), "htu mismatch"},
 		{"no proof", good, "-", capPath(asset), "proof"},
+		{"typ not dpop+jwt", good, f.proofX(f.user, proofOpt{typ: "JWT", htm: "POST", htu: gwURL + capPath(asset), at: good, iat: f.nowTime, jti: "t1"}), capPath(asset), "typ must be dpop+jwt"},
+		{"htm GET", good, f.proofX(f.user, proofOpt{typ: "dpop+jwt", htm: "GET", htu: gwURL + capPath(asset), at: good, iat: f.nowTime, jti: "t2"}), capPath(asset), "htm mismatch"},
+		{"empty jti", good, f.proofX(f.user, proofOpt{typ: "dpop+jwt", htm: "POST", htu: gwURL + capPath(asset), at: good, iat: f.nowTime}), capPath(asset), "jti missing"},
+		{"private key in jwk header", good, f.proofX(f.user, proofOpt{typ: "dpop+jwt", htm: "POST", htu: gwURL + capPath(asset), at: good, iat: f.nowTime, jti: "t3", privateJWK: true}), capPath(asset), "asymmetric public key"},
+		{"no iat", good, f.proofX(f.user, proofOpt{typ: "dpop+jwt", htm: "POST", htu: gwURL + capPath(asset), at: good, jti: "t4"}), capPath(asset), "iat outside"},
+		{"token from another issuer (same key)", f.tokenX(f.idp, "https://other.test/realms/bb", "bb-dev-cli", "alice", "bb-gateway", 5*time.Minute, jkt(f.user)), "", capPath(asset), "token rejected"},
+		{"client not in azp allow-list", f.tokenX(f.idp, idpIss, "bb-other-client", "alice", "bb-gateway", 5*time.Minute, jkt(f.user)), "", capPath(asset), "not allowed"},
 	}
 	for _, c := range cases {
 		p := c.proof
@@ -142,10 +174,94 @@ func TestVerifyUserAdversarial(t *testing.T) {
 	}
 }
 
+func TestAdmin(t *testing.T) {
+	f := newFix(t)
+	ctx := context.Background()
+	at := f.tokenX(f.idp, idpIss, AdminClient, "svc", "bb-gateway", 5*time.Minute, jkt(f.user))
+	if _, err := f.a.VerifyAdmin(ctx, at, f.proof(f.user, gwURL+AdminTokenPath, at, f.nowTime, "a1")); err != nil {
+		t.Fatalf("control: admin proof refused: %v", err)
+	}
+	if _, err := f.a.VerifyUser(ctx, at, f.proof(f.user, gwURL+capPath(asset), at, f.nowTime, "a2"), capPath(asset)); err == nil {
+		t.Error("admin service account obtained an end-user capability")
+	}
+	ut := f.token(f.idp, "alice", "bb-gateway", 5*time.Minute, jkt(f.user))
+	if _, err := f.a.VerifyAdmin(ctx, ut, f.proof(f.user, gwURL+AdminTokenPath, ut, f.nowTime, "a3")); err == nil {
+		t.Error("end-user client passed the admin check")
+	}
+	// MintAdmin re-checks client and role itself (defence in depth).
+	if _, _, err := f.a.MintAdmin(&User{Subject: "x", JKT: "k", ClientID: "bb-dev-cli", Roles: []string{AdminRole}}); err == nil {
+		t.Error("MintAdmin accepted a non-admin client holding the admin role")
+	}
+	if _, _, err := f.a.MintAdmin(&User{Subject: "x", JKT: "k", ClientID: AdminClient}); err == nil {
+		t.Error("MintAdmin accepted the admin client without the admin role")
+	}
+	if _, _, err := f.a.MintAdmin(&User{Subject: "x", JKT: "k", ClientID: AdminClient, Roles: []string{AdminRole}}); err != nil {
+		t.Errorf("control: MintAdmin refused the admin: %v", err)
+	}
+}
+
+func TestReplayCache(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	r := &Replay{Bucket: 10 * time.Second, Max: 3, PerKey: 2}
+	exp := now.Add(time.Minute)
+	if err := r.Use("k1", "j1", exp, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Use("k1", "j1", exp, now); err != ErrReplayed {
+		t.Errorf("replay: %v", err)
+	}
+	if err := r.Use("k2", "j1", exp, now); err != nil {
+		t.Errorf("same jti under another key must be independent: %v", err)
+	}
+	if err := r.Use("k1", "j2", exp, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Use("k1", "j3", exp, now); err != ErrReplayFull {
+		t.Errorf("full cache must fail closed: %v", err)
+	}
+	r.Max = 100
+	if err := r.Use("k1", "j3", exp, now); err != ErrRateLimited {
+		t.Errorf("per-key rate limit: %v", err)
+	}
+	later := exp.Add(time.Minute)
+	if err := r.Use("k1", "j1", later.Add(time.Minute), later); err != nil {
+		t.Errorf("expired entries must be dropped: %v", err)
+	}
+	if r.n != 1 {
+		t.Errorf("live entries after expiry = %d, want 1", r.n)
+	}
+}
+
+func TestVerifyCapability(t *testing.T) {
+	f := newFix(t)
+	u := &User{Subject: "alice", JKT: jkt(f.user)}
+	tok, _, _ := f.a.MintKAS(u, tenant, asset, "confidential")
+	c, err := f.a.VerifyCapability(tok)
+	if err != nil || c.Subject != "alice" || c.Tenant != tenant || c.Asset != asset {
+		t.Fatalf("control: own capability refused: %v %+v", err, c)
+	}
+	adm, _, _ := f.a.MintAdmin(&User{Subject: "svc", JKT: "k", ClientID: AdminClient, Roles: []string{AdminRole}})
+	if _, err := f.a.VerifyCapability(adm); err == nil {
+		t.Error("admin token accepted as a capability")
+	}
+	other := newFix(t)
+	foreign, _, _ := other.a.MintKAS(u, tenant, asset, "confidential")
+	if _, err := f.a.VerifyCapability(foreign); err == nil {
+		t.Error("capability signed by another key accepted")
+	}
+	f.nowTime = f.nowTime.Add(2 * time.Minute)
+	if _, err := f.a.VerifyCapability(tok); err == nil {
+		t.Error("expired capability accepted")
+	}
+	if _, _, err := f.a.MintKAS(u, tenant, asset, "top-secret"); err == nil {
+		t.Error("unknown classification minted")
+	}
+}
+
 func TestMintBindsUserKeyAndAsset(t *testing.T) {
 	f := newFix(t)
 	u := &User{Subject: "alice", JKT: jkt(f.user)}
-	tok, jti, err := f.a.MintKAS(u, tenant, asset)
+	tok, jti, err := f.a.MintKAS(u, tenant, asset, "confidential")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +273,12 @@ func TestMintBindsUserKeyAndAsset(t *testing.T) {
 	cnf, _ := parsed.Get("cnf")
 	ten, _ := parsed.Get("bb_tenant")
 	as, _ := parsed.Get("bb_asset")
+	cle, _ := parsed.Get("bb_clearance")
+	_, hasRoles := parsed.Get("realm_access")
+	_, hasUser := parsed.Get("preferred_username")
+	if cle != "confidential" || hasRoles || hasUser {
+		t.Fatalf("capability clearance=%v roles=%v username=%v; want asset classification, no roles, no username", cle, hasRoles, hasUser)
+	}
 	if cnf.(map[string]any)["jkt"] != jkt(f.user) || ten != tenant || as != asset || parsed.JwtID() != jti || parsed.Expiration().Sub(parsed.IssuedAt()) != time.Minute {
 		t.Fatalf("capability claims wrong: cnf=%v tenant=%v asset=%v", cnf, ten, as)
 	}
