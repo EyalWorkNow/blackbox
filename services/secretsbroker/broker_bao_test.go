@@ -155,56 +155,9 @@ func (e *itEnv) creds(tok, role string) (dbCreds, int) {
 	return c, code
 }
 
-const (
-	agentOpPolicy = `
-path "database/creds/{{identity.entity.aliases.ACC.metadata.tenant}}.{{identity.entity.aliases.ACC.metadata.agent}}.{{identity.entity.aliases.ACC.metadata.db}}" { capabilities = ["read"] }
-path "kv/data/{{identity.entity.aliases.ACC.metadata.tenant}}/{{identity.entity.aliases.ACC.metadata.kv}}" { capabilities = ["read"] }
-path "auth/token/revoke-self" { capabilities = ["update"] }`
-	leaseAdminPolicy = `
-path "auth/token/revoke-accessor" { capabilities = ["update"] }
-path "sys/leases/revoke-prefix/database/creds/*" { capabilities = ["update", "sudo"] }
-path "sys/leases/renew" { capabilities = ["update"] }
-path "identity/lookup/entity" { capabilities = ["update"] }
-path "identity/entity/id/*" {
-  capabilities = ["update"]
-  allowed_parameters = { "disabled" = [] }
-}
-path "auth/token/revoke-self" { capabilities = ["update"] }`
-	rotatorPolicy = `
-path "database/rotate-root/+" { capabilities = ["update"] }
-path "kv/data/+/billing-token" { capabilities = ["create", "update"] }
-path "auth/token/revoke-self" { capabilities = ["update"] }`
-)
-
-func jwtRole(policy, bbRole string) map[string]any {
-	return map[string]any{
-		"role_type": "jwt", "user_claim": "sub", "bound_audiences": []string{"openbao"},
-		"bound_claims":   map[string]string{"bb_role": bbRole},
-		"claim_mappings": map[string]string{"tenant": "tenant", "agent": "agent", "db": "db", "kv": "kv"},
-		"token_policies": []string{policy}, "token_no_default_policy": true,
-		"token_ttl": "60s", "token_max_ttl": "120s", "token_type": "service",
-		"clock_skew_leeway": 1, "expiration_leeway": 1, "not_before_leeway": 1,
-	}
-}
-
-func dbRole(tenant, ttl, maxTTL string) map[string]any {
-	reader := strings.ReplaceAll(tenant, "-", "_") + "_reader"
-	return map[string]any{
-		"db_name":             tenant,
-		"creation_statements": []string{`CREATE ROLE "{{name}}" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}' IN ROLE ` + reader + `;`},
-		// Terminate live sessions first: dropping a role does not end its
-		// existing connections in PostgreSQL.
-		"revocation_statements": []string{
-			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{{name}}';`,
-			`DROP ROLE IF EXISTS "{{name}}";`,
-		},
-		"default_ttl": ttl, "max_ttl": maxTTL,
-	}
-}
-
-// bootstrap provisions PostgreSQL and OpenBao with the root token. Nothing
-// after this function receives the root token except the two marked steps.
-func bootstrap(t *testing.T) *itEnv {
+// newEnv reads the env, creates test tables and the issuer key. OpenBao is
+// configured afterwards by provision(), which runs the SHIPPED Provision code.
+func newEnv(t *testing.T) *itEnv {
 	e := &itEnv{t: t, addr: os.Getenv("BLACKBOX_TEST_BAO_ADDR"), root: os.Getenv("BLACKBOX_TEST_BAO_ROOT_TOKEN"),
 		ownerDSN: os.Getenv("BLACKBOX_TEST_PG_OWNER_DSN"), netAddr: os.Getenv("BLACKBOX_TEST_PG_NET_ADDR"),
 		hc: &http.Client{Timeout: 15 * time.Second}, rootPW: map[string]string{}}
@@ -217,61 +170,46 @@ func bootstrap(t *testing.T) *itEnv {
 		t.Fatal(err)
 	}
 	e.brokDSN = fmt.Sprintf("postgres://%s:%d/%s?sslmode=disable", oc.Host, oc.Port, oc.Database)
-
 	var health struct{ Version string }
 	e.ok("GET", "", "sys/health", nil, &health)
 	if health.Version != "2.7.3" {
 		t.Fatalf("expected pinned OpenBao 2.7.3, got %s", health.Version)
 	}
 	t.Logf("OpenBao %s", health.Version)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	e.issuer = &JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}
+	return e
+}
 
+// provision: test data tables, then the SHIPPED tenant SQL and Provision.Run
+// with the PROVISIONING (root) token. The broker never receives that token.
+func (e *itEnv) provision(cfg Config) {
+	t := e.t
+	var tenants []ProvisionTenant
 	for i, tn := range []string{"tenant-a", "tenant-b"} {
-		s := strings.ReplaceAll(tn, "-", "_")
+		s := TenantSchema(tn)
 		pw := randHex(16)
 		e.rootPW[tn] = pw
 		e.secrets = append(e.secrets, pw)
 		e.owner(fmt.Sprintf(`CREATE SCHEMA %[1]s; CREATE TABLE %[1]s.orders(id int, amount int);
-			INSERT INTO %[1]s.orders SELECT g, g*10 FROM generate_series(1, %[2]d) g;
-			CREATE ROLE %[1]s_reader NOLOGIN; GRANT USAGE ON SCHEMA %[1]s TO %[1]s_reader; GRANT SELECT ON %[1]s.orders TO %[1]s_reader;
-			CREATE ROLE bao_root_%[1]s LOGIN CREATEROLE PASSWORD '%[3]s';
-			GRANT %[1]s_reader TO bao_root_%[1]s WITH ADMIN OPTION; GRANT pg_signal_backend TO bao_root_%[1]s;`, s, 3+2*i, pw))
+			INSERT INTO %[1]s.orders SELECT g, g*10 FROM generate_series(1, %[2]d) g;`, s, 3+2*i))
+		sql, err := TenantDBSQL(s, pw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.owner(sql)
+		tenants = append(tenants, ProvisionTenant{Tenant: tn, RootUser: "bao_root_" + s, RootPassword: pw,
+			ConnectionURL: "postgresql://{{username}}:{{password}}@" + e.netAddr + "/blackbox?sslmode=disable"})
 	}
-
-	e.ok("POST", e.root, "sys/mounts/kv", map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}, nil)
-	e.ok("POST", e.root, "sys/mounts/database", map[string]any{"type": "database"}, nil)
-	e.ok("POST", e.root, "sys/auth/jwt", map[string]any{"type": "jwt"}, nil)
-	var auths map[string]any
-	e.ok("GET", e.root, "sys/auth", nil, &auths)
-	e.jwtAcc = auths["jwt/"].(map[string]any)["accessor"].(string)
-
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	der, _ := x509.MarshalPKIXPublicKey(pub)
-	e.issuer = &JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}
-	e.ok("POST", e.root, "auth/jwt/config", map[string]any{
-		"jwt_validation_pubkeys": []string{string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))},
-		"jwt_supported_algs":     []string{"EdDSA"}, "bound_issuer": "blackbox-supervisor"}, nil)
-	for name, p := range map[string]string{RoleAgentOp: strings.ReplaceAll(agentOpPolicy, "ACC", e.jwtAcc), RoleLeaseAdmin: leaseAdminPolicy, RoleRotator: rotatorPolicy} {
-		e.ok("POST", e.root, "sys/policies/acl/"+name, map[string]string{"policy": p}, nil)
-		e.ok("POST", e.root, "auth/jwt/role/"+name, jwtRole(name, name), nil)
+	der, _ := x509.MarshalPKIXPublicKey(e.issuer.Key.Public())
+	acc, err := Provision{Addr: e.addr, Token: e.root, IssuerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
+		Issuer: e.issuer.Issuer, Tenants: tenants, Agents: cfg.Agents, HTTPTargets: cfg.HTTP, DBTTL: "60s", DBMaxTTL: "120s"}.Run(context.Background())
+	if err != nil {
+		t.Fatalf("provision: %v", err)
 	}
-	for _, tn := range []string{"tenant-a", "tenant-b"} {
-		s := strings.ReplaceAll(tn, "-", "_")
-		e.ok("POST", e.root, "database/config/"+tn, map[string]any{
-			"plugin_name":    "postgresql-database-plugin",
-			"connection_url": "postgresql://{{username}}:{{password}}@" + e.netAddr + "/blackbox?sslmode=disable",
-			"username":       "bao_root_" + s, "password": e.rootPW[tn], "allowed_roles": tn + ".*",
-		}, nil)
-	}
-	for role, def := range map[string]map[string]any{
-		"tenant-a.agent-1.reporting": dbRole("tenant-a", "60s", "120s"),
-		"tenant-a.agent-2.reporting": dbRole("tenant-a", "60s", "120s"),
-		"tenant-a.agent-k.reporting": dbRole("tenant-a", "60s", "120s"),
-		"tenant-b.agent-9.reporting": dbRole("tenant-b", "60s", "120s"),
-		"tenant-a.agent-1.short":     dbRole("tenant-a", "3s", "6s"),
-	} {
-		e.ok("POST", e.root, "database/roles/"+role, def, nil)
-	}
-	return e
+	e.jwtAcc = acc
+	// PROVISIONING (root): one extra short-TTL role for the expiry test.
+	e.ok("POST", e.root, "database/roles/tenant-a.agent-1.short", DBRole("tenant-a", "3s", "6s"), nil)
 }
 
 type upstream struct {
@@ -310,16 +248,11 @@ func (u *upstream) set(tok, tenant string) { u.mu.Lock(); u.valid[tok] = tenant;
 func (u *upstream) drop(tok string)        { u.mu.Lock(); delete(u.valid, tok); u.mu.Unlock() }
 
 func TestOpenBaoSecretsBroker(t *testing.T) {
-	e := bootstrap(t)
+	e := newEnv(t)
 	up := newUpstream()
 	defer up.srv.Close()
 	defer up.unblock() // runs first: never leave /slow blocked on failure
 	canary := map[string]string{"tenant-a": "bbcanary-a-" + randHex(16), "tenant-b": "bbcanary-b-" + randHex(16)}
-	for tn, v := range canary {
-		e.secrets = append(e.secrets, v)
-		e.ok("POST", e.root, "kv/data/"+tn+"/billing-token", map[string]any{"data": map[string]string{"token": v}}, nil)
-		up.set(v, tn)
-	}
 
 	queries := func(s string) map[string]string {
 		return map[string]string{
@@ -332,13 +265,14 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 	var logs bytes.Buffer
 	var logMu sync.Mutex
 	cfg := Config{
-		BaoAddr: e.addr, JWTMountAccessor: e.jwtAcc, Identity: e.issuer, Authz: authz,
+		BaoAddr: e.addr, AllowInsecureHTTP: true, Identity: e.issuer, Authz: authz,
 		Log: writerFunc(func(p []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logs.Write(p) }),
 		Agents: map[string]Agent{
 			"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
 			"agent-2": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}},
 			"agent-k": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"slow": true}},
 			"agent-9": {Tenant: "tenant-b", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
+			"agent-z": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}}, // never runs an op before Terminate
 		},
 		DBs: map[string]DBTarget{
 			"tenant-a/reporting": {DSN: e.brokDSN, Queries: queries("tenant_a")},
@@ -350,7 +284,17 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			"tenant-b/billing": {URL: up.srv.URL + "/billing", Secret: "billing-token"},
 		},
 	}
-	br := New(cfg)
+	e.provision(cfg)
+	for tn, v := range canary {
+		e.secrets = append(e.secrets, v)
+		// PROVISIONING (root): seed the upstream bearer.
+		e.ok("POST", e.root, "kv/data/"+tn+"/billing-token", map[string]any{"data": map[string]string{"token": v}}, nil)
+		up.set(v, tn)
+	}
+	br, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var responses bytes.Buffer
 	var respMu sync.Mutex
 	srv := map[string]*httptest.Server{}
@@ -530,7 +474,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 	t.Run("misconfigured_role_cannot_use_other_tenant_connection", func(t *testing.T) {
 		// MISCONFIGURATION (root, provisioning mistake): a tenant-a-named role
 		// pointing at tenant-b's connection. allowed_roles must refuse it.
-		e.ok("POST", e.root, "database/roles/tenant-a.agent-1.evil", dbRole("tenant-b", "60s", "120s"), nil)
+		e.ok("POST", e.root, "database/roles/tenant-a.agent-1.evil", DBRole("tenant-b", "60s", "120s"), nil)
 		if _, code := e.creds(e.root, "tenant-a.agent-1.evil"); code < 400 {
 			t.Fatalf("allowed_roles did not stop a cross-tenant role: %d", code)
 		}
@@ -577,11 +521,12 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		if code != 200 || c.LeaseDuration > 3 {
 			t.Fatalf("short creds: %d ttl=%d", code, c.LeaseDuration)
 		}
-		la, _ := e.leak(RoleLeaseAdmin, Workload{Role: RoleLeaseAdmin})
 		var rn struct {
 			LeaseDuration int `json:"lease_duration"`
 		}
-		e.ok("POST", la, "sys/leases/renew", map[string]any{"lease_id": c.LeaseID, "increment": 3600}, &rn)
+		// OBSERVE (root): the cap is an OpenBao property of the role's max_ttl;
+		// no broker identity holds sys/leases/renew.
+		e.ok("POST", e.root, "sys/leases/renew", map[string]any{"lease_id": c.LeaseID, "increment": 3600}, &rn)
 		t.Logf("renew requested 3600s, granted %ds (max_ttl 6s)", rn.LeaseDuration)
 		if rn.LeaseDuration > 6 {
 			t.Fatalf("renew exceeded max_ttl: %d", rn.LeaseDuration)
@@ -602,7 +547,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 
 	t.Run("observation_role_delete_does_not_revoke_tokens", func(t *testing.T) {
 		// PROVISIONING (root): a throwaway role with the same binding.
-		e.ok("POST", e.root, "auth/jwt/role/agent-op-tmp", jwtRole(RoleAgentOp, RoleAgentOp), nil)
+		e.ok("POST", e.root, "auth/jwt/role/agent-op-tmp", JWTRole(RoleAgentOp), nil)
 		tok, acc := e.leak("agent-op-tmp", Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-2", DB: "reporting"})
 		e.ok("DELETE", e.root, "auth/jwt/role/agent-op-tmp", nil, nil)
 		_, code := e.creds(tok, "tenant-a.agent-2.reporting")
@@ -631,8 +576,12 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 		defer live.Close(context.Background())
 		// An operation in flight inside the broker (upstream blocks).
-		done := make(chan int, 1)
-		go func() { c, _, _ := do("agent-k", Request{Op: OpHTTPCall, Target: "slow"}); done <- c }()
+		type outcome struct {
+			code int
+			msg  string
+		}
+		done := make(chan outcome, 1)
+		go func() { c, _, m := do("agent-k", Request{Op: OpHTTPCall, Target: "slow"}); done <- outcome{c, m} }()
 		if !eventually(5*time.Second, func() bool { return up.inSlow.Load() > 0 }) {
 			t.Fatal("in-flight op did not start")
 		}
@@ -645,12 +594,23 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			t.Fatalf("terminate: %v", err)
 		}
 		t.Logf("terminate completed in %s", time.Since(start).Round(time.Millisecond))
-		up.unblock()
-		<-done // the in-flight upstream call may complete: documented window
-
-		// PROVISIONING (root) used only to OBSERVE token state.
+		// OBSERVE (root) BEFORE the op is unblocked, so the op's own deferred
+		// revoke-self cannot be what revoked it: only Terminate can have.
 		if c := e.call("POST", e.root, "auth/token/lookup-accessor", map[string]string{"accessor": inflight[0]}, nil); c < 400 {
 			t.Errorf("in-flight broker token still valid after terminate: %d", c)
+		}
+		up.unblock()
+		// The upstream call itself may complete (documented window), but its
+		// result must be withheld from the terminated agent.
+		if o := <-done; o.code != 403 || o.msg != ErrTerminated.Error() {
+			t.Errorf("in-flight op result returned after terminate: %d %q", o.code, o.msg)
+		}
+		// The lease-admin identity can never re-enable a terminated identity.
+		la, _ := e.leak(RoleLeaseAdmin, Workload{Role: RoleLeaseAdmin})
+		var kEnt struct{ Data struct{ ID string } }
+		e.ok("GET", la, "identity/entity/name/"+EntityName(Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-k", DB: "reporting"}), nil, &kEnt)
+		if c := e.call("POST", la, "identity/entity/id/"+kEnt.Data.ID, map[string]any{"disabled": false}, nil); c != 403 {
+			t.Errorf("lease-admin re-enabled a terminated identity: %d", c)
 		}
 		if _, code := e.creds(lk, "tenant-a.agent-k.reporting"); code < 400 {
 			t.Errorf("unknown token of the terminated identity still mints credentials: %d", code)
@@ -667,7 +627,10 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 		// A broker replica that never heard of the termination: OpenBao still
 		// refuses because the identity is disabled.
-		br2 := New(cfg)
+		br2, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
 		r := whoami
 		r.Cap = authz.Grant(OpDBQuery, Resource("tenant-a", "agent-k", r))
 		if _, err := br2.Do(context.Background(), "agent-k", r); !errors.Is(err, ErrBackend) {
@@ -679,13 +642,41 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 	})
 
+	t.Run("terminate_covers_scope_that_never_logged_in", func(t *testing.T) {
+		// agent-z never ran an operation, so no token of it ever existed.
+		if err := br.Terminate(context.Background(), "agent-z"); err != nil {
+			t.Fatalf("terminate: %v", err)
+		}
+		// A JWT for agent-z obtained afterwards (stale replica, leaked JWT):
+		// the pre-provisioned entity is disabled, so the token is useless.
+		jwt, _ := e.issuer.Token(context.Background(), Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-z", DB: "reporting"})
+		e.secrets = append(e.secrets, jwt)
+		tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentOp, jwt)
+		if err != nil {
+			t.Logf("OBSERVED: login for a disabled entity is refused (%v)", err)
+			return
+		}
+		e.secrets = append(e.secrets, tok)
+		if _, code := e.creds(tok, "tenant-a.agent-z.reporting"); code != 403 {
+			t.Errorf("never-used scope of a terminated agent still mints credentials: %d", code)
+		}
+	})
+
 	t.Run("operator_identities_cannot_use_secrets_or_escalate", func(t *testing.T) {
 		la, _ := e.leak(RoleLeaseAdmin, Workload{Role: RoleLeaseAdmin})
 		rot, _ := e.leak(RoleRotator, Workload{Role: RoleRotator})
 		var ent struct{ Data struct{ ID string } }
-		e.ok("POST", la, "identity/lookup/entity", map[string]string{"alias_name": "tenant-a/agent-1/db/reporting", "alias_mount_accessor": e.jwtAcc}, &ent)
+		e.ok("GET", la, "identity/entity/name/"+EntityName(Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "reporting"}), nil, &ent)
 		if ent.Data.ID == "" {
-			t.Fatal("no entity for agent-1")
+			t.Fatal("agent-1 entity not pre-provisioned")
+		}
+		ent1 := "identity/entity/id/" + ent.Data.ID
+		// lease-admin cannot create entities (update-by-name would create).
+		if c := e.call("POST", la, "identity/entity/name/brand-new-entity", map[string]any{"disabled": true}, nil); c != 403 {
+			t.Errorf("lease-admin can create/update entities by name: %d", c)
+		}
+		if c := e.call("POST", la, "identity/entity/id/00000000-0000-0000-0000-000000000000", map[string]any{"disabled": true}, nil); c < 400 {
+			t.Errorf("lease-admin created an entity by id: %d", c)
 		}
 		for _, p := range []struct {
 			tok, method, path string
@@ -693,15 +684,21 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}{
 			{la, "GET", "kv/data/tenant-a/billing-token", nil},
 			{la, "GET", "database/creds/tenant-a.agent-1.reporting", nil},
-			{la, "POST", "identity/entity/id/" + ent.Data.ID, map[string]any{"policies": []string{"rotator", "agent-op"}}},
-			{la, "POST", "identity/entity/id/" + ent.Data.ID, map[string]any{"metadata": map[string]string{"tenant": "tenant-b"}}},
+			{la, "POST", ent1, map[string]any{"policies": []string{"rotator", "agent-op"}}},
+			{la, "POST", ent1, map[string]any{"metadata": map[string]string{"tenant": "tenant-b"}}},
+			{la, "POST", ent1, map[string]any{"disabled": false}},
+			{la, "POST", ent1, map[string]any{"disabled": true, "policies": []string{"agent-op"}}},
+			{la, "POST", "identity/lookup/entity", map[string]string{"name": "tenant-a.agent-1.db.reporting"}},
+			{la, "POST", "sys/leases/renew", map[string]any{"lease_id": "database/creds/x/y"}},
 			{la, "POST", "sys/policies/acl/lease-admin", map[string]string{"policy": `path "*" { capabilities = ["sudo","read"] }`}},
 			{la, "POST", "auth/token/create", map[string]any{}},
 			{rot, "GET", "kv/data/tenant-a/billing-token", nil},
 			{rot, "GET", "database/creds/tenant-a.agent-1.reporting", nil},
 			{rot, "GET", "database/config/tenant-a", nil},
 			{rot, "POST", "database/roles/tenant-a.agent-1.reporting", map[string]any{"db_name": "tenant-a"}},
-			{rot, "POST", "kv/data/tenant-a/other-secret", map[string]any{"data": map[string]string{"x": "y"}}},
+			{rot, "GET", "kv/data/tenant-a/other-secret", nil},
+			{rot, "DELETE", "kv/metadata/tenant-a/billing-token", nil},
+			{rot, "POST", "kv/destroy/tenant-a/billing-token", map[string]any{"versions": []int{1}}},
 		} {
 			if c := e.call(p.method, p.tok, p.path, p.body, nil); c != 403 {
 				t.Errorf("OPERATOR OVER-SCOPE not denied by ACL: %s %s -> %d", p.method, p.path, c)
@@ -710,9 +707,11 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 	})
 
 	t.Run("rotation_old_credentials_stop_working", func(t *testing.T) {
-		rot, _ := e.leak(RoleRotator, Workload{Role: RoleRotator})
-		// DB engine root credential.
-		e.ok("POST", rot, "database/rotate-root/tenant-a", map[string]any{}, nil)
+		rot := Rotator{BaoAddr: e.addr, Identity: e.issuer}
+		// DB engine root credential (shipped Rotator, rotator identity).
+		if err := rot.RotateDBRoot(context.Background(), "tenant-a"); err != nil {
+			t.Fatal(err)
+		}
 		if conn, err := e.pgAs("bao_root_tenant_a", e.rootPW["tenant-a"]); err == nil {
 			conn.Close(context.Background())
 			t.Error("old DB root password still works after rotate-root")
@@ -732,7 +731,9 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		old, fresh := canary["tenant-a"], "bbcanary-a2-"+randHex(16)
 		e.secrets = append(e.secrets, fresh)
 		up.set(fresh, "tenant-a")
-		e.ok("POST", rot, "kv/data/tenant-a/billing-token", map[string]any{"data": map[string]string{"token": fresh}}, nil)
+		if err := rot.RotateSecret(context.Background(), "tenant-a", "billing-token", fresh); err != nil {
+			t.Fatal(err)
+		}
 		up.drop(old)
 		if c, res, _ := do("agent-1", Request{Op: OpHTTPCall, Target: "billing"}); c != 200 || res.Status != 200 || strings.Contains(res.Body, fresh) {
 			t.Errorf("broker after kv rotation: %d %+v", c, res)

@@ -71,8 +71,8 @@ func (c *countingIdentity) Token(context.Context, Workload) (string, error) {
 func unitBroker(t *testing.T) (*Broker, *grantAuthorizer, *countingIdentity, *bytes.Buffer) {
 	t.Helper()
 	g, id, logs := newGrants(), &countingIdentity{}, &bytes.Buffer{}
-	b := New(Config{
-		BaoAddr: "http://127.0.0.1:1", Identity: id, Authz: g, Log: logs,
+	b, err := New(Config{
+		BaoAddr: "http://127.0.0.1:1", Identity: id, Authz: g, Log: logs, AllowInsecureHTTP: true,
 		Agents: map[string]Agent{
 			"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
 			"agent-2": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}},
@@ -84,6 +84,9 @@ func unitBroker(t *testing.T) (*Broker, *grantAuthorizer, *countingIdentity, *by
 		},
 		HTTP: map[string]HTTPTarget{"tenant-a/billing": {URL: "http://127.0.0.1:1/", Secret: "billing-token"}},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return b, g, id, logs
 }
 

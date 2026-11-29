@@ -72,16 +72,17 @@ type HTTPTarget struct {
 
 // Config wires the broker. It contains no vault token.
 type Config struct {
-	BaoAddr          string
-	JWTMountAccessor string // auth/jwt mount accessor (not a credential); used to disable entities on terminate
-	Identity         IdentitySource
-	Authz            Authorizer
-	Agents           map[string]Agent
-	DBs              map[string]DBTarget   // key "<tenant>/<alias>"
-	HTTP             map[string]HTTPTarget // key "<tenant>/<name>"
-	Log              io.Writer
-	HTTPClient       *http.Client // for OpenBao; default 10 s timeout
-	Upstream         *http.Client // for HTTPTarget calls; redirects are never followed
+	BaoAddr    string // must be https:// unless AllowInsecureHTTP
+	Identity   IdentitySource
+	Authz      Authorizer
+	Agents     map[string]Agent
+	DBs        map[string]DBTarget   // key "<tenant>/<alias>"
+	HTTP       map[string]HTTPTarget // key "<tenant>/<name>"; URL must be https:// unless AllowInsecureHTTP
+	Log        io.Writer
+	HTTPClient *http.Client // for OpenBao; default 10 s timeout; redirects are never followed
+	Upstream   *http.Client // for HTTPTarget calls; redirects never followed, no proxy
+	// AllowInsecureHTTP permits http:// for OpenBao and upstreams. Dev/test only.
+	AllowInsecureHTTP bool
 }
 
 // Request is what an agent sends. It names an operation, a registered target
@@ -133,22 +134,54 @@ type Broker struct {
 	outstanding map[string]map[string]bool // agent -> vault token accessors not yet revoked
 }
 
-// New creates a broker.
-func New(cfg Config) *Broker {
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+// ErrConfig is returned by New for an unsafe or malformed configuration.
+var ErrConfig = errors.New("invalid broker configuration")
+
+// New validates cfg and creates a broker.
+func New(cfg Config) (*Broker, error) {
+	urls := []string{cfg.BaoAddr}
+	for _, t := range cfg.HTTP {
+		urls = append(urls, t.URL)
 	}
-	if cfg.Upstream == nil {
-		cfg.Upstream = &http.Client{Timeout: 10 * time.Second}
+	for _, u := range urls {
+		if !strings.HasPrefix(u, "https://") && !(cfg.AllowInsecureHTTP && strings.HasPrefix(u, "http://")) {
+			return nil, ErrConfig
+		}
 	}
-	up := *cfg.Upstream
-	up.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	cfg.Upstream = &up
+	if cfg.Identity == nil || cfg.Authz == nil {
+		return nil, ErrConfig
+	}
+	if err := validateRegistry(cfg.Agents, cfg.HTTP); err != nil {
+		return nil, ErrConfig
+	}
+	cfg.HTTPClient = noRedirects(cfg.HTTPClient)
+	cfg.Upstream = noRedirects(cfg.Upstream)
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if t, ok := cfg.Upstream.Transport.(*http.Transport); ok {
+		tr = t.Clone()
+	} else if cfg.Upstream.Transport != nil {
+		return nil, ErrConfig
+	}
+	tr.Proxy = nil // a credential-bearing request never goes through an environment proxy
+	cfg.Upstream.Transport = tr
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
 	return &Broker{cfg: cfg, log: slog.New(slog.NewJSONHandler(cfg.Log, nil)),
-		terminated: map[string]bool{}, outstanding: map[string]map[string]bool{}}
+		terminated: map[string]bool{}, outstanding: map[string]map[string]bool{}}, nil
+}
+
+// noRedirects returns a copy of c (or a 10 s client) that never follows
+// redirects: Go would resend X-Vault-Token / Authorization-bearing requests
+// to the redirect target.
+func noRedirects(c *http.Client) *http.Client {
+	out := &http.Client{Timeout: 10 * time.Second}
+	if c != nil {
+		cp := *c
+		out = &cp
+	}
+	out.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return out
 }
 
 // Handler serves one agent's channel. The agent id is fixed per channel (the
@@ -225,6 +258,15 @@ func (b *Broker) Do(ctx context.Context, channelAgent string, r Request) (Result
 	if err != nil {
 		return deny(err)
 	}
+	// Terminated while the operation ran: withhold the result. Side effects
+	// already caused at the target (a query ran, an upstream call was made)
+	// are not undone.
+	b.mu.Lock()
+	dead = b.terminated[channelAgent]
+	b.mu.Unlock()
+	if dead {
+		return deny(ErrTerminated)
+	}
 	b.log.Info("broker.decision", "decision", "allow", "agent", channelAgent, "tenant", a.Tenant,
 		"op", r.Op, "target", r.Target, "query", r.Query, "resource_sha256", sha(resource))
 	return res, nil
@@ -235,6 +277,9 @@ func sha(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToSt
 // withToken logs in with a single-scope workload identity, runs fn and then
 // revokes the token. Revoking the token revokes every lease it created.
 func (b *Broker) withToken(ctx context.Context, agent string, w Workload, fn func(tok string) error) error {
+	if w.Validate() != nil {
+		return ErrBackend
+	}
 	jwt, err := b.cfg.Identity.Token(ctx, w)
 	if err != nil {
 		return ErrBackend
@@ -348,13 +393,20 @@ func (b *Broker) httpCall(ctx context.Context, tok string, w Workload, t HTTPTar
 		return Result{}, ErrBackend
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	// Read len(secret) bytes past the limit and scrub BEFORE truncating, so a
+	// value straddling the limit cannot leak as an unscrubbed prefix.
+	const limit = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit+len(secret))))
 	if err != nil {
 		return Result{}, ErrBackend
 	}
 	// The upstream may reflect the credential (error pages, echo endpoints).
 	// Exact-value scrubbing only; encodings of the value are not detected.
-	return Result{Status: resp.StatusCode, Body: strings.ReplaceAll(string(body), secret, "[REDACTED]")}, nil
+	out := strings.ReplaceAll(string(body), secret, "[REDACTED]")
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return Result{Status: resp.StatusCode, Body: out}, nil
 }
 
 // Outstanding returns accessors of vault tokens issued for agent and not yet
@@ -371,23 +423,31 @@ func (b *Broker) Outstanding(agent string) []string {
 
 // Terminate stops an agent: (1) broker kill flag, (2) revoke every vault token
 // accessor issued for it, (3) revoke-prefix every dynamic DB lease of its
-// roles (also leases of tokens the broker no longer knows), (4) disable its
-// OpenBao entities so any token for its identity, even one unknown to this
-// broker replica, stops working. It acts as the lease-admin identity, which can
-// revoke and disable but cannot read or use secrets. A terminated agent id is
-// never reused; a restarted agent gets a new id.
+// roles (also leases of tokens the broker no longer knows), (4) disable the
+// OpenBao entity of every registry scope of the agent. Entities are
+// pre-created by Provision, so this covers scopes that never logged in and
+// tokens unknown to this broker replica. It acts as the lease-admin identity,
+// which can revoke and set disabled=true but cannot read or use secrets.
+// Accessors whose revocation failed stay in Outstanding for a retry.
+// A terminated agent id is never reused; a restarted agent gets a new id.
 func (b *Broker) Terminate(ctx context.Context, agent string) error {
 	b.mu.Lock()
 	b.terminated[agent] = true
-	a := b.cfg.Agents[agent]
+	a, known := b.cfg.Agents[agent]
 	var accs []string
 	for acc := range b.outstanding[agent] {
 		accs = append(accs, acc)
 	}
 	b.mu.Unlock()
 	b.log.Info("broker.terminate", "agent", agent, "tenant", a.Tenant, "tokens", len(accs))
-	if a.Tenant == "" {
+	if !known {
 		return nil
+	}
+	scopes := registryScopes(map[string]Agent{agent: a}, b.cfg.HTTP)
+	for _, w := range scopes {
+		if w.Validate() != nil {
+			return ErrBadWorkload
+		}
 	}
 	jwt, err := b.cfg.Identity.Token(ctx, Workload{Role: RoleLeaseAdmin})
 	if err != nil {
@@ -399,43 +459,45 @@ func (b *Broker) Terminate(ctx context.Context, agent string) error {
 	}
 	defer b.revokeSelf(tok)
 	var errs []error
-	post := func(path string, body any, out any, ok ...int) {
-		code, err := Call(ctx, b.cfg.HTTPClient, b.cfg.BaoAddr, http.MethodPost, tok, path, body, out)
+	post := func(path string, body any, ok ...int) bool {
+		code, err := Call(ctx, b.cfg.HTTPClient, b.cfg.BaoAddr, http.MethodPost, tok, path, body, nil)
 		if err == nil {
 			for _, c := range ok {
 				if c == code {
-					return
+					return true
 				}
 			}
 			err = fmt.Errorf("HTTP %d", code)
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", path, err))
+		return false
 	}
+	var revoked []string
 	for _, acc := range accs {
 		// 400 = accessor already invalid (revoked or expired).
-		post("auth/token/revoke-accessor", map[string]string{"accessor": acc}, nil, 204, 400)
+		if post("auth/token/revoke-accessor", map[string]string{"accessor": acc}, 204, 400) {
+			revoked = append(revoked, acc)
+		}
 	}
-	var subjects []string
-	for db := range a.DBs {
-		post("sys/leases/revoke-prefix/database/creds/"+a.Tenant+"."+agent+"."+db, nil, nil, 204)
-		subjects = append(subjects, Workload{Role: RoleAgentOp, Tenant: a.Tenant, Agent: agent, DB: db}.Subject())
-	}
-	for name := range a.HTTP {
-		subjects = append(subjects, Workload{Role: RoleAgentOp, Tenant: a.Tenant, Agent: agent, KV: b.cfg.HTTP[a.Tenant+"/"+name].Secret}.Subject())
-	}
-	for _, s := range subjects {
+	for _, w := range scopes {
+		if w.DB != "" {
+			post("sys/leases/revoke-prefix/database/creds/"+w.Tenant+"."+w.Agent+"."+w.DB, nil, 204)
+		}
 		var ent struct {
 			Data struct {
 				ID string `json:"id"`
 			} `json:"data"`
 		}
-		post("identity/lookup/entity", map[string]string{"alias_name": s, "alias_mount_accessor": b.cfg.JWTMountAccessor}, &ent, 200, 204)
-		if ent.Data.ID != "" {
-			post("identity/entity/id/"+ent.Data.ID, map[string]any{"disabled": true}, nil, 200, 204)
+		code, err := Call(ctx, b.cfg.HTTPClient, b.cfg.BaoAddr, http.MethodGet, tok, "identity/entity/name/"+EntityName(w), nil, &ent)
+		if err != nil || code != http.StatusOK || ent.Data.ID == "" {
+			// Not provisioned: fail loudly rather than leave the scope enabled.
+			errs = append(errs, fmt.Errorf("entity %s not found (HTTP %d)", EntityName(w), code))
+			continue
 		}
+		post("identity/entity/id/"+ent.Data.ID, map[string]any{"disabled": true}, 200, 204)
 	}
 	b.mu.Lock()
-	for _, acc := range accs {
+	for _, acc := range revoked {
 		delete(b.outstanding[agent], acc)
 	}
 	b.mu.Unlock()
