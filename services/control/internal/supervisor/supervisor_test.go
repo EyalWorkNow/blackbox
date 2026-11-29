@@ -387,6 +387,11 @@ func TestCanonicalisation(t *testing.T) {
 	if _, err := OpDigest(tenantA, agent, "fs.read", []string{"a"}, map[string]string{"p": "\xff"}, nil, 1); err == nil {
 		t.Fatal("invalid UTF-8 accepted")
 	}
+	for _, bad := range []struct{ sub, key string }{{"agent:\xff", "p"}, {agent, "p\xff"}, {"agent:\xfe", "p"}} {
+		if _, err := OpDigest(tenantA, bad.sub, "fs.read", []string{"a"}, map[string]string{bad.key: "v"}, nil, 1); err == nil {
+			t.Fatalf("invalid UTF-8 subject/key accepted: %q %q", bad.sub, bad.key)
+		}
+	}
 	if _, err := OpDigest(tenantA, agent, "fs.read", []string{"a", "a"}, nil, nil, 1); err == nil {
 		t.Fatal("duplicate scope accepted")
 	}

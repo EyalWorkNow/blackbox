@@ -304,7 +304,7 @@ func TestPGKillSwitch(t *testing.T) {
 	// Concurrent consumers while the kill commits: no consume may be ordered after it.
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	var okAfter atomic.Int32
+	var okAfter, okTotal atomic.Int32
 	var killed atomic.Bool
 	for range 8 {
 		wg.Add(1)
@@ -317,13 +317,20 @@ func TestPGKillSwitch(t *testing.T) {
 				default:
 				}
 				startedAfterKill := killed.Load()
-				if _, err := v.Verify(ctx, tok, readReq); err == nil && startedAfterKill {
-					okAfter.Add(1)
+				if _, err := v.Verify(ctx, tok, readReq); err == nil {
+					okTotal.Add(1)
+					if startedAfterKill {
+						okAfter.Add(1)
+					}
 				}
 			}
 		}()
 	}
-	time.Sleep(200 * time.Millisecond)
+	for deadline := time.Now().Add(30 * time.Second); okTotal.Load() < 20; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("load generator made no progress; the test would be vacuous")
+		}
+	}
 	t0 := time.Now()
 	if err := sup.Kill(ctx, tenantA, agent); err != nil {
 		t.Fatal(err)
@@ -347,7 +354,7 @@ func TestPGKillSwitch(t *testing.T) {
 			lastConsume = x.Seq
 		}
 	}
-	if killSeq < 0 || lastConsume > killSeq {
+	if killSeq < 0 || lastConsume < 0 || lastConsume > killSeq {
 		t.Fatalf("consume at seq %d is after kill at seq %d", lastConsume, killSeq)
 	}
 	t.Logf("kill committed in %v under load; last consume seq %d < kill seq %d; 0 uses after kill", killLatency, lastConsume, killSeq)
