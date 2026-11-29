@@ -33,7 +33,7 @@
 7. **I7 No oracle.** Every refusal returns zero rows, and the API answers NOT_FOUND. A caller without step-up always gets the RFC 9470 challenge, whatever the token.
 8. **I8 Audit without secrets.** A refusal of a known token writes one `audit.event` (decision deny, reason code) into the inviting tenant. It never writes the token, its hash or an email.
 9. **I9 Scope hygiene.** The self-signed scope is bound to this backend and transaction. On error the sub-block reverts it. On normal exit the caller's previous scope is restored, so the caller never ends up holding the invitation's tenant scope.
-10. **I10 Atomic effects.** The invitation is redeemed, the membership is created if absent, the room grant and the NDA acceptance are recorded, and the audit events are written, all in one transaction.
+10. **I10 Atomic effects.** The invitation is redeemed, the membership is created if absent, the NDA acceptance and the audit events are written by the function; the API then creates the room grant `{metadata, view}` in the SAME transaction through `Lifecycle.CreateGrantTx` (DATA-05 ledger entry), after scoping it to the tenant the function returned (`Scoper.BindTenant`). If anything fails the redemption rolls back and a created grant is abandoned in the ledger.
 
 ### Attacks tried and results
 | Attack | Test | Result |
