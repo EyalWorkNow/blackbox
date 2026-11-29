@@ -188,6 +188,24 @@ func TestAnchor(t *testing.T) {
 		}
 	})
 
+	t.Run("unverifiable newer object after a valid cached one: deny every call, no cache fallback", func(t *testing.T) {
+		e := newEnv(t)
+		e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 3})
+		if _, err := e.a.Latest(ctx); err != nil {
+			t.Fatal(err)
+		}
+		seed := make([]byte, 32)
+		seed[0] = 2
+		other, _ := NewDevEd25519(seed)
+		e.put(t, other, Checkpoint{Counter: 2, Seq: 3})
+		e.now = e.now.Add(2 * time.Second)
+		for i := range 3 {
+			if _, err := e.a.Latest(ctx); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("call %d: fell back to the cached checkpoint: %v", i, err)
+			}
+		}
+	})
+
 	t.Run("WORM unavailable: cached checkpoint until MaxAge, then deny; none cached: deny", func(t *testing.T) {
 		e := newEnv(t)
 		e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 4})

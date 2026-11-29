@@ -35,13 +35,13 @@ A rolled-back main database can resurrect *rows*. It cannot resurrect the ledger
 | Race: revocation vs key release | 306 decisions started after `RevokeGrant` returned: **0** released a key | `…/race` |
 | Production clone pointed at the same ledger | revocations are honoured (the authority is shared). Its writes would pollute the real ledger, so a clone **must** get a new ledger identity and key; then reconcile refuses (`ErrWrongLedger`) and decisions close | `TestRestoreReconciliation/different_ledger` (identity part) |
 | Wrong system clock | Clock-independent: nonce freshness and the revocation facts. Clock-dependent, with fail-closed guards: grant expiry, `max_staleness`, and `reconciled_at` in the future → not ready. No skew test yet. | gap: no clock-skew test |
-| **Main DB and ledger rolled back together** to the same point | **NOT DETECTED: access is resurrected.** This is asserted as a known limitation so it stays visible. | `…/KNOWN_LIMITATION:_combined_rollback` |
+| **Main DB and ledger rolled back together** to the same point | Without an anchor: **NOT DETECTED** (access resurrected; kept as the control case). With the ROLLBACK anchor: **DENY** when a newer signed WORM checkpoint exists; still resurrected inside the checkpoint window (asserted) | `TestRollbackAnchor` ([rollback-resistance.md](rollback-resistance.md)) |
 
 ## 3. Guarantee, stated precisely
 > A key release is refused if the revocation ledger, as reachable at decision time, records a revocation of the grant, membership, asset or tenant involved, whatever the state of the main database. If the ledger cannot be reached or its answer is not authentic, the release is refused.
 
 It does **not** hold if:
-- the ledger itself is rolled back or replaced together with its key (§5);
+- the ledger itself is rolled back or replaced together with its key, unless the ROLLBACK anchor is configured, and then only back to before its newest checkpoint (§5);
 - the ledger DB, the ledger owner credentials or the MAC key are compromised (the authority is a trust root);
 - the attacker compromised the decision code or the KAS path (workstream TDF must keep KAS unreachable without the gateway).
 
@@ -51,11 +51,11 @@ It does **not** recall keys or plaintext already released (directive §9). Revoc
 - One ledger round-trip per key release, plus one DB transaction. Ledger availability becomes key-release availability: HA for the ledger is required (INFRA).
 - The ledger is the most sensitive secret holder after the KAS keys. The writer role cannot read the key or alter entries; owner credentials and the key belong in KMS/HSM (INFRA, not done).
 
-## 5. Next: anchor against joint rollback (DESIGNED, not implemented)
+## 5. Anchor against joint rollback (ROLLBACK: INTEGRATION_TESTED locally, see rollback-resistance.md)
 Periodically checkpoint `(seq, hash)` of the ledger head to **WORM storage**: S3 Object Lock in COMPLIANCE mode, in an account the tenant operator cannot administer, signed with a KMS key whose audit log is external. The reader then refuses a ledger whose chain does not contain the newest checkpoint, and fails closed if the checkpoint store is unreachable for longer than a bound.
 - **Residual:** a rollback within the checkpoint interval, and an attacker who controls the WORM account or the KMS key.
 - **What we will never claim:** protection against a rollback of *every* anchor together.
-- **Status:** RESEARCHED/DESIGNED. Needs an infra decision (cloud account, KMS), so it is on the human-decision list.
+- **Status:** IMPLEMENTED and INTEGRATION_TESTED against local stand-ins (RustFS Object Lock, OpenBao transit, DEV signer): `docs/security/rollback-resistance.md`, ADR-0010. Production rollback resistance still needs the infra decision (separate account, KMS key, retention): human-decision list.
 
 ## 6. AI review round 2 (2026-11-29) → fixes
 | Finding as reported | Verified reality | Fix | Test / mutation |

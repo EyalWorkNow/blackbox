@@ -149,6 +149,16 @@ func TestRollbackAnchor(t *testing.T) {
 		}
 		t.Logf("with anchor: DENY (%v)", err)
 
+		// The writer must not launder the rollback by checkpointing the old head,
+		// and a fresh process (no cached checkpoint) must still deny.
+		if _, err := x.w.Write(ctx); !errors.Is(err, checkpoint.ErrRolledBack) {
+			t.Fatalf("writer signed a rolled-back ledger: %v", err)
+		}
+		fresh := mk("j1/", worm, dev.Public())
+		if ok, err := fresh.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); ok || !errors.Is(err, checkpoint.ErrRolledBack) {
+			t.Fatalf("fresh process after a refused writer: allowed=%v err=%v", ok, err)
+		}
+
 		if _, err := x.rec.Run(ctx); !errors.Is(err, ErrAnchor) || !errors.Is(err, checkpoint.ErrRolledBack) {
 			t.Fatalf("anchored reconcile must refuse: %v", err)
 		}
