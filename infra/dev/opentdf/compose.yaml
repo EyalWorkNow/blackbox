@@ -78,6 +78,7 @@ services:
       BBKD_CA: /bb/tls/ca.pem
       BBKD_APP_DSN: postgres://bb_app:${BB_APP_DB_PASSWORD:?}@db:5432/blackbox?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
       BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
+      BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?} # verifies the online revocation authority (DATA-04)
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
     depends_on:
       db:

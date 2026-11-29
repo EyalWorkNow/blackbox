@@ -233,11 +233,18 @@ func ServerTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 }
 
 func serve(ctx context.Context, log *slog.Logger) error {
-	e, err := need("BBKD_LISTEN", "BBKD_TLS_CERT", "BBKD_TLS_KEY", "BBKD_CA", "BBKD_APP_DSN", "BBKD_LEDGER_DSN", "BBKD_SCOPE_KEY")
+	e, err := need("BBKD_LISTEN", "BBKD_TLS_CERT", "BBKD_TLS_KEY", "BBKD_CA", "BBKD_APP_DSN", "BBKD_LEDGER_DSN", "BBKD_LEDGER_KEY", "BBKD_SCOPE_KEY")
 	if err != nil {
 		return err
 	}
 	sk, err := hexKey("BBKD_SCOPE_KEY", e["BBKD_SCOPE_KEY"])
+	if err != nil {
+		return err
+	}
+	// The ledger key verifies the online revocation authority's answers at every
+	// key-release decision (DATA-04 revocation-recovery.md): without it every
+	// decision fails closed.
+	lk, err := hexKey("BBKD_LEDGER_KEY", e["BBKD_LEDGER_KEY"])
 	if err != nil {
 		return err
 	}
@@ -255,7 +262,7 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp}}
+	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, Key: lk}}
 	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: Handler(dbDecider{lc: lc}, log), TLSConfig: tc,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {
