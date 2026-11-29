@@ -1,5 +1,5 @@
 # Single entry point. Every target works from a clean checkout (FOUND-02).
-.PHONY: all build lint test vuln smoke ci clean integration
+.PHONY: all build lint test vuln smoke ci clean integration vault-it
 GO ?= go
 EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 BIN := bin/control$(EXE)
@@ -43,6 +43,18 @@ integration:
 	BLACKBOX_TEST_PG_OWNER_DSN='postgres://bb_owner:local-test-only@127.0.0.1:$(IT_PG_PORT)/blackbox?sslmode=disable' \
 	BLACKBOX_TEST_PG_EXEC='docker exec -i $(IT)-pg' BLACKBOX_TEST_S3_ENDPOINT=http://127.0.0.1:$(IT_S3_PORT) BLACKBOX_TEST_S3_ACCESS_KEY=bb-it-access BLACKBOX_TEST_S3_SECRET_KEY=local-test-only-secret \
 	$(GO) test -count=1 -tags integration $(IT_ARGS) ./... ; rc=$$?; docker rm -f $(IT)-pg $(IT)-s3 >/dev/null; exit $$rc
+
+# VAULT prototype: real OpenBao dev server (pinned by digest) on loopback 18300.
+# The root token is generated per run and lives only in this shell and the
+# throwaway --rm container. See docs/security/secrets-architecture.md.
+BAO_IMAGE := openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+vault-it:
+	@docker stop bb-vault-it >/dev/null 2>&1 || true
+	@tok=$$(openssl rand -hex 24); \
+	docker run -d --name bb-vault-it --rm -p 127.0.0.1:18300:8200 -e BAO_DEV_ROOT_TOKEN_ID=$$tok $(BAO_IMAGE) server -dev -dev-listen-address=0.0.0.0:8200 >/dev/null || exit 1; \
+	for i in $$(seq 30); do curl -sf http://127.0.0.1:18300/v1/sys/health >/dev/null && break; sleep 1; done; \
+	BLACKBOX_TEST_BAO_ADDR=http://127.0.0.1:18300 BLACKBOX_TEST_BAO_ROOT_TOKEN=$$tok $(GO) test -count=1 -race -tags vault -v -run TestOpenBao ./prototypes/vault/ ; rc=$$?; \
+	docker stop bb-vault-it >/dev/null; exit $$rc
 
 clean:
 	$(GO) clean

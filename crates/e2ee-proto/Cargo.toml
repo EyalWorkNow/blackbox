@@ -1,0 +1,27 @@
+[package]
+name = "e2ee-proto"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "UNLICENSED"
+description = "PROTOTYPE ONLY (status: PROPOSED, not SEC-approved). Noise-based mobile<->desktop pairing and sessions through an untrusted relay."
+
+# Standalone crate: not part of any workspace yet.
+[workspace]
+
+[dependencies]
+# Noise Protocol Framework (rev 34). Only the primitives we use: 25519, ChaChaPoly, BLAKE2s.
+# Default features (AES-GCM, SHA2, P-256) are deliberately off to shrink the TCB.
+snow = { version = "=0.10.0", default-features = false, features = [
+    "std",
+    "default-resolver",
+    "use-curve25519",
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-getrandom",
+] }
+# Software stand-in for the hardware-backed device identity key (Secure Enclave / StrongBox / TPM are P-256 only).
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }
+getrandom = { version = "=0.3.4", features = ["std"] }
+base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
