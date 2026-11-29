@@ -63,10 +63,13 @@ type Report struct {
 // RestrictSelf restricts the calling thread (and what it execs) to rules. The caller must
 // have called runtime.LockOSThread and must exec right after. It fails closed: if the kernel
 // has no Landlock it returns an error instead of running unrestricted.
-func RestrictSelf(rules []Rule) (Report, error) {
+func RestrictSelf(rules []Rule, minABI int) (Report, error) {
 	abi, err := ABI()
 	if err != nil {
 		return Report{}, err
+	}
+	if abi < minABI {
+		return Report{ABI: abi}, fmt.Errorf("landlock ABI %d is below the required %d (TCP rules need 4)", abi, minABI)
 	}
 	rep := Report{ABI: abi, FS: true}
 	handled := handledFS(abi)

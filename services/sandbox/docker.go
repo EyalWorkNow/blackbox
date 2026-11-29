@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,8 +36,13 @@ type Docker struct {
 	RelayBinary  string // host path of a linux build of cmd/bbfwd
 	BrokerTarget string // broker address as dialled from a bridge container (ip:port)
 	OCIRuntime   string // optional OCI runtime, e.g. "runsc" (gVisor); "" = engine default
+	Roots        Roots  // allowed host roots for the workspace and read-only mounts
+	// AllowLandlockBelowABI4 lets bbinit start on kernels without Landlock TCP rules
+	// (ABI 1-3). Off by default: bbinit then refuses to start the agent.
+	AllowLandlockBelowABI4 bool
 
-	mutate func(agentArgs []string) []string // tests only: remove one restriction
+	mutate         func(agentArgs []string) []string // tests only: remove one restriction
+	skipImageCheck bool                              // tests only: show what the image check stops
 }
 
 // Workload is what runs inside. Argv[0] is a path inside the sandbox.
@@ -56,7 +64,16 @@ func (d *Docker) bin() string {
 }
 
 func (d *Docker) docker(ctx context.Context, args ...string) ([]byte, error) {
+	return d.dockerEnv(ctx, nil, args...)
+}
+
+// dockerEnv runs the CLI with extra environment variables. Values passed this way (the
+// session token) never appear in any process's argv.
+func (d *Docker) dockerEnv(ctx context.Context, env []string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, d.bin(), args...)
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
@@ -81,22 +98,72 @@ func (d *Docker) Mechanism(ctx context.Context) (string, error) {
 
 func (d *Docker) emptyImage() string { return d.Prefix + "-empty:1" }
 
-// ensureEmptyImage imports an image with no files at all, so the agent sees only what the
-// policy mounts. It needs no registry and no third-party base image.
-func (d *Docker) ensureEmptyImage(ctx context.Context) error {
-	if _, err := d.docker(ctx, "image", "inspect", d.emptyImage()); err == nil {
-		return nil
-	}
+func emptyTar() []byte {
 	var buf bytes.Buffer
-	if err := tar.NewWriter(&buf).Close(); err != nil {
+	_ = tar.NewWriter(&buf).Close()
+	return buf.Bytes()
+}
+
+// emptyLayer is the diff ID of a layer with no files (the tar end-of-archive marker).
+func emptyLayer() string {
+	h := sha256.Sum256(emptyTar())
+	return "sha256:" + hex.EncodeToString(h[:])
+}
+
+// imageConfig is the part of an image's config that could run or change anything before
+// bbinit applies Landlock, or outside it.
+type imageConfig struct {
+	Config struct {
+		User        string
+		Env         []string
+		Entrypoint  []string
+		Cmd         []string
+		Volumes     map[string]any
+		Healthcheck any
+		OnBuild     []string
+		Shell       []string
+	}
+	RootFS struct{ Layers []string }
+}
+
+// checkImage refuses an image whose config would act before or outside bbinit: an
+// entrypoint, healthcheck, user, env, volumes, onbuild or shell. --entrypoint and
+// --no-healthcheck override two of these anyway; refusing them is the second layer. When
+// wantEmpty is set the image must also consist of exactly the empty layer, so a
+// pre-existing image under the expected tag cannot smuggle files in.
+func (d *Docker) checkImage(ctx context.Context, img string, wantEmpty bool) error {
+	out, err := d.docker(ctx, "image", "inspect", "--format", "{{json .}}", img)
+	if err != nil {
 		return err
 	}
+	var c imageConfig
+	if err := json.Unmarshal(out, &c); err != nil {
+		return err
+	}
+	k := c.Config
+	if k.User != "" || len(k.Env) > 0 || len(k.Entrypoint) > 0 || len(k.Volumes) > 0 || k.Healthcheck != nil || len(k.OnBuild) > 0 || len(k.Shell) > 0 {
+		return fmt.Errorf("image %s: config sets user/env/entrypoint/volumes/healthcheck/onbuild/shell; the sandbox image must have an empty config", img)
+	}
+	if wantEmpty && !reflect.DeepEqual(c.RootFS.Layers, []string{emptyLayer()}) {
+		return fmt.Errorf("image %s is not the empty image (layers %v); refusing it", img, c.RootFS.Layers)
+	}
+	return nil
+}
+
+// ensureEmptyImage imports an image with no files at all, so the agent sees only what the
+// policy mounts. It needs no registry and no third-party base image. An existing image
+// under the tag is used only if it is exactly that.
+func (d *Docker) ensureEmptyImage(ctx context.Context) error {
+	if _, err := d.docker(ctx, "image", "inspect", d.emptyImage()); err == nil {
+		return d.checkImage(ctx, d.emptyImage(), true)
+	}
+	buf := bytes.NewReader(emptyTar())
 	cmd := exec.CommandContext(ctx, d.bin(), "import", "-", d.emptyImage())
-	cmd.Stdin = &buf
+	cmd.Stdin = buf
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("docker import: %w: %s", err, out)
 	}
-	return nil
+	return d.checkImage(ctx, d.emptyImage(), true)
 }
 
 func randomID() string {
@@ -148,13 +215,14 @@ func (d *Docker) agentArgs(p Policy, w Workload, name, vol string) []string {
 	if d.OCIRuntime != "" {
 		a = append(a, "--runtime", d.OCIRuntime)
 	}
-	img := d.Image
-	if img == "" {
-		img = d.emptyImage()
-	}
-	a = append(a, img, initPath)
+	// bbinit is always the entrypoint, so nothing from the image runs before Landlock, and
+	// no healthcheck process runs outside it.
+	a = append(a, "--no-healthcheck", "--entrypoint", initPath, d.image())
 	// Landlock: read+exec on the declared read-only paths, read-write on /work and /tmp.
 	// /proc is the sandbox's own (PID namespace); /dev entries are the harmless ones.
+	if d.AllowLandlockBelowABI4 {
+		a = append(a, "--min-abi", "1")
+	}
 	for _, m := range p.ReadOnly {
 		a = append(a, "--ro", m.Container)
 	}
@@ -167,15 +235,24 @@ func (d *Docker) agentArgs(p Policy, w Workload, name, vol string) []string {
 	return a
 }
 
-func (d *Docker) relayArgs(name, vol, token string) []string {
+func (d *Docker) image() string {
+	if d.Image == "" {
+		return d.emptyImage()
+	}
+	return d.Image
+}
+
+// relayArgs passes BB_SESSION by name only; the value comes from the CLI's environment.
+func (d *Docker) relayArgs(name, vol string) []string {
 	a := []string{"run", "-d", "--name", name, "--label", "blackbox.sandbox=relay",
 		"--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true",
 		"--user", relayUID + ":" + relayUID, "--pids-limit", "64", "--memory", "64m", "--memory-swap", "64m",
 		"--mount", "type=volume,src=" + vol + ",dst=" + BrokerDir + ",volume-nocopy",
 		"--mount", "type=bind,src=" + d.RelayBinary + ",dst=/opt/bb/fwd,readonly",
-		"--env", "BB_SESSION=" + token,
+		"--env", "BB_SESSION",
+		"--no-healthcheck", "--entrypoint", "/opt/bb/fwd",
 	}
-	return append(a, d.emptyImage(), "/opt/bb/fwd", "-listen", BrokerSock, "-target", d.BrokerTarget)
+	return append(a, d.emptyImage(), "-listen", BrokerSock, "-target", d.BrokerTarget)
 }
 
 // Run executes w under p and always removes what it created. token is the broker session
@@ -184,11 +261,9 @@ func (d *Docker) Run(ctx context.Context, p Policy, w Workload, token string) (*
 	if d.Prefix == "" || d.InitBinary == "" || d.RelayBinary == "" || d.BrokerTarget == "" || token == "" || len(w.Argv) == 0 {
 		return nil, errors.New("sandbox: Prefix, InitBinary, RelayBinary, BrokerTarget, token and Argv are required")
 	}
-	p, err := p.Validate()
+	orig := p
+	p, err := d.validate(ctx, orig)
 	if err != nil {
-		return nil, err
-	}
-	if err := d.ensureEmptyImage(ctx); err != nil {
 		return nil, err
 	}
 	id := d.Prefix + "-" + randomID()
@@ -205,11 +280,16 @@ func (d *Docker) Run(ctx context.Context, p Policy, w Workload, token string) (*
 		"--opt", "o=size=1m,uid="+relayUID+",gid="+relayUID+",mode=0755", vol); err != nil {
 		return nil, err
 	}
-	if _, err := d.docker(ctx, d.relayArgs(relay, vol, token)...); err != nil {
+	if _, err := d.dockerEnv(ctx, []string{"BB_SESSION=" + token}, d.relayArgs(relay, vol)...); err != nil {
 		return nil, err
 	}
 	if err := d.waitReady(ctx, relay); err != nil {
 		return nil, err
+	}
+	// Validate again immediately before the agent container is created, and refuse if
+	// anything changed. A residual window remains between this check and runc's mounts.
+	if p2, err := d.validate(ctx, orig); err != nil || !reflect.DeepEqual(p, p2) {
+		return nil, fmt.Errorf("policy changed or became invalid before start: %v", err)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, p.Limits.Timeout)
@@ -230,7 +310,17 @@ func (d *Docker) Run(ctx context.Context, p Policy, w Workload, token string) (*
 		k, kc := context.WithTimeout(context.Background(), 15*time.Second)
 		_, _ = d.docker(k, "kill", agent)
 		kc()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			// The engine did not stop the container; stop waiting on the CLI, then report.
+			_ = cmd.Process.Kill()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+			}
+			return res, fmt.Errorf("sandbox %s did not stop after the timeout; cleanup was attempted", agent)
+		}
 	}
 	res.Output = out.buf.Bytes()
 	st, err := d.docker(ctx, "inspect", "--format", "{{json .State}}", agent)
@@ -246,6 +336,24 @@ func (d *Docker) Run(ctx context.Context, p Policy, w Workload, token string) (*
 	}
 	res.ExitCode, res.OOMKilled = s.ExitCode, s.OOMKilled
 	return res, nil
+}
+
+// validate checks the launcher config, the binaries it mounts, the image and the policy.
+func (d *Docker) validate(ctx context.Context, p Policy) (Policy, error) {
+	for _, b := range []string{d.InitBinary, d.RelayBinary} {
+		if err := validateBinary(b, d.Roots); err != nil {
+			return p, err
+		}
+	}
+	if err := d.ensureEmptyImage(ctx); err != nil {
+		return p, err
+	}
+	if d.Image != "" && !d.skipImageCheck {
+		if err := d.checkImage(ctx, d.Image, false); err != nil {
+			return p, err
+		}
+	}
+	return p.Validate(d.Roots)
 }
 
 func (d *Docker) waitReady(ctx context.Context, relay string) error {

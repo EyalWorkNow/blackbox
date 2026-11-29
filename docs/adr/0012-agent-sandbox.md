@@ -27,13 +27,21 @@ namespaces + seccomp + Landlock on Linux.
      profile where the engine host has AppArmor;
    - cgroup v2 limits (pids, memory with swap disabled, CPU quota), `RLIMIT_NOFILE`, `RLIMIT_FSIZE`, no
      core dumps, and a wall-clock limit enforced by the launcher (`docker kill`);
-   - an environment built from scratch. `Policy.Validate` refuses credential-like variable names.
+   - an environment built from scratch. `Policy.Validate` refuses credential-like variable names and
+     value formats (a heuristic);
+   - host paths only from an **allowlist of roots** configured by the launcher. There are no symlink
+     components and no sensitive names (case-insensitive). Mounted trees containing sockets, devices or
+     FIFOs are refused. Validation runs twice, the second time just before `docker run`;
+   - `bbinit` forced as the entrypoint, `--no-healthcheck`, and an image config that must be empty
+     (no user, env, entrypoint, volumes, healthcheck, onbuild or shell). The default empty image is
+     verified by its layer digest.
 3. **Second layer inside the container: `cmd/bbinit`.** It is mounted read-only, runs as PID 1,
    applies Landlock and then execs the agent:
    - Landlock filesystem rules: read+exec on the declared paths, read-write on `/work` and `/tmp`;
    - all TCP bind/connect denied (ABI ≥ 4);
    - abstract-socket and signal scoping (ABI ≥ 6).
-   If Landlock is unavailable it refuses to start the agent (fail closed).
+   If Landlock is unavailable, or its ABI is below 4, it refuses to start the agent (fail closed). The
+   explicit opt-out is `AllowLandlockBelowABI4`.
 4. **The only way out is the Network broker:**
    - The agent sees one Unix socket, `/run/bb/proxy.sock`, in a tmpfs volume that is read-only to it.
    - The socket is served by `cmd/bbfwd`. That relay runs in a separate container as a different uid,
@@ -44,6 +52,10 @@ namespaces + seccomp + Landlock on Linux.
      request; a nil Authorizer denies all. It injects the route credential, strips credentials the
      agent supplies, does not follow redirects, and refuses responses that reflect the credential.
      There are no CONNECT tunnels.
+   - Reflection detection is **best-effort** (several encodings and normalisations). Compressed
+     responses are refused.
+   - The Authorizer resource includes the canonical query.
+   - The audit is a bounded ring of escaped JSON records.
 5. **`Authorizer` is a local interface** matching the Security Supervisor's
    `Verify(capability, operation, resource) error` (branch `supervisor/core`, not imported). `AllowList`
    is a static implementation for tests and development.

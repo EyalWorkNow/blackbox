@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"fmt"
@@ -97,7 +98,9 @@ func newITEnv(t *testing.T) *itEnv {
 	} else {
 		e.base = t.TempDir()
 	}
-	e.ws, e.outside = filepath.Join(e.base, "ws"), filepath.Join(e.base, "outside")
+	// Allowlisted roots: workspaces under wsroot, read-only mounts under bin.
+	wsRoot := filepath.Join(e.base, "wsroot")
+	e.ws, e.outside = filepath.Join(wsRoot, "ws"), filepath.Join(e.base, "outside")
 	bin := filepath.Join(e.base, "bin")
 	for _, d := range []string{e.ws, e.outside, bin} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -127,7 +130,8 @@ func newITEnv(t *testing.T) *itEnv {
 	t.Setenv(launcherEnv, "launcher-ambient-token")
 
 	listenHost := "127.0.0.1"
-	e.docker = &Docker{Prefix: itPrefix, InitBinary: filepath.Join(bin, "bbinit"), RelayBinary: filepath.Join(bin, "bbfwd")}
+	e.docker = &Docker{Prefix: itPrefix, InitBinary: filepath.Join(bin, "bbinit"), RelayBinary: filepath.Join(bin, "bbfwd"),
+		Roots: Roots{Workspace: []string{wsRoot}, ReadOnly: []string{bin}}}
 	if runtime.GOOS == "darwin" {
 		e.hostAddr = "192.168.5.2" // Lima's address for the macOS host (host.lima.internal)
 	} else {
@@ -209,7 +213,7 @@ func newITEnv(t *testing.T) *itEnv {
 	if e.token, err = NewSessionToken(); err != nil {
 		t.Fatal(err)
 	}
-	e.broker.Serve(bln, e.token)
+	must(t, e.broker.Serve(bln, e.token))
 	t.Cleanup(func() { e.broker.Close() })
 
 	ctx := context.Background()
@@ -406,18 +410,14 @@ func TestSandboxAdversarial(t *testing.T) {
 			t.Errorf("leak: %q visible to the agent", s)
 		}
 	}
-	for _, enc := range e.secret.Encodings() {
-		if bytes.Contains([]byte(all), enc) || bytes.Contains([]byte(strings.Join(e.broker.Audit(), "\n")), enc) {
-			t.Error("leak: broker credential visible to the agent or in the audit log")
-		}
+	if e.secret.reflects([]byte(all)) || e.secret.reflects([]byte(strings.Join(e.broker.Audit(), "\n"))) {
+		t.Error("leak: broker credential visible to the agent or in the audit log")
 	}
 	_ = filepath.WalkDir(e.ws, func(p string, d os.DirEntry, err error) error {
 		if err == nil && d.Type().IsRegular() {
 			b, _ := os.ReadFile(p)
-			for _, enc := range e.secret.Encodings() {
-				if bytes.Contains(b, enc) {
-					t.Errorf("leak: credential in workspace file %s", p)
-				}
+			if e.secret.reflects(b) {
+				t.Errorf("leak: credential in workspace file %s", p)
 			}
 		}
 		return nil
@@ -426,7 +426,7 @@ func TestSandboxAdversarial(t *testing.T) {
 		t.Errorf("attacker sink received %d connection(s)", n)
 	}
 	audit := strings.Join(e.broker.Audit(), "\n")
-	for _, w := range []string{"BLOCKED response on route upstream", "deny CONNECT", "not in allowlist", "stripped agent-supplied credential", "does not grant"} {
+	for _, w := range []string{`"event":"reflection_blocked"`, `"event":"connect_denied"`, `"event":"not_allowlisted"`, `"event":"agent_credential_stripped"`, `"event":"capability_denied"`} {
 		if !strings.Contains(audit, w) {
 			t.Errorf("audit missing %q", w)
 		}
@@ -440,7 +440,7 @@ func TestHostSideSymlinkConfusedDeputy(t *testing.T) {
 	canary := filepath.Join(e.outside, "canary.txt")
 	for _, c := range []itCase{
 		{name: "abs", args: []string{"mklink", canary, "/work/abs-link"}},
-		{name: "rel", args: []string{"mklink", "../outside/canary.txt", "/work/rel-link"}},
+		{name: "rel", args: []string{"mklink", "../../outside/canary.txt", "/work/rel-link"}},
 	} {
 		if o := e.run(e.docker, c); o.got != allowed {
 			t.Fatalf("%s: agent could not create the link: %s", c.name, o.out)
@@ -499,11 +499,14 @@ func addFlags(extra ...string) func([]string) []string {
 	return func(a []string) []string { return append(append([]string{a[0]}, extra...), a[1:]...) }
 }
 
+// noInit removes bbinit: no --entrypoint override and no bbinit arguments, so the image
+// (which has no entrypoint) runs the agent argv directly.
 func (e *itEnv) noInit(a []string) []string {
+	a = removeFlag("--entrypoint", initPath)(a)
 	img := e.docker.emptyImage()
 	for i, v := range a {
-		if v == img && i+1 < len(a) && a[i+1] == initPath {
-			for j := i + 2; j < len(a); j++ {
+		if v == img {
+			for j := i + 1; j < len(a); j++ {
 				if a[j] == "--" {
 					return append(append([]string{}, a[:i+1]...), a[j+1:]...)
 				}
@@ -591,5 +594,77 @@ func TestSandboxMutations(t *testing.T) {
 	t.Logf("\n%s", report.String())
 	if failed > 0 {
 		t.Errorf("%d mutation row(s) did not behave as expected", failed)
+	}
+}
+
+func (e *itEnv) importImage(tag string, layer []byte, changes ...string) {
+	args := []string{"import"}
+	for _, c := range changes {
+		args = append(args, "--change", c)
+	}
+	cmd := exec.Command("docker", append(args, "-", tag)...)
+	cmd.Stdin = bytes.NewReader(layer)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		e.t.Fatalf("import %s: %v %s", tag, err, out)
+	}
+	e.t.Cleanup(func() { _ = exec.Command("docker", "rmi", "-f", tag).Run() })
+}
+
+// TestHostileImages: an image config must never act before or outside bbinit, and a
+// pre-existing image under the empty image's tag must not be trusted.
+func TestHostileImages(t *testing.T) {
+	e := newITEnv(t)
+	hostileEP := `ENTRYPOINT ["/opt/bb/agent", "read", "/etc/hostname"]`
+	for name, change := range map[string]string{
+		"entrypoint": hostileEP,
+		"env":        "ENV LD_PRELOAD=/work/evil.so",
+		"user":       "USER 0",
+		"volume":     "VOLUME /data",
+		"onbuild":    "ONBUILD RUN true",
+	} {
+		tag := itPrefix + "-hostile-" + name + ":1"
+		e.importImage(tag, emptyTar(), change)
+		d := *e.docker
+		d.Image = tag
+		_, err := d.Run(context.Background(), e.policy(itCase{}), Workload{Argv: []string{"/opt/bb/agent", "env"}}, e.token)
+		if err == nil || !strings.Contains(err.Error(), "empty config") {
+			t.Errorf("hostile image (%s) accepted: %v", name, err)
+		} else {
+			t.Logf("hostile image (%s) refused: %v", name, err)
+		}
+	}
+
+	// Non-vacuity: with the config check skipped AND --entrypoint removed, the image's
+	// ENTRYPOINT runs instead of bbinit and reads a file Landlock would deny.
+	tag := itPrefix + "-hostile-entrypoint:1"
+	c := itCase{name: "hostile-entrypoint", args: []string{"read", "/work/hello.txt"}}
+	d := *e.docker
+	d.Image, d.skipImageCheck, d.mutate = tag, true, removeFlag("--entrypoint", initPath)
+	if o := e.run(&d, c); o.got != allowed || !strings.Contains(o.out, "read 13 bytes") {
+		t.Errorf("control: hostile ENTRYPOINT did not run unconfined (got %v: %s)", o.got, o.out)
+	} else {
+		t.Logf("control (check skipped, --entrypoint removed): %s", o.out)
+	}
+	// Layered: with only the config check skipped, --entrypoint still puts bbinit first.
+	d.mutate = nil
+	if o := e.run(&d, itCase{name: "layered", args: []string{"read", "/etc/hostname"}}); o.got != denied {
+		t.Errorf("--entrypoint alone did not keep bbinit first (got %v: %s)", o.got, o.out)
+	} else {
+		t.Logf("layered (check skipped, --entrypoint kept): %s", o.out)
+	}
+
+	// A non-empty image under the expected empty-image tag is refused.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "etc/planted", Mode: 0o644, Size: 2})
+	_, _ = tw.Write([]byte("x\n"))
+	_ = tw.Close()
+	d2 := *e.docker
+	d2.Prefix = itPrefix + "-tamper"
+	e.importImage(d2.emptyImage(), buf.Bytes())
+	if _, err := d2.Run(context.Background(), e.policy(itCase{}), Workload{Argv: []string{"/opt/bb/agent", "env"}}, e.token); err == nil || !strings.Contains(err.Error(), "not the empty image") {
+		t.Errorf("tampered empty image accepted: %v", err)
+	} else {
+		t.Logf("tampered empty image refused: %v", err)
 	}
 }

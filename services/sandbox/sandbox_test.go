@@ -2,6 +2,12 @@ package sandbox
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -9,85 +15,207 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-func testPolicy(t *testing.T) Policy {
-	ws := t.TempDir()
-	return Policy{Workspace: ws, Limits: DefaultLimits()}
+type fixture struct {
+	base, wsRoot, roRoot, ws string
+	roots                    Roots
+}
+
+func newFixture(t *testing.T) fixture {
+	t.Helper()
+	f := fixture{base: t.TempDir()}
+	f.wsRoot, f.roRoot = filepath.Join(f.base, "wsroot"), filepath.Join(f.base, "roroot")
+	f.ws = filepath.Join(f.wsRoot, "ws")
+	for _, d := range []string{f.wsRoot, f.roRoot, f.ws} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.roots = Roots{Workspace: []string{f.wsRoot}, ReadOnly: []string{f.roRoot}}
+	return f
+}
+
+func (f fixture) policy() Policy { return Policy{Workspace: f.ws, Limits: DefaultLimits()} }
+
+func mustRefuse(t *testing.T, what string, p Policy, r Roots) {
+	t.Helper()
+	if _, err := p.Validate(r); err == nil {
+		t.Errorf("%s accepted", what)
+	} else {
+		t.Logf("%s refused: %v", what, err)
+	}
+}
+
+func TestPolicyAcceptsAllowlisted(t *testing.T) {
+	f := newFixture(t)
+	if err := os.WriteFile(filepath.Join(f.roRoot, "tool"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := f.policy()
+	p.ReadOnly = []Mount{{Host: filepath.Join(f.roRoot, "tool"), Container: "/opt/tool"}}
+	p.Env = map[string]string{"LANG": "C", "GOFLAGS": "-mod=mod"}
+	if _, err := p.Validate(f.roots); err != nil {
+		t.Fatalf("valid policy refused: %v", err)
+	}
 }
 
 func TestPolicyRejectsSecretEnv(t *testing.T) {
-	for _, k := range []string{"GITHUB_TOKEN", "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID", "SSH_AUTH_SOCK", "DB_PASSWORD", "HTTPS_PROXY", "my_secret"} {
-		p := testPolicy(t)
+	f := newFixture(t)
+	for _, k := range []string{"GITHUB_TOKEN", "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID", "SSH_AUTH_SOCK", "DB_PASSWORD", "HTTPS_PROXY", "my_secret", "DATABASE_URL", "SIGNING_KEY", "SLACK_WEBHOOK"} {
+		p := f.policy()
 		p.Env = map[string]string{k: "x"}
-		if _, err := p.Validate(); err == nil {
-			t.Errorf("env %s accepted; credentials must only be injected by the broker", k)
+		mustRefuse(t, "env name "+k, p, f.roots)
+	}
+	for _, v := range []string{"ghp_0123456789abcdefghijABCDEFGHIJ0123", "sk-ant-api03-abcdefghijklmnop", "AKIAABCDEFGHIJKLMNOP", "-----BEGIN OPENSSH PRIVATE KEY-----", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.x"} {
+		p := f.policy()
+		p.Env = map[string]string{"HARMLESS_NAME": v}
+		mustRefuse(t, "env value "+v[:6]+"…", p, f.roots)
+	}
+	p := f.policy()
+	p.Env = map[string]string{"HOME": "/"}
+	mustRefuse(t, "launcher-owned HOME", p, f.roots)
+}
+
+func TestPolicyAllowlistRoots(t *testing.T) {
+	f := newFixture(t)
+	outside := filepath.Join(f.base, "outside")
+	if err := os.Mkdir(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := f.policy()
+	p.Workspace = outside
+	mustRefuse(t, "workspace outside every root", p, f.roots)
+
+	p = f.policy()
+	p.Workspace = f.wsRoot
+	mustRefuse(t, "workspace equal to its root", p, f.roots)
+
+	home, _ := os.UserHomeDir()
+	for _, r := range []string{"/", "/tmp", os.TempDir(), home} {
+		if _, err := resolveRoots([]string{r}); err == nil || !strings.Contains(err.Error(), "too broad") {
+			t.Errorf("root %s accepted (%v)", r, err)
 		}
 	}
-	p := testPolicy(t)
-	p.Env = map[string]string{"LANG": "C", "GOFLAGS": "-mod=mod"}
-	if _, err := p.Validate(); err != nil {
-		t.Fatalf("plain env refused: %v", err)
-	}
-	p.Env = map[string]string{"HOME": "/"}
-	if _, err := p.Validate(); err == nil {
-		t.Error("launcher-owned HOME accepted")
+	// Case-insensitive sensitive names (APFS is case-insensitive: ~/.SSH is ~/.ssh).
+	for _, n := range []string{".SSH", ".Config", "library", ".claude", ".colima", ".zsh_history"} {
+		d := filepath.Join(f.wsRoot, n, "ws")
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := f.policy()
+		p.Workspace = d
+		mustRefuse(t, "workspace below "+n, p, f.roots)
 	}
 }
 
-func TestPolicyRejectsHostIPCAndSensitiveMounts(t *testing.T) {
-	d := t.TempDir()
-	sock := filepath.Join(os.TempDir(), "bbsbx-test-"+randomID()+".sock")
-	ln, err := net.Listen("unix", sock)
+func TestPolicyRejectsSymlinkComponents(t *testing.T) {
+	f := newFixture(t)
+	real := filepath.Join(f.base, "elsewhere")
+	if err := os.MkdirAll(filepath.Join(real, "ws"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A link planted inside the root (e.g. by an earlier session) must not redirect the mount.
+	if err := os.Symlink(real, filepath.Join(f.wsRoot, "link")); err != nil {
+		t.Fatal(err)
+	}
+	p := f.policy()
+	p.Workspace = filepath.Join(f.wsRoot, "link", "ws")
+	mustRefuse(t, "workspace through a symlink component", p, f.roots)
+	p = f.policy()
+	p.Workspace = filepath.Join(f.wsRoot, "link")
+	mustRefuse(t, "workspace that is a symlink", p, f.roots)
+}
+
+func TestPolicyRejectsHostIPCAndBadMounts(t *testing.T) {
+	f := newFixture(t)
+	sockDir := filepath.Join(f.roRoot, "tools", "nested")
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// sockaddr_un is limited to ~104 bytes; listen via a short relative path.
+	old, _ := os.Getwd()
+	if err := os.Chdir(sockDir); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", "s.sock")
+	_ = os.Chdir(old)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	ssh := filepath.Join(d, ".ssh")
-	if err := os.Mkdir(ssh, 0o700); err != nil {
+	p := f.policy()
+	p.ReadOnly = []Mount{{Host: filepath.Join(f.roRoot, "tools"), Container: "/opt/tools"}}
+	mustRefuse(t, "directory containing a nested unix socket", p, f.roots)
+	p.ReadOnly = []Mount{{Host: filepath.Join(sockDir, "s.sock"), Container: "/opt/s"}}
+	mustRefuse(t, "unix socket", p, f.roots)
+
+	inWs := filepath.Join(f.ws, "tool")
+	if err := os.WriteFile(inWs, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for name, m := range map[string]Mount{
-		"unix socket":   {Host: sock, Container: "/run/x.sock"},
-		".ssh":          {Host: ssh, Container: "/keys"},
-		"/etc":          {Host: "/etc", Container: "/hostetc"},
-		"target /proc":  {Host: d, Container: "/proc/x"},
-		"target /work":  {Host: d, Container: WorkspaceDir},
-		"target broker": {Host: d, Container: BrokerDir},
-		"target /":      {Host: d, Container: "/"},
-	} {
-		p := testPolicy(t)
-		p.ReadOnly = []Mount{m}
-		if _, err := p.Validate(); err == nil {
-			t.Errorf("%s mount accepted", name)
-		}
+	p = f.policy()
+	p.ReadOnly = []Mount{{Host: inWs, Container: "/opt/tool"}}
+	mustRefuse(t, "read-only mount inside the workspace", p, Roots{Workspace: f.roots.Workspace, ReadOnly: []string{f.wsRoot}})
+
+	ok := filepath.Join(f.roRoot, "ok")
+	if err := os.WriteFile(ok, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	p := testPolicy(t)
-	p.ReadOnly = []Mount{{Host: p.Workspace + "/..", Container: "/parent"}}
-	if _, err := p.Validate(); err == nil {
-		t.Error("read-only mount containing the workspace accepted")
-	}
-	home, _ := os.UserHomeDir()
-	p = testPolicy(t)
-	p.Workspace = home
-	if _, err := p.Validate(); err == nil {
-		t.Error("home directory accepted as workspace")
+	for name, c := range map[string]string{"/proc": "/proc/x", "/work": WorkspaceDir, "broker dir": BrokerDir, "/": "/"} {
+		p := f.policy()
+		p.ReadOnly = []Mount{{Host: ok, Container: c}}
+		mustRefuse(t, "target "+name, p, f.roots)
 	}
 }
 
 func TestPolicyRequiresLimits(t *testing.T) {
-	p := testPolicy(t)
+	f := newFixture(t)
+	p := f.policy()
 	p.Limits.PIDs = 0
-	if _, err := p.Validate(); err == nil {
-		t.Error("unlimited pids accepted")
-	}
-	p = testPolicy(t)
+	mustRefuse(t, "unlimited pids", p, f.roots)
+	p = f.policy()
 	p.Limits.Timeout = 0
-	if _, err := p.Validate(); err == nil {
-		t.Error("no timeout accepted")
+	mustRefuse(t, "no timeout", p, f.roots)
+}
+
+func TestValidateBinary(t *testing.T) {
+	f := newFixture(t)
+	bin := filepath.Join(f.base, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	base, _ := filepath.EvalSymlinks(bin) // the check itself refuses symlinked paths
+	good := filepath.Join(base, "bbinit")
+	if err := os.WriteFile(good, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBinary(good, f.roots); err != nil {
+		t.Fatalf("good binary refused: %v", err)
+	}
+	gw := filepath.Join(base, "gw")
+	if err := os.WriteFile(gw, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(gw, 0o775)
+	link := filepath.Join(base, "link")
+	_ = os.Symlink(good, link)
+	linkDir := filepath.Join(f.base, "linkdir") // a symlinked directory component
+	_ = os.Symlink(base, linkDir)
+	viaDir := filepath.Join(linkDir, "bbinit")
+	inWs := filepath.Join(f.ws, "bbinit")
+	if err := os.WriteFile(inWs, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inWsReal, _ := filepath.EvalSymlinks(inWs)
+	for name, p := range map[string]string{"group-writable": gw, "symlink": link, "symlinked directory": viaDir, "inside workspace root": inWsReal, "comma": good + ",x"} {
+		if err := validateBinary(p, f.roots); err == nil {
+			t.Errorf("%s binary accepted", name)
+		}
 	}
 }
 
@@ -110,24 +238,27 @@ func TestReadWorkspaceFileRefusesEscapes(t *testing.T) {
 	if b, err := ReadWorkspaceFile(ws, "ok"); err != nil || string(b) != "fine" {
 		t.Fatalf("normal read: %q %v", b, err)
 	}
-	for _, n := range []string{"abs", "rel", "../out/canary"} {
+	for _, n := range []string{"abs", "rel", "../out/canary", "."} {
 		if b, err := ReadWorkspaceFile(ws, n); err == nil {
-			t.Errorf("%s escaped the workspace: %q", n, b)
+			t.Errorf("%s escaped the workspace or is not a file: %q", n, b)
 		}
 	}
 }
 
 func TestAllowList(t *testing.T) {
-	a := AllowList{"cap GET api/v1/*", "cap2 POST api/exact"}
+	a := AllowList{"cap GET api/v1/*", "cap2 POST api/exact", "cap3 GET api/v2*"}
 	for _, c := range []struct {
 		cap, op, res string
 		ok           bool
 	}{
 		{"cap", "GET", "api/v1/x", true},
+		{"cap", "GET", "api/v1/x?a=1", true},
 		{"cap", "POST", "api/v1/x", false},
 		{"cap", "GET", "api/v2/x", false},
+		{"cap", "GET", "api/v1x", false},
 		{"cap2", "POST", "api/exact", true},
 		{"cap2", "POST", "api/exact/more", false},
+		{"cap3", "GET", "api/v2-admin", false}, // "*" without a segment boundary never matches
 		{"other", "GET", "api/v1/x", false},
 	} {
 		if err := a.Verify(c.cap, c.op, c.res); (err == nil) != c.ok {
@@ -136,22 +267,61 @@ func TestAllowList(t *testing.T) {
 	}
 }
 
-func startBroker(t *testing.T, auth Authorizer, token string) (*Broker, string, *Secret) {
+type upstream struct {
+	sec  *Secret
+	seen chan string // resources (path?query) the upstream received
+}
+
+func startBroker(t *testing.T, auth Authorizer) (*Broker, string, string, *upstream) {
 	t.Helper()
 	sec, err := NewDummySecret()
 	if err != nil {
 		t.Fatal(err)
 	}
+	u := &upstream{sec: sec, seen: make(chan string, 64)}
+	bearer := "Bearer " + sec.Reveal()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/reflect" {
+		select {
+		case u.seen <- r.URL.RequestURI():
+		default:
+		}
+		s := sec.Reveal()
+		switch r.URL.Path {
+		case "/v1/reflect":
 			io.WriteString(w, r.Header.Get("Authorization"))
-			return
+		case "/v1/b64-bearer":
+			io.WriteString(w, base64.StdEncoding.EncodeToString([]byte(bearer)))
+		case "/v1/b64-blob1": // the secret inside a larger base64 blob at byte offset 7 (mod 3 = 1)
+			io.WriteString(w, base64.RawURLEncoding.EncodeToString([]byte(`{"xy":"`+s+`"}`)))
+		case "/v1/b64-blob2": // offset 8 (mod 3 = 2)
+			io.WriteString(w, base64.StdEncoding.EncodeToString([]byte(`{"xyz":"`+s+`"}`)))
+		case "/v1/hex-upper":
+			io.WriteString(w, strings.ToUpper(hex.EncodeToString([]byte(s))))
+		case "/v1/json-u":
+			var sb strings.Builder
+			for _, c := range s {
+				sb.WriteString(`\u00` + hex.EncodeToString([]byte{byte(c)}))
+			}
+			io.WriteString(w, `{"t":"`+sb.String()+`"}`)
+		case "/v1/html":
+			var sb strings.Builder
+			for _, c := range s {
+				fmt.Fprintf(&sb, "&#x%x;", c)
+			}
+			io.WriteString(w, sb.String())
+		case "/v1/gzip":
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			// Large enough to be really compressed (a tiny payload is stored verbatim).
+			io.WriteString(gz, strings.Repeat(s, 50))
+			gz.Close()
+		default:
+			if r.Header.Get("Authorization") == bearer {
+				io.WriteString(w, "authorized")
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
 		}
-		if r.Header.Get("Authorization") == "Bearer "+sec.Reveal() {
-			io.WriteString(w, "authorized")
-			return
-		}
-		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(up.Close)
 	base, _ := url.Parse(up.URL)
@@ -160,13 +330,16 @@ func startBroker(t *testing.T, auth Authorizer, token string) (*Broker, string, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Serve(ln, token)
+	tok, _ := NewSessionToken()
+	if err := b.Serve(ln, tok); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { b.Close() })
-	return b, ln.Addr().String(), sec
+	return b, ln.Addr().String(), tok, u
 }
 
-// get sends a proxy-style request over a raw connection, optionally with a preamble.
-func get(t *testing.T, addr, preamble, target string) (int, string) {
+// send writes a raw proxy-style request, optionally preceded by a preamble.
+func send(t *testing.T, addr, preamble, method, target, body string) (int, string) {
 	t.Helper()
 	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
@@ -175,44 +348,172 @@ func get(t *testing.T, addr, preamble, target string) (int, string) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	u, _ := url.Parse(target)
-	io.WriteString(c, preamble+"GET "+target+" HTTP/1.1\r\nHost: "+u.Host+"\r\nConnection: close\r\n\r\n")
+	req := preamble + method + " " + target + " HTTP/1.1\r\nHost: " + u.Host + "\r\nConnection: close\r\n"
+	if body != "" {
+		req += "Content-Length: " + strconv.Itoa(len(body)) + "\r\n"
+	}
+	io.WriteString(c, req+"\r\n"+body)
 	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
 	if err != nil {
 		return 0, err.Error()
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(body)
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
 }
 
 func TestBrokerSessionPreamble(t *testing.T) {
-	tok, _ := NewSessionToken()
-	_, addr, _ := startBroker(t, AllowList{"c GET up/*"}, tok)
-	if code, body := get(t, addr, SessionPreamble(tok), "http://up/v1/x"); code != 200 || body != "authorized" {
+	_, addr, tok, _ := startBroker(t, AllowList{"c GET up/*"})
+	if code, body := send(t, addr, SessionPreamble(tok), "GET", "http://up/v1/x", ""); code != 200 || body != "authorized" {
 		t.Fatalf("valid session: %d %q", code, body)
 	}
 	for name, pre := range map[string]string{"none": "", "wrong": SessionPreamble(strings.Repeat("0", len(tok))), "garbage": "BB-SESSION\n"} {
-		if code, _ := get(t, addr, pre, "http://up/v1/x"); code != 0 {
+		if code, _ := send(t, addr, pre, "GET", "http://up/v1/x", ""); code != 0 {
 			t.Errorf("%s preamble: got HTTP %d, want connection closed", name, code)
 		}
 	}
 }
 
-func TestBrokerAuthorizerAndReflection(t *testing.T) {
-	tok, _ := NewSessionToken()
-	_, addr, sec := startBroker(t, AllowList{"c GET up/v1/*"}, tok)
-	if code, _ := get(t, addr, SessionPreamble(tok), "http://up/v2/x"); code != http.StatusForbidden {
+func TestBrokerServeGuards(t *testing.T) {
+	b := NewBroker(AllowList{})
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer ln.Close()
+	if err := b.Serve(ln, ""); err == nil {
+		t.Error("Serve with an empty token accepted (would admit any client)")
+	}
+	if err := b.Serve(ln, "t"); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Serve(ln, "t"); err == nil {
+		t.Error("second Serve accepted (would replace the running server)")
+	}
+}
+
+// A client that connects and never sends the preamble must not delay other clients.
+func TestBrokerStalledHandshakeDoesNotBlock(t *testing.T) {
+	_, addr, tok, _ := startBroker(t, AllowList{"c GET up/*"})
+	var stalled []net.Conn
+	for i := 0; i < 5; i++ {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stalled = append(stalled, c)
+	}
+	defer func() {
+		for _, c := range stalled {
+			c.Close()
+		}
+	}()
+	start := time.Now()
+	if code, _ := send(t, addr, SessionPreamble(tok), "GET", "http://up/v1/x", ""); code != 200 {
+		t.Fatalf("valid request failed: %d", code)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("valid request waited %v behind stalled handshakes", d)
+	}
+}
+
+func TestBrokerAuthorizerQueryAndReflection(t *testing.T) {
+	_, addr, tok, up := startBroker(t, AllowList{"c GET up/v1/*", "c POST up/v1/*"})
+	pre := SessionPreamble(tok)
+	if code, _ := send(t, addr, pre, "GET", "http://up/v2/x", ""); code != http.StatusForbidden {
 		t.Errorf("capability outside grant: %d", code)
 	}
-	if code, body := get(t, addr, SessionPreamble(tok), "http://up/v1/reflect"); code != http.StatusBadGateway || strings.Contains(body, sec.Reveal()) {
-		t.Errorf("reflection: %d %q", code, body)
-	}
-	if code, _ := get(t, addr, SessionPreamble(tok), "http://elsewhere/v1/x"); code != http.StatusForbidden {
+	if code, _ := send(t, addr, pre, "GET", "http://elsewhere/v1/x", ""); code != http.StatusForbidden {
 		t.Errorf("unlisted host: %d", code)
 	}
-	_, addr2, _ := startBroker(t, nil, tok)
-	if code, _ := get(t, addr2, SessionPreamble(tok), "http://up/v1/x"); code != http.StatusForbidden {
+	for _, p := range []string{"reflect", "b64-bearer", "b64-blob1", "b64-blob2", "hex-upper", "json-u", "html"} {
+		code, body := send(t, addr, pre, "GET", "http://up/v1/"+p, "")
+		if code != http.StatusBadGateway || strings.Contains(body, up.sec.Reveal()) {
+			t.Errorf("reflection via %s not blocked: %d %q", p, code, body)
+		}
+	}
+	if code, _ := send(t, addr, pre, "GET", "http://up/v1/gzip", ""); code != http.StatusBadGateway {
+		t.Errorf("compressed response passed through: %d", code)
+	}
+	for _, p := range []string{`http://up/v1/a\b`, "http://up/v1/a%5Cb"} {
+		if code, _ := send(t, addr, pre, "GET", p, ""); code != http.StatusBadRequest {
+			t.Errorf("backslash path %s: %d", p, code)
+		}
+	}
+	if code, _ := send(t, addr, pre, "POST", "http://up/v1/x", strings.Repeat("a", 1<<20+1)); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized body: %d", code)
+	}
+	// The resource the Authorizer sees includes the canonical query, and that is what is sent.
+	q := AllowList{"c GET up/v1/x?a=1"}
+	_, addr2, tok2, up2 := startBroker(t, q)
+	if code, _ := send(t, addr2, SessionPreamble(tok2), "GET", "http://up/v1/x?a=1", ""); code != 200 {
+		t.Errorf("exact query grant: %d", code)
+	}
+	select {
+	case got := <-up2.seen:
+		if got != "/v1/x?a=1" {
+			t.Errorf("upstream saw %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("upstream never received the granted request")
+	}
+	if code, _ := send(t, addr2, SessionPreamble(tok2), "GET", "http://up/v1/x?a=1&admin=1", ""); code != http.StatusForbidden {
+		t.Errorf("extra query parameter not covered by the grant: %d", code)
+	}
+}
+
+func TestBrokerNilAuthorizerDenies(t *testing.T) {
+	_, addr, tok, _ := startBroker(t, nil)
+	if code, _ := send(t, addr, SessionPreamble(tok), "GET", "http://up/v1/x", ""); code != http.StatusForbidden {
 		t.Errorf("nil Authorizer must deny: %d", code)
+	}
+}
+
+func TestBrokerAuditBoundedAndEscaped(t *testing.T) {
+	b, addr, tok, _ := startBroker(t, AllowList{})
+	evil := "http://up/v1/x%0A%7B%22event%22%3A%22allow%22%7D" + strings.Repeat("A", 4000)
+	send(t, addr, SessionPreamble(tok), "GET", evil, "")
+	for i := 0; i < auditMax+50; i++ {
+		b.record(auditRecord{Event: "filler"})
+	}
+	b.record(auditRecord{Event: "capability_denied", Target: "x\n{\"event\":\"allow\"}" + strings.Repeat("B", 5000)})
+	lines := b.Audit()
+	if len(lines) != auditMax {
+		t.Fatalf("audit has %d entries, want the ring size %d", len(lines), auditMax)
+	}
+	last := lines[len(lines)-1]
+	var rec auditRecord
+	if err := json.Unmarshal([]byte(last), &rec); err != nil || strings.Contains(last, "\n") || len(last) > 1024 {
+		t.Fatalf("audit line not a bounded single JSON object: len=%d err=%v", len(last), err)
+	}
+	if rec.Event != "capability_denied" {
+		t.Fatalf("last event %q", rec.Event)
+	}
+}
+
+func TestAgentAndRelayArgs(t *testing.T) {
+	d := &Docker{Prefix: "bb-g-unit", InitBinary: "/opt/x/bbinit", RelayBinary: "/opt/x/bbfwd", BrokerTarget: "10.0.0.1:1"}
+	p := Policy{Workspace: "/w", Limits: DefaultLimits()}
+	a := strings.Join(d.agentArgs(p, Workload{Argv: []string{"/opt/bb/agent"}}, "n", "v"), " ")
+	if !strings.Contains(a, "--no-healthcheck --entrypoint "+initPath+" "+d.emptyImage()+" ") {
+		t.Errorf("bbinit is not forced as the entrypoint: %s", a)
+	}
+	r := d.relayArgs("n", "v")
+	for _, s := range r {
+		if strings.HasPrefix(s, "BB_SESSION=") {
+			t.Errorf("session token value in docker argv: %q", s)
+		}
+	}
+	if !strings.Contains(strings.Join(r, " "), "--env BB_SESSION ") {
+		t.Errorf("relay does not receive BB_SESSION by name: %v", r)
+	}
+}
+
+func TestEmptyLayerDigest(t *testing.T) {
+	// The diff ID of a tar with no entries (1024 zero bytes): what docker import records.
+	if got := emptyLayer(); got != "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef" {
+		t.Fatalf("empty layer %s", got)
+	}
+	if !bytes.Equal(emptyTar(), make([]byte, 1024)) {
+		t.Fatal("empty tar is not the 1024-byte end marker")
 	}
 }
 

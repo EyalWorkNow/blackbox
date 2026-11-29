@@ -6,29 +6,52 @@
 - Evidence and raw output: [docs/work/evidence/SANDBOX.md](../work/evidence/SANDBOX.md).
 - Status: **ADVERSARIAL_TESTED** on macOS (Colima VM) and on a Linux engine host (the same VM's
   Ubuntu kernel, used directly). GitHub CI ubuntu-24.04 runs the same suite in its `integration` job.
-  Windows: **DESIGNED** only. Not AI_REVIEWED by a second agent yet, not HUMAN_REVIEWED.
+  Windows: **DESIGNED** only. AI_REVIEWED once by an independent reviewer (PR #23 at 9863d33). The
+  9 findings are fixed in round 2 (§6). Not HUMAN_REVIEWED.
 
 ## 1. API
 
 ```go
 d := &sandbox.Docker{Prefix: "bb-sbx", InitBinary: ".../bbinit", RelayBinary: ".../bbfwd",
-    BrokerTarget: "192.168.5.2:56710" /* macOS+Colima; docker0 gateway on Linux */}
+    BrokerTarget: "192.168.5.2:56710" /* macOS+Colima; docker0 gateway on Linux */,
+    Roots: sandbox.Roots{Workspace: []string{sandboxWorkspaces}, ReadOnly: []string{sandboxTools}}}
 b := sandbox.NewBroker(supervisor /* Authorizer */, sandbox.Route{Name: "api", Base: u, Secret: s, Capability: "cap-1"})
-tok, _ := sandbox.NewSessionToken(); b.Serve(listener, tok)
+tok, _ := sandbox.NewSessionToken(); err := b.Serve(listener, tok) // refuses an empty token or a second Serve
 res, err := d.Run(ctx, sandbox.Policy{Workspace: ws, ReadOnly: mounts, Env: env, Limits: lim},
     sandbox.Workload{Argv: []string{"/opt/agent/bin/agent"}}, tok)
 ```
 
-- `Policy.Validate` refuses:
-  - credential-like env names (`*TOKEN*`, `*SECRET*`, `*API_KEY*`, `AWS_*`, `SSH_*`, proxies, …);
-  - mounts of sockets, devices or FIFOs, of `.ssh`/`.aws`/`.gnupg`/`.docker`/… or `/etc`, `/run`,
-    `/proc`, `/sys`, `/dev`;
-  - the home directory or `/` as the workspace;
-  - a read-only mount that contains the workspace;
-  - targets on `/work`, `/run/bb`, `/proc`, `/sys`, `/dev`;
+- `Policy.Validate(roots)` is an **allowlist**. Host paths are accepted only strictly inside a
+  configured root: the workspace under `Roots.Workspace`, read-only mounts under `Roots.ReadOnly`.
+  Within that rule it refuses:
+  - roots that are too broad: `/`, `/tmp`, `os.TempDir()`, home, `/Users`, `/home`, `/var`, `/etc`,
+    `/var/lib/docker`, `/Volumes`;
+  - any symlink in a path component below the root (Lstat walk);
+  - sensitive components, compared case-insensitively because APFS is case-insensitive: `.ssh`,
+    `.config`, `Library`, `.claude`, `.colima`, shell history files, …;
+  - mounted trees that contain a socket, device or FIFO anywhere below them, with a bounded scan of
+    100 000 entries (a larger tree is refused). A Unix socket inode inside a bind mount is
+    connectable from the sandbox.
+  - a read-only mount inside, or containing, the workspace;
+  - mount targets on `/work`, `/run/bb`, `/proc`, `/sys`, `/dev`;
+  - credential-like env names and well-known credential value formats (`ghp_`, `sk-`, `AKIA`, JWT,
+    PEM, …). This is a heuristic: other names and formats pass. The control is that the env is built
+    from scratch and credentials are injected by the broker.
   - any unset limit.
+- `Run` also validates the binaries it mounts (`bbinit`, `bbfwd`). Each must be:
+  - an absolute path without symlinks;
+  - a regular file owned by the launcher's uid and not group- or world-writable;
+  - outside every workspace root.
+- `Run` validates again right before the agent container is created, and refuses if anything changed.
+- **Images:**
+  - `bbinit` is always forced as the entrypoint (`--entrypoint`), and `--no-healthcheck` is set.
+  - An image whose config sets user, env, entrypoint, volumes, healthcheck, onbuild or shell is
+    refused.
+  - The default empty image must be exactly the single empty layer
+    (`sha256:5f70bf18…`), so an image planted under its tag is refused.
 - `ReadWorkspaceFile` is how the host reads agent output. It uses `os.Root`, so it never follows a
-  symlink or `..` out of the workspace (confused-deputy defence).
+  symlink or `..` out of the workspace. It opens with `O_NONBLOCK`, requires a regular file (fstat),
+  and caps reads at 64 MiB.
 - `Authorizer` matches the Supervisor's `Verify(capability, operation, resource) error`. `AllowList` is
   the static implementation used by the tests.
 
@@ -43,8 +66,8 @@ None of the restrictions is enforced by the agent.
 | L2 Filesystem | engine + kernel | empty image, read-only root, only policy bind mounts; `/tmp` tmpfs `noexec,nosuid,nodev` with a size limit; broker socket dir read-only |
 | L3 Privilege | engine + kernel | uid 65534, `CapEff=CapBnd=0`, `NoNewPrivs=1`, seccomp filter mode 2 (engine default profile), AppArmor `docker-default` |
 | L4 Resources | cgroup v2 + rlimits + launcher | pids, memory (no swap), CPU quota, `nofile`, `fsize`, `core=0`, wall-clock timeout (`docker kill`) |
-| L5 Landlock | kernel, applied by `bbinit` before the agent's first instruction | FS: read+exec on declared paths, rw on `/work` `/tmp`; TCP bind/connect denied (ABI ≥ 4); abstract-socket + signal scoping (ABI ≥ 6); refuses to start without Landlock |
-| L6 Egress | `bbfwd` (separate container, uid 65533) + `Broker` (launcher host) | only `/run/bb/proxy.sock`; the relay dials one fixed address with a per-session token; the broker applies route allowlist + `Authorizer` + credential injection + reflection block; no CONNECT; no redirects followed |
+| L5 Landlock | kernel, applied by `bbinit` (forced entrypoint) before the agent's first instruction | FS: read+exec on declared paths, rw on `/work` `/tmp`. TCP bind/connect denied (ABI ≥ 4). Abstract-socket + signal scoping (ABI ≥ 6). Refuses to start below ABI 4 unless `Docker.AllowLandlockBelowABI4` is set |
+| L6 Egress | `bbfwd` (separate container, uid 65533) + `Broker` (launcher host) | only `/run/bb/proxy.sock`. Relay: dials one fixed address and prefixes a per-session token, passed via environment and never in argv. Broker: route allowlist + `Authorizer` over method and path+canonical query, credential injection, best-effort reflection detection, `Accept-Encoding: identity` with encoded responses refused, no CONNECT, no redirects followed, request and response capped at 1 MiB (413/502), `\`/`%5C` paths refused. Server: per-connection handshake (2 s), read/write/idle timeouts, 8 KiB header cap, bounded JSON audit ring (1024 entries, 200-byte fields, control characters escaped) |
 
 ## 3. Per-platform guarantees
 
@@ -81,8 +104,15 @@ None of the restrictions is enforced by the agent.
 
 ## 4. What was tested where
 
-Tests: 45 adversarial cases, 1 host-side symlink test and 19 mutation rows. Raw output is in the
-evidence file.
+Tests:
+- 45 adversarial cases;
+- 1 host-side symlink test;
+- 1 hostile-image test (5 hostile configs, an unconfined-entrypoint control, a layered row, a tampered
+  empty image);
+- 19 mutation rows;
+- the unit tests for the round-2 review fixes.
+
+Raw output is in the evidence file.
 
 | Area | Cases (expected) | macOS VM | Linux engine host |
 |---|---|---|---|
@@ -95,6 +125,7 @@ evidence file.
 | Env | no launcher env, no session token, no credential (leak oracle over output, audit, workspace) | pass | pass |
 | Network bypass | broker TCP port directly, host listener, IPv4, IPv6, UDP to 8.8.8.8:53, DNS lookup, loopback TCP (Landlock) → denied | pass | pass |
 | Broker | not allowlisted, capability denied, `//host` smuggle, `../` prefix escape, credential reflection, redirect, CONNECT → denied | pass | pass |
+| Images | entrypoint/env/user/volume/onbuild configs refused; tampered empty image refused; with the check skipped and `--entrypoint` removed, the hostile entrypoint runs unconfined (control) | pass | pass |
 | Resources | fork bomb (pids 64), 600 MiB with a 256 MiB limit → OOM kill, `/tmp` fill → ENOSPC, 100 MiB file with a 64 MiB fsize limit → EFBIG, sleep past the timeout → killed | pass | pass |
 
 ## 5. Known gaps (not claimed)
@@ -114,3 +145,32 @@ evidence file.
 - **Engine trust.** Anyone who controls the Docker socket controls every sandbox. The launcher must run
   as a user that the agent's tools cannot impersonate.
 - **gVisor / rootless / dedicated VM**: not tested.
+- **Check-then-mount race (residual TOCTOU).** Validation (including the Lstat walk) runs twice, the
+  second time just before `docker run`. A process running as the launcher's user could still swap a
+  path component between that check and runc's bind mount. Roots must therefore be directories that
+  only the launcher writes. `openat2`/fd-based mounts are not available through the Docker CLI.
+- **Host-side hazards of agent-written trees.** Beyond `ReadWorkspaceFile`, any host tool run on the
+  workspace can be steered by files the agent wrote:
+  - git hooks, `core.fsmonitor`, `core.sshCommand` and other config in `.git/`;
+  - `.envrc` (direnv), editor and IDE settings;
+  - `Makefile` / `package.json` scripts, `.npmrc`.
+  The launcher must never run such tools on a workspace without treating it as untrusted, for example
+  `git -c core.hooksPath=/dev/null -c core.fsmonitor=false`, or doing it inside another sandbox.
+- **Reflection detection is best-effort.** It covers raw, "Bearer "+secret, hex (any case),
+  URL-escaped, and base64 (both alphabets, padded or not, all 3 alignments), also after undoing JSON
+  `\u`, HTML entities and URL escaping. A split, hashed, encrypted or otherwise transformed secret
+  passes. The real control is least-privilege, short-lived credentials.
+- **Env screening is heuristic** (names and a few value formats).
+
+## 6. AI review round 2 (independent reviewer, PR #23 at 9863d33)
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | custom image ENTRYPOINT/HEALTHCHECK/ENV act before or outside bbinit; existing empty-image tag trusted | `--entrypoint` bbinit, `--no-healthcheck`, image-config refusal, empty image verified by layer digest | `TestHostileImages`, `TestAgentAndRelayArgs` |
+| 2 | audit unbounded; agent-controlled fields forge lines | bounded ring of JSON records, 200-byte fields, `MaxHeaderBytes` 8 KiB | `TestBrokerAuditBoundedAndEscaped` |
+| 3 | exact, case-sensitive denylist; root-only socket check | allowlist roots, case-insensitive names, bounded content scan | `TestPolicyAllowlistRoots`, `TestPolicyRejectsHostIPCAndBadMounts`, `TestPolicyRejectsNestedFIFO` |
+| 4 | symlink planted earlier; check-then-mount race; unchecked binaries | Lstat walk, re-validation before run, `validateBinary`; residual race documented | `TestPolicyRejectsSymlinkComponents`, `TestValidateBinary` |
+| 5 | reflection bypasses; query not authorized; `*` without segment boundary | identity encoding + refusal, wider encodings + normalisation, canonical query in resource, `/*` only | `TestBrokerAuthorizerQueryAndReflection`, `TestAllowList` |
+| 6 | session token in docker argv | `--env BB_SESSION` + CLI environment | `TestAgentAndRelayArgs` |
+| 7 | serial handshake stall; no timeouts; empty token; double Serve | per-connection handshake, timeouts, errors | `TestBrokerStalledHandshakeDoesNotBlock`, `TestBrokerServeGuards` |
+| 8 | `ReadWorkspaceFile` blocks on FIFO | `O_NONBLOCK` + fstat regular + 64 MiB cap; hazards documented | `TestReadWorkspaceFileFIFO` |
+| 9 | silent truncation, `\`, ro mount in workspace, min Landlock ABI, kill hang, env names only | 413, 400 `bad_path`, refusal, `--min-abi 4` default, bounded wait, value patterns | covered in the tests above; min-ABI is DESIGNED-tested only (both kernels have ABI ≥ 4) |
