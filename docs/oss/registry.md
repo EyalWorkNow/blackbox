@@ -30,3 +30,25 @@ Criteria: functional fit · security architecture · commercial licence (incl. p
 | MinIO / S3-compatible | object store | OSS-03 (desk-qualified 2026-11-29, not yet tested); ADR-0002 proposed | **MinIO CE rejected, but not for AGPL**: repo archived/unmaintained, source-only, 2026 high CVEs fixed only in proprietary AIStor. Proposed: SaaS = managed cloud S3; on-prem = customer S3 passing our conformance suite, bundled default Ceph RGW via Rook (LGPL/Apache); fallback RustFS (Apache-2.0, young) then SeaweedFS (Apache-2.0, 57 advisories). Garage/Ozone lack versioning + Object Lock. See `docs/oss/object-storage-qualification.md` |
 | PDF.js / pdfium | PDF rendering | OSS-03 / VIEW-01 | Apache-2.0 / BSD |
 | ClamAV | malware scan | INGEST-03 | GPL-2.0 — run as separate process only |
+
+## Desktop viewer (`apps/desktop`, workstream C, DESKTOP-01..04)
+
+Direct dependencies only; versions are the exact resolved pins in `apps/desktop/src-tauri/Cargo.lock` and `apps/desktop/package-lock.json`. Transitive Rust crates are scanned by `cargo audit` in CI (`desktop-linux`). Licences read from each package's own manifest on 2026-11-29. Shipping status: **dev/CI only, not released** (no signed installer yet).
+
+| Component | Version | Licence | Upstream | Use | Modifications | Security notes |
+|---|---|---|---|---|---|---|
+| tauri | =2.12.5 (features `isolation`; `test` in dev only) | MIT OR Apache-2.0 | github.com/tauri-apps/tauri | desktop shell, IPC ACL | none | ≥2.11.1 for CVE-2026-42184; no plugins enabled |
+| tauri-build | =2.7.4 (feature `isolation`) | MIT OR Apache-2.0 | same | build script, ACL codegen | none | build-time |
+| @tauri-apps/cli | 2.12.4 | MIT OR Apache-2.0 | same | bundler (NSIS/MSI) | none | dev tool |
+| @tauri-apps/api | 2.12.4 | MIT OR Apache-2.0 | same | `invoke`/`listen` in the WebView | none | bundled locally |
+| windows (windows-rs) | =0.62.2 | MIT OR Apache-2.0 | github.com/microsoft/windows-rs | `SetWindowDisplayAffinity`, WER exclusion | none | Windows only |
+| webview2-com | =0.39.1 | MIT | github.com/wravery/webview2-rs | WebView2 settings hardening | none | Windows only |
+| rfd | =0.16.1 | MIT | github.com/PolyMeilex/rfd | native open-file dialog | none | path never reaches the WebView |
+| serde / serde_json | 1.0.229 / 1.0.154 | MIT OR Apache-2.0 | github.com/serde-rs | IPC + helper JSON | none | |
+| base64 | 0.22.1 | MIT OR Apache-2.0 | github.com/marshallpierce/rust-base64 | helper `content_b64` | none | |
+| getrandom | 0.4.3 | MIT OR Apache-2.0 | github.com/rust-random/getrandom | tokens, session ids | none | OS CSPRNG |
+| sha2 | 0.10.9 | MIT OR Apache-2.0 | github.com/RustCrypto/hashes | tests only (file hash) | none | dev-dependency |
+| pdfjs-dist | 6.5.438 | Apache-2.0 | github.com/mozilla/pdf.js | PDF → canvas (VIEW-01 candidate) | none | no wasm, no XFA, no text/annotation layer; worker bundled |
+| vite / vitest / jsdom / typescript | 8.3.8 / 5.1.0 / 31.0.1 / 6.0.3 | MIT / MIT / MIT / Apache-2.0 | vitejs, vitest-dev, jsdom, microsoft | build + frontend tests | none | dev tools |
+| cargo-audit | 0.22.2 | MIT OR Apache-2.0 | github.com/rustsec/rustsec | Rust SCA in CI | none | dev tool; 3 informational warnings (unmaintained `chrono`, `proc-macro-error`; unsound `glib` 0.18, Linux GTK only), 0 vulnerabilities on 2026-11-29 |
+| actions/setup-node | v7.1.0 @949feb2 | MIT | github.com/actions/setup-node | CI | none | SHA-pinned (tag verified via GitHub API 2026-11-29) |

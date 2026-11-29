@@ -23,7 +23,7 @@
         "connect-src": "ipc: http://ipc.localhost",
         "base-uri": "'none'",
         "form-action": "'none'",
-        "frame-src": "'none'",
+        "frame-src": "isolation: http://isolation.localhost",
         "object-src": "'none'",
         "media-src": "'none'",
         "manifest-src": "'none'"
@@ -38,8 +38,12 @@
         "connect-src": "ipc: http://ipc.localhost ws://127.0.0.1:5173",
         "base-uri": "'none'",
         "form-action": "'none'",
-        "frame-src": "'none'",
+        "frame-src": "isolation: http://isolation.localhost",
         "object-src": "'none'"
+      },
+      "pattern": {
+        "use": "isolation",
+        "options": { "dir": "../isolation" }
       },
       "freezePrototype": true,
       "dangerousDisableAssetCspModification": false,

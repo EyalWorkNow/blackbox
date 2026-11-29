@@ -6,7 +6,8 @@
 # closes it gracefully, then scans the app/WebView/temp/crash-dump locations
 # for the marker (examples/forensic_scan.rs). Fails if the marker is found
 # after exit, if the per-run WebView2 folder survives exit, or if the helper
-# was never invoked (which would make a clean scan meaningless).
+# was never invoked or the WebView never fetched the document (either would
+# make a clean scan meaningless).
 #
 # Prerequisites: `npx tauri build` and `cargo test` (debug examples) already ran.
 set -euo pipefail
@@ -29,7 +30,8 @@ before="$(sha256sum "$container" | cut -d' ' -f1)"
 export BBFAKE_RECEIPT="$work/receipt.txt"
 
 echo "== launching viewer for one allowed session"
-"$exe" "$(cygpath -w "$container")" &
+# stderr carries fixed-vocabulary event lines only (lib.rs `event`).
+"$exe" "$(cygpath -w "$container")" 2> "$work/viewer.log" &
 pid=$!
 sleep 25
 echo "== processes during session"
@@ -54,6 +56,13 @@ sleep 3 # WebView2 child processes release their files
 echo "== helper receipt"
 cat "$BBFAKE_RECEIPT"
 grep -q "invoked MODE:allow" "$BBFAKE_RECEIPT"
+echo "== viewer events (stderr)"
+cat "$work/viewer.log"
+# The real WebView loaded the bundled page, passed the isolation frame and the
+# native ACL, and fetched the plaintext over IPC exactly once.
+grep -q "bbviewer: open allow" "$work/viewer.log"
+grep -q "bbviewer: get_state" "$work/viewer.log"
+test "$(grep -c "bbviewer: take_document served" "$work/viewer.log")" = 1
 after="$(sha256sum "$container" | cut -d' ' -f1)"
 echo "container sha256 before=$before after=$after"
 test "$before" = "$after"

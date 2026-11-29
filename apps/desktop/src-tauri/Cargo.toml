@@ -12,12 +12,13 @@ name = "blackbox_viewer_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "=2.7.4", features = [] }
+tauri-build = { version = "=2.7.4", features = ["isolation"] }
 
 [dependencies]
 # >= 2.11.1 for CVE-2026-42184; pin per docs/oss/desktop-shell-qualification.md.
 # No "devtools" feature: devtools stay off in release builds.
-tauri = { version = "=2.12.5", features = [] }
+# "isolation": IPC passes through the sandboxed isolation frame (../isolation).
+tauri = { version = "=2.12.5", features = ["isolation"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 base64 = "0.22.1"

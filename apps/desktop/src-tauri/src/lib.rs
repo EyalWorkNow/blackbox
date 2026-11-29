@@ -26,6 +26,13 @@ pub const STATE_EVENT: &str = "bb://state";
 /// The only window the capability grants IPC to.
 pub const MAIN_WINDOW: &str = "main";
 
+/// Writes one fixed-vocabulary event line to stderr (never paths, tokens or
+/// content). The release build has no console; CI redirects stderr to prove
+/// the real WebView reached the commands (scripts/forensic-session.sh).
+fn event(msg: &str) {
+    eprintln!("bbviewer: {msg}");
+}
+
 /// Native file picker. Injected so tests never open a real dialog.
 pub type Picker = fn() -> Option<PathBuf>;
 
@@ -78,6 +85,10 @@ fn start_open<R: Runtime>(app: &AppHandle<R>, raw: PathBuf) {
     let app = app.clone();
     std::thread::spawn(move || {
         let outcome = open_pipeline(ctx.helper.as_ref(), &raw);
+        match &outcome {
+            Outcome::Allow { .. } => event("open allow"),
+            Outcome::Deny { reason_code } => event(&format!("open deny {reason_code}")),
+        }
         if ctx.state.finish_open(generation, outcome) {
             let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
         }
@@ -93,6 +104,7 @@ fn get_state(
     request: tauri::ipc::Request<'_>,
 ) -> Result<state::ViewStateDto, String> {
     ipc::no_args(request.body())?;
+    event("get_state");
     Ok(ctx.state.snapshot())
 }
 
@@ -102,10 +114,16 @@ fn take_document(
     request: tauri::ipc::Request<'_>,
 ) -> Result<tauri::ipc::Response, String> {
     let token = ipc::take_document_args(request.body())?;
-    ctx.state
-        .take_document(&token)
-        .map(tauri::ipc::Response::new)
-        .ok_or_else(|| "unavailable".to_string())
+    match ctx.state.take_document(&token) {
+        Some(doc) => {
+            event("take_document served");
+            Ok(tauri::ipc::Response::new(doc))
+        }
+        None => {
+            event("take_document unavailable");
+            Err("unavailable".to_string())
+        }
+    }
 }
 
 #[tauri::command]

@@ -105,7 +105,13 @@ fn only_one_capability_file_and_it_is_the_enabled_one() {
 fn csp_blocks_frames_objects_and_non_ipc_connections() {
     let t = load("tauri.conf.json");
     let csp = &t["app"]["security"]["csp"];
-    assert_eq!(csp["frame-src"], "'none'");
+    // Frames: only Tauri's isolation frame (macOS/Linux scheme, Windows host).
+    assert_eq!(csp["frame-src"], "isolation: http://isolation.localhost");
+    assert_eq!(t["app"]["security"]["pattern"]["use"], "isolation");
+    assert_eq!(
+        t["app"]["security"]["pattern"]["options"]["dir"],
+        "../isolation"
+    );
     assert_eq!(csp["object-src"], "'none'");
     assert_eq!(csp["base-uri"], "'none'");
     assert_eq!(csp["form-action"], "'none'");
@@ -120,7 +126,9 @@ fn csp_blocks_frames_objects_and_non_ipc_connections() {
                 tok.starts_with('\'')
                     || tok == "ipc:"
                     || tok == "http://ipc.localhost"
-                    || tok == "ws://127.0.0.1:5173",
+                    || tok == "ws://127.0.0.1:5173"
+                    || tok == "isolation:"
+                    || tok == "http://isolation.localhost",
                 "devCsp {k} has unexpected source {tok}"
             );
         }
