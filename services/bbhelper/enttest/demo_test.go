@@ -2,13 +2,16 @@
 
 // Package enttest is the Enterprise vertical-slice end-to-end demo (make ent-demo).
 // It runs against the REAL stack started by infra/dev/opentdf/up.sh: pinned OpenTDF
-// platform v0.31.0 (KAS), Keycloak, PostgreSQL and the BLACKBOX gateway. Nothing is
+// platform v0.31.0 (KAS), Keycloak, PostgreSQL, the BLACKBOX gateway and the control-plane
+// decision endpoint (bb.access_allowed + revocation ledger), TLS on every hop. Nothing is
 // mocked; every step prints the observed result. It never skips: a missing stack fails.
 package enttest
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -28,7 +31,6 @@ import (
 	"testing"
 	"time"
 
-	"context"
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/lestrrat-go/jwx/v2/jws"
@@ -36,17 +38,15 @@ import (
 	kaspb "github.com/opentdf/platform/protocol/go/kas"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/devtls"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/dpop"
-	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/idp"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/profile"
 )
 
 type demo struct {
-	t      *testing.T
-	dir    string
-	bin    map[string]string
-	env    map[string]string
-	failed bool
+	t   *testing.T
+	dir string
+	bin map[string]string
 }
 
 func (d *demo) must(k string) string {
@@ -85,6 +85,9 @@ func (d *demo) build() {
 	}
 }
 
+// login names a user and the OAuth client/realm they log in with (PKCE).
+type login struct{ user, pass, client, authEP, tokEP string }
+
 type openRes struct {
 	Decision   string `json:"decision"`
 	Mime       string `json:"mime"`
@@ -93,23 +96,44 @@ type openRes struct {
 	Message    string `json:"message"`
 }
 
-// helper runs bbhelper with a user's credentials.
-func (d *demo) helper(user, pass, client, tokenEndpoint string, args ...string) (string, error) {
+// helper runs bbhelper as u. bbhelper prints its PKCE authorization URL on stderr; the test
+// plays the user's browser against the real Keycloak login form.
+func (d *demo) helper(u login, args ...string) (string, error) {
 	cmd := exec.Command(d.bin["bbhelper"], args...)
-	cmd.Env = append(os.Environ(),
-		"BB_USERNAME="+user, "BB_PASSWORD="+pass, "BB_CLIENT_ID="+client, "BB_TOKEN_ENDPOINT="+tokenEndpoint,
+	cmd.Env = append(os.Environ(), "BB_CLIENT_ID="+u.client, "BB_AUTH_ENDPOINT="+u.authEP, "BB_TOKEN_ENDPOINT="+u.tokEP,
 		"BB_AUDIT_LOG="+filepath.Join(d.dir, "client-audit.jsonl"))
-	var so, se bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &so, &se
-	err := cmd.Run()
+	var so bytes.Buffer
+	cmd.Stdout = &so
+	pr, err := cmd.StderrPipe()
 	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var se strings.Builder
+	sc := bufio.NewScanner(pr)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if au, ok := strings.CutPrefix(line, "BB_LOGIN_URL "); ok {
+			go func() {
+				if err := agentFor(u.user, u.pass)(context.Background(), au); err != nil {
+					fmt.Printf("    (login agent: %v)\n", err)
+				}
+			}()
+			continue
+		}
+		se.WriteString(line + "\n")
+	}
+	if err := cmd.Wait(); err != nil {
 		return so.String(), fmt.Errorf("%v: %s", err, strings.TrimSpace(se.String()))
 	}
 	return so.String(), nil
 }
 
-func (d *demo) open(file, user, pass, client, tokenEndpoint string) openRes {
-	out, err := d.helper(user, pass, client, tokenEndpoint, "open", "--file", file)
+func (d *demo) open(file string, u login) openRes {
+	out, err := d.helper(u, "open", "--file", file)
 	if err != nil {
 		d.t.Fatalf("bbhelper open: %v", err)
 	}
@@ -200,6 +224,29 @@ func mutateManifest(f func(m map[string]any)) func([]byte) []byte {
 	}
 }
 
+// rewritePolicy rewrites the container's (bound) policy text, every old -> new, and keeps
+// the informational meta assertion consistent so only the policy binding can catch it.
+func rewritePolicy(t *testing.T, src, dst string, pairs ...string) {
+	rewriteZip(t, src, dst, "0.manifest.json", mutateManifest(func(m map[string]any) {
+		ei := m["encryptionInformation"].(map[string]any)
+		p, _ := base64.StdEncoding.DecodeString(ei["policy"].(string))
+		for i := 0; i+1 < len(pairs); i += 2 {
+			p = bytes.ReplaceAll(p, []byte(pairs[i]), []byte(pairs[i+1]))
+		}
+		ei["policy"] = base64.StdEncoding.EncodeToString(p)
+		if as, ok := m["assertions"].([]any); ok {
+			for _, a := range as {
+				st := a.(map[string]any)["statement"].(map[string]any)
+				v := st["value"].(string)
+				for i := 0; i+1 < len(pairs); i += 2 {
+					v = strings.ReplaceAll(v, pairs[i], pairs[i+1])
+				}
+				st["value"] = v
+			}
+		}
+	}))
+}
+
 // rawResult is the outcome of a hand-built rewrap request.
 type rawResult struct {
 	status  int
@@ -209,9 +256,12 @@ type rawResult struct {
 	kasCode string
 }
 
-// rawRewrap sends a fully valid, hand-built OpenTDF v2 rewrap request (SRT signed by the DPoP
-// key, DPoP proof with ath, ephemeral RSA client key) for the container's KAO to target.
-func rawRewrap(t *testing.T, target, tok string, key jwk.Key, container string) rawResult {
+type kaoOf struct {
+	policy string
+	kao    *kaspb.KeyAccess
+}
+
+func kaoFrom(t *testing.T, container string) kaoOf {
 	ents := readZip(t, container)
 	var mf struct {
 		EncryptionInformation struct {
@@ -226,15 +276,22 @@ func rawRewrap(t *testing.T, target, tok string, key jwk.Key, container string) 
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(mf.EncryptionInformation.KeyAccess[0], &kao); err != nil {
 		t.Fatalf("kao: %v", err)
 	}
+	return kaoOf{mf.EncryptionInformation.Policy, &kao}
+}
+
+// rawRewrap sends a fully valid, hand-built OpenTDF v2 rewrap request (SRT signed by the DPoP
+// key, DPoP proof with ath, ephemeral RSA client key) for the containers' KAOs to target.
+// Several containers produce one request with several policies.
+func rawRewrap(t *testing.T, target, tok string, key jwk.Key, containers ...string) rawResult {
 	priv, _ := rsa.GenerateKey(rand.Reader, 2048)
 	der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-	ur := &kaspb.UnsignedRewrapRequest{
-		ClientPublicKey: pubPEM,
-		Requests: []*kaspb.UnsignedRewrapRequest_WithPolicyRequest{{
-			Policy:           &kaspb.UnsignedRewrapRequest_WithPolicy{Id: "policy", Body: mf.EncryptionInformation.Policy},
-			KeyAccessObjects: []*kaspb.UnsignedRewrapRequest_WithKeyAccessObject{{KeyAccessObjectId: "kao-0", KeyAccessObject: &kao}},
-		}},
+	ur := &kaspb.UnsignedRewrapRequest{ClientPublicKey: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))}
+	for i, c := range containers {
+		k := kaoFrom(t, c)
+		ur.Requests = append(ur.Requests, &kaspb.UnsignedRewrapRequest_WithPolicyRequest{
+			Policy:           &kaspb.UnsignedRewrapRequest_WithPolicy{Id: fmt.Sprintf("policy-%d", i), Body: k.policy},
+			KeyAccessObjects: []*kaspb.UnsignedRewrapRequest_WithKeyAccessObject{{KeyAccessObjectId: "kao-0", KeyAccessObject: k.kao}},
+		})
 	}
 	rb, _ := protojson.Marshal(ur)
 	now := time.Now()
@@ -244,12 +301,12 @@ func rawRewrap(t *testing.T, target, tok string, key jwk.Key, container string) 
 		t.Fatal(err)
 	}
 	body, _ := protojson.Marshal(&kaspb.RewrapRequest{SignedRequestToken: string(srt)})
-	url := target + "/kas.AccessService/Rewrap"
-	proof, err := dpop.Proof(key, http.MethodPost, url, tok)
+	u := target + "/kas.AccessService/Rewrap"
+	proof, err := dpop.Proof(key, http.MethodPost, u, tok)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Connect-Protocol-Version", "1")
 	req.Header.Set("Authorization", "DPoP "+tok)
@@ -288,36 +345,59 @@ func (r rawResult) String() string {
 	return fmt.Sprintf("HTTP %d permit=%v dek_share_bytes=%d %s body=%s", r.status, r.permit, r.keyLen, r.kasCode, r.body)
 }
 
+func docker(t *testing.T, args ...string) {
+	if b, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
+		t.Fatalf("docker %v: %v %s", args, err, b)
+	}
+}
+
 func TestEnterpriseDemo(t *testing.T) {
 	d := &demo{t: t, dir: t.TempDir()}
-	gw, direct := d.must("BB_PLATFORM_URL"), d.must("BB_DIRECT_KAS_URL")
-	tokEP, otherEP := d.must("BB_TOKEN_ENDPOINT"), d.must("BB_OTHER_TOKEN_ENDPOINT")
+	gw, direct, control := d.must("BB_PLATFORM_URL"), d.must("BB_DIRECT_KAS_URL"), d.must("BB_CONTROL_URL")
+	caFile := d.must("BB_CA_FILE")
+	authEP, tokEP := d.must("BB_AUTH_ENDPOINT"), d.must("BB_TOKEN_ENDPOINT")
+	otherAuth, otherTok := d.must("BB_OTHER_AUTH_ENDPOINT"), d.must("BB_OTHER_TOKEN_ENDPOINT")
 	tenantA, tenantB := d.must("BB_TENANT_A"), d.must("BB_TENANT_B")
+	assetA, assetB := d.must("BB_ASSET_A"), d.must("BB_ASSET_B")
+	grantAliceA := d.must("BB_GRANT_ALICE_A")
 	aliceSub := d.must("BB_ALICE_SUB")
 	aliceP, bobP, carolP := d.must("BB_ALICE_PASSWORD"), d.must("BB_BOB_PASSWORD"), d.must("BB_CAROL_PASSWORD")
 	allow := strings.Split(d.must("BB_KAS_ALLOWLIST"), ",")
+	if err := devtls.InstallDefault(caFile); err != nil { // the test's own HTTP clients trust only the dev CA
+		t.Fatal(err)
+	}
 	d.build()
 	ctx := context.Background()
+	alice := login{"alice", aliceP, "bb-dev-cli", authEP, tokEP}
+	bob := login{"bob", bobP, "bb-dev-cli", authEP, tokEP}
+	carol := login{"carol", carolP, "bb-dev-cli", authEP, tokEP}
 	aliceKey, _ := dpop.NewKey()
-	aliceTok := func() string {
-		tk, err := idp.PasswordToken(ctx, tokEP, "bb-dev-cli", "alice", aliceP, aliceKey)
+	carolKey, _ := dpop.NewKey()
+	tokenFor := func(u login, key jwk.Key) string {
+		tk, err := pkceToken(ctx, u.authEP, u.tokEP, u.client, u.user, u.pass, key)
 		if err != nil {
-			t.Fatalf("alice login: %v", err)
+			t.Fatalf("%s login (PKCE): %v", u.user, err)
 		}
-		return tk.AccessToken
+		return tk
 	}
 
-	d.step("0", "preflight: real services reachable")
-	for _, u := range []string{gw + "/healthz", direct + "/healthz"} {
-		resp, err := http.Get(u)
+	d.step("0", "preflight: real services reachable over TLS (dev CA only)")
+	for _, u := range []string{gw + "/healthz", direct + "/healthz", control + "/v1/healthz"} {
 		code := -1
-		if err == nil {
+		c := &http.Client{Timeout: 10 * time.Second}
+		if strings.HasPrefix(u, control) {
+			c = mtlsClient(t, caFile, d.must("BB_ADMIN_CERT"), d.must("BB_ADMIN_KEY"))
+		}
+		if resp, err := c.Get(u); err == nil {
 			code = resp.StatusCode
 			resp.Body.Close()
 		}
 		d.check("0", code == 200, "GET %s -> %d", u, code)
 	}
 	say("    note: KAS is deliberately reachable at %s (bypass probe); step 10 proves it is not usable", direct)
+
+	tlsChecks(d, caFile)
+	pkceChecks(d, authEP, tokEP, aliceP)
 
 	d.step("1", "generate synthetic PDF fixture")
 	pdf := filepath.Join(d.dir, "fixture.pdf")
@@ -328,10 +408,10 @@ func TestEnterpriseDemo(t *testing.T) {
 	origSum := sum(orig)
 	d.check("1", bytes.HasPrefix(orig, []byte("%PDF-1.4")) && bytes.HasSuffix(orig, []byte("%%EOF\n")), "fixture %d bytes, sha256=%s", len(orig), origSum)
 
-	d.step("2-3", "encrypt with OpenTDF Go SDK v0.36.0 into a .blackbox container (profile bbx-tdf3-v1)")
+	d.step("2-3", "encrypt with OpenTDF Go SDK v0.36.0 into a .blackbox container (profile bbx-tdf3-v1), asset bound in the policy")
 	box := filepath.Join(d.dir, "fixture.pdf.blackbox")
-	out, err := d.helper("alice", aliceP, "bb-dev-cli", tokEP, "protect", "--in", pdf, "--out", box, "--tenant", tenantA, "--classification", "confidential")
-	d.check("2", err == nil, "bbhelper protect -> %s (err=%v)", strings.TrimSpace(out), err)
+	out, err := d.helper(alice, "protect", "--in", pdf, "--out", box, "--tenant", tenantA, "--asset-id", assetA, "--classification", "confidential")
+	d.check("2", err == nil, "bbhelper protect (PKCE login) -> %s (err=%v)", strings.TrimSpace(out), err)
 	st, _ := os.Stat(box)
 	ents := readZip(t, box)
 	var mf profile.Manifest
@@ -343,103 +423,138 @@ func TestEnterpriseDemo(t *testing.T) {
 	f, _ := os.Open(box)
 	c, err := profile.ValidateContainer(f, st.Size(), allow)
 	f.Close()
-	d.check("3", err == nil && c.Tenant == tenantA && c.Classification == "confidential", "profile validator accepts it: tenant=%s classification=%s mime=%s err=%v", c.Tenant, c.Classification, c.MimeType, err)
+	d.check("3", err == nil && c.Tenant == tenantA && c.Asset == assetA && c.Classification == "confidential", "profile validator accepts it: tenant=%s asset=%s classification=%s mime=%s err=%v", c.Tenant, c.Asset, c.Classification, c.MimeType, err)
 	f, _ = os.Open(box)
 	_, err = profile.ValidateContainer(f, st.Size(), []string{"https://other-kas.invalid"})
 	f.Close()
 	d.check("3", err != nil, "profile validator rejects the same container when its KAS is not allowlisted: %v", err)
+	boxB := filepath.Join(d.dir, "carol.pdf.blackbox")
+	out, err = d.helper(carol, "protect", "--in", pdf, "--out", boxB, "--tenant", tenantB, "--asset-id", assetB, "--classification", "confidential")
+	d.check("3", err == nil, "carol protects a tenant-B container for asset B -> %s (err=%v)", strings.TrimSpace(out), err)
 
-	d.step("4", "authenticate alice via Keycloak (OIDC password grant, DEV ONLY; DPoP-bound)")
-	at := aliceTok()
+	d.step("4", "authenticate alice via Keycloak (Auth Code + PKCE S256, loopback redirect, DPoP-bound)")
+	at := tokenFor(alice, aliceKey)
 	cl := claims(at)
 	cnf, _ := cl["cnf"].(map[string]any)
 	d.check("4", cl["sub"] == aliceSub && cnf["jkt"] != nil, "token iss=%v aud=%v azp=%v sub=alice cnf.jkt=%v", cl["iss"], cl["aud"], cl["azp"], cnf["jkt"] != nil)
 
-	d.step("5", "request the key through the BLACKBOX gateway and get it")
-	r := d.open(box, "alice", aliceP, "bb-dev-cli", tokEP)
-	d.check("5", r.Decision == "allow" && r.ContentB64 != "", "bbhelper open (SDK -> gateway -> KAS rewrap) -> decision=%s mime=%s reason=%s", r.Decision, r.Mime, r.ReasonCode)
-	rr := rawRewrap(t, gw, aliceTok(), aliceKey, box)
+	d.step("5", "request the key through the BLACKBOX gateway (control-plane decision bb.access_allowed) and get it")
+	r := d.open(box, alice)
+	d.check("5", r.Decision == "allow" && r.ContentB64 != "", "bbhelper open (SDK -> gateway -> control decision -> KAS rewrap) -> decision=%s mime=%s reason=%s", r.Decision, r.Mime, r.ReasonCode)
+	rr := rawRewrap(t, gw, at, aliceKey, box)
 	d.check("5", rr.permit && rr.keyLen > 0, "control: hand-built rewrap via gateway -> %s", rr)
-	rr = rawRewrap(t, direct, aliceTok(), aliceKey, box)
+	rr = rawRewrap(t, direct, tokenFor(alice, aliceKey), aliceKey, box)
 	d.check("5", rr.status == 401 && !rr.permit, "control: SAME request sent directly to KAS while alice IS authorized -> %s", rr)
 
 	d.step("6", "decrypt and compare SHA-256")
 	plain, _ := base64.StdEncoding.DecodeString(r.ContentB64)
 	d.check("6", sum(plain) == origSum, "decrypted %d bytes sha256=%s (original %s)", len(plain), sum(plain), origSum)
 
-	d.step("E1", "wrong user: bob (authenticated, no grant)")
-	r = d.open(box, "bob", bobP, "bb-dev-cli", tokEP)
+	d.step("E1", "wrong user: bob (member of tenant A, authenticated, no grant on the asset)")
+	r = d.open(box, bob)
 	d.check("E1", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "bob -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	d.step("E2", "wrong tenant: carol (granted tenant B only) opens a tenant A file")
-	r = d.open(box, "carol", carolP, "bb-dev-cli", tokEP)
+	d.step("E2", "wrong tenant: carol (member of tenant B only) opens a tenant A file")
+	r = d.open(box, carol)
 	d.check("E2", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "carol -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	d.step("E3", "foreign audience: alice token from client bb-dev-noaud (no bb-gateway audience)")
-	r = d.open(box, "alice", aliceP, "bb-dev-noaud", tokEP)
+	r = d.open(box, login{"alice", aliceP, "bb-dev-noaud", authEP, tokEP})
 	d.check("E3", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "AUTH_REQUIRED", "-> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	d.step("E4", "foreign issuer: alice from realm bb-other (same username/password, correct audience)")
-	r = d.open(box, "alice", aliceP, "bb-dev-cli", otherEP)
+	r = d.open(box, login{"alice", aliceP, "bb-dev-cli", otherAuth, otherTok})
 	d.check("E4", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "AUTH_REQUIRED", "-> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	d.step("E5", "expired token: bb-dev-short (10 s lifetime), used after 17 s (10 s lifetime + 5 s gateway clock skew + margin)")
 	sk, _ := dpop.NewKey()
-	stok, err := idp.PasswordToken(ctx, tokEP, "bb-dev-short", "alice", aliceP, sk)
-	if err != nil {
-		t.Fatalf("short login: %v", err)
-	}
-	sc := claims(stok.AccessToken)
+	stok := tokenFor(login{"alice", aliceP, "bb-dev-short", authEP, tokEP}, sk)
+	sc := claims(stok)
 	life, _ := sc["exp"].(float64)
 	iat, _ := sc["iat"].(float64)
 	d.check("E5", life-iat > 0 && life-iat <= 10, "short token lifetime exp-iat=%.0fs", life-iat)
-	rr = rawRewrap(t, gw, stok.AccessToken, sk, box)
+	rr = rawRewrap(t, gw, stok, sk, box)
 	d.check("E5", rr.permit, "fresh short-lived token via gateway (control) -> %s", rr)
 	time.Sleep(17 * time.Second)
-	rr = rawRewrap(t, gw, stok.AccessToken, sk, box)
+	rr = rawRewrap(t, gw, stok, sk, box)
 	d.check("E5", rr.status == 401 && !rr.permit, "same token after expiry -> %s", rr)
+
 	d.step("E6", "tampered containers")
 	t1 := filepath.Join(d.dir, "tamper-kas-url.blackbox")
 	rewriteZip(t, box, t1, "0.manifest.json", mutateManifest(func(m map[string]any) {
-		m["encryptionInformation"].(map[string]any)["keyAccess"].([]any)[0].(map[string]any)["url"] = "http://attacker.invalid:18100"
+		m["encryptionInformation"].(map[string]any)["keyAccess"].([]any)[0].(map[string]any)["url"] = "https://attacker.invalid:18100"
 	}))
-	r = d.open(t1, "alice", aliceP, "bb-dev-cli", tokEP)
+	r = d.open(t1, alice)
 	d.check("E6a", r.Decision == "deny" && r.ReasonCode == "UNSUPPORTED_FORMAT", "KAS URL swapped to a foreign host -> decision=%s reason=%s (rejected before any network call)", r.Decision, r.ReasonCode)
 	t2 := filepath.Join(d.dir, "tamper-payload.blackbox")
 	rewriteZip(t, box, t2, "0.payload", func(b []byte) []byte { c := bytes.Clone(b); c[len(c)/2] ^= 0x01; return c })
-	r = d.open(t2, "alice", aliceP, "bb-dev-cli", tokEP)
+	r = d.open(t2, alice)
 	d.check("E6b", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "INVALID_REQUEST", "one payload bit flipped -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	t3 := filepath.Join(d.dir, "tamper-policy.blackbox")
-	rewriteZip(t, box, t3, "0.manifest.json", mutateManifest(func(m map[string]any) {
-		ei := m["encryptionInformation"].(map[string]any)
-		p, _ := base64.StdEncoding.DecodeString(ei["policy"].(string))
-		p = bytes.ReplaceAll(p, []byte(tenantA), []byte(tenantB))
-		ei["policy"] = base64.StdEncoding.EncodeToString(p)
-	}))
-	r = d.open(t3, "carol", carolP, "bb-dev-cli", tokEP)
-	d.check("E6c", r.Decision == "deny" && r.ContentB64 == "", "policy rewritten to tenant B, opened by carol (tenant B grant; gateway passes) -> KAS policy binding refuses: decision=%s reason=%s", r.Decision, r.ReasonCode)
 	t4 := filepath.Join(d.dir, "tamper-truncated.blackbox")
 	full, _ := os.ReadFile(box)
 	_ = os.WriteFile(t4, full[:len(full)-200], 0o600)
-	r = d.open(t4, "alice", aliceP, "bb-dev-cli", tokEP)
+	r = d.open(t4, alice)
 	d.check("E6d", r.Decision == "deny" && r.ReasonCode == "UNSUPPORTED_FORMAT", "truncated container -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 
-	d.step("7", "revoke alice's grant on tenant A (BLACKBOX authorization layer)")
-	d.check("7", strings.Contains(d.admin("revoke", "--subject", aliceSub, "--tenant", tenantA), `"changed":1`), "bbent-admin revoke -> grant revoked")
+	d.step("I", "tenant isolation: policy-binding tampering across tenants (attacker carol: tenant B, grant on asset B only)")
+	ct := tokenFor(carol, carolKey)
+	i1 := filepath.Join(d.dir, "iso-asset-only.blackbox")
+	rewritePolicy(t, box, i1, assetA, assetB)
+	rr = rawRewrap(t, gw, ct, carolKey, i1)
+	d.check("I1", rr.status == 403 && !rr.permit, "A-container, policy asset rewritten A->B (tenant still A): carol has no membership in tenant A -> %s", rr)
+	i2 := filepath.Join(d.dir, "iso-tenant-only.blackbox")
+	rewritePolicy(t, box, i2, tenantA, tenantB)
+	rr = rawRewrap(t, gw, ct, carolKey, i2)
+	d.check("I2", rr.status == 403 && !rr.permit, "A-container, policy tenant rewritten A->B (asset still A): asset A is invisible in tenant B scope (RLS) -> %s", rr)
+	i3 := filepath.Join(d.dir, "iso-both.blackbox")
+	rewritePolicy(t, box, i3, tenantA, tenantB, assetA, assetB)
+	rr = rawRewrap(t, gw, ct, carolKey, i3)
+	d.check("I3", rr.status == 200 && !rr.permit && rr.keyLen == 0, "A-container, policy rewritten to (tenant B, asset B): gateway ALLOWS (carol is granted B), KAS policy binding refuses -> %s", rr)
+	r = d.open(i3, carol)
+	d.check("I3", r.Decision == "deny" && r.ContentB64 == "", "same container via bbhelper -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box, boxB)
+	d.check("I4", rr.status == 403 && !rr.permit, "one rewrap request carrying an A policy AND a B policy (alice) -> gateway refuses -> %s", rr)
+	r = d.open(boxB, alice)
+	d.check("I5", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "alice opens carol's tenant-B container -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	r = d.open(boxB, carol)
+	d.check("I5", r.Decision == "allow" && r.ContentB64 != "", "control: carol opens her own tenant-B container -> decision=%s", r.Decision)
+
+	d.step("U", "fail closed when the control-plane DB is not reconciled with the revocation ledger")
+	docker(t, "stop", "-t", "2", "bb-ent-reconciler")
+	say("    reconciler stopped; waiting 13 s (> authz_state.max_staleness = 10 s)")
+	time.Sleep(13 * time.Second)
+	r = d.open(box, alice)
+	d.check("U", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "DEPENDENCY_UNAVAILABLE", "alice (granted) while unreconciled -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
+	d.check("U", rr.status == 503 && !rr.permit, "hand-built rewrap via gateway while unreconciled -> %s", rr)
+	docker(t, "start", "bb-ent-reconciler")
+	ok := false
+	for range 20 {
+		time.Sleep(time.Second)
+		if rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box); rr.permit {
+			ok = true
+			break
+		}
+	}
+	d.check("U", ok, "after the reconciler is back, key release resumes -> %s", rr)
+
+	d.step("7", "revoke alice's grant on asset A: control plane db.Lifecycle.RevokeGrant (revocation ledger)")
+	d.check("7", strings.Contains(d.admin("revoke", "--tenant", tenantA, "--grant", grantAliceA), `"result":"change"`), "bbent-admin revoke (mTLS bb-ent-admin) -> ledgered change")
+	d.check("7", strings.Contains(d.admin("revoke", "--tenant", tenantA, "--grant", grantAliceA), `"result":"noop"`), "second revoke is idempotent -> noop")
 
 	d.step("8-9", "alice requests the key again -> must be denied")
-	r = d.open(box, "alice", aliceP, "bb-dev-cli", tokEP)
+	r = d.open(box, alice)
 	d.check("9", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "bbhelper open after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	rr = rawRewrap(t, gw, aliceTok(), aliceKey, box)
+	rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
 	d.check("9", rr.status == 403 && !rr.permit, "hand-built rewrap via gateway after revocation -> %s", rr)
+	say("    note: revocation stops FUTURE releases only; the DEK share alice already received is not recalled")
 
 	d.step("10", "direct KAS access bypassing the gateway cannot release the key")
-	rr = rawRewrap(t, direct, aliceTok(), aliceKey, box)
+	rr = rawRewrap(t, direct, tokenFor(alice, aliceKey), aliceKey, box)
 	d.check("10a", rr.status == 401 && !rr.permit, "valid Keycloak token + valid DPoP proof + valid SRT straight to KAS -> %s", rr)
-	// 10b: attacker forges a token that claims the gateway as issuer, signed with its own key.
 	ak, _ := dpop.NewKey()
 	atp, _ := dpop.Thumbprint(ak)
 	signer, _ := dpop.NewKey()
 	_ = signer.Set(jwk.KeyIDKey, "forged")
 	now := time.Now()
 	ft, _ := jwt.NewBuilder().Issuer(gw).Audience([]string{"bb-kas"}).Subject(aliceSub).IssuedAt(now).Expiration(now.Add(time.Minute)).
-		Claim("cnf", map[string]any{"jkt": atp}).Claim("bb_tenant", tenantA).Claim("bb_clearance", "restricted").
+		Claim("cnf", map[string]any{"jkt": atp}).Claim("bb_tenant", tenantA).Claim("bb_asset", assetA).Claim("bb_clearance", "restricted").
 		Claim("realm_access", map[string]any{"roles": []string{"opentdf-standard"}}).Build()
 	hdr := jws.NewHeaders()
 	_ = hdr.Set(jws.TypeKey, "at+jwt")
@@ -449,5 +564,5 @@ func TestEnterpriseDemo(t *testing.T) {
 	rr = rawRewrap(t, gw, string(forged), ak, box)
 	d.check("10c", rr.status == 401 && !rr.permit, "same forged token presented to the gateway -> %s", rr)
 
-	say("\nALL STEPS PASSED (0-10, E1-E6). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
+	say("\nALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I5, U). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
 }

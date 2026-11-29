@@ -1,25 +1,28 @@
 #!/usr/bin/env bash
 # Provisions the dev Keycloak realm used by the Enterprise slice (shared contract v1 §2).
-# Reusable against any Keycloak: KC_URL, KC_ADMIN_USER, KC_ADMIN_PASSWORD, and a secrets
-# file (SECRETS_FILE) holding the generated dev passwords/secrets. Idempotent. DEV ONLY.
+# Reusable against any Keycloak: KC_URL (https), KC_CA (the only trusted CA), KC_ADMIN_USER,
+# KC_ADMIN_PASSWORD, and a secrets file (SECRETS_FILE) holding the generated dev
+# passwords/secrets. Idempotent. DEV ONLY.
 #
 # Realm `blackbox`:
 #   bb-control   confidential resource server (API audience), no flows
 #   bb-portal    public, Auth Code + PKCE
 #   bb-desktop   public, Auth Code + PKCE, loopback redirect
-#   bb-dev-cli   public, direct access grant, DPoP-bound, audience bb-gateway (DEV ONLY: headless slice/tests)
+#   bb-dev-cli   public, Auth Code + PKCE S256 (required), loopback redirect, DPoP-bound, audience bb-gateway
 #   bb-dev-short same as bb-dev-cli, 10 s access tokens       (DEV ONLY: expiry tests)
-#   bb-dev-noaud direct access grant WITHOUT bb-gateway audience (DEV ONLY: wrong-audience test)
+#   bb-dev-noaud same as bb-dev-cli WITHOUT bb-gateway audience (DEV ONLY: wrong-audience test)
+#   No client of either realm allows the password grant (directAccessGrantsEnabled=false).
 #   bb-ent-admin confidential service account, realm role bb-grant-admin, audience bb-gateway
 #   users: alice (authorized, tenant A), bob (unauthorized), carol (authorized, tenant B)
-# Realm `bb-other` (wrong-issuer test): user alice (same password) + bb-dev-cli with bb-gateway audience.
+# Realm `bb-other` (wrong-issuer test): user alice (same password) + bb-dev-cli (PKCE) with bb-gateway audience.
 # Tokens never carry audience bb-kas: KAS trusts only the gateway as issuer.
 # Writes the user subject IDs to SUBS_FILE (BB_ALICE_SUB=... etc.).
 set -euo pipefail
-: "${KC_URL:?}" "${KC_ADMIN_USER:?}" "${KC_ADMIN_PASSWORD:?}" "${SECRETS_FILE:?}" "${SUBS_FILE:?}"
+: "${KC_CA:?}" "${KC_URL:?}" "${KC_ADMIN_USER:?}" "${KC_ADMIN_PASSWORD:?}" "${SECRETS_FILE:?}" "${SUBS_FILE:?}"
 # shellcheck disable=SC1090
 source "$SECRETS_FILE"
 
+curl() { command curl --cacert "$KC_CA" --proto =https "$@"; }
 tok() {
   curl -fsS -X POST "$KC_URL/realms/master/protocol/openid-connect/token" \
     --data-urlencode grant_type=password --data-urlencode client_id=admin-cli \
@@ -58,9 +61,10 @@ ok "$(api POST /realms/blackbox/roles '{"name":"bb-grant-admin"}')" role
 client blackbox '{"clientId":"bb-control","enabled":true,"publicClient":false,"bearerOnly":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"secret":"'"$BB_CONTROL_SECRET"'"}'
 client blackbox '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://localhost:18300/*"],"attributes":{"pkce.code.challenge.method":"S256"}}'
 client blackbox '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
-client blackbox '{"clientId":"bb-dev-cli","enabled":true,"publicClient":true,"standardFlowEnabled":false,"directAccessGrantsEnabled":true,"attributes":{"dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
-client blackbox '{"clientId":"bb-dev-short","enabled":true,"publicClient":true,"standardFlowEnabled":false,"directAccessGrantsEnabled":true,"attributes":{"dpop.bound.access.tokens":"true","access.token.lifespan":"10"},"protocolMappers":['"$aud_mapper"']}'
-client blackbox '{"clientId":"bb-dev-noaud","enabled":true,"publicClient":true,"standardFlowEnabled":false,"directAccessGrantsEnabled":true,"attributes":{"dpop.bound.access.tokens":"true"}}'
+CLI='"enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/callback"]'
+client blackbox '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
+client blackbox '{"clientId":"bb-dev-short",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true","access.token.lifespan":"10"},"protocolMappers":['"$aud_mapper"']}'
+client blackbox '{"clientId":"bb-dev-noaud",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"}}'
 client blackbox '{"clientId":"bb-ent-admin","enabled":true,"publicClient":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":true,"secret":"'"$BB_ENT_ADMIN_SECRET"'","attributes":{"dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
 # grant bb-grant-admin to the bb-ent-admin service account
 cid=$(api GET "/realms/blackbox/clients?clientId=bb-ent-admin" | jq -r '.[0].id')
@@ -72,7 +76,7 @@ user blackbox bob "$BB_BOB_PASSWORD"
 user blackbox carol "$BB_CAROL_PASSWORD"
 
 realm bb-other
-client bb-other '{"clientId":"bb-dev-cli","enabled":true,"publicClient":true,"standardFlowEnabled":false,"directAccessGrantsEnabled":true,"attributes":{"dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
+client bb-other '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
 user bb-other alice "$BB_ALICE_PASSWORD"
 sub() { api GET "/realms/$1/users?username=$2&exact=true" | jq -er '.[0].id'; }
 {

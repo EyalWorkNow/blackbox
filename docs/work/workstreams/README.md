@@ -18,5 +18,5 @@
 ## Cross-workstream integration backlog (owned by A)
 - Extend the catalog tests (search_path pin, TRUNCATE guard, table tripwire) to schema `pool` (D).
 - D is stacked on #5 and predates DATA-04: on rebase, membership/asset updates must use `bb.apply_entry`, and new pool tables must join the tripwire.
-- B's gateway keeps its grant store in a JSON file. Integration target: decide via `bb.access_allowed` (fail-closed reconciled state, DATA-04) and audit to `bb.outbox`.
+- B: done on `ent/vertical-slice` (rev 2): the JSON grant store is replaced by the control-plane decision `bb.access_allowed` via `services/control/cmd/bbkasdecide` (fail closed when unreconciled), and revocation uses `db.Lifecycle.RevokeGrant`. Still open: audit to `bb.outbox`; ledgering grant *creation* (core DB change, owner A).
 - C's helper interface must call B's gateway. No decryption path is implemented in C yet.

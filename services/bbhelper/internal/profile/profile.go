@@ -38,12 +38,14 @@ var (
 	uuidRe           = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	classifications  = map[string]bool{"public": true, "internal": true, "confidential": true, "restricted": true}
 	tenantPrefix     = Namespace + "/attr/tenant/value/"
+	assetPrefix      = Namespace + "/attr/asset/value/"
 	classificationPr = Namespace + "/attr/classification/value/"
 )
 
 // TenantFQN and ClassificationFQN build attribute value FQNs.
 func TenantFQN(tenant string) string        { return tenantPrefix + tenant }
 func ClassificationFQN(level string) string { return classificationPr + level }
+func AssetFQN(asset string) string          { return assetPrefix + asset }
 func ValidTenant(t string) bool             { return uuidRe.MatchString(t) }
 func ValidClassification(c string) bool     { return classifications[c] }
 
@@ -62,6 +64,7 @@ type Policy struct {
 // Decision is the result of a successful policy check.
 type Decision struct {
 	Tenant         string
+	Asset          string // control-plane bb.assets id; bound into the policy (policy binding)
 	Classification string
 }
 
@@ -83,8 +86,9 @@ func CheckPolicyB64(b64 string) (Decision, error) {
 }
 
 // CheckPolicy enforces: at least one attribute; every attribute in the BLACKBOX
-// namespace and of a known kind; exactly one tenant attribute (UUID value); at
-// most one classification attribute; empty dissem (upstream ignores it).
+// namespace and of a known kind; exactly one tenant attribute (UUID value); exactly
+// one asset attribute (UUID value, the control-plane asset id the key-release decision
+// is made for); at most one classification attribute; empty dissem (upstream ignores it).
 func CheckPolicy(p Policy) (Decision, error) {
 	var d Decision
 	attrs := p.Body.DataAttributes
@@ -106,6 +110,12 @@ func CheckPolicy(p Policy) (Decision, error) {
 				return d, fmt.Errorf("%w: invalid or duplicate tenant attribute", ErrPolicy)
 			}
 			d.Tenant = v
+		case strings.HasPrefix(fqn, assetPrefix):
+			v := strings.TrimPrefix(fqn, assetPrefix)
+			if !uuidRe.MatchString(v) || d.Asset != "" {
+				return d, fmt.Errorf("%w: invalid or duplicate asset attribute", ErrPolicy)
+			}
+			d.Asset = v
 		case strings.HasPrefix(fqn, classificationPr):
 			v := strings.TrimPrefix(fqn, classificationPr)
 			if !classifications[v] || d.Classification != "" {
@@ -118,6 +128,9 @@ func CheckPolicy(p Policy) (Decision, error) {
 	}
 	if d.Tenant == "" {
 		return d, fmt.Errorf("%w: tenant attribute missing", ErrPolicy)
+	}
+	if d.Asset == "" {
+		return d, fmt.Errorf("%w: asset attribute missing", ErrPolicy)
 	}
 	return d, nil
 }
@@ -253,6 +266,11 @@ func ValidateContainer(r io.ReaderAt, size int64, kasAllowlist []string) (Contai
 	}
 	if meta == nil || meta.Profile != ProfileName || !uuidRe.MatchString(meta.AssetID) || !uuidRe.MatchString(meta.VersionID) {
 		return c, fmt.Errorf("%w: meta assertion missing or invalid", ErrFormat)
+	}
+	// The unencrypted meta assertion is informational; the policy (bound by the policy
+	// binding) is authoritative. Refuse a container whose two disagree.
+	if meta.AssetID != d.Asset {
+		return c, fmt.Errorf("%w: meta asset differs from policy asset", ErrFormat)
 	}
 	return Container{Decision: d, KASURL: kao.URL, MimeType: m.Payload.MimeType, AssetID: meta.AssetID, VersionID: meta.VersionID}, nil
 }
