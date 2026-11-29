@@ -195,7 +195,7 @@ func (g *Gateway) authenticate(r *http.Request, v *tokens.Validator) (*tokens.Us
 	if err != nil {
 		return nil, nil, err
 	}
-	pv, err := dpop.Verify(r.Header.Get("DPoP"), r.Method, g.cfg.PublicURL+r.URL.Path, raw, u.JKT, proofMaxAge, g.replay)
+	pv, err := dpop.Verify(r.Header.Get("DPoP"), r.Method, g.cfg.PublicURL+r.URL.Path, raw, u.JKT, u.Subject, proofMaxAge, g.replay)
 	if err != nil {
 		return nil, nil, err
 	}

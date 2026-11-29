@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -170,6 +171,18 @@ func TestHandler(t *testing.T) {
 		t.Errorf("capability pending: %d", code)
 	}
 
+	// a denied request does not consume its proof; the same proof is accepted once allowed, then never again.
+	same := e.capBody("carol")
+	if code, _ := run(Handler(&fake{}, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, same)); code != 403 {
+		t.Fatalf("deny: %d", code)
+	}
+	if code, body := run(Handler(&fake{allow: true}, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, same)); code != 200 {
+		t.Errorf("proof recorded before the grant decision: %d %s", code, body)
+	}
+	if code, _ := run(Handler(&fake{allow: true}, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, same)); code != 401 {
+		t.Errorf("replay after a successful capability: %d", code)
+	}
+
 	// recheck: identity only from a capability this process signed.
 	rc := func(c string) string { b, _ := json.Marshal(map[string]string{"capability": c}); return string(b) }
 	f = &fake{allow: true}
@@ -202,5 +215,27 @@ func TestHandler(t *testing.T) {
 	code, body = run(Handler(f, e.ca, idp, log), req("/v1/admin/grants/revoke", AdminClient, adm, `{"tenant":"`+tA+`","grant":"`+aA+`"}`))
 	if code != 200 || !strings.Contains(body, "change") || f.revoked != 1 {
 		t.Errorf("admin revoke: %d %s revoked=%d", code, body, f.revoked)
+	}
+}
+
+func TestParseClients(t *testing.T) {
+	if got, err := parseClients(" bb-dev-cli , bb-desktop"); err != nil || len(got) != 2 || got[0] != "bb-dev-cli" || got[1] != "bb-desktop" {
+		t.Errorf("trim: %q %v", got, err)
+	}
+	for _, bad := range []string{"", "a,,b", "a,", ",a", " , "} {
+		if got, err := parseClients(bad); err == nil {
+			t.Errorf("%q accepted as %q", bad, got)
+		}
+	}
+}
+
+// The decision service never creates subjects (F-B-6): only the dev bootstrap may call resolve_subject.
+func TestNoSubjectCreationOutsideBootstrap(t *testing.T) {
+	b, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "resolve_subject(") {
+		t.Error("main.go calls bb.resolve_subject")
 	}
 }

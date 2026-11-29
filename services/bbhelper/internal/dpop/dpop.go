@@ -124,8 +124,9 @@ type Verified struct {
 
 // Verify checks a DPoP proof: typ, asymmetric alg, embedded public JWK, signature, htm,
 // htu, iat within maxAge (and not in the future beyond skew), unique jti, ath for
-// accessToken, and that the key thumbprint equals wantJKT (the token's cnf.jkt).
-func Verify(proof, method, target, accessToken, wantJKT string, maxAge time.Duration, replay *Replay) (*Verified, error) {
+// accessToken, and that the key thumbprint equals wantJKT (the token's cnf.jkt). subject
+// (the verified token's sub) bounds how many live entries one subject can hold.
+func Verify(proof, method, target, accessToken, wantJKT, subject string, maxAge time.Duration, replay *Replay) (*Verified, error) {
 	if proof == "" {
 		return nil, errors.New("missing DPoP proof")
 	}
@@ -182,7 +183,7 @@ func Verify(proof, method, target, accessToken, wantJKT string, maxAge time.Dura
 	if tok.JwtID() == "" || replay == nil {
 		return nil, errors.New("DPoP proof jti missing")
 	}
-	if err := replay.Use(tp, tok.JwtID(), iat.Add(maxAge+5*time.Second), now); err != nil {
+	if err := replay.Use(subject, tp, tok.JwtID(), iat.Add(maxAge+5*time.Second), now); err != nil {
 		return nil, fmt.Errorf("DPoP proof refused: %w", err)
 	}
 	return &Verified{Key: pub, Thumbprint: tp}, nil

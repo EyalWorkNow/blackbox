@@ -142,6 +142,29 @@ M1, M2, M7, M8, M9 were run before rev 2 (table above); the lines they mutate ar
 `make integration IT=bb-b-it IT_PG_PORT=56236 IT_S3_PORT=56238`: all packages ok (db 54 s, includes the catalog check that
 every SECURITY DEFINER function pins `search_path = pg_catalog, pg_temp`, which caught a first draft of migration 0008).
 
+## Rev 3 (re-review of rev 2, 2026-11-30)
+| Item | Fix | Killing test (mutant) |
+|---|---|---|
+| N1 MED replay-cache availability | per-subject quota (2 000 live), global cap 1 000 000, per-key 60/10 s; control plane records the proof only after the grant decision (`Commit`) | `TestReplayFloodIsolatedPerSubject` (V1), `TestVerifyUserAdversarial` commit checks (V2, V3), `TestHandler` deny-then-allow-then-replay; same cache in gateway `dpop` |
+| VerifyCapability iss/aud | tests with the same key and another issuer/audience | `TestVerifyCapability` (V4, V5) |
+| `BBKD_IDP_CLIENTS` parsing | trim; empty entry refused (`parseClients`, `kascap.New`) | `TestParseClients` (V7), `TestConfigRefusesEmptyClient` (V6) |
+| `bb_app` EXECUTE on `resolve_subject` | **not revoked**: `bb_app` is the control-API runtime role and the shared contract resolves users through it (isolation/lifecycle integration tests); `bbkasdecide` never calls it | `TestNoSubjectCreationOutsideBootstrap`; open finding F-B-11 |
+| KAS classification row | qualified: only when the policy has a classification attribute | docs |
+
+```
+V1 per-subject quota KILLED kascap_test.go:257: flooding subject: stopped after 51 with replay: global cache hard cap reached (fail closed), want ErrSubjectQuota after 10
+V2 record before decision KILLED kascap_test.go:135: an uncommitted (e.g. denied) proof must not be recorded: ... jti already used for this key
+V3 commit skipped KILLED kascap_test.go:141: second commit of the same proof (concurrent replay) accepted
+V4 VerifyCapability issuer KILLED kascap_test.go:304: capability with another issuer (same key) accepted
+V5 VerifyCapability audience KILLED kascap_test.go:304: capability with another audience (same key) accepted
+V6 empty client refused KILLED kascap_test.go:276: clients [""] accepted
+V7 parseClients empty KILLED main_test.go:227: "" accepted as [""]
+```
+(V3 first ran as a non-compiling mutant; re-run with a compiling one.)
+
+Demo after rev 3 (overrides as above): `ALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U).`,
+`--- PASS: TestEnterpriseDemo (40.63s)`, `ent-demo: exit 0`, 93 PASS lines. `make lint`, `make test`, `make ent-build`: ok.
+
 ## Limitations / open
 - Replay caches are in-memory per process (gateway, control plane); multi-instance needs a shared `jti` store.
 - Capability signing key is in control-plane memory, regenerated per start; no HSM, no rotation.

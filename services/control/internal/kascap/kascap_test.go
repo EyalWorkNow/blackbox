@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -128,6 +129,17 @@ func TestVerifyUserAdversarial(t *testing.T) {
 	if err != nil || u.Subject != "alice" || u.JKT != jkt(f.user) {
 		t.Fatalf("control: genuine proof refused: %v", err)
 	}
+	// Verification records nothing; only Commit (after the grant decision) does.
+	u2, err := f.a.VerifyUser(ctx, good, f.proof(f.user, gwURL+capPath(asset), good, f.nowTime, "j-ok"), capPath(asset))
+	if err != nil {
+		t.Fatalf("an uncommitted (e.g. denied) proof must not be recorded: %v", err)
+	}
+	if err := f.a.Commit(u); err != nil {
+		t.Fatalf("control: commit: %v", err)
+	}
+	if err := f.a.Commit(u2); err == nil {
+		t.Fatal("second commit of the same proof (concurrent replay) accepted")
+	}
 	attacker := key(t)
 	cases := []struct {
 		name         string
@@ -202,33 +214,67 @@ func TestAdmin(t *testing.T) {
 
 func TestReplayCache(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
-	r := &Replay{Bucket: 10 * time.Second, Max: 3, PerKey: 2}
+	r := &Replay{Bucket: 10 * time.Second, Max: 100, PerSubject: 3, PerKey: 2}
 	exp := now.Add(time.Minute)
-	if err := r.Use("k1", "j1", exp, now); err != nil {
+	if err := r.Use("alice", "k1", "j1", exp, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Use("k1", "j1", exp, now); err != ErrReplayed {
+	if err := r.Use("alice", "k1", "j1", exp, now); err != ErrReplayed {
 		t.Errorf("replay: %v", err)
 	}
-	if err := r.Use("k2", "j1", exp, now); err != nil {
+	if !r.Seen("k1", "j1", now) || r.Seen("k2", "j1", now) {
+		t.Error("Seen must be keyed by (jkt, jti)")
+	}
+	if err := r.Use("alice", "k2", "j1", exp, now); err != nil {
 		t.Errorf("same jti under another key must be independent: %v", err)
 	}
-	if err := r.Use("k1", "j2", exp, now); err != nil {
+	if err := r.Use("alice", "k1", "j2", exp, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Use("k1", "j3", exp, now); err != ErrReplayFull {
-		t.Errorf("full cache must fail closed: %v", err)
-	}
-	r.Max = 100
-	if err := r.Use("k1", "j3", exp, now); err != ErrRateLimited {
+	if err := r.Use("bob", "k1", "j3", exp, now); err != ErrRateLimited {
 		t.Errorf("per-key rate limit: %v", err)
 	}
 	later := exp.Add(time.Minute)
-	if err := r.Use("k1", "j1", later.Add(time.Minute), later); err != nil {
+	if err := r.Use("alice", "k1", "j1", later.Add(time.Minute), later); err != nil {
 		t.Errorf("expired entries must be dropped: %v", err)
 	}
-	if r.n != 1 {
-		t.Errorf("live entries after expiry = %d, want 1", r.n)
+	if r.n != 1 || r.subj["alice"] != 1 {
+		t.Errorf("after expiry: live=%d alice=%d, want 1/1", r.n, r.subj["alice"])
+	}
+}
+
+// One authenticated subject flooding with fresh keys must not block another subject.
+func TestReplayFloodIsolatedPerSubject(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	r := &Replay{Bucket: 10 * time.Second, Max: 50, PerSubject: 10, PerKey: 60}
+	exp := now.Add(time.Minute)
+	var err error
+	i := 0
+	for ; i < 1000 && err == nil; i++ {
+		err = r.Use("mallory", fmt.Sprintf("key-%d", i), "jti", exp, now) // a fresh DPoP key per proof
+	}
+	if err != ErrSubjectQuota || i != 11 {
+		t.Fatalf("flooding subject: stopped after %d with %v, want ErrSubjectQuota after 10", i, err)
+	}
+	if err := r.Use("alice", "alice-key", "j1", exp, now); err != nil {
+		t.Fatalf("another subject blocked by the flood: %v", err)
+	}
+	for s := 0; s < 4; s++ { // the global hard cap still fails closed when reached
+		for j := 0; j < 10; j++ {
+			_ = r.Use(fmt.Sprintf("s%d", s), fmt.Sprintf("s%d-k%d", s, j), "j", exp, now)
+		}
+	}
+	if err := r.Use("carol", "carol-key", "j", exp, now); err != ErrReplayFull {
+		t.Errorf("global hard cap: %v (live=%d)", err, r.n)
+	}
+}
+
+func TestConfigRefusesEmptyClient(t *testing.T) {
+	for _, c := range [][]string{{""}, {"bb-dev-cli", ""}} {
+		if _, err := New(Config{IdPIssuer: idpIss, IdPAudience: "a", Clients: c, IdPKeys: func(context.Context) (jwk.Set, error) { return nil, nil },
+			GatewayURL: gwURL, Issuer: "https://c", Audience: "bb-kas", TTL: time.Minute, ProofMaxAge: time.Minute}); err == nil {
+			t.Errorf("clients %q accepted", c)
+		}
 	}
 }
 
@@ -248,6 +294,15 @@ func TestVerifyCapability(t *testing.T) {
 	foreign, _, _ := other.a.MintKAS(u, tenant, asset, "confidential")
 	if _, err := f.a.VerifyCapability(foreign); err == nil {
 		t.Error("capability signed by another key accepted")
+	}
+	// Same signing key, wrong issuer / audience: must be refused (iss and aud are checked).
+	for name, mut := range map[string]func(*Config){"issuer": func(c *Config) { c.Issuer = "https://other-issuer" }, "audience": func(c *Config) { c.Audience = "other-aud" }} {
+		b := *f.a
+		mut(&b.cfg)
+		x, _, _ := b.MintKAS(u, tenant, asset, "confidential")
+		if _, err := f.a.VerifyCapability(x); err == nil {
+			t.Errorf("capability with another %s (same key) accepted", name)
+		}
 	}
 	f.nowTime = f.nowTime.Add(2 * time.Minute)
 	if _, err := f.a.VerifyCapability(tok); err == nil {

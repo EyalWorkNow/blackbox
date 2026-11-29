@@ -1,7 +1,7 @@
 # ADR-0011: Key release needs an end-user-bound capability verified outside the gateway
 
 - Status: **proposed: requires human SEC approval** (F-B-1, SEC-Q11). Must not be marked accepted by an agent.
-- Date: 2026-11-29; rev 2 2026-11-30 (independent review of PR #24: decision endpoint, claims, replay cache, policy API)
+- Date: 2026-11-29; rev 2 2026-11-30 (independent review of PR #24: decision endpoint, claims, replay cache, policy API); rev 3 2026-11-30 (re-review: replay-cache availability, allow-list parsing)
 - Deciders: SEC (approver), ARCH, BE. Drafted by a Claude agent (workstream B, track TDF-GW).
 - Tasks: F-B-1 (High), F-B-4 (Medium); amends ADR-0006 rev 2 (§Decision 2, 3, 5).
 - Evidence: `docs/work/evidence/TDF-GW.md`; code: `services/control/internal/kascap`, `services/control/cmd/bbkasdecide`, `services/bbhelper/internal/gateway`, `services/bbhelper/enttest/capability_test.go`.
@@ -68,8 +68,10 @@ Implement (a)+(b)+(c)+(d)+(e) together:
    (`bb.lookup_subject`, migration 0008); the decision service never creates `bb.subjects` rows.
 3. The capability is an ES256 `at+jwt`: `iss` = control issuer, `aud bb-kas`, `sub` (the IdP's opaque
    subject id), `bb_tenant`, `bb_asset`, `bb_clearance` = **the asset's registered classification** from
-   the control-plane DB (so KAS's hierarchy ABAC compares it with the container's classification),
-   `jti`, `exp = iat + 60 s`, **`cnf.jkt` = the user's DPoP key**. It carries **no roles and no
+   the control-plane DB (so KAS's hierarchy ABAC compares it with the container's classification
+   **when the container's policy carries a classification attribute**: bbhelper always writes one,
+   but neither the gateway profile check nor KAS requires it, so a policy without one gets no
+   classification check), `jti`, `exp = iat + 60 s`, **`cnf.jkt` = the user's DPoP key**. It carries **no roles and no
    `preferred_username`**: upstream casbin allows `kas.AccessService/Rewrap` to role-less tokens
    (`role:unknown`, `casbin/v1/casbin_policy.csv:34`), and nothing else, so a capability cannot read the
    policy API and no user-chosen name can collide with a casbin subject.
@@ -82,9 +84,14 @@ Implement (a)+(b)+(c)+(d)+(e) together:
    is **removed**.
 4a. The gateway forwards the upstream policy API (`/policy.*`) only with a control-plane admin token
    (role `opentdf-admin`) and a valid DPoP proof; end-user capabilities and IdP tokens get 403.
-4b. DPoP replay caches (control plane and gateway) are keyed by `(key thumbprint, jti)`, expire by
-   10 s buckets (no full walk), hold at most 100 000 live entries (then **fail closed**) and limit
-   each key to 60 proofs per 10 s.
+4b. DPoP replay caches (control plane and gateway) are keyed by `(key thumbprint, jti)` and expire by
+   10 s buckets (no full walk). Limits: **2 000 live entries per verified subject** (excess refused for
+   that subject only), 60 new proofs per key per 10 s, and a global hard cap of 1 000 000 live
+   entries that fails closed for everyone. The control plane **records a proof only after the
+   grant decision passed** (`Authority.Commit`, before minting), so denied requests never occupy
+   the cache; a concurrent second use of the same proof fails at `Commit`.
+4c. `BBKD_IDP_CLIENTS` entries are trimmed; an empty entry (`a,,b`, trailing comma) is refused at start
+   and by `kascap.New`, so a token without `azp` can never match.
 5. The admin policy-API token is minted by the control plane the same way (admin service account's
    own token + DPoP proof; client `bb-ent-admin` + role `bb-grant-admin`).
 
@@ -97,7 +104,11 @@ tenant and asset; forge a user (IdP signature); reuse a proof for another asset 
 capability for a revoked grant; use any capability it obtains (KAS requires a DPoP proof and SRT by the
 user's key); or redirect a wrapped key (the SRT carrying the ephemeral public key is user-signed).
 Demo step G, G0-G8. It **can**:
-- **R1** deny, delay or drop any user's requests (availability);
+- **R1** deny, delay or drop any user's requests (availability). Replay-cache exhaustion is no longer
+  a cheap global denial: one authenticated subject is capped at 2 000 live entries (unit test
+  `TestReplayFloodIsolatedPerSubject`); reaching the global fail-closed cap (1 000 000) needs about
+  500 distinct authenticated subjects flooding at once. The gateway records proofs at verification
+  (it has no decision of its own first) under the same per-subject quota;
 - **R2** ask the re-check endpoint about capabilities it **relayed** (users who sent it a fresh
   proof); it can no longer ask about chosen subjects (the gateway-asserted endpoint is removed,
   demo G7, T5);

@@ -88,6 +88,9 @@ type User struct {
 	ClientID string
 	JKT      string // thumbprint of the user's DPoP key (cnf.jkt == proof key)
 	Roles    []string
+
+	proofJTI string    // recorded by Commit, after the decision
+	proofExp time.Time // replay-cache expiry of that jti
 }
 
 // Authority verifies end-user proofs and mints capabilities. Its signing key exists only in
@@ -102,7 +105,7 @@ type Authority struct {
 
 // New validates cfg and creates a fresh ES256 signing key.
 func New(cfg Config) (*Authority, error) {
-	if cfg.IdPIssuer == "" || cfg.IdPAudience == "" || len(cfg.Clients) == 0 || cfg.IdPKeys == nil || cfg.GatewayURL == "" || cfg.Issuer == "" || cfg.Audience == "" ||
+	if cfg.IdPIssuer == "" || cfg.IdPAudience == "" || len(cfg.Clients) == 0 || slices.Contains(cfg.Clients, "") || cfg.IdPKeys == nil || cfg.GatewayURL == "" || cfg.Issuer == "" || cfg.Audience == "" ||
 		cfg.TTL <= 0 || cfg.TTL > 5*time.Minute || cfg.ProofMaxAge <= 0 || strings.HasSuffix(cfg.Issuer, "/") || strings.HasSuffix(cfg.GatewayURL, "/") {
 		return nil, errors.New("kascap: incomplete or invalid configuration")
 	}
@@ -152,10 +155,25 @@ func (a *Authority) verifyUser(ctx context.Context, token, proof, path string, c
 	if !slices.Contains(clients, u.ClientID) {
 		return nil, fmt.Errorf("%w: client %q not allowed here", ErrAuth, u.ClientID)
 	}
-	if err := a.verifyProof(proof, http.MethodPost, a.cfg.GatewayURL+path, token, u.JKT); err != nil {
+	jti, exp, err := a.verifyProof(proof, http.MethodPost, a.cfg.GatewayURL+path, token, u.JKT)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
+	u.proofJTI, u.proofExp = jti, exp
 	return u, nil
+}
+
+// Commit records the verified proof's jti for u. Callers invoke it only AFTER the grant
+// decision passed and before anything is released, so denied or failed requests never
+// occupy the replay cache; a concurrent second use of the same proof fails here.
+func (a *Authority) Commit(u *User) error {
+	if u == nil || u.proofJTI == "" {
+		return fmt.Errorf("%w: no verified proof", ErrAuth)
+	}
+	if err := a.replay.Use(u.Subject, u.JKT, u.proofJTI, u.proofExp, a.now()); err != nil {
+		return fmt.Errorf("%w: DPoP proof refused: %v", ErrAuth, err)
+	}
+	return nil
 }
 
 func (a *Authority) verifyToken(ctx context.Context, raw string) (*User, error) {
@@ -214,62 +232,71 @@ func (a *Authority) verifyToken(ctx context.Context, raw string) (*User, error) 
 
 // verifyProof checks an RFC 9449 proof: typ, asymmetric alg, embedded public JWK,
 // signature, htm, htu (normalized, no query/fragment), iat window, ath, jwk thumbprint
-// == wantJKT, and a jti this authority has not seen (replay).
-func (a *Authority) verifyProof(proof, method, target, accessToken, wantJKT string) error {
+// == wantJKT, and a jti this authority has not recorded (replay; recording is Commit's job).
+// It returns the jti and its replay-cache expiry.
+func (a *Authority) verifyProof(proof, method, target, accessToken, wantJKT string) (string, time.Time, error) {
+	jti, exp, err := a.checkProof(proof, method, target, accessToken, wantJKT)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if a.replay.Seen(wantJKT, jti, a.now()) {
+		return "", time.Time{}, fmt.Errorf("DPoP proof refused: %w", ErrReplayed)
+	}
+	return jti, exp, nil
+}
+
+func (a *Authority) checkProof(proof, method, target, accessToken, wantJKT string) (string, time.Time, error) {
 	if proof == "" {
-		return errors.New("missing DPoP proof")
+		return "", time.Time{}, errors.New("missing DPoP proof")
 	}
 	msg, err := jws.Parse([]byte(proof))
 	if err != nil || len(msg.Signatures()) != 1 {
-		return errors.New("DPoP proof not a single-signature JWS")
+		return "", time.Time{}, errors.New("DPoP proof not a single-signature JWS")
 	}
 	h := msg.Signatures()[0].ProtectedHeaders()
 	if h.Type() != "dpop+jwt" {
-		return errors.New("DPoP proof typ must be dpop+jwt")
+		return "", time.Time{}, errors.New("DPoP proof typ must be dpop+jwt")
 	}
 	alg := h.Algorithm()
 	if !proofAlgs[alg] {
-		return fmt.Errorf("DPoP proof alg %q not allowed", alg)
+		return "", time.Time{}, fmt.Errorf("DPoP proof alg %q not allowed", alg)
 	}
 	pub := h.JWK()
 	if pub == nil {
-		return errors.New("DPoP proof has no jwk header")
+		return "", time.Time{}, errors.New("DPoP proof has no jwk header")
 	}
 	if ak, ok := pub.(jwk.AsymmetricKey); !ok || ak.IsPrivate() {
-		return errors.New("DPoP proof jwk must be an asymmetric public key")
+		return "", time.Time{}, errors.New("DPoP proof jwk must be an asymmetric public key")
 	}
 	tok, err := jwt.Parse([]byte(proof), jwt.WithKey(alg, pub), jwt.WithValidate(false))
 	if err != nil {
-		return errors.New("DPoP proof signature invalid")
+		return "", time.Time{}, errors.New("DPoP proof signature invalid")
 	}
 	if v, _ := tok.Get("htm"); v != method {
-		return errors.New("DPoP proof htm mismatch")
+		return "", time.Time{}, errors.New("DPoP proof htm mismatch")
 	}
 	hv, _ := tok.Get("htu")
 	hs, _ := hv.(string)
 	got, err1 := normalizeURL(hs)
 	want, err2 := normalizeURL(target)
 	if err1 != nil || err2 != nil || got != want {
-		return errors.New("DPoP proof htu mismatch (proof is for another request or asset)")
+		return "", time.Time{}, errors.New("DPoP proof htu mismatch (proof is for another request or asset)")
 	}
 	iat, now := tok.IssuedAt(), a.now()
 	if iat.IsZero() || now.Sub(iat) > a.cfg.ProofMaxAge || iat.Sub(now) > a.cfg.Skew {
-		return errors.New("DPoP proof iat outside window (expired or future)")
+		return "", time.Time{}, errors.New("DPoP proof iat outside window (expired or future)")
 	}
 	if v, _ := tok.Get("ath"); v != ath(accessToken) {
-		return errors.New("DPoP proof ath mismatch")
+		return "", time.Time{}, errors.New("DPoP proof ath mismatch")
 	}
 	tp, err := pub.Thumbprint(crypto.SHA256)
 	if err != nil || wantJKT == "" || base64.RawURLEncoding.EncodeToString(tp) != wantJKT {
-		return errors.New("DPoP key does not match token cnf.jkt")
+		return "", time.Time{}, errors.New("DPoP key does not match token cnf.jkt")
 	}
 	if tok.JwtID() == "" {
-		return errors.New("DPoP proof jti missing")
+		return "", time.Time{}, errors.New("DPoP proof jti missing")
 	}
-	if err := a.replay.Use(wantJKT, tok.JwtID(), iat.Add(a.cfg.ProofMaxAge+a.cfg.Skew), now); err != nil {
-		return fmt.Errorf("DPoP proof refused: %w", err)
-	}
-	return nil
+	return tok.JwtID(), iat.Add(a.cfg.ProofMaxAge + a.cfg.Skew), nil
 }
 
 // MintKAS returns a capability for u on (tenant, asset), bound to u's DPoP key, and its jti.

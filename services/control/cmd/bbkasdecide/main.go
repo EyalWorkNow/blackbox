@@ -298,6 +298,12 @@ func capability(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer s
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "DEPENDENCY_UNAVAILABLE"})
 			return
 		}
+		// Record the proof only now: denied requests never occupy the replay cache (ADR-0011 R1).
+		if err := ca.Commit(u); err != nil {
+			log.Warn("capability refused: proof replay or quota", "tenant", v.Tenant, "error", err.Error())
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return
+		}
 		tok, jti, err := ca.MintKAS(u, v.Tenant, v.Asset, cls)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"reason": "INTERNAL"})
@@ -313,6 +319,12 @@ func capability(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer s
 		}
 		u, err := ca.VerifyAdmin(r.Context(), v.AccessToken, v.DPoP)
 		var tok, jti string
+		if err == nil {
+			_, _, err = ca.MintAdmin(u) // client/role check before the proof is recorded
+		}
+		if err == nil {
+			err = ca.Commit(u)
+		}
 		if err == nil {
 			tok, jti, err = ca.MintAdmin(u)
 		}
@@ -414,6 +426,20 @@ func serve(ctx context.Context, log *slog.Logger) error {
 // capTTLSeconds is the capability lifetime (same as the former gateway KAS token).
 const capTTLSeconds = 60
 
+// parseClients parses the comma-separated azp allow-list. Entries are trimmed; an empty
+// entry ("a,,b", a trailing comma) is refused, so a token without azp can never match.
+func parseClients(s string) ([]string, error) {
+	var out []string
+	for _, c := range strings.Split(s, ",") {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			return nil, errors.New("BBKD_IDP_CLIENTS: empty entry")
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
 // newAuthority builds the capability authority. The IdP JWKS is fetched over TLS that
 // trusts only BBKD_CA, independently of the gateway.
 func newAuthority(ctx context.Context, e map[string]string) (*kascap.Authority, error) {
@@ -425,13 +451,17 @@ func newAuthority(ctx context.Context, e map[string]string) (*kascap.Authority, 
 	if !pool.AppendCertsFromPEM(pem) {
 		return nil, errors.New("CA file has no certificates")
 	}
+	clients, err := parseClients(e["BBKD_IDP_CLIENTS"])
+	if err != nil {
+		return nil, err
+	}
 	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
 	cache := jwk.NewCache(ctx)
 	if err := cache.Register(e["BBKD_IDP_JWKS"], jwk.WithMinRefreshInterval(5*time.Minute), jwk.WithHTTPClient(hc)); err != nil {
 		return nil, err
 	}
 	return kascap.New(kascap.Config{
-		IdPIssuer: e["BBKD_IDP_ISSUER"], IdPAudience: e["BBKD_IDP_AUDIENCE"], Clients: strings.Split(e["BBKD_IDP_CLIENTS"], ","),
+		IdPIssuer: e["BBKD_IDP_ISSUER"], IdPAudience: e["BBKD_IDP_AUDIENCE"], Clients: clients,
 		IdPKeys:    func(ctx context.Context) (jwk.Set, error) { return cache.Get(ctx, e["BBKD_IDP_JWKS"]) },
 		GatewayURL: e["BBKD_GATEWAY_URL"], Issuer: e["BBKD_CAP_ISSUER"], Audience: e["BBKD_KAS_AUDIENCE"],
 		TTL: capTTLSeconds * time.Second, ProofMaxAge: 60 * time.Second, Skew: 5 * time.Second,
