@@ -185,6 +185,23 @@ Each was applied to the code, checked with `git diff --stat` (1 file changed), r
 - **M7** first timed out (200 Go processes on a 1-CPU quota). The fork-bomb count was lowered to 100,
   still above the 64 pids limit, and that mutation row runs with 4 CPUs and 120 s.
 
+## CI (GitHub ubuntu-24.04, existing `integration` job, no workflow change)
+- **First CI run, at d5d7a01:** `TestSandboxAdversarial` and `TestHostSideSymlinkConfusedDeputy` passed.
+  `TestSandboxMutations` failed on 2 rows:
+  ```
+  M12 --network host (shared abstract-socket namespace)  ipc.abstract      want=allowed got=denied FAIL dial unix @bb-g-abstract-…: connect: operation not permitted
+  M13 --pid host                                         proc.signal-host  want=allowed got=denied FAIL operation not permitted
+  ```
+  - Cause: the runner kernel has Landlock ABI ≥ 6, so `bbinit` also applies abstract-socket and signal
+    scoping. Removing only the namespace therefore did not open the hole. This is defence in depth, not
+    a hole; the mutation rows had assumed ABI 4.
+  - Fix: M12/M13 now also drop the Landlock init, which isolates the namespace restriction. The new
+    rows M12L/M13L expect `denied` when bbinit reports `scoped=true` and `allowed` otherwise.
+  - The test logs the detected ABI (`landlock: bbinit: landlock abi=4 fs=true tcp=true scoped=false`
+    on the Colima kernel).
+- The CI job runs without `-v`, so per-case tables are not printed there. Only the pass/fail lines
+  are, and the result is linked from the PR.
+
 ## Open findings and limits
 - **Shared Colima VM.** It mounts the user's home read-write and runs other containers. A kernel escape
   reaches them. A dedicated VM profile is needed (human decision: it creates a second VM).

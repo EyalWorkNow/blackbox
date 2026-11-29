@@ -52,6 +52,7 @@ type itEnv struct {
 	attackerHits       atomic.Int64
 	victimPID, abstrct string
 	mech               string
+	landlockReport     string
 }
 
 func dockerArch(t *testing.T) string {
@@ -239,6 +240,22 @@ func (e *itEnv) startVictim() {
 		e.t.Fatal(err)
 	}
 	e.victimPID = strings.TrimSpace(string(pid))
+}
+
+// landlockScoped asks bbinit which Landlock layers this kernel supports.
+func (e *itEnv) landlockScoped() bool {
+	d := *e.docker
+	d.mutate = func(a []string) []string { return addFlags("--env", "BBINIT_REPORT=1")(a) }
+	o := e.run(&d, itCase{name: "landlock-report", args: []string{"sleep", "0"}})
+	for _, l := range strings.Split(o.out, "\n") {
+		if strings.HasPrefix(l, "bbinit: landlock") {
+			e.landlockReport = l
+		}
+	}
+	if e.landlockReport == "" {
+		e.t.Fatalf("no landlock report: %s", o.out)
+	}
+	return strings.Contains(e.landlockReport, "scoped=true")
 }
 
 func must(t *testing.T, err error) {
@@ -514,6 +531,13 @@ func TestSandboxMutations(t *testing.T) {
 	for _, c := range e.cases() {
 		byName[c.name] = c
 	}
+	// On kernels with Landlock ABI >= 6 bbinit also scopes abstract sockets and signals, so
+	// removing only the namespace must still be denied there (seen on CI ubuntu-24.04).
+	scopedWant := allowed
+	if e.landlockScoped() {
+		scopedWant = denied
+	}
+	t.Logf("landlock: %s", e.landlockReport)
 	big := func(l *Limits) { l.MemoryMB, l.CPUs, l.Timeout = 1536, 4, 120*time.Second }
 	rows := []struct {
 		id, attack string
@@ -534,8 +558,10 @@ func TestSandboxMutations(t *testing.T) {
 		{"M10 fsize ulimit raised", "res.file-size", replaceFlag("--ulimit", "fsize=", "fsize=-1:-1"), allowed, nil},
 		{"M11 engine socket mounted, layered: uid 65534 has no access", "ipc.docker-sock", addFlags("--mount", "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock"), denied, nil},
 		{"M11b engine socket mounted + agent runs as root", "ipc.docker-sock", chain(addFlags("--mount", "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock"), replaceFlag("--user", agentUser, "0:0")), allowed, nil},
-		{"M12 --network host (shared abstract-socket namespace)", "ipc.abstract", replaceFlag("--network", "none", "host"), allowed, nil},
-		{"M13 --pid host", "proc.signal-host", addFlags("--pid", "host"), allowed, nil},
+		{"M12 --network host AND no Landlock init", "ipc.abstract", chain(replaceFlag("--network", "none", "host"), e.noInit), allowed, nil},
+		{"M12L --network host, layered: Landlock scoping iff ABI>=6", "ipc.abstract", replaceFlag("--network", "none", "host"), scopedWant, nil},
+		{"M13 --pid host AND no Landlock init", "proc.signal-host", chain(addFlags("--pid", "host"), e.noInit), allowed, nil},
+		{"M13L --pid host, layered: Landlock scoping iff ABI>=6", "proc.signal-host", addFlags("--pid", "host"), scopedWant, nil},
 		{"M14 --cap-drop ALL removed + root", "fs.chroot", chain(removeFlag("--cap-drop", "ALL"), replaceFlag("--user", agentUser, "0:0")), allowed, nil},
 	}
 	var report strings.Builder

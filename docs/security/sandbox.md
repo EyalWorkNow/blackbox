@@ -81,7 +81,7 @@ None of the restrictions is enforced by the agent.
 
 ## 4. What was tested where
 
-Tests: 45 adversarial cases, 1 host-side symlink test and 17 mutation rows. Raw output is in the
+Tests: 45 adversarial cases, 1 host-side symlink test and 19 mutation rows. Raw output is in the
 evidence file.
 
 | Area | Cases (expected) | macOS VM | Linux engine host |
