@@ -2,77 +2,83 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // DATA-03. All functions here run inside a tenant-scoped transaction from
 // Scoper.InTenant, so the state change and its outbox event commit or roll
-// back together.
+// back together. Policy edits and publication are database functions
+// (migrations/0002); bb_app has no other way to perform them.
 
 var (
-	// ErrConflict: the row changed since the caller read it. Reload and retry.
+	// ErrConflict: the row changed since the caller read it, or the action was
+	// already done. Reload and decide again.
 	ErrConflict = errors.New("db: stale version")
 	// ErrNotFound: no such row in the current tenant (foreign rows look the same).
 	ErrNotFound = errors.New("db: not found")
+	// ErrNotPublishable: the version is pending or quarantined.
+	ErrNotPublishable = errors.New("db: version not publishable")
+	// ErrIdemMismatch: idempotency key reused with a different payload.
+	ErrIdemMismatch = errors.New("db: idempotency key reused with different payload")
 )
 
 // Enqueue adds an outbox event for the current tenant. A repeated
-// (kind, idemKey) is a no-op, so retried transactions never emit twice.
+// (kind, idemKey) with the same payload is a no-op (safe retry); with a
+// different payload it is ErrIdemMismatch, never a silent drop.
 func Enqueue(ctx context.Context, tx pgx.Tx, kind, idemKey string, payload any) error {
-	_, err := tx.Exec(ctx, `INSERT INTO bb.outbox(tenant_id, kind, payload, idem_key)
-		VALUES ((SELECT bb.current_tenant()), $1, $2, $3)
-		ON CONFLICT (tenant_id, kind, idem_key) DO NOTHING`, kind, payload, idemKey)
-	return err
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO bb.outbox(tenant_id, kind, payload, idem_key)
+		VALUES ((SELECT bb.current_tenant()), $1, $3::jsonb, $2)
+		ON CONFLICT (tenant_id, kind, idem_key) DO NOTHING`, kind, idemKey, b)
+	if err != nil || tag.RowsAffected() == 1 {
+		return err
+	}
+	var same bool
+	if err := tx.QueryRow(ctx, `SELECT payload = $3::jsonb FROM bb.outbox
+		WHERE tenant_id = (SELECT bb.current_tenant()) AND kind = $1 AND idem_key = $2`, kind, idemKey, b).Scan(&same); err != nil {
+		return err
+	}
+	if !same {
+		return ErrIdemMismatch
+	}
+	return nil
 }
 
 // UpdatePolicy replaces a policy document if it is still at version expected
 // (compare-and-swap) and emits policy.updated. Returns the new version.
 func UpdatePolicy(ctx context.Context, tx pgx.Tx, id string, expected int, document []byte) (int, error) {
 	var v int
-	err := tx.QueryRow(ctx, `UPDATE bb.policies SET document = $3, version = $2 + 1
-		WHERE id = $1 AND version = $2 RETURNING version`, id, expected, document).Scan(&v)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, missingOrStale(ctx, tx, "policies", id)
-	}
-	if err != nil {
-		return 0, err
-	}
-	return v, Enqueue(ctx, tx, "policy.updated", fmt.Sprintf("%s:%d", id, v),
-		map[string]any{"policy_id": id, "version": v})
+	err := tx.QueryRow(ctx, `SELECT bb.update_policy($1, $2, $3)`, id, expected, document).Scan(&v)
+	return v, mapErr(err)
 }
 
-// PublishVersion publishes an asset version exactly once, bumps the asset
-// version (serializing publications per asset) and emits version.published.
+// PublishVersion publishes a clean or opaque asset version exactly once, bumps
+// the asset version and emits version.published.
 func PublishVersion(ctx context.Context, tx pgx.Tx, versionID string) error {
-	var assetID string
-	var seq int
-	err := tx.QueryRow(ctx, `UPDATE bb.asset_versions SET published_at = now()
-		WHERE id = $1 AND published_at IS NULL RETURNING asset_id, seq`, versionID).Scan(&assetID, &seq)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return missingOrStale(ctx, tx, "asset_versions", versionID)
-	}
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE bb.assets SET version = version + 1 WHERE id = $1`, assetID); err != nil {
-		return err
-	}
-	return Enqueue(ctx, tx, "version.published", versionID,
-		map[string]any{"asset_id": assetID, "version_id": versionID, "seq": seq})
+	_, err := tx.Exec(ctx, `SELECT bb.publish_version($1)`, versionID)
+	return mapErr(err)
 }
 
-// missingOrStale tells a stale write from a row the tenant cannot see.
-// table is always a package constant, never caller input.
-func missingOrStale(ctx context.Context, tx pgx.Tx, table, id string) error {
-	var ok bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bb.`+table+` WHERE id = $1)`, id).Scan(&ok); err != nil {
+func mapErr(err error) error {
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) {
 		return err
 	}
-	if ok {
-		return ErrConflict
+	switch pe.Code {
+	case "BB409":
+		return fmt.Errorf("%w: %s", ErrConflict, pe.Message)
+	case "BB404":
+		return ErrNotFound
+	case "BB422":
+		return fmt.Errorf("%w: %s", ErrNotPublishable, pe.Message)
 	}
-	return ErrNotFound
+	return err
 }

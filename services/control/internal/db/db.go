@@ -76,15 +76,16 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 }
 
 // appPrivileges is the complete runtime surface. No DELETE anywhere; no access
-// to bb.subjects (via bb.resolve_subject only) or bb.scope_key.
+// to bb.subjects (via bb.resolve_subject only) or bb.scope_key; policy edits and
+// version publication only through their SECURITY DEFINER functions.
 var appPrivileges = map[string]string{
 	"tenants":        "SELECT",
 	"workspaces":     "SELECT, INSERT, UPDATE",
 	"memberships":    "SELECT, INSERT, UPDATE",
 	"devices":        "SELECT, INSERT, UPDATE",
 	"assets":         "SELECT, INSERT, UPDATE",
-	"asset_versions": "SELECT, INSERT, UPDATE",
-	"policies":       "SELECT, INSERT, UPDATE",
+	"asset_versions": "SELECT, INSERT (tenant_id, id, asset_id, seq, object_key, sha256, size_bytes, scan_state), UPDATE (scan_state)", // publication only via bb.publish_version
+	"policies":       "SELECT, INSERT",                                                                                                 // edits only via bb.update_policy (DATA-03)
 	"rooms":          "SELECT, INSERT, UPDATE",
 	"grants":         "SELECT, INSERT, UPDATE",
 	"invitations":    "SELECT, INSERT, UPDATE",
@@ -97,7 +98,7 @@ func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 	r := pgx.Identifier{role}.Sanitize()
 	stmts := []string{
 		"GRANT USAGE ON SCHEMA bb TO " + r,
-		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text) TO " + r,
+		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid) TO " + r,
 	}
 	for tbl, priv := range appPrivileges {
 		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))

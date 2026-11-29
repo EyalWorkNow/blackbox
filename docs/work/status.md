@@ -44,7 +44,7 @@ Roles: BE,SEC · Prerequisites: FOUND,THREAT
 |---|---|---|---|---|
 | DATA-01 | Design schema | ERD and migrations enforce tenant-scoped foreign keys. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-01-02.md |
 | DATA-02 | Enforce tenant scope | Two-tenant negative tests for every query and mutation. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-01-02.md |
-| DATA-03 | Implement transaction boundaries | Concurrent updates do not lose policy changes. | INTEGRATION_TESTED (local PG 18.7) · AI_REVIEWED pending · awaiting human SEC | DATA-03.md |
+| DATA-03 | Implement transaction boundaries | Concurrent updates do not lose policy changes. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-03.md |
 | DATA-04 | Design deletion lifecycle | Legal hold blocks purge and restore does not resurrect revoked access. | NOT_STARTED | — |
 
 ## IAM — Identity and sessions
