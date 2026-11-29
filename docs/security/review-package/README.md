@@ -40,7 +40,7 @@ The order follows the release gates (MASTER_DIRECTIVE §20) and blast radius. Es
   - `docs/adr/0001…0005` (main)
   - `0006-kas-enforcement-path.md` (#14)
   - `0007-secrets-vault-and-broker.md` (#11)
-  - `0007-e2ee-protocol.md` (#12): **number collision**, DOC-F-1
+  - `0008-e2ee-protocol.md` (#12; renumbered from 0007, DOC-F-1 resolved)
   - `0013-crypto-agility.md` (this PR)
   - `0014-mobile-architecture.md` (this PR)
   - All are *proposed*.
@@ -112,7 +112,7 @@ Severities are the authoring agents' own views, not a human rating. "Open" means
 | DESK-1 | #6 `C-desktop.md` §4 | Decryption is **stubbed**: `bbhelper-stub` always denies | open (integrate the #14 helper) |
 | DESK-2 | #6 `DESKTOP-03.md` | Plaintext is not zeroized after hand-out | open |
 | DESK-3 | #10 G8 | macOS desktop not in CI; no install, update, uninstall or crash tests; builds unsigned (HB-6) | open |
-| DOC-F-1 | this PR | **ADR number collision**: `0007-secrets-vault-and-broker.md` (#11) and `0007-e2ee-protocol.md` (#12) | open: renumber one on merge (needs a decision on which) |
+| DOC-F-1 | this PR | **ADR number collision**: `0007-secrets-vault-and-broker.md` (#11) and `0007-e2ee-protocol.md` (#12) | **resolved**: E2EE renumbered to `0008-e2ee-protocol.md` before #12 merged (vault ADR keeps 0007) |
 | DOC-F-2 | `crypto-inventory.md` | Scope tokens, ledger MACs and answers, and cursors have no key id or version | open (ADR-0013 §2) |
 | DOC-F-3 | `crypto-inventory.md` | Ad-hoc `subKey` KDF | open (low) |
 | DOC-F-4 | `crypto-inventory.md` | Symmetric ledger MAC: every verifier can forge | open (design question) |
