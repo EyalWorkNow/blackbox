@@ -1,0 +1,295 @@
+//! DESKTOP-01: untrusted web content cannot call privileged native commands.
+//!
+//! These tests drive Tauri's own IPC entry point (`Webview::on_message`, the
+//! function the WebView's IPC protocol handler calls) on the mock runtime, with
+//! the app's real compiled ACL (`generate_context!` embeds
+//! capabilities/default.json and the app manifest from build.rs) and the app's
+//! real command handlers (`blackbox_viewer_lib::configure`). They exercise:
+//!   - origin checks (local app origin vs remote / file / data / dev-port URLs),
+//!   - window-label checks (only `main` is granted),
+//!   - the per-launch invoke key (injected into the main frame only, so a
+//!     same-origin iframe or foreign script without it gets no response),
+//!   - unknown app commands and core plugin commands not in the allowlist,
+//!   - malformed arguments on every granted command.
+//!
+//! What they do NOT exercise: the WebView engine itself (that it sends a
+//! truthful Origin header per frame, that CSP blocks frames). That part is the
+//! WebView2/WKWebView's job and is covered only by config tests + upstream.
+
+use blackbox_viewer_lib::{Ctx, MAIN_WINDOW, configure};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
+use tauri::webview::InvokeRequest;
+use tauri::{App, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+/// Counts how often the native picker ran (i.e. `pick_file` really executed).
+static PICKS: AtomicUsize = AtomicUsize::new(0);
+fn counting_picker() -> Option<std::path::PathBuf> {
+    PICKS.fetch_add(1, Ordering::SeqCst);
+    None
+}
+/// Picker for tests where `pick_file` must never execute (own counter, so
+/// tests running in parallel do not interfere).
+static FORBIDDEN_PICKS: AtomicUsize = AtomicUsize::new(0);
+fn forbidden_picker() -> Option<std::path::PathBuf> {
+    FORBIDDEN_PICKS.fetch_add(1, Ordering::SeqCst);
+    None
+}
+
+fn app() -> App<MockRuntime> {
+    app_with(counting_picker)
+}
+
+fn app_with(picker: blackbox_viewer_lib::Picker) -> App<MockRuntime> {
+    // No helper: any open would deny DEPENDENCY_UNAVAILABLE.
+    configure(mock_builder(), Ctx::new(None, picker))
+        .build(tauri::generate_context!())
+        .expect("mock app")
+}
+
+fn window(app: &App<MockRuntime>, label: &str) -> WebviewWindow<MockRuntime> {
+    WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .build()
+        .expect("window")
+}
+
+/// The origin the app's own page has in a release build on this platform.
+fn local_origin() -> &'static str {
+    if cfg!(windows) {
+        "http://tauri.localhost"
+    } else {
+        "tauri://localhost"
+    }
+}
+
+fn req(cmd: &str, url: &str, body: Value, key: &str) -> InvokeRequest {
+    InvokeRequest {
+        cmd: cmd.into(),
+        callback: CallbackFn(0),
+        error: CallbackFn(1),
+        url: url.parse().unwrap(),
+        body: InvokeBody::Json(body),
+        headers: Default::default(),
+        invoke_key: key.into(),
+    }
+}
+
+fn call(
+    w: &WebviewWindow<MockRuntime>,
+    cmd: &str,
+    url: &str,
+    body: Value,
+) -> Result<InvokeResponseBody, Value> {
+    get_ipc_response(w, req(cmd, url, body, INVOKE_KEY))
+}
+
+fn json_ok(r: Result<InvokeResponseBody, Value>) -> Value {
+    r.expect("expected success").deserialize::<Value>().unwrap()
+}
+
+fn assert_acl_denied(r: Result<InvokeResponseBody, Value>, what: &str) {
+    match r {
+        Ok(_) => panic!("{what}: command was allowed"),
+        Err(e) => {
+            let s = e.to_string();
+            println!("{what}: rejected: {s}");
+            // Debug builds explain the ACL refusal; release builds say "not allowed by ACL".
+            assert!(
+                s.contains("not allowed") || s.contains("not found"),
+                "{what}: unexpected rejection {s}"
+            );
+        }
+    }
+}
+
+#[test]
+fn local_main_window_can_call_the_three_commands() {
+    let app = app();
+    let w = window(&app, MAIN_WINDOW);
+    let st = json_ok(call(&w, "get_state", local_origin(), json!({})));
+    assert_eq!(st["status"], "idle");
+    assert_eq!(st["capture"], "unsupported");
+
+    // Granted, well-formed, but no document is waiting: fixed error, no data.
+    let r = call(
+        &w,
+        "take_document",
+        local_origin(),
+        json!({"token": "0".repeat(32)}),
+    );
+    assert_eq!(r.unwrap_err(), json!("unavailable"));
+
+    let before = PICKS.load(Ordering::SeqCst);
+    assert!(call(&w, "pick_file", local_origin(), json!({})).is_ok());
+    // The picker runs on a worker thread.
+    for _ in 0..200 {
+        if PICKS.load(Ordering::SeqCst) > before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        PICKS.load(Ordering::SeqCst) > before,
+        "pick_file did not run"
+    );
+}
+
+#[test]
+fn remote_and_foreign_origins_cannot_call_any_command() {
+    let app = app_with(forbidden_picker);
+    let w = window(&app, MAIN_WINDOW);
+    let origins = [
+        "https://evil.example/",
+        "http://evil.example/index.html",
+        "https://tauri.localhost.evil.example/",
+        "http://localhost/",
+        "http://127.0.0.1:8080/",
+        "file:///C:/Users/Public/x.html",
+        "file:///tmp/x.html",
+        "data:text/html,<script>1</script>",
+        "blob:https://evil.example/0b4f",
+    ];
+    for o in origins {
+        for (cmd, body) in [
+            ("get_state", json!({})),
+            ("take_document", json!({"token": "0".repeat(32)})),
+            ("pick_file", json!({})),
+        ] {
+            assert_acl_denied(call(&w, cmd, o, body), &format!("{cmd} from {o}"));
+        }
+    }
+}
+
+#[test]
+fn other_windows_get_no_ipc() {
+    let app = app_with(forbidden_picker);
+    let _main = window(&app, MAIN_WINDOW);
+    let other = window(&app, "popup");
+    for cmd in ["get_state", "take_document", "pick_file"] {
+        assert_acl_denied(
+            call(&other, cmd, local_origin(), json!({})),
+            &format!("{cmd} from window 'popup'"),
+        );
+    }
+}
+
+#[test]
+fn unknown_and_plugin_commands_are_rejected() {
+    let app = app_with(forbidden_picker);
+    let w = window(&app, MAIN_WINDOW);
+    let cmds = [
+        "read_file",
+        "open",
+        "eval",
+        "GET_STATE",
+        "get_state ",
+        "take_document\u{0}",
+        "plugin:fs|read_file",
+        "plugin:shell|open",
+        "plugin:http|fetch",
+        "plugin:dialog|open",
+        "plugin:event|emit",
+        "plugin:event|emit_to",
+        "plugin:app|version",
+        "plugin:window|close",
+        "plugin:window|set_content_protected",
+        "plugin:webview|create_webview_window",
+        "plugin:webview|internal_toggle_devtools",
+        "plugin:path|resolve_directory",
+        "plugin:resources|close",
+        "plugin:menu|new",
+        "plugin:tray|new",
+        "plugin:image|from_path",
+        "plugin:opener|open_url",
+    ];
+    for c in cmds {
+        assert_acl_denied(call(&w, c, local_origin(), json!({})), c);
+    }
+}
+
+#[test]
+fn malformed_arguments_are_rejected_with_fixed_error() {
+    let app = app_with(forbidden_picker);
+    let w = window(&app, MAIN_WINDOW);
+    let invalid = json!("INVALID_REQUEST");
+
+    for body in [
+        json!({"x": 1}),
+        json!(null),
+        json!([]),
+        json!("s"),
+        json!({"pad": "a".repeat(300)}),
+    ] {
+        assert_eq!(
+            call(&w, "get_state", local_origin(), body.clone()).unwrap_err(),
+            invalid,
+            "get_state {body}"
+        );
+        assert_eq!(
+            call(&w, "pick_file", local_origin(), body.clone()).unwrap_err(),
+            invalid,
+            "pick_file {body}"
+        );
+    }
+    for body in [
+        json!({}),
+        json!({"token": 1}),
+        json!({"token": null}),
+        json!({"token": "ZZ"}),
+        json!({"token": "0".repeat(32), "path": "C:\\Windows\\win.ini"}),
+        json!({"token": "../../../../etc/passwd"}),
+        json!({"token": "A".repeat(32)}),
+        json!({"token": "0".repeat(100_000)}),
+    ] {
+        assert_eq!(
+            call(&w, "take_document", local_origin(), body.clone()).unwrap_err(),
+            invalid,
+            "take_document {body}"
+        );
+    }
+    // Raw (binary) bodies are never accepted.
+    let mut r = req("take_document", local_origin(), json!({}), INVOKE_KEY);
+    r.body = InvokeBody::Raw(b"{\"token\":\"00000000000000000000000000000000\"}".to_vec());
+    assert_eq!(get_ipc_response(&w, r).unwrap_err(), invalid);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        FORBIDDEN_PICKS.load(Ordering::SeqCst),
+        0,
+        "a malformed pick_file must not run"
+    );
+}
+
+/// A frame without the per-launch invoke key (any iframe, since Tauri injects
+/// the key into the main frame only) gets no response at all, and the command
+/// does not run, even with a local origin and a granted command.
+#[test]
+fn requests_without_the_invoke_key_are_dropped() {
+    let app = app_with(forbidden_picker);
+    let w = window(&app, MAIN_WINDOW);
+
+    for key in ["", "wrong", "__TAURI_INVOKE_KEY__"] {
+        for cmd in ["get_state", "pick_file"] {
+            let (tx, rx) = mpsc::channel();
+            w.as_ref().clone().on_message(
+                req(cmd, local_origin(), json!({}), key),
+                Box::new(move |_, _, resp, _, _| {
+                    let _ = tx.send(matches!(resp, tauri::ipc::InvokeResponse::Ok(_)));
+                }),
+            );
+            // Dropped means: no response within the window.
+            if let Ok(ok) = rx.recv_timeout(Duration::from_millis(300)) {
+                panic!("{cmd} with key {key:?} got a response (ok={ok})");
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        FORBIDDEN_PICKS.load(Ordering::SeqCst),
+        0,
+        "keyless pick_file must not run"
+    );
+}

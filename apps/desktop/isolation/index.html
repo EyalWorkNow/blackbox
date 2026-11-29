@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>isolation</title>
+  </head>
+  <body>
+    <!-- Tauri isolation pattern (DESKTOP-01): every IPC message from the main
+         page passes through this sandboxed frame before it is encrypted and
+         sent to the native side. -->
+    <script src="index.js"></script>
+  </body>
+</html>
