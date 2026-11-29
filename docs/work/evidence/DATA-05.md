@@ -2,7 +2,7 @@
 
 - Date: 2026-11-29 · Author: Claude (BE, workstream A) · Branch `data/grant-lifecycle` (based on main 3ae5533 = DATA-04 squash)
 - Evidence level: **ADVERSARIAL_TESTED** (local: PostgreSQL 18.7 + RustFS 1.0.6). Not AI-reviewed by a second agent. Not HUMAN_REVIEWED (OPEN-003).
-- Acceptance: *A grant inserted or edited directly in the main database does not authorize a key release; expiry uses the DB clock; restore replays creation in seq order.*
+- Acceptance: *A grant inserted or edited directly in the main database does not authorize a key release; a grant expired by either the DB or the host clock is denied (revised in review R1; originally DB clock only); restore replays creation in seq order.*
 - Design and limits: `docs/security/revocation-recovery.md` §7. Guarantees: `docs/security/data-guarantees.md` §3a.
 
 ## What changed
