@@ -56,3 +56,14 @@ Periodically checkpoint `(seq, hash)` of the ledger head to **WORM storage**: S3
 - **Residual:** a rollback within the checkpoint interval, and an attacker who controls the WORM account or the KMS key.
 - **What we will never claim:** protection against a rollback of *every* anchor together.
 - **Status:** RESEARCHED/DESIGNED. Needs an infra decision (cloud account, KMS), so it is on the human-decision list.
+
+## 6. AI review round 2 (2026-11-29) → fixes
+| Finding as reported | Verified reality | Fix | Test / mutation |
+|---|---|---|---|
+| H1: `;` in `detail` lets a caller forge facts inside an authentic answer | **Forgery as described was not reachable**: the payload needs `|`, which the old CHECK already rejected. **Real:** a `;`-only detail reached the ledger and made every later answer for that target "malformed", a permanent deny (DoS) | ledger CHECK `detail ~ '^[a-z0-9_]{0,32}$'` (closed alphabet); enum and format validation in check mode; parser checks kind/detail format and strict seq order ≤ head | `TestAuthorityReviewR2/H1`. R12' (old CHECK) → `ledger accepted detail "x;y"`. R12'' (enum check removed) survives: the ledger CHECK alone blocks it (two layers) |
+| H2: non-canonical UUIDs fail open (uppercase id never matches the ledger's facts) | **Real fail-open**: the DB says active, the ledger says tombstoned, an uppercase id got ALLOW | `AccessAllowed` accepts canonical lowercase UUIDs only | `TestAuthorityReviewR2/H2` (DB active, ledger tombstoned). R13 → `upper-case asset id: allowed=true` |
+| M1: candidate grants come from the main DB; a *fabricated* grant row is not in the ledger | Needs direct write access to the main DB: the superuser/DBA case (RR-1). A restore cannot create it | **Not fixed**; documented. Hardening option: ledger `grant.create` and require it per candidate | — |
+| M2: last-write-wins in `ledgerPermits` | Real | `removed` is permanent; the shortest expiry wins | `TestLedgerPermits` new cases |
+| L1: expiry uses the app clock; a skewed ledger clock can make a passed check fail live (poisoned entry) | Real | expiry uses the DB's `now()`; live validation uses `greatest(ledger time, now())` | full suite |
+| L2: scheduler widening applies to UPDATE/DELETE; incomplete role check | Real (blocked today only by missing privileges) | restrictive guard split per command, widening SELECT-only; the role must hold nothing else in `bb` | `TestAuthorityReviewR2/L2` (role given UPDATE writes 0 rows; a role with other privileges is refused). R14 single layer survives (the permissive policy is the second layer); R14' both layers → caught |
+| Tests passing for the wrong reason | The first H2 test was vacuous (DB also denied) | rebuilt with DB/ledger divergence | R13 |

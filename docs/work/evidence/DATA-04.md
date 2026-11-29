@@ -105,3 +105,11 @@ The listing role is refused (42501) on: other columns, other tables, UPDATE, the
 Mutations:
 - **R10** (full SELECT for the role) → `SELECT owner_id … want 42501, got ""`.
 - **R11** (guard not widened) → `due=[]`.
+
+## AI review round 2 (revocation authority + scheduler)
+See `docs/security/revocation-recovery.md` §6:
+- 2 High, 2 Med and 2 Low reported.
+- H1 verified as a DoS, not a forgery. H2 was a real fail-open. Both are fixed, with tests and mutations.
+- M1 is out of model (RR-1) and documented.
+
+Suite: `ok …/internal/db 26.785s`. `make ci` green.

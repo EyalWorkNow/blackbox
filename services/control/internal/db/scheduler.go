@@ -16,9 +16,15 @@ func GrantPurgeScheduler(ctx context.Context, owner *pgx.Conn, role string) erro
 	r := pgx.Identifier{role}.Sanitize()
 	return pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
 		var bad bool
-		if err := tx.QueryRow(ctx, `SELECT rolsuper OR rolbypassrls OR has_table_privilege(oid, 'bb.workspaces', 'SELECT')
-			OR pg_has_role(oid, (SELECT relowner FROM pg_class WHERE oid = 'bb.assets'::regclass), 'MEMBER')
-			FROM pg_roles WHERE rolname = $1`, role).Scan(&bad); err != nil {
+		// Refuse any role that already holds anything in bb (beyond the two
+		// PUBLIC-readable role listings): the scheduler must be dedicated.
+		if err := tx.QueryRow(ctx, `SELECT r.rolsuper OR r.rolbypassrls
+			OR pg_has_role(r.oid, (SELECT relowner FROM pg_class WHERE oid = 'bb.assets'::regclass), 'MEMBER')
+			OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			           WHERE n.nspname = 'bb' AND c.relkind = 'r' AND c.relname NOT IN ('outbox_relay', 'purge_scheduler')
+			             AND (has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+			                  OR has_any_column_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')))
+			FROM pg_roles r WHERE r.rolname = $1`, role).Scan(&bad); err != nil {
 			return err
 		}
 		if bad {

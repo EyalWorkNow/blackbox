@@ -255,6 +255,7 @@ BEGIN
     IF p_dry THEN RETURN 'change'; END IF;
     UPDATE bb.assets SET legal_hold = (p_detail = 'on'), version = version + 1 WHERE id = aid;
   WHEN 'asset.retention' THEN
+    IF p_detail !~ '^[0-9]{1,19}$' THEN RAISE EXCEPTION 'retention detail must be unix microseconds' USING ERRCODE = '22023'; END IF;
     v := pg_catalog.to_timestamp(p_detail::pg_catalog.int8 / 1000000.0);
     IF a.retain_until IS NOT DISTINCT FROM v THEN RETURN 'noop'; END IF;
     IF a.retain_until > v AND NOT p_priv THEN
@@ -268,6 +269,7 @@ BEGIN
     IF p_dry THEN RETURN 'change'; END IF;
     UPDATE bb.grants SET revoked_at = p_at WHERE id = p_target;
   WHEN 'grant.expiry' THEN
+    IF p_detail !~ '^[0-9]{1,19}$' THEN RAISE EXCEPTION 'expiry detail must be unix microseconds' USING ERRCODE = '22023'; END IF;
     v := pg_catalog.to_timestamp(p_detail::pg_catalog.int8 / 1000000.0);
     SELECT g.expires_at::pg_catalog.text INTO cur FROM bb.grants g WHERE g.id = p_target;
     IF NOT FOUND THEN RAISE EXCEPTION 'grant not found' USING ERRCODE = 'BB404'; END IF;
@@ -281,6 +283,9 @@ BEGIN
     END IF;
     UPDATE bb.grants SET expires_at = v WHERE id = p_target;
   WHEN 'membership.status' THEN
+    IF p_detail IS NULL OR p_detail NOT IN ('active', 'suspended', 'removed') THEN
+      RAISE EXCEPTION 'invalid membership status' USING ERRCODE = '22023';
+    END IF;
     SELECT m.status INTO cur FROM bb.memberships m WHERE m.id = p_target;
     IF NOT FOUND THEN RAISE EXCEPTION 'membership not found' USING ERRCODE = 'BB404'; END IF;
     IF cur = p_detail THEN RETURN 'noop'; END IF;
@@ -289,6 +294,9 @@ BEGIN
     IF p_dry THEN RETURN 'change'; END IF;
     UPDATE bb.memberships SET status = p_detail, version = version + 1 WHERE id = p_target;
   WHEN 'device.state' THEN
+    IF p_detail IS NULL OR p_detail NOT IN ('pending', 'approved', 'suspended', 'revoked') THEN
+      RAISE EXCEPTION 'invalid device state' USING ERRCODE = '22023';
+    END IF;
     SELECT d.state INTO cur FROM bb.devices d WHERE d.id = p_target;
     IF NOT FOUND THEN RAISE EXCEPTION 'device not found' USING ERRCODE = 'BB404'; END IF;
     IF cur = p_detail THEN RETURN 'noop'; END IF;
@@ -364,7 +372,10 @@ BEGIN
     RETURN 'skipped';
   END IF;
   BEGIN
-    res := bb.apply_kind(p_kind, p_target, p_detail, t, false, priv, p_seq);
+    -- live: validate at the later of ledger time and DB time (a check that passed at
+    -- now() must not fail because the ledger clock is behind); replay: ledger time.
+    res := bb.apply_kind(p_kind, p_target, p_detail,
+                         CASE WHEN p_mode = 'live' THEN greatest(t, pg_catalog.now()) ELSE t END, false, priv, p_seq);
   EXCEPTION WHEN OTHERS THEN
     IF p_mode <> 'replay' THEN
       RAISE;

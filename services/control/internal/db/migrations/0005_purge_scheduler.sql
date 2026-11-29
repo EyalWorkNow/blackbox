@@ -15,8 +15,15 @@ AS $$
                  WHERE r.rolname = current_user)
 $$;
 
+-- The restrictive guard is split per command so the widening applies to SELECT only:
+-- even a role later given write privileges cannot use the scheduler listing to write.
 DROP POLICY tenant_guard ON bb.assets;
-CREATE POLICY tenant_guard ON bb.assets AS RESTRICTIVE
-  USING (tenant_id = (SELECT bb.current_tenant()) OR (SELECT bb.is_purge_scheduler()))
+CREATE POLICY tenant_guard ON bb.assets AS RESTRICTIVE FOR SELECT
+  USING (tenant_id = (SELECT bb.current_tenant()) OR (SELECT bb.is_purge_scheduler()));
+CREATE POLICY tenant_guard_insert ON bb.assets AS RESTRICTIVE FOR INSERT
   WITH CHECK (tenant_id = (SELECT bb.current_tenant()));
+CREATE POLICY tenant_guard_update ON bb.assets AS RESTRICTIVE FOR UPDATE
+  USING (tenant_id = (SELECT bb.current_tenant())) WITH CHECK (tenant_id = (SELECT bb.current_tenant()));
+CREATE POLICY tenant_guard_delete ON bb.assets AS RESTRICTIVE FOR DELETE
+  USING (tenant_id = (SELECT bb.current_tenant()));
 CREATE POLICY scheduler_read ON bb.assets AS PERMISSIVE FOR SELECT USING ((SELECT bb.is_purge_scheduler()));

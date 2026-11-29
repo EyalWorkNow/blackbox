@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -263,5 +264,111 @@ func TestRevocationAuthority(t *testing.T) {
 			t.Fatal("limitation no longer reproduces — update revocation-recovery.md and this test")
 		}
 		t.Log("KNOWN LIMITATION reproduced: joint rollback of DB+ledger resurrects the revoked grant (needs an external anchor)")
+	})
+}
+
+// AI review r2 of the revocation authority: one test per finding.
+func TestAuthorityReviewR2(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entries := func() int {
+		all, err := l.ledger.Since(ctx, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(all)
+	}
+
+	t.Run("H1 separators cannot be smuggled into a fact", func(t *testing.T) {
+		asset, _, _ := l.newAsset(t, a, 0)
+		if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		n0 := entries()
+		forged := "x;99|" + a.id + "|asset.restore|" + asset + "|"
+		if _, err := l.app.SetMembershipStatus(ctx, a.id, a.mem, forged); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("injected detail must be refused before the ledger: %v", err)
+		}
+		if n := entries(); n != n0 {
+			t.Fatalf("injected request reached the ledger (%d → %d)", n0, n)
+		}
+		if _, err := l.ledger.Append(ctx, a.id, "membership.status", a.mem, forged); err == nil {
+			t.Fatal("ledger accepted a detail with separators")
+		}
+		// The variant that was actually reachable: ';' alone (the old CHECK only
+		// excluded '|'). It made every later answer for that membership
+		// "malformed" — a permanent deny, since the ledger is append-only.
+		for _, d := range []string{"x;y", "active;"} {
+			if _, err := l.app.SetMembershipStatus(ctx, a.id, a.mem, d); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("detail %q must be refused before the ledger: %v", d, err)
+			}
+			if _, err := l.ledger.Append(ctx, a.id, "membership.status", a.mem, d); err == nil {
+				t.Fatalf("ledger accepted detail %q", d)
+			}
+		}
+		if n := entries(); n != n0 {
+			t.Fatalf("separator payloads reached the ledger (%d → %d)", n0, n)
+		}
+		if ok, err := l.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); ok || err != nil {
+			t.Fatalf("tombstoned asset: allowed=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("H2 non-canonical ids are refused, not silently unmatched", func(t *testing.T) {
+		// The DB must say "active" while the ledger says "tombstoned" (as after a
+		// restore), otherwise the DB alone would deny and the test would be vacuous.
+		asset, _, _ := l.newAsset(t, a, 0)
+		failing := l.app
+		failing.afterAppend = func() error { return errors.New("simulated crash") }
+		if _, err := failing.Tombstone(ctx, a.id, asset); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatal(err)
+		}
+		if st, _ := l.state(t, a.id, asset); st != "active" {
+			t.Fatalf("setup: DB state %s", st)
+		}
+		up := strings.ToUpper(asset)
+		ok, err := l.app.AccessAllowed(ctx, a.id, up, a.mem, "view")
+		if ok || err == nil {
+			t.Fatalf("upper-case asset id: allowed=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("L2 the scheduler widening is SELECT-only, even for a role given write privileges", func(t *testing.T) {
+		role, pass := "bb_purge_"+randHex(4), randHex(16)
+		mustExec(t, l.super, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", role, pass))
+		l.extra = append(l.extra, role)
+		oc, err := l.owner.Pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oc.Release()
+		if err := GrantPurgeScheduler(ctx, oc.Conn(), role); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := oc.Exec(ctx, "GRANT UPDATE (legal_hold) ON bb.assets TO "+role); err != nil { // a later mistake
+			t.Fatal(err)
+		}
+		c, err := pgx.Connect(ctx, withUser(t, l.dsn, l.dbName, role, pass, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close(ctx)
+		tag, err := c.Exec(ctx, `UPDATE bb.assets SET legal_hold = true`)
+		if err != nil || tag.RowsAffected() != 0 {
+			t.Fatalf("scheduler role wrote through the widened policy: rows=%d err=%v", tag.RowsAffected(), err)
+		}
+		other := "bb_purge_" + randHex(4)
+		mustExec(t, l.super, fmt.Sprintf("CREATE ROLE %s NOLOGIN", other))
+		l.extra = append(l.extra, other)
+		if _, err := oc.Exec(ctx, "GRANT USAGE ON SCHEMA bb TO "+other+"; GRANT SELECT ON bb.grants TO "+other); err != nil {
+			t.Fatal(err)
+		}
+		if err := GrantPurgeScheduler(ctx, oc.Conn(), other); err == nil {
+			t.Fatal("role with other bb privileges accepted as scheduler")
+		}
 	})
 }

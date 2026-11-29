@@ -34,6 +34,8 @@ func TestLedgerPermits(t *testing.T) {
 		{"foreign tenant fact", []ledger.Fact{{TenantID: "other", Kind: ledger.AssetHold, TargetID: as, Detail: "on"}}, []string{g1}, false},
 		{"unknown kind", []ledger.Fact{f("asset.teleport", as, "")}, []string{g1}, false},
 		{"hold does not deny access", []ledger.Fact{f(ledger.AssetHold, as, "on")}, []string{g1}, true},
+		{"removed is permanent", []ledger.Fact{f(ledger.MembershipState, m, "removed"), f(ledger.MembershipState, m, "active")}, []string{g1}, false},
+		{"shortest expiry wins", []ledger.Fact{past, {TenantID: tn, Kind: ledger.GrantExpiry, TargetID: g1, Detail: "99999999999999999"}}, []string{g1}, false},
 	} {
 		if got := ledgerPermits(c.facts, tn, as, m, c.grants, now); got != c.want {
 			t.Errorf("%s: got %v want %v", c.name, got, c.want)

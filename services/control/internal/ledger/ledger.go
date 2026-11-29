@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,7 +73,7 @@ CREATE TABLE IF NOT EXISTS entries (
   tenant_id  uuid NOT NULL,
   kind       text NOT NULL CHECK (kind ~ '^[a-z_]+\.[a-z_]+$'),
   target_id  uuid NOT NULL,
-  detail     text NOT NULL DEFAULT '' CHECK (length(detail) <= 64 AND detail !~ '[|]'),
+  detail     text NOT NULL DEFAULT '' CHECK (detail ~ '^[a-z0-9_]{0,32}$'), -- closed alphabet: no separators can be smuggled into answers
   at         timestamptz NOT NULL,
   prev_hash  bytea NOT NULL CHECK (length(prev_hash) = 32),
   hash       bytea NOT NULL UNIQUE CHECK (length(hash) = 32),
@@ -238,6 +239,11 @@ func (s Store) Since(ctx context.Context, seq int64, afterHash []byte) ([]Entry,
 	return out, nil
 }
 
+var (
+	factKind   = regexp.MustCompile(`^[a-z_]+\.[a-z_]+$`)
+	factDetail = regexp.MustCompile(`^[a-z0-9_]{0,32}$`)
+)
+
 // Fact is one ledger entry about a target, as returned by TargetState.
 type Fact struct {
 	Seq                              int64
@@ -272,15 +278,17 @@ func (s Store) TargetState(ctx context.Context, targets []string) (head int64, f
 	if text == "" {
 		return head, nil, nil
 	}
+	var last int64
 	for _, row := range strings.Split(text, ";") {
-		f := strings.SplitN(row, "|", 5)
-		if len(f) != 5 {
+		f := strings.Split(row, "|")
+		if len(f) != 5 || !factKind.MatchString(f[2]) || !factDetail.MatchString(f[4]) {
 			return 0, nil, fmt.Errorf("%w: malformed fact", ErrTampered)
 		}
 		seq, err := strconv.ParseInt(f[0], 10, 64)
-		if err != nil {
-			return 0, nil, fmt.Errorf("%w: malformed fact", ErrTampered)
+		if err != nil || seq <= last || seq > head {
+			return 0, nil, fmt.Errorf("%w: fact sequence out of order", ErrTampered)
 		}
+		last = seq
 		facts = append(facts, Fact{Seq: seq, TenantID: f[1], Kind: f[2], TargetID: f[3], Detail: f[4]})
 	}
 	return head, facts, nil

@@ -174,10 +174,19 @@ func (l Lifecycle) DeleteObject(ctx context.Context, tenant, version string, sto
 // answer not authentic → ErrAuthzPending (deny). Not covered: a rollback of
 // the main database AND the ledger together (docs/security/revocation-recovery.md).
 func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (bool, error) {
+	// Facts are matched by string: only the canonical lowercase form is accepted
+	// (PostgreSQL would also accept upper-case, braced or hyphen-less ids, which
+	// would silently never match the ledger's canonical ids).
+	for _, id := range []string{tenant, asset, membership} {
+		if !uuidRe.MatchString(id) {
+			return false, errors.New("db: ids must be canonical lowercase UUIDs")
+		}
+	}
 	var dbOK bool
 	var grants []string
+	var dbNow time.Time
 	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3)`, asset, membership, action).Scan(&dbOK); err != nil || !dbOK {
+		if err := tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3), now()`, asset, membership, action).Scan(&dbOK, &dbNow); err != nil || !dbOK {
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT id::text FROM bb.grants WHERE asset_id = $1 AND membership_id = $2
@@ -194,7 +203,7 @@ func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership,
 	if err != nil {
 		return false, fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
 	}
-	return ledgerPermits(facts, tenant, asset, membership, grants, time.Now()), nil
+	return ledgerPermits(facts, tenant, asset, membership, grants, dbNow), nil // the DB clock, same as its own expiry check
 }
 
 // ledgerPermits evaluates the ledger's facts (in seq order) for one decision.
@@ -202,7 +211,7 @@ func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership,
 func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants []string, now time.Time) bool {
 	revoked := map[string]bool{}
 	expiry := map[string]int64{}
-	assetGone, purged, offboarded := false, false, false
+	assetGone, purged, offboarded, removed := false, false, false, false
 	member := ""
 	for _, f := range facts {
 		if f.TenantID != tenant {
@@ -224,6 +233,7 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 		case ledger.MembershipState:
 			if f.TargetID == membership {
 				member = f.Detail
+				removed = removed || f.Detail == "removed" // permanent, whatever follows
 			}
 		case ledger.GrantRevoke:
 			revoked[f.TargetID] = true
@@ -232,14 +242,16 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 			if err != nil {
 				return false
 			}
-			expiry[f.TargetID] = us
+			if e, ok := expiry[f.TargetID]; !ok || us < e {
+				expiry[f.TargetID] = us // the shortest expiry ever recorded wins
+			}
 		case ledger.AssetHold, ledger.AssetRetention, ledger.DeviceState, ledger.ObjectDeleted:
 			// no effect on this decision
 		default:
 			return false
 		}
 	}
-	if offboarded || assetGone || (member != "" && member != "active") {
+	if offboarded || assetGone || removed || (member != "" && member != "active") {
 		return false
 	}
 	for _, g := range grants {
