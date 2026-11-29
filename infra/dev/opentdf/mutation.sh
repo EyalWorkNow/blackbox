@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# make ent-mutation: mutation checks. Each mutant breaks one security check in the source,
+# runs the full demo from a clean state, and is KILLED only if the demo fails at the step
+# that guards that check. Sources are always restored. MUTANTS=M1,M3 runs a subset.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+ROOT=$(cd "$HERE/../../.." && pwd)
+GW=services/bbhelper/internal/gateway/gateway.go
+DEC=services/bbhelper/internal/decision/decision.go
+CTL=services/control/cmd/bbkasdecide/main.go
+# id ^ file ^ exact original ^ replacement ^ step that must fail ^ meaning  ('^' separates: patterns contain '|')
+MUTANTS_TABLE=$(cat <<'T'
+M1^DEC^		return false, ErrPending^		return true, nil^U^gateway fails OPEN when the DB is not reconciled
+M2^GW^	case !ok:^	case !ok && false:^E1^gateway ignores a control-plane deny
+M3^GW^		if tenant != "" && (d.Tenant != tenant || d.Asset != asset) {^		if tenant != "" && asset != "" && false {^I4^gateway accepts several tenants/assets in one rewrap
+M4^CTL^		if clientID(r) != GatewayClient {^		if clientID(r) == "" {^T5^control plane accepts any dev-CA client cert for decisions
+M5^CTL^		res, err := d.Revoke(r.Context(), in.Tenant, in.Grant)^		res, err := "change", error(nil)^7^revoke endpoint reports success without the ledgered revocation
+T
+)
+only=${MUTANTS:-}
+killed=0; total=0
+while IFS='^' read -r id f orig repl want what; do
+  [ -z "$id" ] && continue
+  if [ -n "$only" ] && [[ ",$only," != *",$id,"* ]]; then continue; fi
+  total=$((total+1))
+  case $f in GW) file=$GW;; DEC) file=$DEC;; CTL) file=$CTL;; esac
+  src="$ROOT/$file"; bak="$HERE/.state-mut.orig"; log="$HERE/.state-mutation-$id.log"
+  cp "$src" "$bak"
+  trap 'cp "$bak" "$src"' EXIT
+  if ! ORIG="$orig" REPL="$repl" python3 -c 'import os,sys
+p=sys.argv[1]; s=open(p).read(); o=os.environ["ORIG"]; r=os.environ["REPL"]
+assert s.count(o)==1, "target must occur exactly once"
+open(p,"w").write(s.replace(o,r))' "$src"; then
+    echo "mutation $id: target not found in $file" >&2; cp "$bak" "$src"; exit 2
+  fi
+  echo "mutation $id ($what): $file"; diff "$bak" "$src" | sed 's/^/    /'
+  bash "$HERE/demo.sh" >"$log" 2>&1; rc=$?
+  cp "$bak" "$src"; trap - EXIT
+  if grep -q "stack failed to start" "$log"; then
+    echo "mutation $id: INVALID (mutant did not build or the stack did not start; see $log)" >&2
+  elif [ "$rc" -ne 0 ] && grep -q "STEP $want FAILED" "$log"; then
+    echo "mutation $id: KILLED at step $want ($(grep -m1 "FAIL \[" "$log" | cut -c1-160))"; killed=$((killed+1))
+  else
+    echo "mutation $id: SURVIVED or failed elsewhere (rc=$rc; first failure: $(grep -m1 'FAILED' "$log" | cut -c1-120))" >&2
+  fi
+done <<<"$MUTANTS_TABLE"
+echo "mutation: $killed/$total killed"
+[ "$killed" -eq "$total" ]
