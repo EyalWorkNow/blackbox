@@ -89,7 +89,7 @@ var appPrivileges = map[string]string{
 	"asset_versions": "SELECT, INSERT (tenant_id, id, asset_id, seq, object_key, sha256, size_bytes, scan_state), UPDATE (scan_state)", // publication only via bb.publish_version
 	"policies":       "SELECT, INSERT",                                                                                                 // edits only via bb.update_policy (DATA-03)
 	"rooms":          "SELECT, INSERT, UPDATE",
-	"grants":         "SELECT, INSERT", // revocation/expiry only via bb.apply_entry
+	"grants":         "SELECT", // creation only via bb.stage_grant + bb.apply_entry (DATA-05); revocation/expiry only via bb.apply_entry
 	"invitations":    "SELECT, INSERT, UPDATE",
 	"outbox":         "SELECT, INSERT",
 }
@@ -105,7 +105,8 @@ func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 		"DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM " + strings.ReplaceAll(r, "'", "''") + "', current_database()); END $$",
 		"GRANT USAGE ON SCHEMA bb TO " + r,
 		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid), " +
-			"bb.apply_entry(bigint, text, uuid, text, timestamptz, bytea, text), bb.purge_target(uuid), bb.access_allowed(uuid, uuid, text) TO " + r,
+			"bb.apply_entry(bigint, text, uuid, text, timestamptz, bytea, text), bb.purge_target(uuid), bb.access_allowed(uuid, uuid, text), " +
+			"bb.stage_grant(uuid, uuid, uuid, text[], timestamptz, uuid) TO " + r,
 	}
 	for tbl, priv := range appPrivileges {
 		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))
@@ -164,6 +165,11 @@ func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 
+// hostClock is this process's clock. It bounds scope tokens only; it must
+// never decide grant expiry (the database clock does, see AccessAllowed).
+// Tests skew it to prove that (TestGrantClockSkew).
+var hostClock = time.Now
+
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // Scoper signs tenant scopes. Its key must equal bb.scope_key.
@@ -183,7 +189,7 @@ func (s Scoper) sign(tenantID string, binding string) (string, error) {
 	if len(s.Key) < 32 || s.TTL <= 0 {
 		return "", errors.New("scoper not configured")
 	}
-	now := time.Now
+	now := hostClock
 	if s.Now != nil {
 		now = s.Now
 	}

@@ -1,0 +1,879 @@
+//go:build integration
+
+package db
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
+	"github.com/jackc/pgx/v5"
+)
+
+// DATA-05 grant lifecycle: a grant authorizes only with a grant.create entry
+// in the revocation ledger whose digest matches the row's material.
+
+func (l *lc) decide(t *testing.T, tenant, asset, mem, action string) bool {
+	t.Helper()
+	ok, err := l.app.AccessAllowed(context.Background(), tenant, asset, mem, action)
+	if err != nil {
+		t.Fatalf("decision: %v", err)
+	}
+	return ok
+}
+
+// dbOnly is the main database's own answer, without the ledger.
+func (l *lc) dbOnly(t *testing.T, tenant, asset, mem, action string) bool {
+	t.Helper()
+	var ok bool
+	if err := l.sc.InTenant(context.Background(), l.appPool, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(context.Background(), `SELECT bb.access_allowed($1, $2, $3)`, asset, mem, action).Scan(&ok)
+	}); err != nil {
+		t.Fatalf("db-only decision: %v", err)
+	}
+	return ok
+}
+
+// dba runs statements as the schema owner with the grants triggers disabled:
+// a DBA, a restored backup or a forged row.
+func (l *lc) dba(t *testing.T, tenant string, stmts ...string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := l.sc.InTenant(ctx, l.owner.Pool, tenant, func(tx pgx.Tx) error {
+		for _, s := range append(append([]string{`ALTER TABLE bb.grants DISABLE TRIGGER USER`}, stmts...), `ALTER TABLE bb.grants ENABLE TRIGGER USER`) {
+			if _, err := tx.Exec(ctx, s); err != nil {
+				return fmt.Errorf("%s: %w", s, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (l *lc) dbNow(t *testing.T) (now time.Time) {
+	t.Helper()
+	if err := l.owner.Pool.QueryRow(context.Background(), `SELECT now()`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func (l *lc) newMember(t *testing.T, tenant string) (mem string) {
+	t.Helper()
+	var subj string
+	if err := l.app.Pool.QueryRow(context.Background(), `SELECT bb.resolve_subject('https://idp.test', $1)::text`, "u-"+randHex(6)).Scan(&subj); err != nil {
+		t.Fatal(err)
+	}
+	l.query(t, tenant, []any{&mem}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, tenant, subj)
+	return
+}
+
+func (l *lc) bareAsset(t *testing.T, tn tenantRows) (asset string) {
+	t.Helper()
+	l.query(t, tn.id, []any{&asset}, `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id) VALUES($1,$2,$3) RETURNING id::text`, tn.id, tn.ws, tn.mem)
+	return
+}
+
+// facts returns the ledger entries about target.
+func (l *lc) facts(t *testing.T, target string) (out []ledger.Entry) {
+	t.Helper()
+	all, err := l.ledger.Since(context.Background(), 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range all {
+		if e.TargetID == target {
+			out = append(out, e)
+		}
+	}
+	return
+}
+
+func (l *lc) grantRowOf(t *testing.T, tenant, id string) grantRow {
+	t.Helper()
+	var g grantRow
+	if err := l.sc.InTenant(context.Background(), l.owner.Pool, tenant, func(tx pgx.Tx) (err error) {
+		g, err = scanGrant(tx.QueryRow(context.Background(), grantCols+` WHERE id = $1`, id))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+// appendAt writes a VALID ledger entry (correct chain and MAC) whose time is
+// at: what a ledger with a skewed clock would have recorded. Ledger owner only.
+func (l *lc) appendAt(t *testing.T, tenant, kind, target, detail string, at time.Time) ledger.Entry {
+	t.Helper()
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, l.ledgerOwn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	e := ledger.Entry{TenantID: tenant, Kind: kind, TargetID: target, Detail: detail, At: at.Truncate(time.Microsecond)}
+	err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `LOCK TABLE entries IN EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		prev := make([]byte, 32)
+		if err := tx.QueryRow(ctx, `SELECT seq, hash FROM entries ORDER BY seq DESC LIMIT 1`).Scan(&e.Seq, &prev); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		e.Seq++
+		txt := e.Canonical()
+		h := sha256.Sum256(append(append([]byte{}, prev...), txt...))
+		m := hmac.New(sha256.New, l.ledgerKey)
+		m.Write([]byte(txt))
+		e.PrevHash, e.Hash, e.MAC = prev, h[:], m.Sum(nil)
+		_, err := tx.Exec(ctx, `INSERT INTO entries(seq,tenant_id,kind,target_id,detail,at,prev_hash,hash,mac) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			e.Seq, e.TenantID, e.Kind, e.TargetID, e.Detail, e.At, e.PrevHash, e.Hash, e.MAC)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func failing() error { return errors.New("simulated failure after the ledger append (commit lost)") }
+
+func TestGrantLifecycle(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	l.asOwner(t, a.id, `UPDATE bb.tenants SET tombstone_retention='0 seconds' WHERE id=$1`, a.id)
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view := func(asset, mem string) GrantSpec {
+		return GrantSpec{Asset: asset, Membership: mem, Actions: []string{"view"}}
+	}
+
+	t.Run("create: ledgered, digest agrees in SQL and Go, effective", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		id, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view", "download", "view"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := l.facts(t, id)
+		g := l.grantRowOf(t, a.id, id)
+		if len(f) != 1 || f[0].Kind != ledger.GrantCreate || f[0].Detail != grantDigest(a.id, g) {
+			t.Fatalf("ledger must hold exactly one grant.create with the Go digest; got %+v (row %+v)", f, g)
+		}
+		if strings.Join(g.Actions, ",") != "download,view" {
+			t.Fatalf("actions not normalized: %v", g.Actions)
+		}
+		if !l.decide(t, a.id, asset, a.mem, "view") || !l.decide(t, a.id, asset, a.mem, "download") || l.decide(t, a.id, asset, a.mem, "share") {
+			t.Fatal("created grant must allow exactly its actions")
+		}
+	})
+
+	t.Run("bb_app has no direct INSERT on grants", func(t *testing.T) {
+		err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, a.id, a.asset, a.mem)
+			return err
+		})
+		if pgCode(err) != "42501" {
+			t.Fatalf("app INSERT into bb.grants: want 42501, got %v", err)
+		}
+	})
+
+	t.Run("a staged but never ledgered row is pending: no access", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		var id string
+		if err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT grant_id::text FROM bb.stage_grant($1,NULL,$2,'{view}',NULL,NULL)`, asset, a.mem).Scan(&id)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if l.dbOnly(t, a.id, asset, a.mem, "view") || l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("a pending grant must not authorize")
+		}
+	})
+
+	t.Run("creation refused for an inactive target or a past expiry (DB clock)", func(t *testing.T) {
+		gone := l.bareAsset(t, a)
+		if _, err := l.app.Tombstone(ctx, a.id, gone); err != nil {
+			t.Fatal(err)
+		}
+		removed := l.newMember(t, a.id)
+		if _, err := l.app.SetMembershipStatus(ctx, a.id, removed, "removed"); err != nil {
+			t.Fatal(err)
+		}
+		for name, s := range map[string]GrantSpec{
+			"tombstoned asset": view(gone, a.mem),
+			"removed member":   view(a.asset, removed),
+			"past expiry":      {Asset: a.asset, Membership: a.mem, Actions: []string{"view"}, ExpiresAt: l.dbNow(t).Add(-time.Second)},
+			"no actions":       {Asset: a.asset, Membership: a.mem},
+		} {
+			if id, err := l.app.CreateGrant(ctx, a.id, s); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+				t.Errorf("%s: creation must be refused before the ledger (id %q, err %v)", name, id, err)
+			}
+		}
+	})
+
+	t.Run("full lifecycle: shorten, revoke, membership, asset tombstone/restore/purge", func(t *testing.T) {
+		// shorten
+		asset := l.bareAsset(t, a)
+		g, err := l.app.CreateGrant(ctx, a.id, view(asset, a.mem))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.app.ShortenGrant(ctx, a.id, g, l.dbNow(t).Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("shortened into the past must deny")
+		}
+		// revoke
+		asset = l.bareAsset(t, a)
+		if g, err = l.app.CreateGrant(ctx, a.id, view(asset, a.mem)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.app.RevokeGrant(ctx, a.id, g); err != nil {
+			t.Fatal(err)
+		}
+		if l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("revoked must deny")
+		}
+		if k := l.ledgerKinds(t, g); strings.Join(k, ",") != "grant.create,grant.revoke" {
+			t.Fatalf("ledger history of the grant: %v", k)
+		}
+		// membership suspension (reversible) and removal (permanent)
+		m := l.newMember(t, a.id)
+		asset = l.bareAsset(t, a)
+		if _, err := l.app.CreateGrant(ctx, a.id, view(asset, m)); err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range []struct {
+			status string
+			want   bool
+		}{{"suspended", false}, {"active", true}, {"removed", false}} {
+			if _, err := l.app.SetMembershipStatus(ctx, a.id, m, st.status); err != nil {
+				t.Fatal(err)
+			}
+			if got := l.decide(t, a.id, asset, m, "view"); got != st.want {
+				t.Fatalf("membership %s: allowed=%v", st.status, got)
+			}
+		}
+		if _, err := l.app.CreateGrant(ctx, a.id, view(l.bareAsset(t, a), m)); err == nil {
+			t.Fatal("no new grant for a removed membership")
+		}
+		// asset tombstone → restore → tombstone → purge
+		asset = l.bareAsset(t, a)
+		if _, err := l.app.CreateGrant(ctx, a.id, view(asset, a.mem)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil || l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatalf("tombstoned asset must deny (%v)", err)
+		}
+		if _, err := l.app.Restore(ctx, a.id, asset); err != nil || !l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatalf("restored asset: the ledgered grant works again (%v)", err)
+		}
+		if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.app.BeginPurge(ctx, a.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		if l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("purged asset must deny")
+		}
+		if _, err := l.app.Restore(ctx, a.id, asset); err == nil {
+			t.Fatal("a purged asset cannot be restored")
+		}
+	})
+
+	t.Run("KNOWN_GAP: device revocation does not reach AccessAllowed (no device input until POLICY-02)", func(t *testing.T) {
+		m := l.newMember(t, a.id)
+		var dev string
+		l.query(t, a.id, []any{&dev}, `INSERT INTO bb.devices(tenant_id,membership_id,public_key,key_assurance) VALUES($1,$2,'\x02','software') RETURNING id::text`, a.id, m)
+		asset := l.bareAsset(t, a)
+		g, err := l.app.CreateGrant(ctx, a.id, view(asset, m))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.app.SetDeviceState(ctx, a.id, dev, "revoked"); err != nil {
+			t.Fatal(err)
+		}
+		if len(l.facts(t, dev)) != 1 || len(l.facts(t, g)) != 1 {
+			t.Fatal("device revocation is ledgered and leaves the grant's own facts untouched")
+		}
+		if !l.decide(t, a.id, asset, m, "view") {
+			t.Fatal("documented gap changed: update docs/security/revocation-recovery.md §7")
+		}
+		t.Log("device revoked, membership grant still decides ALLOW: device binding belongs to POLICY-02")
+	})
+
+	t.Run("outcome unknown on create: the id is abandoned in the ledger", func(t *testing.T) {
+		ph := l.app
+		ph.afterAppend = failing
+		asset := l.bareAsset(t, a)
+		_, err := ph.CreateGrant(ctx, a.id, view(asset, a.mem))
+		if !errors.Is(err, ErrOutcomeUnknown) || !strings.Contains(err.Error(), "abandoned") {
+			t.Fatalf("want ErrOutcomeUnknown + abandoned, got %v", err)
+		}
+		all, _ := l.ledger.Since(ctx, 0, nil)
+		create, revoke := all[len(all)-2], all[len(all)-1]
+		if create.Kind != ledger.GrantCreate || revoke.Kind != ledger.GrantRevoke || create.TargetID != revoke.TargetID {
+			t.Fatalf("ledger tail: %+v %+v", create, revoke)
+		}
+		var n int
+		l.query(t, a.id, []any{&n}, `SELECT count(*) FROM bb.grants WHERE id=$1`, create.TargetID)
+		if n != 0 {
+			t.Fatal("the row must have rolled back")
+		}
+		// A DBA re-creates the row with exactly the recorded material.
+		l.dba(t, a.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','%s','{view}',%d)`,
+			a.id, create.TargetID, asset, a.mem, create.Seq))
+		if !l.dbOnly(t, a.id, asset, a.mem, "view") {
+			t.Fatal("setup: the forged row must make the DB allow on its own")
+		}
+		if l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("ABANDONED grant resurrected by a forged row")
+		}
+	})
+
+	t.Run("CreateGrantTx in a caller transaction that rolls back: AbandonGrant", func(t *testing.T) {
+		for _, abandon := range []bool{true, false} {
+			asset := l.bareAsset(t, a)
+			var id string
+			err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) (err error) {
+				if id, err = l.app.CreateGrantTx(ctx, tx, a.id, view(asset, a.mem)); err != nil {
+					return err
+				}
+				return errors.New("caller's later step failed")
+			})
+			if err == nil || id == "" {
+				t.Fatalf("setup: %v", err)
+			}
+			if abandon {
+				if err := l.app.AbandonGrant(ctx, a.id, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := l.facts(t, id)
+			l.dba(t, a.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','%s','{view}',%d)`,
+				a.id, id, asset, a.mem, f[0].Seq))
+			got := l.decide(t, a.id, asset, a.mem, "view")
+			switch {
+			case abandon && got:
+				t.Fatal("abandoned grant resurrected by a forged row")
+			case !abandon && !got:
+				t.Fatal("documented limitation changed: update docs/security/revocation-recovery.md §7")
+			case !abandon:
+				t.Log("KNOWN_LIMITATION: caller rolled back after CreateGrantTx and did not call AbandonGrant → a DBA who rebuilds the exact row gets access")
+			}
+		}
+	})
+}
+
+// Task 2: the main database is modified directly by its owner (a DBA, a
+// tampered backup). The ledger has no matching create fact → no key release.
+func TestGrantTampering(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a, b := l.a, l.b
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T, name, asset, mem, action string) {
+		t.Helper()
+		if !l.dbOnly(t, a.id, asset, mem, action) {
+			t.Fatalf("%s — setup: the tampered DB must allow on its own (the gap being closed)", name)
+		}
+		if l.decide(t, a.id, asset, mem, action) {
+			t.Fatalf("%s: TAMPERED grant authorized a key release", name)
+		}
+		t.Logf("%s: DB alone ALLOW → with the ledger DENY", name)
+	}
+	newGrant := func(asset, mem string, exp time.Time) string {
+		id, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: mem, Actions: []string{"view"}, ExpiresAt: exp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	t.Run("row inserted by the owner (no create fact)", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		l.dba(t, a.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','{view,download}',1)`, a.id, asset, a.mem))
+		check(t, "forged row", asset, a.mem, "view")
+	})
+	t.Run("pending row marked created by the owner (triggers ON: the guard allows NULL→seq)", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, a.id, asset, a.mem)
+		l.asOwner(t, a.id, `UPDATE bb.grants SET created_seq = 1 WHERE asset_id=$1`, asset)
+		check(t, "owner-adopted row", asset, a.mem, "view")
+	})
+	t.Run("ledgered grant moved to another asset", func(t *testing.T) {
+		src, dst := l.bareAsset(t, a), l.bareAsset(t, a)
+		g := newGrant(src, a.mem, time.Time{})
+		l.dba(t, a.id, fmt.Sprintf(`UPDATE bb.grants SET asset_id='%s' WHERE id='%s'`, dst, g))
+		check(t, "asset changed", dst, a.mem, "view")
+	})
+	t.Run("ledgered grant moved to another member", func(t *testing.T) {
+		asset, m := l.bareAsset(t, a), l.newMember(t, a.id)
+		g := newGrant(asset, a.mem, time.Time{})
+		l.dba(t, a.id, fmt.Sprintf(`UPDATE bb.grants SET membership_id='%s' WHERE id='%s'`, m, g))
+		check(t, "membership changed", asset, m, "view")
+	})
+	t.Run("ledgered grant widened (view → view,download)", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		g := newGrant(asset, a.mem, time.Time{})
+		l.dba(t, a.id, fmt.Sprintf(`UPDATE bb.grants SET actions='{download,view}' WHERE id='%s'`, g))
+		check(t, "actions widened", asset, a.mem, "download")
+		if l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("the edited row's digest no longer matches: even its original action must deny")
+		}
+	})
+	t.Run("ledgered grant's expiry extended after it passed (both columns)", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		g := newGrant(asset, a.mem, l.dbNow(t).Add(800*time.Millisecond))
+		time.Sleep(time.Second)
+		if l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("expired grant must deny")
+		}
+		l.dba(t, a.id, fmt.Sprintf(`UPDATE bb.grants SET expires_at=NULL, expires_at_initial=NULL WHERE id='%s'`, g))
+		check(t, "expiry removed", asset, a.mem, "view")
+	})
+	t.Run("revoked grant un-revoked and moved (ledger has the revocation)", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		g := newGrant(asset, a.mem, time.Time{})
+		if _, err := l.app.RevokeGrant(ctx, a.id, g); err != nil {
+			t.Fatal(err)
+		}
+		l.dba(t, a.id, fmt.Sprintf(`UPDATE bb.grants SET revoked_at=NULL WHERE id='%s'`, g))
+		check(t, "un-revoked", asset, a.mem, "view")
+	})
+	t.Run("another tenant's ledgered grant id reused in a forged row", func(t *testing.T) {
+		gA := newGrant(l.bareAsset(t, a), a.mem, time.Time{}) // tenant A's create fact exists for gA
+		bAsset := l.bareAsset(t, b)                           // no grant of its own: only the forged row can allow
+		l.dba(t, b.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','%s','{view}',1)`, b.id, gA, bAsset, b.mem))
+		if !l.dbOnly(t, b.id, bAsset, b.mem, "view") {
+			t.Fatal("setup: the forged row must make B's DB allow on its own")
+		}
+		if ok, err := l.app.AccessAllowed(ctx, b.id, bAsset, b.mem, "view"); err != nil || ok {
+			t.Fatalf("cross-tenant id reuse: allowed=%v err=%v", ok, err)
+		}
+		t.Log("forged row reusing tenant A's grant id in tenant B: DENY (facts belong to another tenant)")
+	})
+	t.Run("KNOWN_LIMITATION: DBA who also holds the ledger WRITER credential", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		id := randUUID(t, l)
+		l.dba(t, a.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','%s','{view}',1)`, a.id, id, asset, a.mem))
+		if _, err := l.ledger.Append(ctx, a.id, ledger.GrantCreate, id, grantDigest(a.id, l.grantRowOf(t, a.id, id))); err != nil {
+			t.Fatal(err)
+		}
+		if !l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("documented limitation changed: update docs/security/revocation-recovery.md §7")
+		}
+		t.Log("forged row + create entry appended with the app's ledger writer credential: ALLOW — the writer credential is a trust root")
+	})
+}
+
+func randUUID(t *testing.T, l *lc) (id string) {
+	t.Helper()
+	if err := l.owner.Pool.QueryRow(context.Background(), `SELECT gen_random_uuid()::text`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+// Task 3: host, database and ledger clocks disagree. Expiry is decided by the
+// DATABASE clock only.
+func TestGrantClockSkew(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	app := l.app
+	app.Sc.Now = time.Now // scope tokens on the real clock, so only the decision could see the skew
+	phantom := app
+	phantom.afterAppend = failing // ledger entry written, DB commit lost: DB and ledger disagree on expiry
+	defer func(c func() time.Time) { hostClock = c }(hostClock)
+
+	t.Run("host clock skewed: expiry still judged by the DB clock", func(t *testing.T) {
+		for _, c := range []struct {
+			name       string
+			hostSkew   time.Duration
+			ledgerExp  time.Duration // ledger-only expiry, relative to the DB clock
+			wantAccess bool
+		}{
+			{"host 2h BEHIND, ledger expiry passed 1s ago", -2 * time.Hour, -time.Second, false},
+			{"host 2h AHEAD, ledger expiry in 1h", 2 * time.Hour, time.Hour, true},
+		} {
+			asset := l.bareAsset(t, a)
+			g, err := app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := phantom.ShortenGrant(ctx, a.id, g, l.dbNow(t).Add(c.ledgerExp)); !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("setup: %v", err)
+			}
+			if !l.dbOnly(t, a.id, asset, a.mem, "view") {
+				t.Fatal("setup: the DB never saw the expiry and must allow on its own")
+			}
+			hostClock = func() time.Time { return time.Now().Add(c.hostSkew) }
+			ok, err := app.AccessAllowed(ctx, a.id, asset, a.mem, "view")
+			hostClock = time.Now
+			if err != nil || ok != c.wantAccess {
+				t.Fatalf("%s: allowed=%v err=%v, want %v", c.name, ok, err, c.wantAccess)
+			}
+			t.Logf("%s: allowed=%v (DB clock)", c.name, ok)
+		}
+	})
+
+	t.Run("a client with a skewed clock cannot extend a grant", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		g, err := app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}, ExpiresAt: l.dbNow(t).Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientNow := l.dbNow(t).AddDate(1, 0, 0) // client one year ahead asks for "now + 1h"
+		if _, err := app.ShortenGrant(ctx, a.id, g, clientNow.Add(time.Hour)); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("extension via a skewed client must be refused before the ledger: %v", err)
+		}
+		if k := l.ledgerKinds(t, g); strings.Join(k, ",") != "grant.create" {
+			t.Fatalf("refused extension reached the ledger: %v", k)
+		}
+		behind := l.dbNow(t).AddDate(-1, 0, 0) // client one year behind creates "now + 1h"
+		if _, err := app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}, ExpiresAt: behind.Add(time.Hour)}); err == nil {
+			t.Fatal("an already-expired (DB clock) grant must be refused at creation")
+		}
+		var g2 string
+		if g2, err = app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}, ExpiresAt: clientNow}); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("a client ahead may still CREATE a long grant (%s): choosing the expiry is the creator's authority, not an extension", g2)
+	})
+
+	t.Run("ledger clock skewed by a year: expiry facts carry absolute times; revocation is timeless", func(t *testing.T) {
+		yr := 365 * 24 * time.Hour
+		asset := l.bareAsset(t, a)
+		g, err := app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.appendAt(t, a.id, ledger.GrantExpiry, g, micros(l.dbNow(t).Add(time.Hour)), time.Now().Add(yr)) // recorded "a year from now"
+		if !l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("ledger time +1y must not expire a grant whose recorded expiry is in 1h (DB clock)")
+		}
+		l.appendAt(t, a.id, ledger.GrantExpiry, g, micros(l.dbNow(t).Add(-time.Second)), time.Now().Add(-yr)) // recorded "a year ago"
+		if l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("expiry passed by the DB clock must deny, whatever the ledger time")
+		}
+		asset2 := l.bareAsset(t, a)
+		g2, err := app.CreateGrant(ctx, a.id, GrantSpec{Asset: asset2, Membership: a.mem, Actions: []string{"view"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.appendAt(t, a.id, ledger.GrantRevoke, g2, "", time.Now().Add(-yr))
+		if l.decide(t, a.id, asset2, a.mem, "view") {
+			t.Fatal("a revocation recorded at a skewed ledger time must deny")
+		}
+		// a creation recorded by a ledger clock a year ahead, replayed into a pending row
+		asset3 := l.bareAsset(t, a)
+		id := randUUID(t, l)
+		l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions) VALUES($1,$2,$3,$4,'{view}')`, a.id, id, asset3, a.mem)
+		l.appendAt(t, a.id, ledger.GrantCreate, id, grantDigest(a.id, l.grantRowOf(t, a.id, id)), time.Now().Add(yr))
+		rep, err := l.rec.Run(ctx)
+		if err != nil || len(rep.Conflicts) != 0 {
+			t.Fatalf("reconcile: %+v %v", rep, err)
+		}
+		var revokedAt time.Time
+		l.query(t, a.id, []any{&revokedAt}, `SELECT revoked_at FROM bb.grants WHERE id=$1`, g2)
+		if !l.decide(t, a.id, asset3, a.mem, "view") || l.dbOnly(t, a.id, asset2, a.mem, "view") || l.dbOnly(t, a.id, asset, a.mem, "view") {
+			t.Fatal("after replay: skewed-time create works, skewed-time revoke/expiry deny in the DB too")
+		}
+		t.Logf("replayed revocation dated by the skewed ledger clock: revoked_at=%s (still revoked)", revokedAt.UTC().Format(time.RFC3339))
+	})
+
+	t.Run("session TimeZone/DateStyle of the app connection do not matter", func(t *testing.T) {
+		for _, tz := range []string{"Pacific/Kiritimati", "Etc/GMT+12"} {
+			p, err := NewPool(ctx, withUser(t, l.dsn, l.dbName, l.appRole, l.appPass, "pool_max_conns=2")+
+				"&timezone="+url.PathEscape(tz)+"&datestyle="+url.PathEscape("SQL, DMY"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			lz := Lifecycle{Sc: l.sc, Pool: p, Ledger: l.ledger}
+			asset := l.bareAsset(t, a)
+			if _, err := lz.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}, ExpiresAt: l.dbNow(t).Add(time.Hour)}); err != nil {
+				t.Fatalf("%s: %v", tz, err)
+			}
+			ok, err := lz.AccessAllowed(ctx, a.id, asset, a.mem, "view")
+			p.Close()
+			if err != nil || !ok || !l.decide(t, a.id, asset, a.mem, "view") {
+				t.Fatalf("%s: SQL and Go digests or expiry disagree (allowed=%v err=%v)", tz, ok, err)
+			}
+		}
+	})
+}
+
+// Task 4: concurrent grant operations.
+func TestGrantConcurrency(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a, b := l.a, l.b
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view := func(asset, mem string) GrantSpec {
+		return GrantSpec{Asset: asset, Membership: mem, Actions: []string{"view"}}
+	}
+
+	t.Run("parallel creates on one asset and member", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		var mu sync.Mutex
+		ids := map[string]bool{}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				for range 3 {
+					id, err := l.app.CreateGrant(ctx, a.id, view(asset, a.mem))
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					mu.Lock()
+					ids[id] = true
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Wait()
+		if len(ids) != 24 {
+			t.Fatalf("%d distinct grants, want 24", len(ids))
+		}
+		for id := range ids {
+			if f := l.facts(t, id); len(f) != 1 || f[0].Kind != ledger.GrantCreate {
+				t.Fatalf("grant %s ledger: %+v", id, f)
+			}
+		}
+		if !l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatal("must allow")
+		}
+	})
+
+	t.Run("create races membership removal and asset tombstone: never effective afterwards", func(t *testing.T) {
+		created := map[string]int{}
+		for i := range 10 {
+			m, asset := l.newMember(t, a.id), l.bareAsset(t, a)
+			var cerr, rerr, terr error
+			var wg sync.WaitGroup
+			wg.Go(func() { _, cerr = l.app.CreateGrant(ctx, a.id, view(asset, m)) })
+			if i%2 == 0 {
+				wg.Go(func() { _, rerr = l.app.SetMembershipStatus(ctx, a.id, m, "removed") })
+			} else {
+				wg.Go(func() { _, terr = l.app.Tombstone(ctx, a.id, asset) })
+			}
+			wg.Wait()
+			if rerr != nil || terr != nil || errors.Is(cerr, ErrOutcomeUnknown) {
+				t.Fatalf("round %d: remove %v tombstone %v create %v", i, rerr, terr, cerr)
+			}
+			if l.decide(t, a.id, asset, m, "view") {
+				t.Fatalf("round %d: grant effective after removal/tombstone", i)
+			}
+			if cerr == nil {
+				created["create first"]++
+			} else {
+				created["refused (removal first)"]++
+			}
+		}
+		t.Logf("10 races: %v; never effective afterwards", created)
+	})
+
+	t.Run("revocation vs concurrent decisions", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		g, err := l.app.CreateGrant(ctx, a.id, view(asset, a.mem))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var revokedAt atomic.Int64
+		var late, decisions atomic.Int64
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					started := time.Now().UnixNano()
+					ok, err := l.app.AccessAllowed(ctx, a.id, asset, a.mem, "view")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if r := revokedAt.Load(); r != 0 && started > r {
+						decisions.Add(1)
+						if ok {
+							late.Add(1)
+						}
+					}
+				}
+			})
+		}
+		time.Sleep(100 * time.Millisecond)
+		if _, err := l.app.RevokeGrant(ctx, a.id, g); err != nil {
+			t.Fatal(err)
+		}
+		revokedAt.Store(time.Now().UnixNano())
+		time.Sleep(300 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+		if late.Load() != 0 || decisions.Load() == 0 {
+			t.Fatalf("%d of %d decisions started after RevokeGrant returned released a key", late.Load(), decisions.Load())
+		}
+		t.Logf("%d decisions after RevokeGrant returned: 0 allowed", decisions.Load())
+	})
+
+	t.Run("concurrent adoption of one pending row: exactly one create entry", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		id := randUUID(t, l)
+		l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions) VALUES($1,$2,$3,$4,'{view}')`, a.id, id, asset, a.mem)
+		var changes, conflicts atomic.Int64
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() {
+				res, err := l.app.AdoptGrant(ctx, a.id, id)
+				switch {
+				case err == nil && res == "change":
+					changes.Add(1)
+				case errors.Is(err, ErrConflict):
+					conflicts.Add(1)
+				default:
+					t.Errorf("adopt: %q %v", res, err)
+				}
+			})
+		}
+		wg.Wait()
+		if changes.Load() != 1 || len(l.facts(t, id)) != 1 || !l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatalf("changes=%d conflicts=%d facts=%d", changes.Load(), conflicts.Load(), len(l.facts(t, id)))
+		}
+	})
+
+	t.Run("cross-tenant attempts are refused before the ledger", func(t *testing.T) {
+		var bGrant string
+		l.query(t, b.id, []any{&bGrant}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, b.asset)
+		before := len(l.facts(t, bGrant))
+		var wg sync.WaitGroup
+		errs := make([]error, 6)
+		wg.Go(func() { _, errs[0] = l.app.CreateGrant(ctx, a.id, view(b.asset, a.mem)) })
+		wg.Go(func() { _, errs[1] = l.app.CreateGrant(ctx, a.id, view(a.asset, b.mem)) })
+		wg.Go(func() { _, errs[2] = l.app.RevokeGrant(ctx, a.id, bGrant) })
+		wg.Go(func() { _, errs[3] = l.app.ShortenGrant(ctx, a.id, bGrant, time.Now()) })
+		wg.Go(func() { _, errs[4] = l.app.AdoptGrant(ctx, a.id, bGrant) })
+		wg.Go(func() {
+			_, errs[5] = l.app.CreateGrant(ctx, a.id, GrantSpec{Room: b.room, Membership: a.mem, Actions: []string{"view"}})
+		})
+		wg.Wait()
+		for i, err := range errs {
+			if err == nil || errors.Is(err, ErrOutcomeUnknown) {
+				t.Errorf("attempt %d: must be refused before the ledger, got %v", i, err)
+			}
+		}
+		if after := len(l.facts(t, bGrant)); after != before {
+			t.Fatalf("tenant A's attempts wrote %d ledger entries about B's grant", after-before)
+		}
+		if ok, err := l.app.AccessAllowed(ctx, b.id, b.asset, b.mem, "view"); err != nil || !ok {
+			t.Fatalf("B's grant must be untouched: %v %v", ok, err)
+		}
+	})
+}
+
+// Restore/replay reconstructs grant creation in seq order.
+func TestGrantReplay(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view := func(asset, mem string) GrantSpec {
+		return GrantSpec{Asset: asset, Membership: mem, Actions: []string{"view"}}
+	}
+	// before the backup: a ledgered grant, and a pending (owner-inserted, legacy) row
+	pre, pending := l.bareAsset(t, a), l.bareAsset(t, a)
+	gPre, err := l.app.CreateGrant(ctx, a.id, view(pre, a.mem))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := randUUID(t, l)
+	l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions) VALUES($1,$2,$3,$4,'{view}')`, a.id, pid, pending, a.mem)
+
+	backup := l.dbName + "_gbk"
+	mustExec(t, l.super, fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='%s' AND pid<>pg_backend_pid()`, l.dbName))
+	mustExec(t, l.super, fmt.Sprintf(`CREATE DATABASE %s TEMPLATE %s`, backup, l.dbName))
+	l.resetPools()
+	t.Cleanup(func() {
+		for _, d := range []string{backup, l.dbName + "_old"} {
+			_, _ = l.super.Exec(ctx, "DROP DATABASE IF EXISTS "+d+" WITH (FORCE)")
+		}
+	})
+
+	// after the backup: adopt + shorten the pending row, create a new grant, revoke the old one
+	if _, err := l.app.AdoptGrant(ctx, a.id, pid); err != nil {
+		t.Fatal(err)
+	}
+	exp := l.dbNow(t).Add(time.Hour).Truncate(time.Microsecond)
+	if _, err := l.app.ShortenGrant(ctx, a.id, pid, exp); err != nil {
+		t.Fatal(err)
+	}
+	post := l.bareAsset(t, a)
+	gPost, err := l.app.CreateGrant(ctx, a.id, view(post, a.mem))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.app.RevokeGrant(ctx, a.id, gPre); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// RESTORE in place
+	mustExec(t, l.super, fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('%s','%s') AND pid<>pg_backend_pid()`, l.dbName, backup))
+	mustExec(t, l.super, fmt.Sprintf(`ALTER DATABASE %s RENAME TO %s_old`, l.dbName, l.dbName))
+	mustExec(t, l.super, fmt.Sprintf(`ALTER DATABASE %s RENAME TO %s`, backup, l.dbName))
+	l.resetPools()
+	var pendingCreated *int64
+	l.query(t, a.id, []any{&pendingCreated}, `SELECT created_seq FROM bb.grants WHERE id=$1`, pid)
+	if pendingCreated != nil {
+		t.Fatal("setup: the restored DB must hold the row as pending")
+	}
+	rep, err := l.rec.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("replay after restore: %d entries, %d applied, conflicts %v", rep.Entries, rep.Applied, rep.Conflicts)
+	var created int64
+	var gotExp time.Time
+	l.query(t, a.id, []any{&created, &gotExp}, `SELECT created_seq, expires_at FROM bb.grants WHERE id=$1`, pid)
+	f := l.facts(t, pid)
+	if len(f) != 2 || created != f[0].Seq || !gotExp.Equal(exp) {
+		t.Fatalf("replay must apply create (seq %d) then expiry in order: created_seq=%d expires_at=%s facts=%+v", f[0].Seq, created, gotExp, f)
+	}
+	if len(rep.Conflicts) != 1 || !strings.Contains(rep.Conflicts[0], gPost) {
+		t.Fatalf("the post-backup grant's row is gone: exactly one conflict expected, got %v", rep.Conflicts)
+	}
+	if !l.decide(t, a.id, pending, a.mem, "view") || l.decide(t, a.id, pre, a.mem, "view") || l.decide(t, a.id, post, a.mem, "view") {
+		t.Fatal("after replay: adopted grant allows; revoked denies; lost row denies")
+	}
+	t.Log("restored DB: adoption + shortening replayed in seq order; revoked grant stays revoked; a grant created after the backup is lost (fail closed, reported as a conflict)")
+}

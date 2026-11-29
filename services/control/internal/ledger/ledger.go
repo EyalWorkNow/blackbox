@@ -36,6 +36,7 @@ const (
 	ObjectDeleted   = "version.object_deleted"
 	AssetHold       = "asset.hold"      // (on|off) — off is privileged
 	AssetRetention  = "asset.retention" // (unix µs) — shortening is privileged
+	GrantCreate     = "grant.create"    // (grant material digest, db.grantDigest) — DATA-05: a grant is effective only with this entry
 	GrantRevoke     = "grant.revoke"
 	GrantExpiry     = "grant.expiry"      // (unix µs) — extending is privileged
 	MembershipState = "membership.status" // (active|suspended|removed)

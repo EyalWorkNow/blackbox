@@ -30,6 +30,7 @@ type lc struct {
 	*fixture
 	ledgerDB   string
 	ledgerDSN  string // writer credentials
+	ledgerOwn  string // ledger owner DSN (tests that simulate a skewed ledger clock)
 	ledgerKey  []byte
 	ledgerID   string
 	ledger     ledger.Store
@@ -73,6 +74,7 @@ func setupLifecycle(t *testing.T) *lc {
 	}
 	oc.Release()
 	l.ledgerDSN = withUser(t, f.dsn, l.ledgerDB, writer, wpass, "")
+	l.ledgerOwn = withUser(t, f.dsn, l.ledgerDB, owner, opass, "")
 	lp, err := pgxpool.New(ctx, l.ledgerDSN)
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +90,15 @@ func setupLifecycle(t *testing.T) *lc {
 	t.Cleanup(l.appPool.Close)
 	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger}
 	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger}
+	// The seed inserted one grant per tenant as the owner (a pending row, as for
+	// any pre-0006 grant): adopt it, i.e. ledger its creation (DATA-05).
+	for _, tn := range []tenantRows{f.a, f.b} {
+		var g string
+		l.query(t, tn.id, []any{&g}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, tn.asset)
+		if _, err := l.owner.AdoptGrant(ctx, tn.id, g); err != nil {
+			t.Fatalf("adopt seeded grant: %v", err)
+		}
+	}
 	l.rec = Reconciler{Owner: f.owner, Sc: f.sc, Ledger: l.ledger, LedgerID: l.ledgerID}
 	l.s3 = newBucket(t)
 	return l
@@ -182,7 +193,9 @@ func (l *lc) newAsset(t *testing.T, tenant tenantRows, n int) (asset string, ver
 		}
 		versions, keys = append(versions, v), append(keys, key)
 	}
-	l.asOwner(t, tenant.id, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, tenant.id, asset, tenant.mem)
+	if _, err := l.app.CreateGrant(ctx, tenant.id, GrantSpec{Asset: asset, Membership: tenant.mem, Actions: []string{"view"}}); err != nil {
+		t.Fatalf("create grant: %v", err)
+	}
 	return
 }
 
@@ -554,7 +567,9 @@ func TestRestoreReconciliation(t *testing.T) {
 	}
 	l.query(t, a.id, []any{&mem2}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, a.id, subj)
 	other, _, _ := l.newAsset(t, a, 1) // never revoked: positive control
-	l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, a.id, other, mem2)
+	if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: other, Membership: mem2, Actions: []string{"view"}}); err != nil {
+		t.Fatal(err)
+	}
 	gone, _, _ := l.newAsset(t, a, 1)
 	purged, pVersions, pKeys := l.newAsset(t, a, 1)
 	hold, _, _ := l.newAsset(t, a, 0)
@@ -715,13 +730,15 @@ func TestRestoreReconciliation(t *testing.T) {
 	if n := storedVersions(t, l.s3, pKeys[0]); n != 0 {
 		t.Errorf("purged object still stored: %d", n)
 	}
-	// Positive control: a grant created before the backup and never revoked still works.
-	l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, a.id, other, a.mem)
-	if !allowedFor(other, a.mem) {
-		t.Error("unrevoked access must work after reconciliation")
-	}
 	if rep2, err := l.rec.Run(ctx); err != nil || rep2.Entries != 0 {
 		t.Errorf("second reconcile must be a no-op: %+v %v", rep2, err)
+	}
+	// Positive control: a grant created (through the ledger) after reconciliation works.
+	if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: other, Membership: a.mem, Actions: []string{"view"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !allowedFor(other, a.mem) {
+		t.Error("unrevoked access must work after reconciliation")
 	}
 
 	// Ledger restored from an older backup than the database → gap → closed.
