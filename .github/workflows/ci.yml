@@ -64,7 +64,7 @@ jobs:
           POSTGRES_DB: blackbox
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U bb_owner -d blackbox"
+          --health-cmd "pg_isready -h 127.0.0.1 -U bb_owner -d blackbox"
           --health-interval 2s --health-timeout 2s --health-retries 30
     env:
       BLACKBOX_TEST_PG_OWNER_DSN: postgres://bb_owner:ci-only-not-a-secret@127.0.0.1:5432/blackbox?sslmode=disable
@@ -81,7 +81,7 @@ jobs:
           for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:9000/ && exit 0; sleep 1; done; docker logs bb-s3-it; exit 1
       - name: start OpenBao transit in dev mode (ROLLBACK checkpoint signer test; local simulation only)
         run: |
-          docker run -d --name bb-bao-it -p 127.0.0.1:8200:8200 openbao/openbao:2.7.3 server -dev -dev-root-token-id=ci-only-not-a-secret -dev-listen-address=0.0.0.0:8200
+          docker run -d --name bb-bao-it -p 127.0.0.1:8200:8200 openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9 server -dev -dev-root-token-id=ci-only-not-a-secret -dev-listen-address=0.0.0.0:8200
           for i in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:8200/v1/sys/health && exit 0; sleep 1; done; docker logs bb-bao-it; exit 1
       - name: expose PostgreSQL 18 client tools of the service container (pg_dump/pg_restore restore tests)
         run: echo "BLACKBOX_TEST_PG_EXEC=docker exec -i $(docker ps -qf ancestor=postgres:18.7-bookworm)" >> "$GITHUB_ENV"
@@ -108,6 +108,92 @@ jobs:
       # Built from source with checksum-db verification; no third-party action.
       - name: gitleaks (full history)
         run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --exit-code 1 .
+
+  # Desktop viewer (apps/desktop). Windows is the product target: build the
+  # unsigned app + installers and run all tests on a real Windows runner.
+  desktop-windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -vV
+      - name: npm ci
+        run: npm ci
+      - name: frontend tests (vitest)
+        run: npm test
+      - name: frontend build
+        run: npm run build
+      - name: stage placeholder bbhelper sidecar (always deny)
+        run: bash scripts/stage-helper.sh
+      - name: cargo test
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+      - name: capture-exclusion observation on this runner
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked --lib capture -- --nocapture
+      - name: tauri build (unsigned NSIS + MSI)
+        run: npx tauri build --ci
+      - name: list artifacts
+        run: |
+          t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
+          ls -la "$t"/*.exe
+          find "$t/bundle" -type f \( -name '*.msi' -o -name '*.exe' \) -exec sha256sum {} \;
+      - name: installers register the .blackbox association (DESKTOP-02)
+        run: |
+          t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
+          wxs="$(find "$t/wix" -name 'main.wxs' | head -1)"
+          nsi="$(find "$t/nsis" -name 'installer.nsi' | head -1)"
+          echo "WiX: $wxs"; grep -n -i 'blackbox' "$wxs" | grep -i -E 'extension|progid|verb|%1' | head -20
+          grep -q -i 'Extension Id="blackbox"' "$wxs"
+          echo "NSIS: $nsi"; grep -n -i -E 'APP_ASSOCIATE.*blackbox' "$nsi" | head -10
+          grep -q -i -E 'APP_ASSOCIATE.*"blackbox"' "$nsi"
+      - name: real-app session forensic check (DESKTOP-03)
+        run: bash scripts/forensic-session.sh
+
+  desktop-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: webkit/gtk build deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -vV
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: bash scripts/stage-helper.sh
+      - name: rustfmt
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --check
+      - name: clippy
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: cargo test
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+      - name: cargo audit (RustSec)
+        working-directory: apps/desktop/src-tauri
+        run: cargo install cargo-audit --locked --version 0.22.2 && cargo audit
 
   # Single stable context for branch protection; matrix job names vary.
   ci-ok:
