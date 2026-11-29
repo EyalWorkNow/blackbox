@@ -18,6 +18,7 @@
 set -uo pipefail
 mode="${1:?usage: verify-windows-payload.sh file <exe>... | installer <payload-dir> <installer>...}"; shift
 sevenzip="${SEVENZIP:-/c/Program Files/7-Zip/7z.exe}"
+[ -x "$sevenzip" ] || sevenzip="$(command -v 7z || true)"
 pin="$(printf '%s' "${BB_WINDOWS_SIGNER_SHA1:-}" | tr 'a-f' 'A-F')"
 bad=0
 if [ -z "$pin" ] && [ "${BB_RELEASE:-0}" = 1 ]; then
@@ -42,7 +43,8 @@ check() { # file label
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
 extract() { # installer outdir: 7-Zip, then any embedded CAB (MSI media)
-  "$sevenzip" x -y -o"$(cygpath -w "$2")" "$(cygpath -w "$1")" >/dev/null 2>&1
+  if [ -z "$sevenzip" ]; then echo "EXTRACTION FAILED: 7-Zip not found"; bad=1; return; fi
+  "$sevenzip" x -y -o"$(cygpath -w "$2")" "$(cygpath -w "$1")" >"$2.log" 2>&1 || { echo "EXTRACTION FAILED ($(basename "$1")): $(tail -3 "$2.log" | tr '\n' ' ')"; bad=1; }
   local f
   for _ in 1 2; do
     while IFS= read -r -d '' f; do
@@ -69,10 +71,13 @@ case "$mode" in
       out="$(mktemp -d)"; extract "$inst" "$out"
       declare -A have=()
       while IFS= read -r -d '' f; do have["$(sha "$f")"]="$f"; done < <(find "$out" -type f -print0)
+      echo "extracted ${#have[@]} files from $name"
       for w in "${want[@]}"; do
         h="$(sha "$w")"
         if [ -z "${have[$h]:-}" ]; then
           echo "PAYLOAD NOT FOUND: $(basename "$w") in $name"; bad=1
+          # Diagnostics only (never accepted): same-name files with a different hash.
+          find "$out" -type f -iname "$(basename "$w")" -exec sh -c 'echo "  (same name, other content: $(sha256sum "$1" | cut -c1-16) $(wc -c <"$1") bytes; expected $2)"' _ {} "$(printf '%s %s' "${h:0:16}" "$(wc -c <"$w")")" \;
         else
           check "${have[$h]}" "payload: $(basename "$w") in $name"
         fi
