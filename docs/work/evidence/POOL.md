@@ -89,6 +89,6 @@ Killing tests: M16/M17 → `TestPoolRedeemR1Adversarial` (forged/replayed cases)
 - MFA: step-up only at redemption; later guest requests need no fresh step-up; no device binding. Room grants do not expire.
 - Guest access ends only by guest revocation or membership removal; invitation revocation is a pool table, not a ledger kind (a restore resurrects it until expiry, ≤ 720 h).
 - Pool metadata reads trust `bb.grants.created_seq` in the database; a schema-owner write of it is not cross-checked against the ledger (key access via `AccessAllowed` is).
-- Address keys use the TCP peer (no trusted-proxy setting). `pool.rate_take` lets a SQL caller as `bb_app` drain any key (DoS only).
+- Address keys: TCP peer, or the forwarded client behind `BLACKBOX_TRUSTED_PROXY_CIDRS` (see review fixes). Clients behind one NAT share a bucket. `pool.rate_take` lets a SQL caller as `bb_app` drain any key (DoS only).
 - A failure after the ledger append (response read, COMMIT) is reported as 503 outcome unknown; for a new asset with a retention floor the reconciler then records a conflict for a rolled-back asset.
 - Keycloak mode not re-run; CI has not run this branch yet.

@@ -1,7 +1,9 @@
 package pool
 
 import (
+	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -52,5 +54,56 @@ func TestDecodeStrict(t *testing.T) {
 	r.Header.Set("Content-Type", "text/plain")
 	if decode(r, &v) == nil {
 		t.Error("non-JSON content type accepted")
+	}
+}
+
+func TestClientAddrTrustedProxies(t *testing.T) {
+	s := &Service{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	for _, c := range []struct{ peer, xff, want string }{
+		{"203.0.113.9:1234", "", "203.0.113.9"},
+		{"203.0.113.9:1234", "198.51.100.1", "203.0.113.9"},                 // untrusted peer: header ignored
+		{"10.1.2.3:443", "198.51.100.1", "198.51.100.1"},                    // trusted proxy
+		{"10.1.2.3:443", "1.1.1.1, 198.51.100.1, 10.9.9.9", "198.51.100.1"}, // right-most untrusted hop; spoofed left entries ignored
+		{"10.1.2.3:443", "", "10.1.2.3"},
+		{"10.1.2.3:443", "garbage", "10.1.2.3"},
+		{"[2001:db8::1]:443", "", "2001:db8::/64"},
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = c.peer
+		if c.xff != "" {
+			r.Header.Set("X-Forwarded-For", c.xff)
+		}
+		if got := s.clientAddr(r); got != c.want {
+			t.Errorf("peer %s xff %q: %s, want %s", c.peer, c.xff, got, c.want)
+		}
+	}
+	if got := (&Service{}).clientAddr(func() *http.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = "10.1.2.3:443"
+		r.Header.Set("X-Forwarded-For", "198.51.100.1")
+		return r
+	}()); got != "10.1.2.3" {
+		t.Errorf("no trusted proxies configured: %s", got)
+	}
+}
+
+func TestEveryMutatingRouteHasAnAuditAction(t *testing.T) {
+	s := &Service{}
+	for _, rt := range s.routes() {
+		if strings.HasPrefix(rt.pattern, "POST ") != (rt.action != "") {
+			t.Errorf("%s: audit action %q (every POST needs one, reads none)", rt.pattern, rt.action)
+		}
+	}
+}
+
+func TestCanonicalEmail(t *testing.T) {
+	for in, want := range map[string]string{
+		" Investor-One@Example.TEST ": "investor-one@example.test",
+		"İnvestor@example.test":       "İnvestor@example.test", // non-ASCII untouched (no Unicode folding)
+		"ǅ@example.test":              "ǅ@example.test",
+	} {
+		if got := canonicalEmail(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
 	}
 }

@@ -119,9 +119,14 @@ func (s *Service) answerQuestion(ctx context.Context, tx pgx.Tx, a actor, w http
 		return errInvalid
 	}
 	ans := Answer{QuestionID: qid, Body: in.Body}
+	var room string
 	if err := tx.QueryRow(ctx, `INSERT INTO pool.answers(tenant_id, question_id, author_id, body)
-		VALUES ((SELECT bb.current_tenant()), $1, $2, $3) RETURNING id::text, created_at`,
-		qid, a.MembershipID, in.Body).Scan(&ans.ID, &ans.CreatedAt); err != nil {
+		VALUES ((SELECT bb.current_tenant()), $1, $2, $3)
+		RETURNING id::text, created_at, (SELECT q.room_id::text FROM pool.questions q WHERE q.id = $1)`,
+		qid, a.MembershipID, in.Body).Scan(&ans.ID, &ans.CreatedAt, &room); err != nil {
+		return err
+	}
+	if err := audit(ctx, tx, a, "answer.create", "room", room); err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusCreated, ans)

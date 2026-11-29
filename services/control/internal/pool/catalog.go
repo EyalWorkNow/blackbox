@@ -224,6 +224,9 @@ func (s *Service) createFolder(ctx context.Context, tx pgx.Tx, a actor, w http.R
 	if err != nil {
 		return err
 	}
+	if err := audit(ctx, tx, a, "folder.create", "tenant", a.TenantID); err != nil { // the contract has no folder target type
+		return err
+	}
 	writeJSON(w, http.StatusCreated, f)
 	return nil
 }
@@ -312,9 +315,13 @@ func (s *Service) createAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if !ok {
 		return errInvalid
 	}
-	// The dataset must exist in this tenant and supply the workspace.
+	// The dataset must exist in this tenant, be VISIBLE to the caller (the same
+	// datasetVisible predicate as every read: admins, or members who already
+	// see an asset in it) and supply the workspace. A hidden dataset is
+	// NOT_FOUND, so creating into it cannot confirm that it exists.
 	var ws string
-	if err := tx.QueryRow(ctx, `SELECT workspace_id::text FROM pool.datasets WHERE id = $1`, in.DatasetID).Scan(&ws); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT d.workspace_id::text FROM pool.datasets d WHERE d.id = $3 AND `+datasetVisible,
+		a.MembershipID, a.IsAdmin(), in.DatasetID).Scan(&ws); err != nil {
 		return err
 	}
 	var id string
@@ -344,8 +351,8 @@ func (s *Service) createAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	}
 	// The records-retention floor lives in bb.assets.retain_until (DATA-04:
 	// no tombstone or purge before it, only the privileged path can shorten
-	// it) and is a tracked change. If it fails, the asset exists without the
-	// floor and the caller gets an error (see D-pool-rooms.md, known gap).
+	// it) and is a tracked change, applied in this same transaction (OpTx):
+	// asset and floor commit together, or neither does.
 	floor, err := retentionFloor(*in.RetentionUntil)
 	if err != nil {
 		return errInvalid
@@ -468,7 +475,10 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if in.ExpiresAt != nil {
 		spec.ExpiresAt = *in.ExpiresAt
 	}
-	id, err := s.Life.CreateGrantTx(ctx, tx, a.TenantID, spec) // ledgered (grant.create); the wrapper abandons it if the tx fails
+	// Every check is done. CreateGrantTx ledgers the creation (grant.create);
+	// the audit event below needs the new id, so it follows: if it or the
+	// commit fails, the wrapper abandons the grant (see tenant()).
+	id, err := s.Life.CreateGrantTx(ctx, tx, a.TenantID, spec)
 	if err != nil {
 		return err
 	}

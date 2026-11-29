@@ -460,9 +460,13 @@ func TestDataPoolE2E(t *testing.T) {
 	a1 := mkAsset("acme-admin", "cap-table.pdf", "confidential", []string{"finance", "cap-table"})
 	a2 := mkAsset("acme-admin", "term-sheet.pdf", "restricted", []string{"legal"})
 	a3 := mkAsset("acme-admin", "pitch.pdf", "internal", []string{"finance"})
-	a4 := mkAsset("acme-analyst", "model.xlsx", "internal", []string{"finance"})
+	// a member may create assets only in a dataset it can see: before the grant, Series A is hidden from the analyst
+	hidden := e.do(t, "acme-analyst", "POST", "/v1/assets", map[string]any{"dataset_id": dsID, "name": "probe.pdf",
+		"content_type": "application/pdf", "classification": "internal", "tags": []string{}, "provenance": map[string]any{"source": "upload", "note": ""}})
+	e.want(t, hidden, 404, "NOT_FOUND")
 	g := e.do(t, "acme-admin", "POST", "/v1/assets/"+a1+"/grants", map[string]any{"membership_id": analyst, "actions": []string{"metadata"}})
 	e.want(t, g, 201, "")
+	a4 := mkAsset("acme-analyst", "model.xlsx", "internal", []string{"finance"})
 	gID := g.str("id")
 
 	gds := e.do(t, "globex-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": globexWS, "name": "Seed"})
@@ -1123,8 +1127,20 @@ func TestDataPoolE2E(t *testing.T) {
 			e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 401, "AUTH_REQUIRED")
 		}
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 429, "QUOTA_EXCEEDED")
-		e.want(t, e.do(t, "acme-admin", "GET", "/v1/rooms", nil), 429, "QUOTA_EXCEEDED") // whole address throttled, token not even verified
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/me", nil), 429, "QUOTA_EXCEEDED")
+		// a VALID token from the same (exhausted) address is never throttled by the
+		// auth-failure bucket: failures cannot lock out users behind a shared NAT/proxy
+		for range 3 {
+			if st, _ := e.rawDo(srv.URL, e.token(t, "acme-admin"), "GET", "/v1/rooms", nil); st != 200 {
+				t.Fatalf("valid token throttled by the auth-failure bucket: %d", st)
+			}
+		}
+	})
+
+	t.Run("invitation revocation", func(t *testing.T) {
+		inv := e.do(t, "acme-admin", "POST", "/v1/rooms/"+roomID+"/invitations", map[string]any{"email": "nobody@example.test", "expires_in_hours": 1})
+		e.want(t, inv, 201, "")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/invitations/"+inv.str("id")+"/revoke", nil), 200, "")
 	})
 
 	t.Run("audit: every mutation emitted a contract-valid audit.event in its tenant", func(t *testing.T) {
@@ -1160,8 +1176,8 @@ func TestDataPoolE2E(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for _, a := range []string{"asset.create", "grant.create", "grant.revoke", "room.create", "room.publish", "invitation.create", "invitation.redeem",
-			"membership.create", "question.create", "answer.approve", "asset.tombstone", "asset.restore", "room.guest_revoke", "membership.remove"} {
+		// every mutating route of the router (pool.Service.MutatingActions), plus membership.create
+		for _, a := range append(e.svc.MutatingActions(), "membership.create") {
 			if actions[a] == 0 {
 				t.Errorf("no %s audit event (have %v)", a, actions)
 			}

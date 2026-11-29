@@ -69,6 +69,12 @@ func TestLoadDataPool(t *testing.T) {
 	if err != nil || c.DataPool == nil || len(c.DataPool.AllowedAZP) != 2 || len(c.DataPool.StepUpAMR) != 2 || c.DataPool.StepUpMaxAge != 15*time.Minute {
 		t.Fatalf("valid config rejected: %v %+v", err, c.DataPool)
 	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.0.0.0/8, fd00::/8"}))); err != nil || len(c.DataPool.TrustedProxies) != 2 {
+		t.Fatalf("trusted proxies: %v", err)
+	}
+	if len(c.DataPool.TrustedProxies) != 0 {
+		t.Fatal("trusted proxies without configuration")
+	}
 	if c, err := Load(env(base(map[string]string{"BLACKBOX_DATAPOOL": "-"}))); err != nil || c.DataPool != nil {
 		t.Fatalf("disabled by default: %v", err)
 	}
@@ -87,6 +93,8 @@ func TestLoadDataPool(t *testing.T) {
 		"zero step-up age":    {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "0s"},
 		"huge step-up age":    {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "720h"},
 		"no tls ledger prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
+		"bad proxy cidr":      {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.0.0.0/8, nonsense"},
+		"non-canonical cidr":  {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.1.2.3/8"},
 		"no tls dsn in prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b"},
 	} {
 		if _, err := Load(env(base(extra))); err == nil {

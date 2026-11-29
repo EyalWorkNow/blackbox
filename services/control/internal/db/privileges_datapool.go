@@ -36,6 +36,11 @@ func init() {
 			"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pool FROM " + r,
 			"GRANT USAGE ON SCHEMA pool TO " + r,
 		}
+		// bb.invitations: the runtime only needs a row lock (revocation vs
+		// redemption). UPDATE (redeemed_at) allows FOR UPDATE but no effective
+		// write: redeemed_at alone cannot change (CHECK with redeemed_by, and
+		// pool.guard_invitation). Redemption itself runs as the definer.
+		s = append(s, "REVOKE UPDATE ON bb.invitations FROM "+r, "GRANT UPDATE (redeemed_at) ON bb.invitations TO "+r)
 		for _, fn := range PoolFunctions {
 			s = append(s, "GRANT EXECUTE ON FUNCTION "+fn+" TO "+r)
 		}

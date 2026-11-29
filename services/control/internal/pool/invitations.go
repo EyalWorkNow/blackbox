@@ -39,6 +39,20 @@ type Invitation struct {
 	Token     string    `json:"token"` // shown once, never stored
 }
 
+// canonicalEmail is the one form in which invited addresses are stored and
+// asserted (migration 0103 compares them exactly): trimmed, ASCII A-Z lowered,
+// every other byte unchanged. Independent of database locale and of Unicode
+// case folding.
+func canonicalEmail(e string) string {
+	b := []byte(strings.TrimSpace(e))
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
 func newToken() (string, []byte) {
 	b := make([]byte, 32)
 	_, _ = rand.Read(b) // crypto/rand.Read never returns an error (Go 1.24+)
@@ -62,7 +76,7 @@ func (s *Service) createInvitation(ctx context.Context, tx pgx.Tx, a actor, w ht
 	if err := decode(r, &in); err != nil {
 		return err
 	}
-	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
+	in.Email = canonicalEmail(in.Email)
 	if len(in.Email) > 320 || !emailRe.MatchString(in.Email) || in.ExpiresInHours < 1 || in.ExpiresInHours > 720 {
 		return errInvalid
 	}
@@ -95,7 +109,7 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.limited(w, r, "redeem|sub|"+sub, s.RedeemPerSubject, true) || s.limited(w, r, "redeem|addr|"+clientAddr(r), s.RedeemPerAddr, true) {
+	if s.limited(w, r, "redeem|sub|"+sub, s.RedeemPerSubject, true) || s.limited(w, r, "redeem|addr|"+s.clientAddr(r), s.RedeemPerAddr, true) {
 		return
 	}
 	var in struct {
@@ -116,7 +130,7 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	err := pgx.BeginFunc(r.Context(), s.DB, func(tx pgx.Tx) error {
 		// The identity reaches the function only as a signed assertion bound to
 		// this transaction (R1): a caller cannot pass another subject or flags.
-		if err := s.Scoper.BindPrincipal(r.Context(), tx, db.Principal{SubjectID: sub, Email: p.Email,
+		if err := s.Scoper.BindPrincipal(r.Context(), tx, db.Principal{SubjectID: sub, Email: canonicalEmail(p.Email),
 			EmailVerified: p.EmailVerified, StepUp: strong}); err != nil {
 			return err
 		}

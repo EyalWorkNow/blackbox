@@ -5,9 +5,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math"
-	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -92,7 +93,7 @@ func (s *Service) limited(w http.ResponseWriter, r *http.Request, key string, l 
 		apierr.Write(w, apierr.DependencyUnavailable, corrID(w))
 		return true
 	case wait > 0:
-		s.Log.Warn("rate limited", "correlation_id", corrID(w), "route", r.Pattern, "addr", clientAddr(r))
+		s.Log.Warn("rate limited", "correlation_id", corrID(w), "route", r.Pattern, "addr", s.clientAddr(r))
 		retryAfter(w, wait)
 		apierr.Write(w, apierr.QuotaExceeded, corrID(w))
 		return true
@@ -100,19 +101,44 @@ func (s *Service) limited(w http.ResponseWriter, r *http.Request, key string, l 
 	return false
 }
 
-// clientAddr is the TCP peer address. X-Forwarded-For is NOT trusted: behind a
-// proxy every client shares the proxy's bucket until a trusted-proxy setting
-// exists (documented limitation).
-func clientAddr(r *http.Request) string {
-	h, _, err := net.SplitHostPort(r.RemoteAddr)
+// clientAddr is the client address for rate limits. It is the TCP peer,
+// unless the peer is one of TrustedProxies: then it is the right-most
+// X-Forwarded-For entry that is not itself a trusted proxy (entries to its
+// left are client-controlled and ignored). Untrusted peers' X-Forwarded-For is
+// ignored. IPv6 addresses are bucketed per /64.
+func (s *Service) clientAddr(r *http.Request) string {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
-	if ip := net.ParseIP(h); ip != nil && ip.To4() == nil {
-		// IPv6: bucket per /64, one host usually owns the whole prefix
-		return (&net.IPNet{IP: ip.Mask(net.CIDRMask(64, 128)), Mask: net.CIDRMask(64, 128)}).String()
+	ip := ap.Addr().Unmap()
+	if s.trusted(ip) {
+		hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			h, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if err != nil {
+				break // malformed: stop at the last trusted hop
+			}
+			ip = h.Unmap()
+			if !s.trusted(ip) {
+				break
+			}
+		}
 	}
-	return h
+	if ip.Is6() {
+		p, _ := ip.Prefix(64)
+		return p.String()
+	}
+	return ip.String()
+}
+
+func (s *Service) trusted(ip netip.Addr) bool {
+	for _, p := range s.TrustedProxies {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func retryAfter(w http.ResponseWriter, d time.Duration) {

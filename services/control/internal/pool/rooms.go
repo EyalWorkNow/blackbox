@@ -319,6 +319,9 @@ func (s *Service) addRoomDocument(ctx context.Context, tx pgx.Tx, a actor, w htt
 		room, draft, in.AssetID, in.FolderID); err != nil {
 		return err
 	}
+	if err := audit(ctx, tx, a, "room.document_add", "room", room); err != nil {
+		return err
+	}
 	return s.writeDraftDoc(ctx, tx, w, draft, in.AssetID, http.StatusCreated)
 }
 
@@ -362,6 +365,9 @@ func (s *Service) removeRoomDocument(ctx context.Context, tx pgx.Tx, a actor, w 
 	}
 	if tag.RowsAffected() == 0 {
 		return errNotFound
+	}
+	if err := audit(ctx, tx, a, "room.document_remove", "room", room); err != nil {
+		return err
 	}
 	return s.writeDraftDoc(ctx, tx, w, draft, asset, http.StatusOK)
 }

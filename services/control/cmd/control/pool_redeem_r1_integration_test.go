@@ -293,5 +293,14 @@ func TestPoolRedeemR1Adversarial(t *testing.T) {
 		if !errors.As(err, &pe) || pe.Code != "42501" {
 			t.Fatalf("bb_app role update: %v, want 42501", err)
 		}
+		// nor mark an invitation redeemed (only a row lock is granted on bb.invitations)
+		inv5, _ := invite(room, "nobody@example.test")
+		err = e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE bb.invitations SET redeemed_by = $2, redeemed_at = now() WHERE id = $1`, inv5, attacker)
+			return err
+		})
+		if !errors.As(err, &pe) || pe.Code != "42501" {
+			t.Fatalf("bb_app invitation update: %v, want 42501", err)
+		}
 	})
 }

@@ -27,6 +27,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strconv"
@@ -56,6 +57,9 @@ type Service struct {
 	Life      db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
 	StepUp    auth.StepUp  // required for invitation redemption (must be Valid)
 	Log       *slog.Logger
+
+	// TrustedProxies: peers whose X-Forwarded-For is used for the client address.
+	TrustedProxies []netip.Prefix
 
 	// Shared rate limiter; nil means PGLimiter on DB (the buckets every
 	// instance sees). Zero limits mean the Default* limits.
@@ -99,11 +103,9 @@ type route struct {
 	param   string
 }
 
-// Register adds every route of this package to mux.
-func (s *Service) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/me", s.getMe)
-	mux.HandleFunc("POST /v1/invitations/redeem", s.redeemInvitation)
-	for _, rt := range []route{
+// routes is the tenant-scoped route table (redemption and /v1/me are separate).
+func (s *Service) routes() []route {
+	return []route{
 		{"GET /v1/workspaces", s.listWorkspaces, "", "", ""},
 		{"GET /v1/members", s.listMembers, "", "", ""},
 		{"POST /v1/members/{id}/remove", s.removeMember, "membership.remove", "membership", "id"},
@@ -133,7 +135,26 @@ func (s *Service) Register(mux *http.ServeMux) {
 		{"GET /v1/rooms/{id}/questions", s.listQuestions, "", "", ""},
 		{"POST /v1/questions/{id}/answers", s.answerQuestion, "answer.create", "tenant", ""},
 		{"POST /v1/answers/{id}/approve", s.approveAnswer, "answer.approve", "tenant", ""},
-	} {
+	}
+}
+
+// MutatingActions lists the audit action of every mutating route, including
+// redemption: each must emit an allow audit.event when it succeeds.
+func (s *Service) MutatingActions() []string {
+	out := []string{"invitation.redeem"}
+	for _, rt := range s.routes() {
+		if rt.action != "" {
+			out = append(out, rt.action)
+		}
+	}
+	return out
+}
+
+// Register adds every route of this package to mux.
+func (s *Service) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/me", s.getMe)
+	mux.HandleFunc("POST /v1/invitations/redeem", s.redeemInvitation)
+	for _, rt := range s.routes() {
 		mux.HandleFunc(rt.pattern, s.tenant(rt))
 	}
 }
@@ -268,18 +289,17 @@ func (a actor) auditType() string {
 	return "user"
 }
 
-// authenticate verifies the bearer token. Failures are rate limited per client
-// address: once the bucket is empty the token is not even verified.
+// authenticate verifies the bearer token. Only FAILED verifications touch
+// the per-address auth-failure bucket: a valid token is never throttled by it,
+// so failures from one address (a shared NAT or proxy) cannot lock out the
+// valid users behind it. Once the bucket is empty, failures get 429 instead
+// of 401.
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, string, bool) {
 	s.limiter() // installs the default limits before they are read below
-	key := "authfail|" + clientAddr(r)
-	if s.limited(w, r, key, s.AuthFailPerAddr, false) {
-		return auth.Principal{}, "", false
-	}
 	p, err := s.Verifier.Verify(r.Context(), auth.BearerToken(r))
 	if err != nil {
-		if _, lerr := s.limiter().Take(r.Context(), key, s.AuthFailPerAddr, true); lerr != nil {
-			s.Log.Warn("rate limiter unavailable, failing open", "correlation_id", corrID(w), "err", lerr)
+		if s.limited(w, r, "authfail|"+s.clientAddr(r), s.AuthFailPerAddr, true) {
+			return p, "", false
 		}
 		apierr.Write(w, apierr.AuthRequired, corrID(w))
 		return p, "", false
@@ -330,6 +350,26 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			apierr.Write(w, apierr.InvalidRequest, corrID(w))
 			return
 		}
+		// Guest rate limit BEFORE the request transaction: the limiter needs a
+		// database connection of its own, and taking it while holding the
+		// request's connection can starve the pool (every request waiting for a
+		// second connection). The role is read in a short transaction of its own;
+		// the request transaction re-reads the membership anyway.
+		var guest bool
+		if err := s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
+			m, err := auth.Load(ctx, tx, tid, sub)
+			guest = err == nil && m.Role == "guest"
+			if errors.Is(err, auth.ErrNoMembership) {
+				return nil
+			}
+			return err
+		}); err != nil {
+			s.writeErr(w, r, err)
+			return
+		}
+		if guest && s.limited(w, r, "guest|"+tid+"|"+sub+"|"+rt.pattern, s.GuestPerSubject, true) {
+			return
+		}
 		var resp *buffered
 		var who *actor
 		fx := &effects{}
@@ -340,6 +380,11 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		// every fallible check and its audit write BEFORE the first OpTx; after
 		// it only the response read and COMMIT remain (an error there is
 		// "outcome unknown": the ledger entry still takes effect).
+		// Exception, grant creation (DATA-05): the handler calls CreateGrantTx
+		// itself and then writes the audit event, because the event names the
+		// new grant id. Every grant in fx.created is abandoned in the ledger
+		// (AbandonGrant) if anything after its creation fails, so a failed
+		// request can never leave an effective grant behind.
 		err = s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
 			var ready bool
 			if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
@@ -354,17 +399,6 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			}
 			if err != nil {
 				return err
-			}
-			if m.Role == "guest" {
-				wait, err := s.limiter().Take(ctx, "guest|"+tid+"|"+sub+"|"+rt.pattern, s.GuestPerSubject, true)
-				if err != nil {
-					s.Log.Error("rate limiter unavailable, failing closed", "correlation_id", corrID(w), "err", err)
-					return fail(apierr.DependencyUnavailable)
-				}
-				if wait > 0 {
-					retryAfter(w, wait)
-					return fail(apierr.QuotaExceeded)
-				}
 			}
 			resp = &buffered{h: http.Header{}}
 			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -39,6 +40,10 @@ type DataPool struct {
 	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
 	StepUpAMR, StepUpACR []string
 	StepUpMaxAge         time.Duration
+	// Reverse proxies whose X-Forwarded-For is trusted for the client address
+	// of rate limits (BLACKBOX_TRUSTED_PROXY_CIDRS, comma-separated CIDRs).
+	// Empty: the TCP peer is the client.
+	TrustedProxies []netip.Prefix
 }
 
 func list(v string) (out []string) {
@@ -93,6 +98,16 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 				errs = append(errs, errors.New("BLACKBOX_REDEEM_STEPUP_MAX_AGE must be a duration in (0, 24h]"))
 			}
 			d.StepUpMaxAge = age
+		}
+		if v, _ := lookup("BLACKBOX_TRUSTED_PROXY_CIDRS"); strings.TrimSpace(v) != "" {
+			for _, c := range list(v) {
+				p, err := netip.ParsePrefix(c)
+				if err != nil || p != p.Masked() {
+					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is not a canonical CIDR", c))
+					continue
+				}
+				d.TrustedProxies = append(d.TrustedProxies, p)
+			}
 		}
 		errs = append(errs, checkDataPool(c.Env, d))
 		c.DataPool = d

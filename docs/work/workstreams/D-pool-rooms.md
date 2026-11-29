@@ -64,7 +64,7 @@ All through `Routes()` (the production handler chain: correlation id, NOT_FOUND 
 - Invitations: token returned once, stored as SHA-256 only; redemption requires an authenticated subject whose IdP-verified email equals the invited one. A forwarded link redeemed by a second real Keycloak user, by an outsider, or by another tenant's admin fails with the same NOT_FOUND as an unknown token and is not consumed; the rightful invitee can still redeem it once; NDA acceptance is enforced and recorded; expired tokens fail.
 - A guest invited by two tenants must select a tenant and sees one tenant's rooms at a time.
 - Q&A: each guest sees only its own questions and only approved answers; admins see all.
-- Every mutation writes a contract-valid `audit.event` to `bb.outbox` in the same transaction.
+- Every mutating route writes a contract-valid allow `audit.event` to `bb.outbox` in the same transaction. The test derives the list from the router (`pool.Service.MutatingActions`), and a unit test requires an audit action on every POST route. `folder.create` uses target type `tenant` (the audit contract has no folder type).
 - `control migrate` plus `BLACKBOX_DATAPOOL=enabled` start the real binary against the compose stack (`infra/dev/datapool/up.sh`); `/v1/me`, dataset and room creation were exercised with a Keycloak token obtained via Authorization Code + PKCE.
 
 - Every tracked change (asset-grant revoke, guest revoke, member removal, tombstone/restore, retention) runs through `db.Lifecycle` with a ledger receipt. The ledger entries are asserted. After a restore to a pre-revocation backup the API fails closed (503), and reconciliation re-applies the revocation.
@@ -89,7 +89,9 @@ All through `Routes()` (the production handler chain: correlation id, NOT_FOUND 
 - Assets are metadata only: no upload, bytes, download or view (POOL-02, ROOM-03, design only).
 - Provisioning of tenants and members is a dev script / test fixture, not an API (IAM).
 - Authorization is role + grant SQL, not a policy engine (POLICY).
-- Rate limits are global (shared in PostgreSQL) and the address keys use the TCP peer address (`X-Forwarded-For` is not trusted). Behind a proxy, all clients share one bucket. A throttled address is refused even with a valid token (deliberate, but a shared NAT can be locked out for a few seconds).
+- Rate limits are global (shared in PostgreSQL). Address keys use the TCP peer, unless the peer is in `BLACKBOX_TRUSTED_PROXY_CIDRS` (explicit CIDR list, default empty): then the right-most `X-Forwarded-For` entry that is not itself a trusted proxy (entries further left are client-controlled and ignored). Untrusted peers' `X-Forwarded-For` is ignored. IPv6 is bucketed per /64. Clients behind one NAT share a bucket.
+- The auth-failure bucket is touched only by FAILED verifications: a valid token is never throttled by it (failures from a shared NAT/proxy cannot lock out its valid users). Once empty, further failures get 429 instead of 401.
+- The guest limit is checked before the request transaction (after a short role read), so it never needs a second connection while the request holds one.
 - `pool.subject_tenant_ids` returns at most 64 tenants per subject.
 - Room grants created by redemption do not expire. Invitation revocation is a pool table, not a ledger kind: a database restore to before the revocation brings the invitation back until it expires (≤ 720 h).
 - The limiter adds one database round trip per redemption, guest request and failed authentication. Under a database outage the API is down anyway; the limiter's fail-closed answer is the same 503.
@@ -100,7 +102,7 @@ All through `Routes()` (the production handler chain: correlation id, NOT_FOUND 
 
 1. **Human SEC review** of `pool.redeem_invitation`, `pool.subject_tenant_ids`, `pool.authz_ready`, the index triggers and the two global index tables (directive §9; OPEN-003). Input: `docs/security/pool-privileged-functions.md`.
 2. **R1' (decision needed):** R1 is fixed for SQL execution as `bb_app` WITHOUT the scope key (signed, transaction-bound assertion). The API process holds the scope key, so a compromised API process can still assert any identity and step-up. Closing that needs the database (or a separate signer) to verify the IdP token itself, with a key the API does not hold: a SEC/IAM decision.
-3. Trusted-proxy setting for the address keys before a reverse proxy is deployed. A SQL caller as `bb_app` can call `pool.rate_take` and exhaust another key's bucket (denial of service, not access).
+3. Configure `BLACKBOX_TRUSTED_PROXY_CIDRS` when a reverse proxy is deployed (it must append the peer to `X-Forwarded-For`). A SQL caller as `bb_app` can call `pool.rate_take` and exhaust another key's bucket (denial of service, not access).
 4. Room-grant expiry, and a ledgered invitation revocation (`invitation.revoke`) so a restore cannot resurrect a revoked invitation (core change, workstream A).
 4a. Grant creation is ledgered (DATA-05): asset grants and redemption room grants go through `Lifecycle.CreateGrantTx` in the request transaction, and a grant created in a transaction that does not commit is abandoned (`AbandonGrant`). Pool visibility requires `created_seq IS NOT NULL`. Residual: pool metadata reads check the database column, not the ledger; a schema-owner write of `created_seq` on a pending row would be honoured by pool reads (key access still goes through `Lifecycle.AccessAllowed`, which checks the ledger).
 5. `bb.access_allowed` ignores room grants: guests can never obtain a key through it. ROOM-03 depends on POLICY-02 extending it (core change).

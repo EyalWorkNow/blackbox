@@ -88,7 +88,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, err
 	}
-	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su,
+	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
 		func() { p.Close(); lp.Close() }, nil
 }
@@ -117,6 +117,16 @@ func migrate(ctx context.Context, lookup func(string) (string, bool)) error {
 		return err
 	}
 	defer c.Close(ctx)
+	// The schema owner must be bound by RLS like everyone else (FORCE RLS is
+	// what confines the SECURITY DEFINER functions, e.g. the self-scoped
+	// pool.redeem_invitation): a superuser or BYPASSRLS owner is refused.
+	var super, bypass bool
+	if err := c.QueryRow(ctx, `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&super, &bypass); err != nil {
+		return err
+	}
+	if super || bypass {
+		return errors.New("migrate: the schema owner must be NOSUPERUSER NOBYPASSRLS")
+	}
 	if err := db.Migrate(ctx, c); err != nil {
 		return err
 	}

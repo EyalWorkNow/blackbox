@@ -61,7 +61,8 @@ Mutations killed (each run against real PostgreSQL; list in `docs/work/evidence/
 - **R5 Invitation revocation is not ledgered.** A restore to before the revocation resurrects the invitation until it expires.
 - **R6 `pool.rate_take` takes any key.** A SQL caller as `bb_app` can drain another key's bucket (denial of service only).
 - **R2 Self-signed scope.** The function signs a scope with `bb.scope_key`, which the API process also holds (`db.Scoper`). This is no privilege increase over the API itself, but it is a second signer of scopes and must be part of the human review (OPEN-003).
-- **R3 Deny-event volume.** Each refused redemption of a known token writes one event into the inviting tenant. The per-subject and per-address rate limits bound this per process only.
+- **R3 Deny-event volume.** Each refused redemption of a known token writes one event into the inviting tenant. The per-subject and per-address limits bound this globally (shared buckets in PostgreSQL, `pool.rate_take`); with the limiter down, redemption fails closed (503).
+- **0103:** every lookup in `pool.redeem_invitation` names the invitation's tenant explicitly (independent of RLS); the invited address is compared exactly with the asserted one, both in the Go canonical form (trimmed, ASCII A-Z lowered; no locale-dependent `lower()`). `control migrate` refuses a SUPERUSER or BYPASSRLS schema owner, because FORCE RLS on the owner is what confines the definer functions. `bb_app` keeps only `UPDATE (redeemed_at)` on `bb.invitations` (a row lock for revocation; no effective write).
 - **R4 Actor id semantics.** Without a membership in the tenant, `actor.id` of a deny event is the `bb.subjects` id, not a membership id. The shared contract does not say which one to use (ARCH).
 
 ## `pool.subject_tenant_ids`
