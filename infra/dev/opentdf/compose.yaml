@@ -1,0 +1,151 @@
+# BLACKBOX Enterprise vertical slice: pinned upstream OpenTDF platform + Keycloak + PostgreSQL,
+# the BLACKBOX KAS gateway and the control-plane decision endpoint. DEV ONLY. Not legally
+# cleared for commercial distribution (OPEN-008).
+#
+# Every hop is TLS with a dev CA generated at runtime by up.sh (never committed):
+#  - Keycloak (user IdP)            https://localhost:18180   HTTP disabled
+#  - BLACKBOX gateway (bbkasgw)     https://localhost:18100   <- the only supported client endpoint
+#  - OpenTDF platform/KAS           https://localhost:18101   <- DELIBERATELY published as a bypass probe:
+#    KAS trusts only gateway-issued, gateway-DPoP-bound tokens, so reaching it gives a client nothing.
+#    Product deployments must not route this port; isolation is defence in depth, not the control.
+#  - control plane (bbkasdecide)    https://localhost:18102   mTLS: client certs bb-ent-gateway / bb-ent-admin only
+#  - PostgreSQL                     localhost:18103           hostssl only (pg_hba rejects non-TLS), scram-sha-256
+#  - gateway -> KAS https://127.0.0.1:8080 (shared netns), gateway -> Keycloak JWKS https://keycloak:18180,
+#    gateway -> control https://control:18102 (mTLS), KAS/control/reconciler -> db sslmode=verify-full.
+# The platform shares the gateway's network namespace, so the issuer URL https://localhost:18100 is
+# identical for host clients and for the platform.
+# Upstream images are pinned by digest (resolved 2026-11-29); bb-ent-*:dev images are local-only
+# wrappers that add the runtime-generated certificates (see up.sh).
+name: bb-ent
+networks:
+  default:
+    name: bb-ent-net
+services:
+  db:
+    container_name: bb-ent-db
+    # postgres:15-alpine@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875 + dev TLS
+    image: bb-ent-db:dev
+    user: postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${BB_ENT_DB_PASSWORD:?run make ent-up}
+      POSTGRES_DB: opentdf
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=60",
+      "-c", "ssl=on", "-c", "ssl_cert_file=/bb/tls/db.pem", "-c", "ssl_key_file=/bb/tls/db-key.pem",
+      "-c", "ssl_min_protocol_version=TLSv1.2", "-c", "hba_file=/bb/pg_hba.conf"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ports:
+      - "127.0.0.1:18103:5432"
+    mem_limit: 256m
+
+  keycloak:
+    container_name: bb-ent-keycloak
+    # ghcr.io/opentdf/keycloak-standard:26.4.0@sha256:5f3fb534cde6bf006d79f5912473e5d2c828c707cdfc52e16972803aca9d43dd + dev TLS
+    image: bb-ent-keycloak:dev
+    command: ["start-dev"]
+    environment:
+      KC_HTTP_RELATIVE_PATH: /auth
+      KC_HTTP_ENABLED: "false"
+      KC_HTTPS_PORT: "18180"
+      KC_HTTPS_CERTIFICATE_FILE: /opt/bb/tls/keycloak.pem
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/bb/tls/keycloak-key.pem
+      KC_HOSTNAME: https://localhost:18180/auth
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_MANAGEMENT_PORT: "18181"
+      KC_HEALTH_ENABLED: "true"
+      KC_FEATURES: dpop
+      KC_BOOTSTRAP_ADMIN_USERNAME: bb-dev-admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${BB_ENT_KC_ADMIN_PASSWORD:?run make ent-up}
+      JAVA_OPTS_APPEND: "-Xms128m -Xmx512m"
+    ports:
+      - "127.0.0.1:18180:18180"
+    mem_limit: 900m
+
+  control:
+    container_name: bb-ent-control
+    # distroless static nonroot + bbkasdecide + dev TLS (see up.sh)
+    image: bb-ent-control:dev
+    command: ["serve"]
+    environment:
+      BBKD_LISTEN: 0.0.0.0:18102
+      BBKD_TLS_CERT: /bb/tls/control.pem
+      BBKD_TLS_KEY: /bb/tls/control-key.pem
+      BBKD_CA: /bb/tls/ca.pem
+      BBKD_APP_DSN: postgres://bb_app:${BB_APP_DB_PASSWORD:?}@db:5432/blackbox?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
+      BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
+      BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?} # verifies the online revocation authority (DATA-04)
+      BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18102:18102"
+    mem_limit: 64m
+
+  reconciler:
+    container_name: bb-ent-reconciler
+    image: bb-ent-control:dev
+    command: ["reconcile"]
+    environment:
+      BBKD_OWNER_DSN: postgres://bb_owner:${BB_OWNER_DB_PASSWORD:?}@db:5432/blackbox?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
+      BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
+      BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?}
+      BBKD_LEDGER_ID: ${BB_LEDGER_ID:-} # empty until bootstrap; the reconciler refuses to start without it
+      BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
+      BBKD_RECONCILE_EVERY: "2"
+    depends_on:
+      db:
+        condition: service_healthy
+    mem_limit: 64m
+
+  gateway:
+    container_name: bb-ent-gateway
+    # distroless static nonroot + bbkasgw + dev TLS (see up.sh)
+    image: bb-ent-gateway:dev
+    environment:
+      BBKASGW_LISTEN: 0.0.0.0:18100
+      BBKASGW_PUBLIC_URL: https://localhost:18100
+      BBKASGW_UPSTREAM: https://127.0.0.1:8080
+      BBKASGW_TLS_CERT: /bb/tls/gateway.pem
+      BBKASGW_TLS_KEY: /bb/tls/gateway-key.pem
+      BBKASGW_CA: /bb/tls/ca.pem
+      BBKASGW_CONTROL_URL: https://control:18102
+      BBKASGW_CONTROL_CERT: /bb/tls/gateway-client.pem
+      BBKASGW_CONTROL_KEY: /bb/tls/gateway-client-key.pem
+      BBKASGW_IDP_ISSUER: https://localhost:18180/auth/realms/blackbox
+      BBKASGW_IDP_JWKS: https://keycloak:18180/auth/realms/blackbox/protocol/openid-connect/certs
+      BBKASGW_IDP_AUDIENCE: bb-gateway
+      BBKASGW_KAS_AUDIENCE: bb-kas
+      BBKASGW_AUDIT_LOG: /state/gateway-audit.jsonl
+    volumes:
+      - gw-state:/state
+    ports:
+      - "127.0.0.1:18100:18100"
+      - "127.0.0.1:18101:8080" # platform (bypass probe, see header)
+    mem_limit: 64m
+
+  platform:
+    container_name: bb-ent-platform
+    # Local image = pinned upstream registry.opentdf.io/platform:v0.31.0@sha256:02e5356a... plus this
+    # directory's opentdf.yaml, the dev-only KAS key and dev TLS generated by up.sh (never pushed).
+    image: bb-ent-platform:dev
+    network_mode: service:gateway
+    command: ["start", "--config-file", "/app/opentdf.yaml"]
+    environment:
+      SSL_CERT_FILE: /app/tls/ca.pem   # only trust anchor for the issuer (gateway) discovery/JWKS
+      PGSSLROOTCERT: /app/tls/ca.pem   # db.sslmode=verify-full
+    depends_on:
+      db:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    restart: on-failure:20
+    mem_limit: 384m
+volumes:
+  gw-state:
+    name: bb-ent-gw-state
