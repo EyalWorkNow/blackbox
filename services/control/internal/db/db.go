@@ -1,13 +1,20 @@
 // Package db owns schema migrations and the only sanctioned way to run
-// tenant-scoped queries (InTenant). Runtime code must connect as bb_app.
+// tenant-scoped queries (Scoper.InTenant). Runtime code connects as bb_app via NewPool.
 package db
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
+	"regexp"
 	"sort"
+	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,15 +23,23 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// Migrate applies pending migrations as the schema owner, each in its own
-// transaction, serialized by an advisory lock so concurrent deploys are safe.
-// ponytail: forward-only runner; expand/contract + rollback drills arrive with INFRA-04.
+const lockID = 727274
+
+// Migrate applies pending migrations as the (non-superuser) schema owner, each
+// in its own transaction, serialized by an advisory lock. Applied files are
+// checksummed; an edited, already-applied migration is an error.
+// ponytail: forward-only; expand/contract + rollback drills arrive with INFRA-04.
 func Migrate(ctx context.Context, owner *pgx.Conn) error {
-	if _, err := owner.Exec(ctx, `SELECT pg_advisory_lock(727274)`); err != nil {
+	if _, err := owner.Exec(ctx, `SELECT pg_advisory_lock($1)`, lockID); err != nil {
 		return err
 	}
-	defer owner.Exec(ctx, `SELECT pg_advisory_unlock(727274)`) //nolint:errcheck
-	if _, err := owner.Exec(ctx, `CREATE TABLE IF NOT EXISTS public.bb_schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+	defer func() {
+		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = owner.Exec(uctx, `SELECT pg_advisory_unlock($1)`, lockID)
+	}()
+	if _, err := owner.Exec(ctx, `CREATE TABLE IF NOT EXISTS public.bb_schema_migrations (
+		name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		return err
 	}
 	names, err := fs.Glob(migrations, "migrations/*.sql")
@@ -33,19 +48,24 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		var done bool
-		if err := owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.bb_schema_migrations WHERE name=$1)`, n).Scan(&done); err != nil {
+		sql, _ := migrations.ReadFile(n)
+		sum := sha256.Sum256(sql)
+		want := hex.EncodeToString(sum[:])
+		var have string
+		err := owner.QueryRow(ctx, `SELECT sha256 FROM public.bb_schema_migrations WHERE name=$1`, n).Scan(&have)
+		switch {
+		case err == nil && have == want:
+			continue
+		case err == nil:
+			return fmt.Errorf("migration %s was modified after being applied", n)
+		case !errors.Is(err, pgx.ErrNoRows):
 			return err
 		}
-		if done {
-			continue
-		}
-		sql, _ := migrations.ReadFile(n)
-		err := pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
+		err = pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, string(sql)); err != nil {
 				return err
 			}
-			_, err := tx.Exec(ctx, `INSERT INTO public.bb_schema_migrations(name) VALUES ($1)`, n)
+			_, err := tx.Exec(ctx, `INSERT INTO public.bb_schema_migrations(name, sha256) VALUES ($1, $2)`, n, want)
 			return err
 		})
 		if err != nil {
@@ -55,24 +75,106 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 	return nil
 }
 
-// GrantApp gives the runtime role DML on the bb schema and nothing else.
-// The role must already exist with NOSUPERUSER NOBYPASSRLS and must not own tables.
+// appPrivileges is the complete runtime surface. No DELETE anywhere; no access
+// to bb.subjects (via bb.resolve_subject only) or bb.scope_key.
+var appPrivileges = map[string]string{
+	"tenants":        "SELECT",
+	"workspaces":     "SELECT, INSERT, UPDATE",
+	"memberships":    "SELECT, INSERT, UPDATE",
+	"devices":        "SELECT, INSERT, UPDATE",
+	"assets":         "SELECT, INSERT, UPDATE",
+	"asset_versions": "SELECT, INSERT, UPDATE",
+	"policies":       "SELECT, INSERT, UPDATE",
+	"rooms":          "SELECT, INSERT, UPDATE",
+	"grants":         "SELECT, INSERT, UPDATE",
+	"invitations":    "SELECT, INSERT, UPDATE",
+	"outbox":         "SELECT, INSERT, UPDATE",
+}
+
+// GrantApp grants the runtime role exactly appPrivileges. Re-run after every
+// migration. The role must be NOSUPERUSER NOBYPASSRLS and not a member of the owner.
 func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 	r := pgx.Identifier{role}.Sanitize()
-	_, err := owner.Exec(ctx, fmt.Sprintf(`
-		GRANT USAGE ON SCHEMA bb TO %[1]s;
-		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA bb TO %[1]s;
-		GRANT USAGE ON ALL SEQUENCES IN SCHEMA bb TO %[1]s;
-		GRANT EXECUTE ON FUNCTION bb.current_tenant() TO %[1]s;`, r))
+	stmts := []string{
+		"GRANT USAGE ON SCHEMA bb TO " + r,
+		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text) TO " + r,
+	}
+	for tbl, priv := range appPrivileges {
+		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))
+	}
+	return pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
+		for _, s := range stmts {
+			if _, err := tx.Exec(ctx, s); err != nil {
+				return fmt.Errorf("%s: %w", s, err)
+			}
+		}
+		return nil
+	})
+}
+
+// SetScopeKey installs the scope-signing key (owner only). The same key is
+// given to the app process out of band (secret store), never via the database.
+func SetScopeKey(ctx context.Context, owner *pgx.Conn, key []byte) error {
+	if len(key) < 32 {
+		return errors.New("scope key must be at least 32 bytes")
+	}
+	_, err := owner.Exec(ctx, `INSERT INTO bb.scope_key(id, key) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET key = EXCLUDED.key`, key)
 	return err
 }
 
-// InTenant runs fn in a transaction whose RLS scope is tenantID. The setting is
-// transaction-local (set_config(..., true)) so it cannot leak across pooled
-// connections. tenantID must come from verified membership, never from a client.
-func InTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, fn func(pgx.Tx) error) error {
+// NewPool returns a runtime pool that clears any tenant scope when a
+// connection is returned, and discards the connection if clearing fails.
+func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cfg.AfterRelease = func(c *pgx.Conn) bool {
+		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := c.Exec(rctx, `RESET bb.scope`)
+		return err == nil
+	}
+	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// Scoper signs tenant scopes. Its key must equal bb.scope_key.
+type Scoper struct {
+	Key []byte
+	TTL time.Duration // upper bound of one scoped transaction
+	Now func() time.Time
+}
+
+// Token returns "tenant.expiry.hmac" as verified by bb.current_tenant().
+func (s Scoper) Token(tenantID string) (string, error) {
+	if !uuidRe.MatchString(tenantID) {
+		return "", errors.New("tenant id must be a lowercase canonical UUID")
+	}
+	if len(s.Key) < 32 || s.TTL <= 0 {
+		return "", errors.New("scoper not configured")
+	}
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	msg := tenantID + "." + strconv.FormatInt(now().Add(s.TTL).Unix(), 10)
+	m := hmac.New(sha256.New, s.Key)
+	m.Write([]byte(msg))
+	return msg + "." + hex.EncodeToString(m.Sum(nil)), nil
+}
+
+// InTenant runs fn in a transaction scoped to tenantID. The scope is
+// transaction-local; tenantID must come from verified membership (IAM), never
+// from a client-supplied value.
+func (s Scoper) InTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, fn func(pgx.Tx) error) error {
+	tok, err := s.Token(tenantID)
+	if err != nil {
+		return err
+	}
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('bb.tenant_id', $1::uuid::text, true)`, tenantID); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, tok); err != nil {
 			return err
 		}
 		return fn(tx)
