@@ -32,6 +32,12 @@ For **every role including the owner** (until it disables the trigger):
 - Re-access always means a new row (new id, new audit trail). Test: `TestSecuritySensitiveUpdates`.
 - This is what a restore/reconciliation job relies on (DATA-04): re-applying a revocation is idempotent and nothing can undo it.
 
+## 3a. Grant creation is ledgered (DATA-05)
+- `bb_app` cannot INSERT into `bb.grants`. The only path is `bb.stage_grant` (a pending row) followed by a `grant.create` ledger entry applied by `bb.apply_entry`. Every inserted row starts pending, for every role (trigger). `expires_at_initial` is immutable and `created_seq` is write-once (`TestGrantLifecycle`).
+- **A grant row written or edited directly in the database (schema owner, DBA, tampered backup) does not authorize a key release.** The decision requires exactly one `grant.create` whose digest matches the row's tenant, id, target, member, actions, initial expiry and policy (`TestGrantTampering`). This narrows the schema-owner row in §0 for grants: it no longer needs the owner credential alone, it needs the owner credential **plus** the ledger writer credential.
+- Grant expiry is judged by the database clock only. A skewed app host or a skewed ledger clock cannot extend a grant (`TestGrantClockSkew`).
+- Limits: `docs/security/revocation-recovery.md` §7.3.
+
 ## 4. Ingestion classification and quarantine (DATA-03 final review)
 - `bb_app` may insert versions only as `pending`, or as `opaque_unscanned` when the workspace is in `opaque` mode. It cannot insert or set `clean`. It can move scan_state only to `quarantined`.
 - The workspace mode is not writable by `bb_app` (column grants). Today the scanner verdict and the mode are set by the owner; a dedicated scanner role is INGEST-02.
