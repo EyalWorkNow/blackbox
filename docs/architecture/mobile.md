@@ -15,7 +15,7 @@
 
 | # | Function | Why it is in v1 | Server-side authority |
 |---|---|---|---|
-| M1 | **View protected documents** (read-only; PDF and images first) | Directive §2/§4 "viewing results, files and screenshots" | Key release only through the gateway and control-plane decision (ADR-0006, INV-D4) |
+| M1 | **View protected documents** (read-only; PDF and images first). **Deferred to v1.1, gated on ADR-0014 Q1**; v1 ships M2–M4 | Directive §2/§4 "viewing results, files and screenshots" | Key release only through the gateway and control-plane decision (ADR-0006, INV-D4) |
 | M2 | **Approve sensitive operations** (directive §8 list) with a hardware-key signature bound to the exact action | Mobile approval is a core product promise | Capability verified at execution, not at approval time (directive §8) |
 | M3 | **Revoke devices and sessions; kill switch** (directive §11) | Recovery from a lost or stolen device | Revocation is ledgered (#7) |
 | M4 | Sign-in, device enrolment, list of trusted devices | Prerequisite for M1–M3 | OIDC + device record |

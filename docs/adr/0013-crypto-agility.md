@@ -96,6 +96,7 @@ Stage 0 (today): `rsa:2048` OAEP-SHA1, kid `r1`, as upstream ships it. Status an
    - Add the new KAS key (new kid) to the keyring. Writers switch to it, and the profile becomes `bbx-tdf3-v2`, listing the allowed KAO types.
    - Readers accept v1 and v2 during the migration.
    - KAO `type` values are distinct, so a downgrade cannot be silent. The reader-side profile validator must still refuse a type not allowed by the file's profile version (test: a v2 file with a v1-only type is refused).
+   - **The profile version must be authenticated.** The `bbx-meta` assertion is not covered by the TDF policy-binding MAC (that covers only the policy), so an attacker who can edit a file could relabel a v2 file as v1 or vice versa. Readers must therefore take the profile version only from an authenticated source: either bind it into the policy object itself (covered by the policy binding), or require the assertion to be signed/bound (OpenTDF assertion binding with the payload key) and refuse files whose assertion binding does not verify. Until one of these is implemented and tested, the profile version is advisory and readers must enforce the union rule: accept only KAO types allowed by the CURRENT reader policy, never by a file-supplied label. Open item CA-1.
 4. **Existing files.**
    - Re-wrapping a KAO needs the DEK, so it runs inside KAS as a privileged job (SEC-Q9).
    - The alternative is re-encryption (new DEK and new object version, through DATA-04 lifecycle).
