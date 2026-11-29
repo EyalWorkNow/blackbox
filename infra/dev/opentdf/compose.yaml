@@ -78,7 +78,7 @@ services:
       BBKD_CA: /bb/tls/ca.pem
       BBKD_APP_DSN: postgres://bb_app:${BB_APP_DB_PASSWORD:?}@db:5432/blackbox?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
       BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
-      BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?} # verifies the online revocation authority (DATA-04)
+      BBKD_LEDGER_STATE_KEY: ${BB_LEDGER_STATE_KEY:?} # verifies the online revocation authority (state key; never in the main DB)
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
     depends_on:
       db:
@@ -94,7 +94,7 @@ services:
     environment:
       BBKD_OWNER_DSN: postgres://bb_owner:${BB_OWNER_DB_PASSWORD:?}@db:5432/blackbox?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
       BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
-      BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?}
+      BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?} # receipt key: verifies ledger entries during reconcile
       BBKD_LEDGER_ID: ${BB_LEDGER_ID:-} # empty until bootstrap; the reconciler refuses to start without it
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
       BBKD_RECONCILE_EVERY: "2"
