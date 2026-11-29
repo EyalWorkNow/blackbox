@@ -3,7 +3,7 @@
 - Date: 2026-11-30. Author: Claude (POOL track, workstream D). Branch `pool/integrate-data-04` (fast-forward of `pool/vertical-slice`, PR #8).
 - Integrated by merge (no rebase): `origin/data-04-deletion-lifecycle` 7851fb8, `origin/main` (DATA-04 squash 3ae5533, TDF ccc6dcf, docs #6/#10-#13), `origin/data/grant-lifecycle` baceb15 (DATA-05, PR #21, not yet on main).
 - Evidence level: **INTEGRATION_TESTED + ADVERSARIAL_TESTED** locally (PostgreSQL 18.7, RustFS 1.0.6, local in-process OIDC issuer). **AI_REVIEWED** (author only). Not HUMAN_REVIEWED, not SECURITY_APPROVED. Keycloak mode was NOT re-run for this change set.
-- Personal-data pre-commit check: clean (run before every commit, blocking).
+- Personal-data pre-commit check: **NOT clean for commit 1efecd4.** That commit added a compiled binary (`services/control/cmd/control/control`, 17.6 MB, a stray `go build` output) containing absolute local paths. The check then only scanned the text diff, so it missed the binary. The binary is removed in a later commit and ignored in `.gitignore`, but it remains in the pushed history of `pool/vertical-slice` and `pool/integrate-data-04`. Cleaning that history is a human/orchestrator action. From that fix on, the check runs on the staged index and also blocks any binary or any file over 1 MB. All other commits of this track: clean.
 
 ## Reproduce
 ```
