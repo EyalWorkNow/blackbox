@@ -42,6 +42,10 @@ cleanup() {
 trap cleanup EXIT
 BB_ENT_PURGE=1 bash "$stack/down.sh" >/dev/null 2>&1 || true
 
+# Colima's port forwarder can hold a host port for a while after a teardown.
+for p in 56500 56501 56502 56503 56580; do
+  for _ in $(seq 60); do lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 2; done
+done
 step "starting stack"
 bash "$stack/up.sh"
 # shellcheck disable=SC1091
