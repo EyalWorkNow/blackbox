@@ -109,3 +109,25 @@ ok  github.com/EyalWorkNow/blackbox/services/control/internal/db 75.698s   (all 
 make lint → clean · make test → all ok
 ```
 personal-data pre-commit check: clean
+
+## Independent re-review (PR #21 at a21e3bf) → round 2
+F1, F3, F5 and F6 were confirmed fixed.
+
+| Finding | Fix | Test | Mutation |
+|---|---|---|---|
+| F4 PARTIAL: `AdoptGrant` was callable forever; a trigger-disabling role could flag rows legacy | The `legacy` column is replaced by `bb.grant_legacy_ids`, filled once by 0006 and unwritable for every role while triggers are on. New kind `grant.adopt`, valid only for those ids. One-shot `tenant.adoption_close` (`CloseAdoption`, privileged): the DB refuses later adoptions, and `ledgerPermits` denies any adoption recorded after the close | `TestGrantReviewR1/F4…` (forged pending row refused; removed and expired legacy rows refused; close refused for the app; adoption after close refused before the ledger; superuser reopens the window in the DB and adopts → DB alone ALLOW → decision DENY); `TestGrantLegacyMigration` (INSERT/DELETE/UPDATE/TRUNCATE of the legacy set → 42501 even for the superuser with triggers on); `TestLedgerPermits` (4 new cases) | R7 close ignored by `ledgerPermits` → F4 fails + `adopted after the adoption window closed: got true want false`. R8 DB close check removed → `adoption after close must be refused before the ledger: <nil>`. R9 legacy-set check removed → F4 forged-row subtest fails |
+| N1 LOW: an adoption retry after a lost commit appended a second create → permanent deny | `AdoptGrant` reuses an existing `grant.adopt` entry with the same digest (`Store.Find`; the DB verifies the receipt MAC) | `TestGrantReviewR1/N1` | R10 always append → `retry must reuse the first entry: 2 adoption entries` |
+| F2(a) MED: a membership re-pointed **before** creation is bound into the ledger | **Documented as a residual, not fixed** (revocation-recovery.md §7.3 item 10; data-guarantees §3a). A `membership.create` kind would require ledgering every membership insert across IAM, fixtures, bootstrap and POOL: IAM-03 scope. The design is written down | — | — |
+| `AccessAllowed` misuse | Documented in code and docs as NOT for key release; key release must use `AccessAllowedAs` (bbkasdecide does). API kept, not renamed, for POOL | — | — |
+
+Test updates in this round:
+- The catalog tripwire now counts `bb.grant_legacy_ids` (no app access).
+- The ledger-clock subtest replays a `grant.adopt`, not a `grant.create`, into a legacy row.
+
+Migration 0006 was edited in place again (still not on main).
+
+Full run after round 2: `make integration … IT_ARGS='-race'` → `ok …/internal/db 73.373s`, all packages ok, no data race.
+
+**Flaky observation, not reproduced:** in one earlier full `-race` run (that run also had the catalog failure fixed above), `TestDeletionLifecycle/concurrent_legal_hold_and_purge` failed once. I did not capture its message. It passed in the next 2 full runs and in 90 isolated iterations (`-count=6`, 15 races each). It is recorded as open; I cannot attribute it.
+
+personal-data pre-commit check: clean
