@@ -579,3 +579,36 @@ func TestPGTamperedAuditDetected(t *testing.T) {
 }
 
 func must(_ Head, err error) error { return err }
+
+// Deterministic replay race: hold the audit lock so every concurrent consume
+// is parked after its checks; then release. Exactly one use may succeed.
+func TestPGReplayRaceDeterministic(t *testing.T) {
+	e := pgSetup(t)
+	v := e.verifier(tenantA)
+	sp := readSpec()
+	sp.MaxUses = 1
+	tok, _ := e.issue(t, sp)
+	hold, err := pgx.Connect(ctx, e.dsns["owner"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close(ctx)
+	exec(t, hold, `SELECT pg_advisory_lock(727290)`)
+	var ok atomic.Int32
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := v.Verify(ctx, tok, readReq); err == nil {
+				ok.Add(1)
+			}
+		}()
+	}
+	time.Sleep(time.Second) // all consumers are now blocked inside sup.consume
+	exec(t, hold, `SELECT pg_advisory_unlock(727290)`)
+	wg.Wait()
+	if ok.Load() != 1 {
+		t.Fatalf("max_uses=1 but %d parked concurrent uses succeeded", ok.Load())
+	}
+}
