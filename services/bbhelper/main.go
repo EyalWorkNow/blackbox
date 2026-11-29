@@ -1,0 +1,436 @@
+// Command bbhelper protects and opens .blackbox files (profile bbx-tdf3-v1) using the
+// official OpenTDF Go SDK. DEV SLICE: not legally cleared for commercial distribution (OPEN-008).
+//
+//	bbhelper protect --in <file> --out <file.blackbox> --tenant <uuid> --classification <level> [--asset-id <uuid>] [--version-id <uuid>]
+//	bbhelper open --file <file.blackbox>
+//
+// open prints exactly one JSON object on stdout and exits 0 for allow and deny; exit 2 is a
+// usage or configuration error. bbhelper never writes plaintext to disk and never modifies
+// the input file. Configuration comes from the environment (see config()).
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+
+	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/opentdf/platform/sdk"
+	"golang.org/x/oauth2"
+
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/audit"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/errs"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/idp"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/profile"
+)
+
+// maxOpenBytes bounds plaintext returned inline by open (it is held in memory and
+// base64-encoded onto stdout).
+const maxOpenBytes = 64 << 20
+
+type cfg struct {
+	platformURL   string
+	kasURL        string
+	kasAllowlist  []string
+	tokenEndpoint string
+	clientID      string
+	username      string
+	password      string
+	auditPath     string
+}
+
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func config() (cfg, error) {
+	c := cfg{
+		platformURL:   os.Getenv("BB_PLATFORM_URL"),
+		tokenEndpoint: os.Getenv("BB_TOKEN_ENDPOINT"),
+		clientID:      os.Getenv("BB_CLIENT_ID"),
+		username:      os.Getenv("BB_USERNAME"),
+		password:      os.Getenv("BB_PASSWORD"),
+		auditPath:     os.Getenv("BB_AUDIT_LOG"),
+	}
+	c.kasURL = os.Getenv("BB_KAS_URL")
+	if c.kasURL == "" {
+		c.kasURL = c.platformURL
+	}
+	for _, s := range strings.Split(os.Getenv("BB_KAS_ALLOWLIST"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			c.kasAllowlist = append(c.kasAllowlist, s)
+		}
+	}
+	if len(c.kasAllowlist) == 0 && c.kasURL != "" {
+		c.kasAllowlist = []string{c.kasURL}
+	}
+	var missing []string
+	for k, v := range map[string]string{"BB_PLATFORM_URL": c.platformURL, "BB_TOKEN_ENDPOINT": c.tokenEndpoint, "BB_CLIENT_ID": c.clientID, "BB_USERNAME": c.username, "BB_PASSWORD": c.password, "BB_AUDIT_LOG": c.auditPath} {
+		if v == "" {
+			missing = append(missing, k)
+		}
+	}
+	if len(missing) > 0 {
+		return c, usageError{"missing configuration: " + strings.Join(missing, ", ")}
+	}
+	return c, nil
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: bbhelper protect|open ...")
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var err error
+	switch args[0] {
+	case "protect":
+		err = cmdProtect(ctx, args[1:], stdout)
+	case "open":
+		err = cmdOpen(ctx, args[1:], stdout)
+	default:
+		err = usageError{"unknown command " + args[0]}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "bbhelper:", err)
+		return 2
+	}
+	return 0
+}
+
+var mimeRe = regexp.MustCompile(`^[a-z]+/[a-z0-9.+-]{1,100}$`)
+
+func mimeFor(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".pdf":
+		return "application/pdf"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".txt":
+		return "text/plain"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func cmdProtect(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("protect", flag.ContinueOnError)
+	in := fs.String("in", "", "plaintext input file")
+	out := fs.String("out", "", "output .blackbox file (must not exist)")
+	tenant := fs.String("tenant", "", "tenant UUID")
+	class := fs.String("classification", "", "public|internal|confidential|restricted")
+	assetID := fs.String("asset-id", "", "asset UUID (generated if empty)")
+	versionID := fs.String("version-id", "", "asset version UUID (generated if empty)")
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return usageError{err.Error()}
+	}
+	if *assetID == "" {
+		*assetID = audit.NewUUID()
+	}
+	if *versionID == "" {
+		*versionID = audit.NewUUID()
+	}
+	switch {
+	case *in == "" || *out == "":
+		return usageError{"--in and --out are required"}
+	case !profile.ValidTenant(*tenant):
+		return usageError{"--tenant must be a lowercase UUID"}
+	case !profile.ValidClassification(*class):
+		return usageError{"--classification must be public|internal|confidential|restricted"}
+	case !profile.ValidTenant(*assetID) || !profile.ValidTenant(*versionID):
+		return usageError{"--asset-id/--version-id must be lowercase UUIDs"}
+	}
+	c, err := config()
+	if err != nil {
+		return err
+	}
+	sink, err := audit.NewJSONL(c.auditPath)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	absIn, _ := filepath.Abs(*in)
+	absOut, _ := filepath.Abs(*out)
+	if absIn == absOut {
+		return usageError{"--out must differ from --in"}
+	}
+	src, err := os.Open(*in)
+	if err != nil {
+		return usageError{"cannot read input"}
+	}
+	defer src.Close()
+	st, err := src.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return usageError{"input must be a regular file"}
+	}
+	if _, err := os.Lstat(*out); err == nil {
+		return usageError{"output exists; refusing to overwrite"}
+	}
+
+	key, tok, err := login(ctx, c)
+	if err != nil {
+		return err
+	}
+	s, err := newSDK(c, key, tok)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	// Ciphertext goes to a temp file next to the output and is linked into place only
+	// after a complete, synced write; interruption leaves no file at --out.
+	tmp, err := os.CreateTemp(filepath.Dir(absOut), ".bbhelper-partial-*")
+	if err != nil {
+		return usageError{"cannot create output"}
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	cleanup := make(chan struct{})
+	defer close(cleanup)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = os.Remove(tmpName)
+		case <-cleanup:
+		}
+	}()
+
+	meta, _ := json.Marshal(profile.Meta{Profile: profile.ProfileName, AssetID: *assetID, VersionID: *versionID})
+	_, err = s.CreateTDFContext(ctx, tmp, src,
+		sdk.WithAutoconfigure(false),
+		sdk.WithKasInformation(sdk.KASInfo{URL: c.kasURL, Algorithm: "rsa:2048", Default: true}),
+		sdk.WithDataAttributes(profile.TenantFQN(*tenant), profile.ClassificationFQN(*class)),
+		sdk.WithMimeType(mimeFor(*in)),
+		sdk.WithInputSize(st.Size()),
+		sdk.WithAssertions(sdk.AssertionConfig{
+			ID: profile.MetaAssertionID, Type: sdk.BaseAssertion, Scope: sdk.PayloadScope, AppliesToState: sdk.Unencrypted,
+			Statement: sdk.Statement{Format: "json", Schema: profile.ProfileName, Value: string(meta)},
+		}),
+	)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	actor := audit.Actor{Type: "user", ID: subject(tok)}
+	target := audit.Target{Type: "asset_version", ID: *versionID}
+	corr := audit.NewCorrelationID()
+	if err != nil || ctx.Err() != nil {
+		_ = sink.Emit(audit.New(*tenant, actor, "asset.protect", target, "deny", errs.DependencyUnavailable, corr))
+		return fmt.Errorf("protect failed: %w", errors.Join(err, ctx.Err()))
+	}
+	if err := os.Link(tmpName, absOut); err != nil {
+		return usageError{"cannot place output (exists?)"}
+	}
+	if err := sink.Emit(audit.New(*tenant, actor, "asset.protect", target, "allow", "", corr)); err != nil {
+		_ = os.Remove(absOut)
+		return fmt.Errorf("audit unavailable; output removed: %w", err)
+	}
+	return json.NewEncoder(stdout).Encode(map[string]string{"result": "protected", "asset_id": *assetID, "version_id": *versionID})
+}
+
+func login(ctx context.Context, c cfg) (jwk.Key, *oauth2.Token, error) {
+	key, err := idp.NewDPoPKey()
+	if err != nil {
+		return nil, nil, err
+	}
+	tok, err := idp.PasswordToken(ctx, c.tokenEndpoint, c.clientID, c.username, c.password, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	return key, tok, nil
+}
+
+func newSDK(c cfg, key jwk.Key, tok *oauth2.Token) (*sdk.SDK, error) {
+	return sdk.New(c.platformURL,
+		sdk.WithInsecurePlaintextConn(), // dev slice on loopback only
+		sdk.WithDPoPJWK(key),
+		sdk.WithOAuthAccessTokenSource(oauth2.StaticTokenSource(tok)),
+	)
+}
+
+// subject returns the token's sub claim. Used only to label audit events; KAS
+// validates the token itself.
+func subject(tok *oauth2.Token) string {
+	if tok == nil {
+		return ""
+	}
+	parts := strings.Split(tok.AccessToken, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var cl struct {
+		Sub string `json:"sub"`
+	}
+	_ = json.Unmarshal(raw, &cl)
+	return cl.Sub
+}
+
+type openResult struct {
+	Decision   string `json:"decision"`
+	Mime       string `json:"mime,omitempty"`
+	ContentB64 string `json:"content_b64,omitempty"`
+	ReasonCode string `json:"reason_code,omitempty"`
+	Message    string `json:"message,omitempty"`
+}
+
+func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("open", flag.ContinueOnError)
+	file := fs.String("file", "", ".blackbox file")
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return usageError{err.Error()}
+	}
+	if *file == "" {
+		return usageError{"--file is required"}
+	}
+	c, err := config()
+	if err != nil {
+		return err
+	}
+	sink, err := audit.NewJSONL(c.auditPath)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	corr := audit.NewCorrelationID()
+	f, err := os.Open(*file) // read-only; the input is never modified
+	if err != nil {
+		return usageError{"cannot read file"}
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return usageError{"file must be a regular file"}
+	}
+
+	var actor audit.Actor
+	var cont profile.Container
+	deny := func(code string) error {
+		target := audit.Target{Type: "asset_version", ID: cont.VersionID}
+		if err := sink.Emit(audit.New(cont.Tenant, actor, "asset.open", target, "deny", code, corr)); err != nil {
+			return fmt.Errorf("audit unavailable: %w", err)
+		}
+		return json.NewEncoder(stdout).Encode(openResult{Decision: "deny", ReasonCode: code, Message: errs.Message(code)})
+	}
+
+	// 1. Profile validation BEFORE any network call.
+	cont, err = profile.ValidateContainer(f, st.Size(), c.kasAllowlist)
+	if err != nil {
+		actor = audit.Actor{Type: "user"}
+		if errors.Is(err, profile.ErrPolicy) {
+			return deny(errs.AccessDenied)
+		}
+		return deny(errs.UnsupportedFormat)
+	}
+	if !mimeRe.MatchString(cont.MimeType) {
+		return deny(errs.UnsupportedFormat)
+	}
+
+	// 2. Authenticate.
+	key, tok, err := login(ctx, c)
+	actor = audit.Actor{Type: "user", ID: subject(tok)}
+	if errors.Is(err, idp.ErrRejected) {
+		return deny(errs.AuthRequired)
+	} else if err != nil {
+		return deny(errs.DependencyUnavailable)
+	}
+	s, err := newSDK(c, key, tok)
+	if err != nil {
+		return deny(classify(err))
+	}
+	defer s.Close()
+
+	// 3. Key release (KAS rewrap via the BLACKBOX gateway) and authenticated decrypt.
+	r, err := s.LoadTDF(f,
+		sdk.WithKasAllowlist(c.kasAllowlist),
+		sdk.WithIgnoreAllowlist(false),
+		sdk.WithMaxManifestSize(profile.MaxManifestBytes),
+		sdk.WithSchemaValidation(sdk.Strict),
+	)
+	if err != nil {
+		return deny(classify(err))
+	}
+	if err := r.Init(ctx); err != nil {
+		return deny(classify(err))
+	}
+	var buf bytes.Buffer
+	if _, err := r.WriteTo(&limitWriter{w: &buf, n: maxOpenBytes}); err != nil {
+		wipe(buf.Bytes())
+		if errors.Is(err, errTooLarge) {
+			return deny(errs.UnsupportedFormat)
+		}
+		return deny(classify(err))
+	}
+	if err := sink.Emit(audit.New(cont.Tenant, actor, "asset.open", audit.Target{Type: "asset_version", ID: cont.VersionID}, "allow", "", corr)); err != nil {
+		wipe(buf.Bytes())
+		return fmt.Errorf("audit unavailable: %w", err)
+	}
+	res := openResult{Decision: "allow", Mime: cont.MimeType, ContentB64: base64.StdEncoding.EncodeToString(buf.Bytes())}
+	wipe(buf.Bytes())
+	return json.NewEncoder(stdout).Encode(res)
+}
+
+// classify maps SDK/transport errors to contract codes. Unknown errors fail closed.
+func classify(err error) string {
+	s := strings.ToLower(err.Error())
+	if os.Getenv("BB_HELPER_DEBUG") == "1" {
+		fmt.Fprintln(os.Stderr, "bbhelper debug: open error:", err) // SDK errors carry no key material
+	}
+	switch {
+	case errors.Is(err, sdk.ErrRewrapForbidden), strings.Contains(s, "permission_denied"), strings.Contains(s, "permissiondenied"):
+		return errs.AccessDenied
+	case errors.Is(err, sdk.ErrTampered), strings.Contains(s, "message authentication failed"), strings.Contains(s, "tamper detected"):
+		return errs.InvalidRequest
+	case strings.Contains(s, "unauthenticated"):
+		return errs.AuthRequired
+	case strings.Contains(s, "connection refused"), strings.Contains(s, "unavailable"), strings.Contains(s, "bad gateway"),
+		strings.Contains(s, "deadline exceeded"), strings.Contains(s, "no such host"), strings.Contains(s, "eof"):
+		return errs.DependencyUnavailable
+	default:
+		return errs.Internal
+	}
+}
+
+var errTooLarge = errors.New("plaintext exceeds inline open limit")
+
+type limitWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.n {
+		return 0, errTooLarge
+	}
+	l.n -= int64(len(p))
+	return l.w.Write(p)
+}
+
+func wipe(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
