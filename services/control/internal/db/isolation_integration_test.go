@@ -40,6 +40,7 @@ type fixture struct {
 	dsn       string
 	dbName    string
 	appPass   string
+	ownerPass string
 	extra     []string // roles created by individual tests; dropped after the database
 }
 
@@ -83,6 +84,7 @@ func setup(t *testing.T) *fixture {
 		mustExec(t, super, s)
 	}
 	f.super, f.dsn, f.dbName, f.appPass = super, dsn, dbName, appPass
+	f.ownerPass = ownerPass
 	t.Cleanup(func() {
 		_, _ = super.Exec(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
 		for _, r := range f.extra {
@@ -114,6 +116,9 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.sc = Scoper{Key: key, TTL: time.Minute}
+	if err := SetLedgerKey(ctx, oc, []byte(randHex(32))); err != nil { // DATA-04 tests replace it with the ledger's key
+		t.Fatal(err)
+	}
 
 	if f.owner, err = pgxpool.New(ctx, ownerDSN); err != nil {
 		t.Fatal(err)
@@ -261,19 +266,19 @@ func TestTenantIsolation(t *testing.T) {
 				t.Errorf("%s: app role has DELETE", name)
 			}
 			switch name {
-			case "subjects", "scope_key":
+			case "subjects", "scope_key", "authz_state", "ledger_key", "ledger_applied":
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
-			case "outbox_relay": // role oids of relay roles, readable by design (policy input)
+			case "outbox_relay", "purge_scheduler": // role oids, readable by design (policy input)
 			default:
 				if !rls || !force || !restrictive {
 					t.Errorf("%s: rls=%v force=%v restrictive=%v", name, rls, force, restrictive)
 				}
 			}
 		}
-		if seen != len(tenantTables)+4 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+4, seen)
+		if seen != len(tenantTables)+8 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+8, seen)
 		}
 	})
 
@@ -410,7 +415,11 @@ func TestTenantIsolation(t *testing.T) {
 		inA := func(sql string, args ...any) error {
 			return f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, args...); return err })
 		}
-		if err := inA(`UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset); err != nil {
+		// Placing the hold is a tracked change (bb.apply_entry + ledger, DATA-04); here the owner places it directly.
+		if err := f.sc.InTenant(ctx, f.owner, f.a.id, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset)
+			return err
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {
@@ -419,7 +428,7 @@ func TestTenantIsolation(t *testing.T) {
 		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {
 			t.Errorf("app released hold: got %q", c)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "23514" {
+		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "23514" && c != "42501" { // CHECK, or no column privilege since DATA-04
 			t.Errorf("purge while held: got %q", c)
 		}
 		inOwner := func(sql string, args ...any) error {

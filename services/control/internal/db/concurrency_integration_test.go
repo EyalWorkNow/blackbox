@@ -205,7 +205,7 @@ func TestTransactionBoundaries(t *testing.T) {
 		}
 		var dev string
 		in(t, pool, f.a.id, func(tx pgx.Tx) error { return tx.QueryRow(ctx, `SELECT id FROM bb.devices`).Scan(&dev) })
-		if c := pgCode(exec(pool, f.a.id, `UPDATE bb.devices SET version=version WHERE id=$1`, dev)); c != "40001" {
+		if c := pgCode(exec(f.owner, f.a.id, `UPDATE bb.devices SET version=version WHERE id=$1`, dev)); c != "40001" { // app has no UPDATE on devices since DATA-04
 			t.Errorf("devices blind write: want 40001, got %q", c)
 		}
 	})

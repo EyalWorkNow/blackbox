@@ -39,30 +39,39 @@ func TestSecuritySensitiveUpdates(t *testing.T) {
 		}
 	}
 
+	// Since DATA-04 bb_app has no direct UPDATE on any tracked column (only bb.apply_entry with a
+	// ledger receipt); the owner path below exercises the trigger layer that binds every role.
+	t.Run("app has no direct path", func(t *testing.T) {
+		refused("app revoke grant", exec(f.app, `UPDATE bb.grants SET revoked_at=now() WHERE id=$1`, grant))
+		refused("app membership status", exec(f.app, `UPDATE bb.memberships SET status='removed', version=version+1 WHERE id=$1`, f.a.mem))
+		refused("app device state", exec(f.app, `UPDATE bb.devices SET state='approved', version=version+1 WHERE id=$1`, dev))
+		refused("app legal hold", exec(f.app, `UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset))
+		refused("app forged receipt", exec(f.app, `SELECT bb.apply_entry(1, 'grant.revoke', $1, '', now(), decode(repeat('00',32),'hex'), 'live')`, grant))
+	})
 	t.Run("grants", func(t *testing.T) {
-		refused("widen actions", exec(f.app, `UPDATE bb.grants SET actions='{view,download}' WHERE id=$1`, grant))
-		must("set expiry", exec(f.app, `UPDATE bb.grants SET expires_at=now()+interval '2 days' WHERE id=$1`, grant))
-		must("shorten expiry", exec(f.app, `UPDATE bb.grants SET expires_at=now()+interval '1 day' WHERE id=$1`, grant))
-		refused("extend expiry", exec(f.app, `UPDATE bb.grants SET expires_at=now()+interval '30 days' WHERE id=$1`, grant))
-		refused("remove expiry", exec(f.app, `UPDATE bb.grants SET expires_at=NULL WHERE id=$1`, grant))
-		must("revoke", exec(f.app, `UPDATE bb.grants SET revoked_at=now() WHERE id=$1`, grant))
-		refused("app un-revoke", exec(f.app, `UPDATE bb.grants SET revoked_at=NULL WHERE id=$1`, grant))
+		refused("widen actions", exec(f.owner, `UPDATE bb.grants SET actions='{view,download}' WHERE id=$1`, grant))
+		must("set expiry", exec(f.owner, `UPDATE bb.grants SET expires_at=now()+interval '2 days' WHERE id=$1`, grant))
+		must("shorten expiry", exec(f.owner, `UPDATE bb.grants SET expires_at=now()+interval '1 day' WHERE id=$1`, grant))
+		refused("extend expiry", exec(f.owner, `UPDATE bb.grants SET expires_at=now()+interval '30 days' WHERE id=$1`, grant))
+		refused("remove expiry", exec(f.owner, `UPDATE bb.grants SET expires_at=NULL WHERE id=$1`, grant))
+		must("revoke", exec(f.owner, `UPDATE bb.grants SET revoked_at=now() WHERE id=$1`, grant))
+		refused("app un-revoke", exec(f.owner, `UPDATE bb.grants SET revoked_at=NULL WHERE id=$1`, grant))
 		refused("owner un-revoke", exec(f.owner, `UPDATE bb.grants SET revoked_at=NULL WHERE id=$1`, grant))
-		refused("backdate revocation", exec(f.app, `UPDATE bb.grants SET revoked_at=now()+interval '1 year' WHERE id=$1`, grant))
+		refused("backdate revocation", exec(f.owner, `UPDATE bb.grants SET revoked_at=now()+interval '1 year' WHERE id=$1`, grant))
 	})
 	t.Run("memberships", func(t *testing.T) {
 		var other string
 		must("subject", f.app.QueryRow(ctx, `SELECT bb.resolve_subject('https://idp.test','intruder')::text`).Scan(&other))
-		refused("swap subject", exec(f.app, `UPDATE bb.memberships SET subject_id=$2, version=version+1 WHERE id=$1`, f.a.mem, other))
-		must("remove", exec(f.app, `UPDATE bb.memberships SET status='removed', version=version+1 WHERE id=$1`, f.a.mem))
-		refused("app reinstate", exec(f.app, `UPDATE bb.memberships SET status='active', version=version+1 WHERE id=$1`, f.a.mem))
+		refused("swap subject", exec(f.owner, `UPDATE bb.memberships SET subject_id=$2, version=version+1 WHERE id=$1`, f.a.mem, other))
+		must("remove", exec(f.owner, `UPDATE bb.memberships SET status='removed', version=version+1 WHERE id=$1`, f.a.mem))
+		refused("app reinstate", exec(f.owner, `UPDATE bb.memberships SET status='active', version=version+1 WHERE id=$1`, f.a.mem))
 		refused("owner reinstate", exec(f.owner, `UPDATE bb.memberships SET status='active', version=version+1 WHERE id=$1`, f.a.mem))
 	})
 	t.Run("devices", func(t *testing.T) {
-		refused("swap key", exec(f.app, `UPDATE bb.devices SET public_key='\x02', version=version+1 WHERE id=$1`, dev))
-		refused("upgrade assurance", exec(f.app, `UPDATE bb.devices SET key_assurance='tpm_attested', version=version+1 WHERE id=$1`, dev))
-		must("revoke", exec(f.app, `UPDATE bb.devices SET state='revoked', version=version+1 WHERE id=$1`, dev))
-		refused("re-approve", exec(f.app, `UPDATE bb.devices SET state='approved', version=version+1 WHERE id=$1`, dev))
+		refused("swap key", exec(f.owner, `UPDATE bb.devices SET public_key='\x02', version=version+1 WHERE id=$1`, dev))
+		refused("upgrade assurance", exec(f.owner, `UPDATE bb.devices SET key_assurance='tpm_attested', version=version+1 WHERE id=$1`, dev))
+		must("revoke", exec(f.owner, `UPDATE bb.devices SET state='revoked', version=version+1 WHERE id=$1`, dev))
+		refused("re-approve", exec(f.owner, `UPDATE bb.devices SET state='approved', version=version+1 WHERE id=$1`, dev))
 	})
 	t.Run("scan state and opaque mode", func(t *testing.T) {
 		ins := func(p *pgxpool.Pool, scan string) (id string, err error) {
@@ -95,7 +104,7 @@ func TestSecuritySensitiveUpdates(t *testing.T) {
 			t.Errorf("opaque after mode off: want ErrNotPublishable, got %v", err)
 		}
 		must("scanner verdict", exec(f.owner, `UPDATE bb.asset_versions SET scan_state='clean' WHERE id=$1`, pending))
-		must("tombstone", exec(f.owner, `UPDATE bb.assets SET lifecycle='tombstoned', version=version+1 WHERE id=$1`, f.a.asset))
+		must("tombstone", exec(f.owner, `UPDATE bb.assets SET lifecycle='tombstoned', tombstoned_at=now(), purge_after=now(), version=version+1 WHERE id=$1`, f.a.asset))
 		if err := f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error { return PublishVersion(ctx, tx, pending) }); !errors.Is(err, ErrNotPublishable) {
 			t.Errorf("publish into tombstoned asset: want ErrNotPublishable, got %v", err)
 		}
