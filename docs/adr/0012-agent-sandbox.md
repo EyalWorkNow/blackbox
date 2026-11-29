@@ -108,8 +108,9 @@ namespaces + seccomp + Landlock on Linux.
   - a Job Object for limits and kill-on-close (a Job Object alone is not isolation);
   - ACLs granting the AppContainer SID only the workspace.
 - **Windows Sandbox** is single-instance and interactive. It is not suitable for automated sessions.
-- The `services/sandbox` package compiles on Windows (CI builds it), and it can drive a Linux engine
-  from there. No Windows-native isolation backend exists.
+- The `services/sandbox` package compiles on Windows, and CI runs its unit tests there. `Docker.Run`
+  refuses to start on Windows (`TestRunRefusesOnWindows`), because its path, owner and permission
+  checks are POSIX-only. No Windows isolation backend exists.
 
 ## Verification
 - `services/sandbox/sandbox_integration_test.go`:

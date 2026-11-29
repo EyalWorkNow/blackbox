@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -340,6 +341,10 @@ func (d *Docker) Run(ctx context.Context, p Policy, w Workload, token string) (*
 
 // validate checks the launcher config, the binaries it mounts, the image and the policy.
 func (d *Docker) validate(ctx context.Context, p Policy) (Policy, error) {
+	if runtime.GOOS == "windows" {
+		// Path, permission and owner checks are POSIX-only; there is no Windows backend.
+		return p, errors.New("sandbox: no Windows launcher backend (ADR-0012: design only)")
+	}
 	for _, b := range []string{d.InitBinary, d.RelayBinary} {
 		if err := validateBinary(b, d.Roots); err != nil {
 			return p, err

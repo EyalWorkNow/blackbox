@@ -100,7 +100,8 @@ None of the restrictions is enforced by the agent.
 - Plan (ADR-0012 §Windows):
   - Hyper-V isolated containers or a WSL2 VM running the same Linux path;
   - for native helpers: AppContainer/LPAC + a WFP filter + a Job Object.
-- The Go package compiles for `GOOS=windows`. That is all that is claimed.
+- The Go package compiles for `GOOS=windows`, and `Docker.Run` refuses to start there
+  (`TestRunRefusesOnWindows`). That is all that is claimed.
 
 ## 4. What was tested where
 

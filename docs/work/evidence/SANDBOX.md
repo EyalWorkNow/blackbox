@@ -20,7 +20,7 @@
 | macOS Seatbelt as extra layer | DESIGNED (not used for the agent; prototype kept in `prototypes/`) |
 | Network broker + relay + session token + `Authorizer` interface (+ `AllowList` test impl) | IMPLEMENTED · UNIT_TESTED · ADVERSARIAL_TESTED |
 | gVisor (`OCIRuntime: runsc`) | DESIGNED (not installed, not run) |
-| Windows (Hyper-V/WSL2 path; AppContainer+WFP+Job Object for native helpers) | DESIGNED; package compiles for `GOOS=windows` |
+| Windows (Hyper-V/WSL2 path; AppContainer+WFP+Job Object for native helpers) | DESIGNED; package compiles for `GOOS=windows`, `Run` refuses there |
 
 ## Environment
 - **macOS host:** Apple silicon, macOS 26 (Darwin 25.2). Colima, `vmType: vz`, `mountType: virtiofs`.
@@ -233,7 +233,19 @@ layered (check skipped, --entrypoint kept): FAIL open /etc/hostname: permission 
 … all unit tests PASS
 PASS
 ```
-CI (ubuntu-24.04 `integration` job): see the PR for the run on the round-2 head.
+**CI on the first round-2 head (8c55384):** `integration pass` and `go (ubuntu-24.04) pass`.
+Two jobs failed:
+- `go (windows-2025)`: `TestPolicyAllowlistRoots` and `TestValidateBinary` assume POSIX paths and
+  permission bits.
+  - Fix: both tests moved to `sandbox_unix_test.go`.
+  - `Run` now refuses on Windows, and a new `TestRunRefusesOnWindows` checks that.
+- `secrets` (gitleaks): `leaks found: 2`, rules `generic-api-key` and `aws-access-token`, both in
+  `sandbox_test.go:74`.
+  - These were fake credential-shaped test values for the env-value check, written as literals.
+  - Fix: the values are now assembled at run time; `gitleaks dir` over `services/sandbox` and `docs`
+    reports 0 findings.
+  - The literals remain in the pushed commit 8c55384. Removing them needs a history rewrite, which I
+    may not do. See the PR for the clean-history branch.
 
 ### Round-2 source mutations
 Each was applied, checked with `git diff --shortstat` (1 file changed), run, and reverted with
