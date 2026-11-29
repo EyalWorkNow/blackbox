@@ -165,6 +165,25 @@ V7 parseClients empty KILLED main_test.go:227: "" accepted as [""]
 Demo after rev 3 (overrides as above): `ALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U).`,
 `--- PASS: TestEnterpriseDemo (40.63s)`, `ent-demo: exit 0`, 93 PASS lines. `make lint`, `make test`, `make ent-build`: ok.
 
+## Merge of #21 (`origin/data/grant-lifecycle`, 9d9f75c) into this branch
+Conflicts resolved in `up.sh`, `down.sh`, `bbkasdecide/main.go`, `db/db.go`:
+- the decision path uses #21's ledger **state** key (`BBKD_LEDGER_STATE_KEY`) and `AccessAllowedAs`, with the identity taken from the verified end-user token (capability path) or the control-signed capability (re-check);
+- `GrantApp` grants both `bb.lookup_subject` (0008) and #21's `bb.stage_grant` / `bb.grantee`;
+- the overridable names and ports are kept.
+
+Results on the merged tree (head 30698fe):
+- `go test` kascap and bbkasdecide: ok.
+- `make integration IT=bb-b-it IT_PG_PORT=56248 IT_S3_PORT=56250`: all ok, db 30 s.
+- `make ent-demo` (overrides): `ALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U).`, `--- PASS: TestEnterpriseDemo (51.91s)`, `ent-demo: exit 0`, 93 PASS lines.
+
+Demo mutants on the merged tree, with a private `GOCACHE`. The shared Go build cache was wiped during the first attempt, so all 4 mutants were INVALID. On the second attempt M5 failed at P2 (Keycloak timeout under load) and M7 hit a docker build deadline. Both were re-run:
+```
+mutation M5: KILLED at step 7 (FAIL [7] second revoke is idempotent -> noop)
+mutation M6: KILLED at step G5 (FAIL [G5] attacker-signed token claiming sub=alice ... -> HTTP OK capability=issued; release attempt -> ...)
+mutation M7: KILLED at step G2 (FAIL [G2] attacker REPLAYS alice's captured capability request ... -> HTTP OK capability=issued)   [retargeted: Commit records nothing]
+mutation M9: KILLED at step G6 (FAIL [G6] alice-signed proof with iat 120 s in the past ... -> HTTP OK capability=issued)
+```
+
 ## Limitations / open
 - Replay caches are in-memory per process (gateway, control plane); multi-instance needs a shared `jti` store.
 - Capability signing key is in control-plane memory, regenerated per start; no HSM, no rotation.
