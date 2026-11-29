@@ -51,7 +51,9 @@ func mapLifecycleErr(err error) error {
 type Lifecycle struct {
 	Sc     Scoper
 	Pool   *pgxpool.Pool
-	Ledger ledger.Store // writer credentials; Key not needed
+	Ledger ledger.Store   // writer credentials; Key not needed (AccessAllowed needs it)
+	Anchor RollbackAnchor // checked on every decision (nil: joint DB+ledger rollback undetected)
+	Notify func()         // called after every successful ledger append (checkpoint.Writer.Notify)
 
 	afterAppend func() error // test hook: simulate a failure between ledger append and commit
 }
@@ -95,6 +97,9 @@ func (l Lifecycle) opTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, de
 	e, err := l.Ledger.Append(ctx, tenant, kind, target, detail)
 	if err != nil {
 		return "", false, fmt.Errorf("ledger append: %w", err)
+	}
+	if l.Notify != nil {
+		l.Notify()
 	}
 	if l.afterAppend != nil {
 		if err := l.afterAppend(); err != nil {
@@ -193,8 +198,9 @@ func (l Lifecycle) DeleteObject(ctx context.Context, tenant, version string, sto
 // (2) is what makes a rolled-back main database harmless: a same-disk
 // snapshot, pg_restore into the same database, a partial restore or a clone
 // can resurrect rows, but not the ledger's entries. Ledger unreachable or
-// answer not authentic → ErrAuthzPending (deny). Not covered: a rollback of
-// the main database AND the ledger together (docs/security/revocation-recovery.md).
+// answer not authentic → ErrAuthzPending (deny). A rollback of the main
+// database AND the ledger together is caught only with an Anchor, and only
+// back to before its newest checkpoint (docs/security/rollback-resistance.md).
 func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (bool, error) {
 	// Facts are matched by string: only the canonical lowercase form is accepted
 	// (PostgreSQL would also accept upper-case, braced or hyphen-less ids, which
@@ -221,9 +227,14 @@ func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership,
 	if err != nil || !dbOK {
 		return false, mapLifecycleErr(err)
 	}
-	_, facts, err := l.Ledger.TargetState(ctx, append([]string{tenant, asset, membership}, grants...))
+	head, facts, err := l.Ledger.TargetState(ctx, append([]string{tenant, asset, membership}, grants...))
 	if err != nil {
 		return false, fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
+	}
+	if l.Anchor != nil {
+		if err := l.Anchor.Check(ctx, l.Ledger, head); err != nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
 	}
 	return ledgerPermits(facts, tenant, asset, membership, grants, dbNow), nil // the DB clock, same as its own expiry check
 }

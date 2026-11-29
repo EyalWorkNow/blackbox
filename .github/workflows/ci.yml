@@ -79,6 +79,10 @@ jobs:
         run: |
           docker run -d --name bb-s3-it -p 127.0.0.1:9000:9000 -e RUSTFS_ACCESS_KEY=bb-it-access -e RUSTFS_SECRET_KEY=ci-only-not-a-secret rustfs/rustfs:1.0.6 /data
           for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:9000/ && exit 0; sleep 1; done; docker logs bb-s3-it; exit 1
+      - name: start OpenBao transit in dev mode (ROLLBACK checkpoint signer test; local simulation only)
+        run: |
+          docker run -d --name bb-bao-it -p 127.0.0.1:8200:8200 openbao/openbao:2.7.3 server -dev -dev-root-token-id=ci-only-not-a-secret -dev-listen-address=0.0.0.0:8200
+          for i in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:8200/v1/sys/health && exit 0; sleep 1; done; docker logs bb-bao-it; exit 1
       - name: expose PostgreSQL 18 client tools of the service container (pg_dump/pg_restore restore tests)
         run: echo "BLACKBOX_TEST_PG_EXEC=docker exec -i $(docker ps -qf ancestor=postgres:18.7-bookworm)" >> "$GITHUB_ENV"
       - name: integration tests (real PostgreSQL + real object storage)
@@ -86,6 +90,8 @@ jobs:
           BLACKBOX_TEST_S3_ENDPOINT: http://127.0.0.1:9000
           BLACKBOX_TEST_S3_ACCESS_KEY: bb-it-access
           BLACKBOX_TEST_S3_SECRET_KEY: ci-only-not-a-secret
+          BLACKBOX_TEST_BAO_ADDR: http://127.0.0.1:8200
+          BLACKBOX_TEST_BAO_TOKEN: ci-only-not-a-secret
         run: go test -count=1 -tags integration ./...
 
   secrets:
