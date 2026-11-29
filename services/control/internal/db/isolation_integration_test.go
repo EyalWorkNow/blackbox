@@ -34,6 +34,7 @@ type fixture struct {
 	app       *pgxpool.Pool // max 1 connection: reuse is deterministic
 	ownerRole string
 	appRole   string
+	appDSN    string // for multi-connection pools (DATA-03)
 	sc        Scoper
 	a, b      tenantRows
 }
@@ -113,6 +114,7 @@ func setup(t *testing.T) *fixture {
 	f.a = f.seed(t, "tenant-a")
 	f.b = f.seed(t, "tenant-b")
 
+	f.appDSN = withUser(t, dsn, dbName, f.appRole, appPass, "application_name=bb-it") // always has a query string
 	if f.app, err = NewPool(ctx, withUser(t, dsn, dbName, f.appRole, appPass, "pool_max_conns=1")); err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +333,7 @@ func TestTenantIsolation(t *testing.T) {
 			{"A version of B asset", `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state) VALUES($1,$2,9,$3,decode(repeat('00',32),'hex'),0,'opaque_unscanned')`, []any{f.a.id, f.b.asset, randHex(32)}, []string{"23503"}},
 			{"A grant to B member", `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.a.asset, f.b.mem}, []string{"23503"}},
 			{"A grant on B room", `INSERT INTO bb.grants(tenant_id,room_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.b.room, f.a.mem}, []string{"23503"}},
-			{"relabel own row to B", `UPDATE bb.assets SET tenant_id=$1 WHERE id=$2`, []any{f.b.id, f.a.asset}, []string{"42501"}},
+			{"relabel own row to B", `UPDATE bb.assets SET tenant_id=$1, version=version+1 WHERE id=$2`, []any{f.b.id, f.a.asset}, []string{"42501"}},
 			{"create tenant", `INSERT INTO bb.tenants(id,slug,product) VALUES(gen_random_uuid(),'rogue','enterprise')`, nil, []string{"42501"}},
 			{"change own tenant", `UPDATE bb.tenants SET product='enterprise'`, nil, []string{"42501"}},
 			{"read subjects", `SELECT count(*) FROM bb.subjects`, nil, []string{"42501"}},
@@ -381,16 +383,16 @@ func TestTenantIsolation(t *testing.T) {
 		inA := func(sql string, args ...any) error {
 			return f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, args...); return err })
 		}
-		if err := inA(`UPDATE bb.assets SET legal_hold=true WHERE id=$1`, f.a.asset); err != nil {
+		if err := inA(`UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset); err != nil {
 			t.Fatal(err)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, lifecycle='purged' WHERE id=$1`, f.a.asset)); c != "42501" {
+		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {
 			t.Errorf("clear+purge in one statement: got %q", c)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false WHERE id=$1`, f.a.asset)); c != "42501" {
+		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {
 			t.Errorf("app released hold: got %q", c)
 		}
-		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged' WHERE id=$1`, f.a.asset)); c != "23514" {
+		if c := pgCode(inA(`UPDATE bb.assets SET lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "23514" {
 			t.Errorf("purge while held: got %q", c)
 		}
 		inOwner := func(sql string, args ...any) error {
@@ -406,7 +408,7 @@ func TestTenantIsolation(t *testing.T) {
 			t.Errorf("owner deleted held asset: got %q", c)
 		}
 		// The privileged path (owner) may release the hold.
-		if err := inOwner(`UPDATE bb.assets SET legal_hold=false WHERE id=$1`, f.a.asset); err != nil {
+		if err := inOwner(`UPDATE bb.assets SET legal_hold=false, version=version+1 WHERE id=$1`, f.a.asset); err != nil {
 			t.Errorf("owner release failed: %v", err)
 		}
 	})
