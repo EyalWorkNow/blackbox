@@ -1,0 +1,79 @@
+// Package decision is the gateway's client for the control-plane key-release decision
+// (services/control/cmd/bbkasdecide, bb.access_allowed). It replaces the slice's former
+// JSON grant store: the gateway holds no grant state and no database credentials, only
+// an mTLS client certificate that the control plane accepts for this one endpoint.
+// Every failure is a deny; ErrPending marks the fail-closed "not reconciled" state.
+package decision
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+var (
+	// ErrPending: the control plane refused to decide (authorization state not reconciled with the revocation ledger).
+	ErrPending = errors.New("decision: authorization state not reconciled (fail closed)")
+	// ErrUnavailable: transport error or an unexpected answer.
+	ErrUnavailable = errors.New("decision: control plane unavailable")
+)
+
+// Request is one key-release question.
+type Request struct {
+	Issuer  string `json:"issuer"`
+	Subject string `json:"subject"`
+	Tenant  string `json:"tenant"`
+	Asset   string `json:"asset"`
+	Action  string `json:"action"`
+}
+
+// Decider answers Request.
+type Decider interface {
+	Allowed(ctx context.Context, r Request) (bool, error)
+}
+
+// Client calls POST {BaseURL}/v1/kas/decision over mTLS.
+type Client struct {
+	BaseURL string
+	HTTP    *http.Client
+}
+
+// New builds a client that trusts tc's roots and presents tc's certificate.
+func New(baseURL string, tc *tls.Config) *Client {
+	return &Client{BaseURL: baseURL, HTTP: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tc, ForceAttemptHTTP2: true}}}
+}
+
+// Allowed returns true only for an explicit {"allow":true} with HTTP 200.
+func (c *Client) Allowed(ctx context.Context, r Request) (bool, error) {
+	b, _ := json.Marshal(r)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/kas/decision", bytes.NewReader(b))
+	if err != nil {
+		return false, ErrUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var out struct {
+		Allow  *bool  `json:"allow"`
+		Reason string `json:"reason"`
+	}
+	_ = json.Unmarshal(body, &out)
+	switch {
+	case resp.StatusCode == http.StatusOK && out.Allow != nil:
+		return *out.Allow, nil
+	case resp.StatusCode == http.StatusServiceUnavailable && out.Reason == "AUTHZ_PENDING":
+		return false, ErrPending
+	default:
+		return false, fmt.Errorf("%w: HTTP %d %s", ErrUnavailable, resp.StatusCode, out.Reason)
+	}
+}
