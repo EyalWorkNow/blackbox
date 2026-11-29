@@ -1,7 +1,8 @@
 # VAULT evidence: Secrets Broker product integration (workload identity, scoped credentials, revocation, rotation)
 
 - Date: 2026-11-29 · Author: Claude (workstream F, VAULT) · Branch `vault/broker-integration` (based on `vault/architecture`, PR #11, with `main` merged in)
-- Evidence level: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local: OpenBao 2.7.3 pinned by digest + PostgreSQL 18.7). **Not AI_REVIEWED, not HUMAN_REVIEWED.** ADR-0007 stays *proposed*.
+- Evidence level: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local: OpenBao 2.7.3 pinned by digest + PostgreSQL 18.7). Independent AI review round 1 has been answered (see the end of this file); the fixes are not re-reviewed. **Not HUMAN_REVIEWED.** ADR-0007 stays *proposed*.
+- The first sections record the round-0 run at `ecec88f`. The section "AI review round 1" supersedes them where they differ (14 subtests now; lease-admin policy; shipped provisioning).
 - Guarantees and limits: `docs/security/vault.md`. Decision: ADR-0007 addendum.
 
 ## Commands
@@ -79,5 +80,53 @@ Over-scope probes must return exactly **403**, not just any error code. That way
 - **F3 (Low):** entity disable only covers scopes that have logged in at least once. A terminated agent id must never be reused.
 - **F4 (Info):** OpenBao JWT auth has no `jti` replay protection inside the 60 s JWT lifetime.
 - Still open from secrets-architecture.md §11: O3 audit-device content, O4 ledger kinds, O5 Network broker, O7 shared capability store. TLS everywhere, namespaces combined with JWT templating, and HA are also untested.
+
+## AI review round 1 (PR #18 @ ecec88f) → fixes (2026-11-30)
+Finding-by-finding table: `docs/security/vault.md` §6. The policies, roles, provisioning and rotation now ship as product code (`bao/*.hcl`, `provision.go`, `rotate.go`), and the integration test uses only that code.
+
+### Observed output (verbatim, clean tree)
+```
+broker_bao_test.go:448: 26 over-scope probes denied; positive controls allowed
+broker_bao_test.go:530: renew requested 3600s, granted 6s (max_ttl 6s)
+broker_bao_test.go:554: OBSERVED: creds with a token whose JWT role was deleted -> HTTP 200
+broker_bao_test.go:596: terminate completed in 57ms
+broker_bao_test.go:656: OBSERVED: login for a disabled entity is refused (jwt login refused)
+broker_bao_test.go:719: old root password after rotate-root: SQLSTATE 28P01
+broker_bao_test.go:765: checked 31 secret values against 6901 bytes of broker logs+responses: 10 allow, 12 deny
+--- PASS: TestOpenBaoSecretsBroker (7.09s)        14/14 subtests (new: terminate_covers_scope_that_never_logged_in)
+ok  github.com/EyalWorkNow/blackbox/services/secretsbroker 8.119s
+unit: TestNewRejectsUnsafeConfig, TestOpenBaoRedirectNotFollowed, TestUpstreamClientHardening, TestScrubBeforeTruncation,
+      TestTerminateKeepsFailedAccessorsAndWithholdsResult, TestBrokerValidatesNamesBeforeVault (+5 existing) — all PASS
+```
+`make lint` is clean, `make test` passes for all 8 packages, and the prototype `make vault-it` passes.
+
+### Mutations (same harness: one exact match, `git diff --stat` shown, reverted with `git checkout`)
+| # | Mutation | Result |
+|---|---|---|
+| R1 | lease-admin `allowed_parameters "disabled" = []` | `lease-admin re-enabled a terminated identity: 204`; `unknown token … still mints credentials: 200`; `stale replica after terminate: <nil>` |
+| R2 | Terminate revoke-accessor loop removed | `in-flight broker token still valid after terminate: 200` (checked before the op is unblocked) |
+| R3 | shipped `bao/agent-op.hcl` KV tenant template → `+` | `OVER-SCOPE not denied by ACL: GET kv/data/tenant-b/billing-token -> 200` (shows the shipped file is what is tested) |
+| R4a | `Validate` removed from `withToken` | `identity requested 1 times for an invalid workload` |
+| R4b | `Validate` removed from `Terminate` | `Terminate: unit: no identity` (reached the identity source instead of `ErrBadWorkload`) |
+| R4c | registry validation removed from `New` | `tenant with traversal / agent wildcard / db alias with slash / secret name template / http target missing: got <nil>, want ErrConfig` |
+| R5a | `CheckRedirect` removed | `redirect followed: sink received 1 request(s) carrying the vault token` |
+| R5b | https requirement removed | `plain http OpenBao: got <nil>`, `plain http upstream: got <nil>` (the first variant did not compile because of an unused variable, so it was re-run) |
+| R6 | Terminate drops every accessor, including failed ones | `failed accessor dropped from Outstanding: []` |
+| R7 | Provision does not create the entity alias | `never-used scope of a terminated agent still mints credentials: 200`; `stale replica after terminate: <nil>` |
+| R8 | kill re-check after the operation removed | `result of an op that finished after terminate was returned: <nil>` |
+| R9a | `Proxy = nil` removed | `upstream transport may use an environment proxy` (a structural check, see below) |
+| R9b | truncation before scrub | `partial secret leaked at the truncation boundary (len 65536, tail "AAbbcanary-f")` |
+| R10 | lease-admin regains renew + update-by-name | `lease-admin can create/update entities by name: 200`; `POST sys/leases/renew -> 400` (no longer 403) |
+
+Found while fixing (not in the review):
+- Updating an entity by name creates a missing entity, so lease-admin now uses read-by-name plus update-by-id.
+- The rotator's generalized KV path allows overwriting any tenant secret. This is accepted and documented (integrity/DoS, not disclosure).
+
+**Not done / limits (also in vault.md §3):**
+- Per-tenant operator identities.
+- `token_num_uses` and `token_bound_cidrs`, with reasons given in vault.md.
+- The proxy protection has only a structural test: Go ignores proxies for loopback, so a behavioural test is not possible locally.
+- The kill flag is in memory; the durable kill is the disabled entity.
+- F1 (issuer binds the JWT to a capability) is still open.
 
 personal-data pre-commit check: clean

@@ -1,52 +1,96 @@
 # Secrets Broker on OpenBao: guarantees and limits (VAULT track)
 
-- Status: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local OpenBao 2.7.3 + PostgreSQL 18.7) for the scope in §2 only. AI-authored. **Not AI_REVIEWED, not HUMAN_REVIEWED, not SECURITY_APPROVED.** Backend choice is still PROPOSED (ADR-0007).
-- Code: `services/secretsbroker/` (`broker.go`, `identity.go`, `bao.go`). Tests: `broker_test.go` (unit, `make test`) and `broker_bao_test.go` (build tag `vault`, `make secrets-broker-it`).
-- Design background: `docs/security/secrets-architecture.md` (tiers, capability fields, ledger wiring). Evidence: `docs/work/evidence/VAULT.md`.
+- Status: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local OpenBao 2.7.3 + PostgreSQL 18.7) for the scope in §2 only. AI-authored. Independent AI review round 1 has been answered (§6), but the fixes have not been re-reviewed. **Not HUMAN_REVIEWED, not SECURITY_APPROVED.** Backend choice is still PROPOSED (ADR-0007).
+- Product code (`services/secretsbroker/`):
+  - `broker.go`: Broker, Authorizer hook, Terminate.
+  - `identity.go`: Workload, IdentitySource, reference JWT issuer.
+  - `provision.go`: shipped OpenBao and PostgreSQL provisioning.
+  - `rotate.go`: Rotator.
+  - `bao/*.hcl`, `bao/postgres-tenant.sql`: shipped policies and DB prerequisites, embedded.
+- The integration test provisions **only** through `Provision.Run`, `TenantDBSQL`, `JWTRole` and `DBRole`, and it rotates only through `Rotator`. What is tested is what ships.
+  - The only test-local OpenBao writes are seeding the KV bearer, one extra short-TTL DB role, and the D1 observation role. All three are marked PROVISIONING.
+- Tests: `broker_test.go` and `broker_fake_test.go` (unit, `make test`); `broker_bao_test.go` (build tag `vault`, `make secrets-broker-it`).
+- Design background: `docs/security/secrets-architecture.md`. Evidence: `docs/work/evidence/VAULT.md`.
 
 ## 1. What changed from the prototype (`prototypes/vault`)
 | Prototype | Product package |
 |---|---|
-| AppRole with a static secret-id held by the broker | **JWT workload identity**: per operation, the `IdentitySource` (the Security Supervisor in production) issues an EdDSA JWT with a 60 s lifetime for one `(tenant, agent, scope)`. The broker exchanges it at `auth/jwt/login`. The broker holds no static vault credential and no signing key. |
-| One namespace per tenant, with a static policy per role | One ACL policy `agent-op`, **templated on entity-alias metadata** (`tenant`, `agent`, `db` or `kv`, from signed claims). A token can reach exactly one path: `database/creds/<tenant>.<agent>.<db>` or `kv/data/<tenant>/<secret>`. Per-tenant namespaces remain the second layer described in secrets-architecture.md §7, but they are not exercised by this test. |
-| Transit sign | **db.query** (dynamic PostgreSQL credentials, allow-listed SQL) and **http.call** (bearer token from KV injected into a request to a fixed destination). Only results are returned. |
-| Ed25519 capability checked inside the broker | `Authorizer` interface `Verify(capability, operation, resource) error`, the hook for the Supervisor (`supervisor/core`, not imported). The test implementation uses single-use grants. |
-| Revocation: kill flag + secret-id destroy + accessor revoke | Per-operation `revoke-self` (this revokes the credential lease too). `Terminate` = kill flag + revoke-accessor + `revoke-prefix` of the agent's DB lease roles + **entity disable**, run as a `lease-admin` identity. |
+| AppRole with a static secret-id held by the broker | **JWT workload identity.** For each operation, the `IdentitySource` (the Security Supervisor in production) issues an EdDSA JWT (60 s) for one `(tenant, agent, scope)`. The broker exchanges it at `auth/jwt/login`. The broker holds no static vault credential and no signing key. |
+| Policies written in test code | Shipped `bao/*.hcl` policies plus `Provision.Run`. Entities and aliases are pre-created for every registry scope. |
+| One namespace per tenant, static policy per role | One ACL policy `agent-op`, **templated on entity-alias metadata** (`tenant`, `agent`, `db` or `kv`, all from signed claims). Per-tenant namespaces remain the second layer described in secrets-architecture.md §7, but this test does not exercise them. |
+| Transit sign | **db.query** (dynamic PostgreSQL credentials, allow-listed SQL) and **http.call** (KV bearer injected into a request to a fixed https destination). Only results are returned. |
+| Ed25519 capability checked inside the broker | `Authorizer` interface `Verify(capability, operation, resource) error`, the hook for the Supervisor (`supervisor/core`, not imported). |
+| Revocation: kill flag + secret-id destroy + accessor revoke | Per-operation `revoke-self` (this revokes the lease). `Terminate` = kill flag + revoke-accessor + `revoke-prefix` + disable the pre-created entity of every registry scope, run as `lease-admin`. |
+| — | `Rotator`: `RotateDBRoot`, `RotateSecret`, run as the `rotator` identity. |
 
 ## 2. Guarantees (each backed by a test that fails when the protection is removed; see the evidence file)
 | ID | Guarantee | Enforced by | Test (subtest of `TestOpenBaoSecretsBroker` unless unit) |
 |---|---|---|---|
-| G1 | No operation returns a stored secret. The request cannot carry SQL, URLs, vault paths or tenant ids. | closed op set; registry-only targets; `DisallowUnknownFields` | unit `TestDeniedBeforeIdentity` (kv.read, database.creds, free SQL), `TestHandlerRejectsUnknownFields`; `capability_is_required_and_bound` |
-| G2 | Every operation requires a capability that the `Authorizer` accepts for exactly that operation and resource (tenant, agent, target, query, argument hash). The check runs before any identity is requested or the vault is contacted. | `Do` | unit `TestDeniedBeforeIdentity` (identity calls = 0); integ `capability_is_required_and_bound` (none, reused, other query/args/tenant/agent) |
-| G3 | The broker's vault token reaches one secret of one agent of one tenant. Even a leaked token cannot read other tenants, other agents, other DB roles, KV from a DB-scoped token, root DB config, or escalate (policies, JWT role/config, token create, entity alias, mounts, leases). | templated ACL + `token_no_default_policy` | `leaked_agent_token_reaches_only_its_one_scope` (26 probes, each must return **403**) |
-| G4 | The dynamic DB credential lives only for the operation. The token is revoked after use, its lease is revoked with it, and the PostgreSQL role is dropped. | `withToken` defer `revoke-self`; revocation statements | `db_query_with_dynamic_credentials_revoked_after_use` |
-| G5 | Even a leaked dynamic DB credential is bounded by PostgreSQL. It is read-only, reaches only its own tenant schema, and cannot `SET ROLE` to the engine's root or alter itself. | per-tenant reader role, CREATEROLE root without superuser | `leaked_db_credentials_are_bounded_by_postgres` |
+| G1 | No operation returns a stored secret. The request cannot carry SQL, URLs, vault paths or tenant ids. | closed op set; registry-only targets; `DisallowUnknownFields` | unit `TestDeniedBeforeIdentity`, `TestHandlerRejectsUnknownFields`; `capability_is_required_and_bound` |
+| G2 | Every operation needs a capability that the `Authorizer` accepts for exactly that operation and resource (tenant, agent, target, query, length-framed argument hash). The check runs before any identity is requested. | `Do` | unit `TestDeniedBeforeIdentity`; `capability_is_required_and_bound` |
+| G3 | A DB-scoped broker token reaches **one DB role of one agent of one tenant** (`database/creds/<tenant>.<agent>.<db>`). A KV-scoped token reaches **one secret of one tenant** (`kv/data/<tenant>/<secret>`). The KV path is *not* agent-bound: any agent of that tenant whose registry entry has an HTTP target using the secret can obtain that scope. Even a leaked token cannot reach other tenants, other agents' DB roles, KV from a DB token (or the reverse), or root DB config, and cannot escalate. | templated ACL (`bao/agent-op.hcl`) + `token_no_default_policy` | `leaked_agent_token_reaches_only_its_one_scope` (26 probes, each exactly **403**) |
+| G4 | The dynamic DB credential lives only for the operation. The token is revoked after use, its lease is revoked with it, and the PostgreSQL role is dropped. | `withToken` defer `revoke-self`; shipped revocation statements | `db_query_with_dynamic_credentials_revoked_after_use` |
+| G5 | Even a leaked dynamic DB credential is bounded by PostgreSQL. It is read-only, reaches only its own tenant schema, and cannot `SET ROLE` to the engine root. | `bao/postgres-tenant.sql` | `leaked_db_credentials_are_bounded_by_postgres` |
 | G6 | A misconfigured role cannot use another tenant's DB connection. | `allowed_roles = <tenant>.*` | `misconfigured_role_cannot_use_other_tenant_connection` |
-| G7 | Only JWTs signed by the configured issuer key are accepted, with the right `iss`/`aud`, within `exp`/`nbf` (leeway 1 s), and only for the JWT role their `bb_role` claim names. `alg:none` is rejected. | `auth/jwt` config + `bound_claims` | `forged_or_misused_identity_tokens_rejected` |
-| G8 | TTLs are enforced. Credentials die at `max_ttl` without any revocation call, and renew cannot exceed `max_ttl`. | database role TTLs | `lease_ttl_expires_and_renew_is_capped` |
-| G9 | `Terminate(agent)` stops in-flight broker tokens, tokens the broker does not know about (lost replica or leak), live DB sessions and dynamic credentials. A stale broker replica that never heard of the termination is still refused by OpenBao. Other agents keep working. | revoke-accessor; revoke-prefix + `pg_terminate_backend` in the revocation statements; entity `disabled=true` | `terminate_revokes_tokens_leases_and_identity` |
-| G10 | Operator identities are least privilege. `lease-admin` can revoke and disable but cannot read secrets, mint credentials, set entity policies or metadata (`allowed_parameters`), or write policies. `rotator` can rotate but cannot read. | ACL policies | `operator_identities_cannot_use_secrets_or_escalate` |
-| G11 | Rotation retires old credentials. After `rotate-root` the old DB root password fails (28P01) and the password is never returned on config read. After the KV bearer rotates, the broker uses the new value and the old one is rejected upstream. | OpenBao database engine; rotator identity | `rotation_old_credentials_stop_working` |
-| G12 | No secret value reaches broker logs or agent responses. This covers canaries, the root token, DB root passwords, dynamic passwords, vault tokens and JWTs, and includes an upstream that reflects the bearer. | allow-listed log fields; exact-value scrub of upstream body | `http_call_injects_bearer_and_never_returns_it`, `no_secret_in_broker_logs_or_responses` |
+| G7 | Only JWTs from the configured issuer key are accepted, with the right iss/aud/exp/nbf and the right `bb_role`. `alg:none` is rejected. | `Provision` jwt config + `JWTRole` | `forged_or_misused_identity_tokens_rejected` |
+| G8 | TTLs are enforced. Credentials die at `max_ttl` without any revocation call, and renew cannot exceed `max_ttl`. | `DBRole` TTLs | `lease_ttl_expires_and_renew_is_capped` (renew is called by root to OBSERVE; no broker identity can renew) |
+| G9 | `Terminate(agent)` covers all of the following. | revoke-accessor; revoke-prefix + `pg_terminate_backend`; disable entities pre-created by `Provision`; kill re-check in `Do` | `terminate_revokes_tokens_leases_and_identity`, `terminate_covers_scope_that_never_logged_in`, unit `TestTerminateKeepsFailedAccessorsAndWithholdsResult` |
+| | (a) An in-flight broker token is revoked. This is checked *before* the operation finishes. | | |
+| | (b) Tokens unknown to the broker stop working, and so do live DB sessions and dynamic credentials. | | |
+| | (c) Every registry scope's entity is disabled, including scopes that never logged in. OpenBao then refuses login for them. | | |
+| | (d) A stale broker replica is refused. | | |
+| | (e) The result of an operation that finishes after termination is withheld. | | |
+| | (f) Accessors whose revocation failed stay in `Outstanding` for retry, and `Terminate` returns an error. | | |
+| | (g) `lease-admin` cannot re-enable the identity. | | |
+| G10 | Operator identities are least privilege. `lease-admin` can revoke accessors, revoke `database/creds/*` lease prefixes, read entities by name, and set `disabled=true` by entity id. It cannot re-enable, create entities, set entity policies or metadata, read secrets, mint credentials, renew, look up entities, or write policies. `rotator` can rotate DB roots and overwrite KV secrets, but cannot read, delete or destroy them. | `bao/lease-admin.hcl`, `bao/rotator.hcl` | `operator_identities_cannot_use_secrets_or_escalate` |
+| G11 | Rotation retires old credentials. After `Rotator.RotateDBRoot` the old root password fails (28P01) and is never returned on config read. After `Rotator.RotateSecret`, the broker uses the new bearer and the old one is rejected upstream. | `rotate.go` | `rotation_old_credentials_stop_working` |
+| G12 | No secret value reaches broker logs or agent responses, including when an upstream reflects the bearer and when the bearer straddles the 64 KiB response limit. | allow-listed log fields; scrub **before** truncation | `http_call_injects_bearer_and_never_returns_it`, `no_secret_in_broker_logs_or_responses`, unit `TestScrubBeforeTruncation` |
+| G13 | Transport hygiene. `New` refuses `http://` OpenBao or upstream URLs unless `AllowInsecureHTTP` is set (dev/test). No client follows redirects, because Go would resend `X-Vault-Token` to the redirect target. The upstream transport ignores environment proxies. Invalid registry names (path or template syntax) are refused in `New`, `withToken` and `Terminate`. | `New`, `noRedirects`, `Validate` | unit `TestNewRejectsUnsafeConfig`, `TestOpenBaoRedirectNotFollowed`, `TestUpstreamClientHardening`, `TestBrokerValidatesNamesBeforeVault` |
 
-**Root token separation.** The root token appears only in the test's `bootstrap()` (provisioning). The other uses are marked `PROVISIONING`/`OBSERVE`/`MISCONFIGURATION` steps of the test. `Config` has no token field, and no broker code path accepts one.
+**Root token separation.** `Provision` receives the provisioning token. `Config` has no token field, and no broker code path accepts one.
 
 ## 3. Limits (what is NOT guaranteed)
-- **D1 (observed, re-checked every run): deleting a JWT role does not revoke tokens already issued from it.** The token still mints DB credentials (HTTP 200) until it is revoked explicitly. Removing an agent therefore always means `Terminate`, never role deletion (`observation_role_delete_does_not_revoke_tokens`).
-- **In-flight window:** an operation already past the vault step when `Terminate` runs may complete (the upstream call in the test completes). Bounded by the operation timeout (10 s).
-- **Exact-value redaction only:** if the upstream reflects an *encoded* form of the bearer (base64, URL-encoding, split across chunks), it is not scrubbed. The Network broker (O5) should hold an allow-list of response fields.
-- **Entity disable is coarse and permanent per subject:** a terminated agent id must not be reused. If an agent has never logged in for a scope, no entity exists to disable. A later login for that scope would then create an enabled entity, which only the broker kill flag and the issuer refusing to sign would block.
-- **The issuer is trusted.** Whoever can obtain JWTs from the `IdentitySource` can act as any workload the issuer will sign. In production the Supervisor must mint a JWT only for an operation it has just authorized (bind the JWT to the capability). That binding is not implemented here (open finding F1).
-- **JWT replay within its lifetime:** OpenBao's JWT auth does not enforce `jti` single use. A JWT stolen inside its 60 s lifetime can log in again. JWTs never leave broker memory.
-- **Capability state is per broker process** (the test `Authorizer` is in-memory). Single-use across replicas needs the Supervisor's shared store (O7).
-- **Not covered:** TLS on any link (test uses loopback HTTP, `sslmode=disable`), per-tenant namespaces combined with JWT templating, HA/replication, audit-device content (O3), ledger wiring of revocations and rotations (O4), restore resurrection (V12), and performance.
+- **D1 (observed, re-checked every run): deleting a JWT role does not revoke tokens already issued from it.** Removing an agent always means `Terminate`, never role deletion.
+- **In-flight side effects:** an operation already past the vault step when `Terminate` runs may still reach its target. The query runs, or the upstream call is made. Only its result is withheld. The window is bounded by the operation timeout (10 s).
+- **Exact-value redaction only:** encoded reflections of the bearer (base64, URL-encoding) are not scrubbed.
+- **Termination is permanent per agent id and depends on provisioning.** Only scopes provisioned by `Provision` have a pre-created entity. `Terminate` fails loudly when an entity is missing; it does not skip it. The kill flag is in memory per replica, and the durable kill is the disabled entity. Re-enabling needs the provisioning token. A restarted agent gets a new id.
+- **The issuer is trusted (F1).** Whoever can obtain JWTs from the `IdentitySource` can act as any workload it will sign. Binding each JWT to a verified capability is not implemented.
+- **JWT replay within its 60 s lifetime** is not prevented (no `jti` enforcement in OpenBao's JWT auth).
+- **Operator identities are global, not per tenant.**
+  - `lease-admin` may revoke any `database/creds/*` lease (denial of service across tenants).
+  - `rotator` may rotate any tenant's DB root and overwrite any tenant's KV secret. That is an integrity and denial-of-service risk, not a disclosure.
+  - Per-tenant operator identities would need templating on operator metadata and are not done.
+- **`token_num_uses` and `token_bound_cidrs` are not set** on `agent-op` tokens.
+  - num_uses: each operation needs 2–3 requests. A limit would also revoke the token, and with it the lease, as soon as it is exhausted mid-operation. It needs per-operation tuning.
+  - bound_cidrs: in the test topology the broker's source address is a Docker gateway, not a stable address.
+  - Both are worth revisiting in a fixed deployment topology.
+- **Capability single-use is per process** (test `Authorizer` in memory; O7).
+- **Not covered:** TLS in the test (`AllowInsecureHTTP` on loopback, `sslmode=disable`), per-tenant namespaces combined with JWT templating, HA, audit-device content (O3), ledger wiring of revocation and rotation (O4), restore resurrection (V12), and performance.
 
 ## 4. What a compromised broker can do
-The broker is a high-value component. If its process is fully compromised, an attacker:
-- **can** obtain, for as long as the compromise lasts, any workload JWT the issuer will sign for it. With those it can read every secret and mint DB credentials for every agent registered to that broker, across every tenant that broker serves. Per-tenant broker deployments and issuer-side binding of JWTs to authorized capabilities (F1) are what narrow this.
-- **can** use the `lease-admin` identity to revoke tokens and disable entities. This is denial of service, not disclosure.
-- **cannot** change policies, JWT config or roles, mint root or orphan tokens, read DB root passwords, attach policies to entities, or escape the per-tenant PostgreSQL reader role (G3, G5, G10).
-- **cannot** keep access after its identity is cut off at the issuer and its entities are disabled. Tokens last at most 120 s and DB leases at most 120 s.
+- **Can:** for as long as the compromise lasts, obtain JWTs the issuer will sign for it. With them it can read every secret and mint DB credentials for every agent registered to that broker, across the tenants it serves. Per-tenant broker deployments and F1 are what narrow this.
+- **Can:** use `lease-admin` to revoke leases and disable identities. This is denial of service, not disclosure.
+- **Cannot:** change policies, JWT config or roles; mint tokens; read DB root passwords; re-enable or create entities; attach policies to entities; or escape the PostgreSQL reader role.
+- **Cannot:** keep access after the issuer stops signing for it. Tokens and leases last at most 120 s.
 
 ## 5. OpenBao vs HashiCorp Vault licensing note
-OpenBao is a Linux Foundation fork of Vault 1.14, licensed **MPL-2.0**. It was chosen because we may need to bundle or host the backend (ADR-0007). HashiCorp Vault ≥ 1.15 is under the **Business Source License 1.1** with an Additional Use Grant that restricts competitive hosted or embedded offerings. The APIs used here (JWT auth, database engine, KV v2, identity, leases) are API-compatible with Vault in our tests' usage. This is an engineering note, **not a legal conclusion**. Licence fit for any distribution model needs counsel (OSS-04).
+OpenBao (Linux Foundation fork of Vault 1.14) is **MPL-2.0**. It was chosen because we may bundle or host the backend. HashiCorp Vault ≥ 1.15 is **BSL 1.1**, with an Additional Use Grant that restricts competitive hosted or embedded offerings. The APIs used here are, as far as these tests go, API-compatible with Vault. This is an engineering note, **not a legal conclusion** (OSS-04, counsel).
+
+## 6. Independent AI review round 1 (PR #18 @ ecec88f) → fixes
+| # | Finding | Fix | Test / mutation |
+|---|---|---|---|
+| 1 Med | `allowed_parameters {"disabled"=[]}` allowed `disabled=false` (re-enable) | `[true]`, by entity id only | re-enable probe → 403 (R1) |
+| 2 Med | G9 did not prove revoke-accessor (the op's own revoke-self ran first) | accessor checked before unblocking | R2 |
+| 3 Med | policies and roles existed only in test code | shipped `bao/*.hcl`, `Provision`, `Rotator`; test uses them | R3 (mutating the shipped HCL fails the test) |
+| 4 Med | `Validate` not called on broker paths | `New`, `withToken`, `Terminate` | R4a–c |
+| 5 Low/Med | redirects followed; http allowed | `noRedirects`; https unless `AllowInsecureHTTP` | R5a, R5b |
+| 6 Low | failed revocations dropped | kept in `Outstanding` | R6 |
+| 7 Low | never-used scopes not disabled | entities pre-created, all scopes disabled | R7 |
+| 8 Low | result returned after kill | re-check, withhold | R8 |
+| 9 Low | upstream: proxy, truncation before scrub | `Proxy=nil`, scrub before truncate, https | R9a, R9b |
+| 10 Low | operator policies broad | lease-admin: renew and lookup removed, no entity create; per-tenant scoping, num_uses and bound_cidrs not done (see §3) | R10 |
+| 11 Doc | G3 overstated agent binding for KV | G3 corrected | — |
+
+While fixing #1, the new probes found two more problems:
+- Updating an entity by name **creates** a missing entity. lease-admin was therefore moved to read-by-name plus update-by-id; the probe now returns 403.
+- The generalized rotator path can overwrite any KV secret. This is kept by design and documented in §3. The probes now check that rotator cannot read, delete or destroy secrets.
