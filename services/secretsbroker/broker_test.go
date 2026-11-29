@@ -72,7 +72,7 @@ func unitBroker(t *testing.T) (*Broker, *grantAuthorizer, *countingIdentity, *by
 	t.Helper()
 	g, id, logs := newGrants(), &countingIdentity{}, &bytes.Buffer{}
 	b, err := New(Config{
-		BaoAddr: "http://127.0.0.1:1", Identity: id, Authz: g, Log: logs, AllowInsecureHTTP: true,
+		BaoAddr: "http://127.0.0.1:1", JWTMountAccessor: "acc-jwt", Identity: id, Authz: g, Log: logs, AllowInsecureTransport: true,
 		Agents: map[string]Agent{
 			"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
 			"agent-2": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}},

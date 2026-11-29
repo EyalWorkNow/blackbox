@@ -12,12 +12,17 @@ import (
 // component, separate from the Broker. Rotation is not yet recorded in the
 // revocation ledger (secrets-architecture.md §8, O4).
 type Rotator struct {
-	BaoAddr    string
+	BaoAddr    string // https:// unless AllowInsecureTransport
 	Identity   IdentitySource
-	HTTPClient *http.Client
+	HTTPClient *http.Client // redirects are never followed (wrapped)
+	// AllowInsecureTransport permits http:// OpenBao. Dev/test only.
+	AllowInsecureTransport bool
 }
 
 func (r Rotator) with(ctx context.Context, fn func(hc *http.Client, tok string) error) error {
+	if err := checkURL(r.BaoAddr, r.AllowInsecureTransport); err != nil {
+		return err
+	}
 	hc := noRedirects(r.HTTPClient)
 	jwt, err := r.Identity.Token(ctx, Workload{Role: RoleRotator})
 	if err != nil {

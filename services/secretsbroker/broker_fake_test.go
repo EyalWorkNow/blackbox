@@ -46,7 +46,8 @@ func newFakeBao(t *testing.T) *fakeBao {
 			f.mu.Unlock()
 			w.WriteHeader(int(f.revokeAccCode.Load()))
 		case strings.HasPrefix(p, "identity/entity/name/"):
-			fmt.Fprintf(w, `{"data":{"id":"id-%s"}}`, strings.TrimPrefix(p, "identity/entity/name/"))
+			n := strings.TrimPrefix(p, "identity/entity/name/")
+			fmt.Fprintf(w, `{"data":{"id":"id-%s","aliases":[{"name":%q,"mount_accessor":"acc-jwt"}]}}`, n, strings.ReplaceAll(n, ".", "/"))
 		case strings.HasPrefix(p, "identity/entity/id/"):
 			f.mu.Lock()
 			f.disabledEntity = append(f.disabledEntity, strings.TrimPrefix(p, "identity/entity/id/"))
@@ -69,7 +70,7 @@ func fakeBroker(t *testing.T, f *fakeBao, upstreamURL string) (*Broker, *grantAu
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	g := newGrants()
 	b, err := New(Config{
-		BaoAddr: f.srv.URL, AllowInsecureHTTP: true, Authz: g,
+		BaoAddr: f.srv.URL, JWTMountAccessor: "acc-jwt", AllowInsecureTransport: true, Authz: g,
 		Identity: &JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute},
 		Agents: map[string]Agent{"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true},
 			HTTP: map[string]bool{"billing": true, "slow": true}}},
@@ -93,7 +94,8 @@ func grantFor(g *grantAuthorizer, r Request) Request {
 func TestNewRejectsUnsafeConfig(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	base := func() Config {
-		return Config{BaoAddr: "https://bao.internal:8200", Authz: newGrants(), Identity: &JWTIssuer{Key: priv},
+		return Config{BaoAddr: "https://bao.internal:8200", JWTMountAccessor: "acc-jwt", Authz: newGrants(), Identity: &JWTIssuer{Key: priv},
+			DBs:    map[string]DBTarget{"tenant-a/reporting": {DSN: "postgres://db.internal:5432/x?sslmode=verify-full"}},
 			Agents: map[string]Agent{"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}}},
 			HTTP:   map[string]HTTPTarget{"tenant-a/billing": {URL: "https://api.example/x", Secret: "billing-token"}}}
 	}
@@ -114,8 +116,17 @@ func TestNewRejectsUnsafeConfig(t *testing.T) {
 		"secret name template": func(c *Config) {
 			c.HTTP["tenant-a/billing"] = HTTPTarget{URL: "https://api.example/x", Secret: "{{identity.entity.id}}"}
 		},
-		"http target missing": func(c *Config) { delete(c.HTTP, "tenant-a/billing") },
-		"custom upstream rt":  func(c *Config) { c.Upstream = &http.Client{Transport: roundTripFunc(nil)} },
+		"http target missing":   func(c *Config) { delete(c.HTTP, "tenant-a/billing") },
+		"custom upstream rt":    func(c *Config) { c.Upstream = &http.Client{Transport: roundTripFunc(nil)} },
+		"no jwt mount accessor": func(c *Config) { c.JWTMountAccessor = "" },
+		"DB sslmode=disable": func(c *Config) {
+			c.DBs["tenant-a/reporting"] = DBTarget{DSN: "postgres://db.internal:5432/x?sslmode=disable"}
+		},
+		"DB sslmode=require": func(c *Config) {
+			c.DBs["tenant-a/reporting"] = DBTarget{DSN: "postgres://db.internal:5432/x?sslmode=require"}
+		},
+		"DB sslmode missing": func(c *Config) { c.DBs["tenant-a/reporting"] = DBTarget{DSN: "postgres://db.internal:5432/x"} },
+		"DB key=value DSN":   func(c *Config) { c.DBs["tenant-a/reporting"] = DBTarget{DSN: "host=db sslmode=verify-full"} },
 	} {
 		c := base()
 		mod(&c)
@@ -200,7 +211,7 @@ func TestTerminateKeepsFailedAccessorsAndWithholdsResult(t *testing.T) {
 	f.mu.Lock()
 	ents := append([]string(nil), f.disabledEntity...)
 	f.mu.Unlock()
-	if len(ents) != 3 { // db/reporting, kv/billing-token via billing and via slow
+	if len(ents) != 2 { // db/reporting + kv/billing-token (billing and slow share it: de-duplicated)
 		t.Fatalf("entities disabled: %v", ents)
 	}
 	release <- struct{}{} // let the in-flight op finish (then deferred close is a no-op on a drained chan)
@@ -225,5 +236,50 @@ func TestBrokerValidatesNamesBeforeVault(t *testing.T) {
 	}
 	if id.n != 0 {
 		t.Fatalf("identity requested %d times for an invalid workload", id.n)
+	}
+}
+
+func TestProvisionAndRotatorTransport(t *testing.T) {
+	var sinkHits atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sinkHits.Add(1) }))
+	defer sink.Close()
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sink.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	id := &JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute}
+	ctx := context.Background()
+	// https required unless explicitly insecure.
+	if _, err := (Provision{Addr: "http://bao.internal"}).Run(ctx); !errors.Is(err, ErrConfig) {
+		t.Errorf("Provision over http: %v", err)
+	}
+	if _, err := (Provision{Addr: "https://bao.internal", Tenants: []ProvisionTenant{{Tenant: "tenant-a",
+		ConnectionURL: "postgresql://{{username}}:{{password}}@db:5432/x?sslmode=disable"}}}).Run(ctx); !errors.Is(err, ErrConfig) {
+		t.Errorf("Provision DB connection without verify-full: %v", err)
+	}
+	if err := (Rotator{BaoAddr: "http://bao.internal", Identity: id}).RotateDBRoot(ctx, "tenant-a"); !errors.Is(err, ErrConfig) {
+		t.Errorf("Rotator over http: %v", err)
+	}
+	// A caller-supplied client is wrapped: the provisioning token is never
+	// re-sent to a redirect target.
+	if _, err := (Provision{Addr: redir.URL, Token: "provisioning-token-xxxxxxxx", HTTP: &http.Client{}, AllowInsecureTransport: true}).Run(ctx); err == nil {
+		t.Error("Provision succeeded against a redirecting server")
+	}
+	if err := (Rotator{BaoAddr: redir.URL, Identity: id, HTTPClient: &http.Client{}, AllowInsecureTransport: true}).RotateDBRoot(ctx, "tenant-a"); err == nil {
+		t.Error("Rotator succeeded against a redirecting server")
+	}
+	if n := sinkHits.Load(); n != 0 {
+		t.Fatalf("redirect followed by Provision/Rotator: %d request(s) reached the redirect target", n)
+	}
+}
+
+func TestRotatorPolicyIsPerSecret(t *testing.T) {
+	got := rotatorKVPaths(map[string]HTTPTarget{
+		"tenant-a/billing": {Secret: "billing-token"}, "tenant-a/slow": {Secret: "billing-token"}, "tenant-b/crm": {Secret: "crm-key"},
+	})
+	if strings.Count(got, "path ") != 2 || !strings.Contains(got, `"kv/data/tenant-a/billing-token"`) ||
+		!strings.Contains(got, `"kv/data/tenant-b/crm-key"`) || strings.ContainsAny(got, "+*") {
+		t.Fatalf("rotator KV paths not exact per registry secret:\n%s", got)
 	}
 }

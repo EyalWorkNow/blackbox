@@ -45,6 +45,7 @@ type itEnv struct {
 	hc       *http.Client
 	issuer   *JWTIssuer
 	jwtAcc   string
+	prov     Provision
 	rootPW   map[string]string // initial OpenBao DB root passwords per tenant
 	secrets  []string          // every secret value; must never appear in logs/responses
 }
@@ -202,11 +203,20 @@ func (e *itEnv) provision(cfg Config) {
 			ConnectionURL: "postgresql://{{username}}:{{password}}@" + e.netAddr + "/blackbox?sslmode=disable"})
 	}
 	der, _ := x509.MarshalPKIXPublicKey(e.issuer.Key.Public())
-	acc, err := Provision{Addr: e.addr, Token: e.root, IssuerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
-		Issuer: e.issuer.Issuer, Tenants: tenants, Agents: cfg.Agents, HTTPTargets: cfg.HTTP, DBTTL: "60s", DBMaxTTL: "120s"}.Run(context.Background())
+	e.prov = Provision{Addr: e.addr, Token: e.root, IssuerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
+		Issuer: e.issuer.Issuer, Tenants: tenants, Agents: cfg.Agents, HTTPTargets: cfg.HTTP, DBTTL: "60s", DBMaxTTL: "120s",
+		AllowInsecureTransport: true}
+	acc, err := e.prov.Run(context.Background())
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
+	// Idempotent: a second run (e.g. after a registry change) succeeds and
+	// changes nothing that matters.
+	acc2, err := e.prov.Run(context.Background())
+	if err != nil || acc2 != acc {
+		t.Fatalf("provision re-run: acc %q vs %q, err %v", acc2, acc, err)
+	}
+	t.Logf("provision ran twice: ok (registry includes two HTTP targets sharing one secret)")
 	e.jwtAcc = acc
 	// PROVISIONING (root): one extra short-TTL role for the expiry test.
 	e.ok("POST", e.root, "database/roles/tenant-a.agent-1.short", DBRole("tenant-a", "3s", "6s"), nil)
@@ -265,12 +275,12 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 	var logs bytes.Buffer
 	var logMu sync.Mutex
 	cfg := Config{
-		BaoAddr: e.addr, AllowInsecureHTTP: true, Identity: e.issuer, Authz: authz,
+		BaoAddr: e.addr, AllowInsecureTransport: true, Identity: e.issuer, Authz: authz,
 		Log: writerFunc(func(p []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logs.Write(p) }),
 		Agents: map[string]Agent{
 			"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
 			"agent-2": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}},
-			"agent-k": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"slow": true}},
+			"agent-k": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"slow": true, "billing": true}}, // two targets, one secret
 			"agent-9": {Tenant: "tenant-b", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
 			"agent-z": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}}, // never runs an op before Terminate
 		},
@@ -291,6 +301,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		e.ok("POST", e.root, "kv/data/"+tn+"/billing-token", map[string]any{"data": map[string]string{"token": v}}, nil)
 		up.set(v, tn)
 	}
+	cfg.JWTMountAccessor = e.jwtAcc
 	br, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -458,6 +469,12 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close(context.Background())
+		// A table the owner creates after provisioning is readable too
+		// (ALTER DEFAULT PRIVILEGES in the shipped tenant SQL).
+		e.owner("CREATE TABLE tenant_a.later(i int); INSERT INTO tenant_a.later VALUES (1)")
+		if _, err := conn.Exec(context.Background(), "SELECT * FROM tenant_a.later"); err != nil {
+			t.Errorf("table created after provisioning not readable: %v", err)
+		}
 		for _, q := range []string{
 			"SELECT count(*) FROM tenant_b.orders",
 			"CREATE TABLE tenant_a.x(i int)",
@@ -662,6 +679,36 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 	})
 
+	t.Run("terminate_refuses_entity_without_the_scope_alias", func(t *testing.T) {
+		// A login for agent-y happens BEFORE it is provisioned, so OpenBao
+		// auto-creates an entity holding the alias. Then (MISCONFIGURATION,
+		// root) an entity with the expected name exists but without the alias.
+		wy := Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-y", DB: "reporting"}
+		e.leak(RoleAgentOp, wy)
+		e.ok("POST", e.root, "identity/entity", map[string]any{"name": EntityName(wy)}, nil)
+		cfgY := cfg
+		cfgY.Agents = map[string]Agent{}
+		for k, v := range cfg.Agents {
+			cfgY.Agents[k] = v
+		}
+		cfgY.Agents["agent-y"] = Agent{Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}}
+		bY, err := New(cfgY)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = bY.Terminate(context.Background(), "agent-y")
+		if err == nil || !strings.Contains(err.Error(), "does not hold alias") {
+			t.Fatalf("terminate reported %v for an entity that does not hold the scope's alias", err)
+		}
+		t.Logf("terminate refused: %v", err)
+		// Provision refuses the same situation instead of reporting success.
+		p := e.prov
+		p.Agents = cfgY.Agents
+		if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "bound to another entity") {
+			t.Fatalf("provision with a pre-existing foreign alias: %v", err)
+		}
+	})
+
 	t.Run("operator_identities_cannot_use_secrets_or_escalate", func(t *testing.T) {
 		la, _ := e.leak(RoleLeaseAdmin, Workload{Role: RoleLeaseAdmin})
 		rot, _ := e.leak(RoleRotator, Workload{Role: RoleRotator})
@@ -697,6 +744,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			{rot, "GET", "database/config/tenant-a", nil},
 			{rot, "POST", "database/roles/tenant-a.agent-1.reporting", map[string]any{"db_name": "tenant-a"}},
 			{rot, "GET", "kv/data/tenant-a/other-secret", nil},
+			{rot, "POST", "kv/data/tenant-a/other-secret", map[string]any{"data": map[string]string{"x": "y"}}}, // not a registry secret
 			{rot, "DELETE", "kv/metadata/tenant-a/billing-token", nil},
 			{rot, "POST", "kv/destroy/tenant-a/billing-token", map[string]any{"versions": []int{1}}},
 		} {
@@ -707,7 +755,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 	})
 
 	t.Run("rotation_old_credentials_stop_working", func(t *testing.T) {
-		rot := Rotator{BaoAddr: e.addr, Identity: e.issuer}
+		rot := Rotator{BaoAddr: e.addr, Identity: e.issuer, AllowInsecureTransport: true}
 		// DB engine root credential (shipped Rotator, rotator identity).
 		if err := rot.RotateDBRoot(context.Background(), "tenant-a"); err != nil {
 			t.Fatal(err)

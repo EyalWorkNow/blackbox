@@ -72,17 +72,21 @@ type HTTPTarget struct {
 
 // Config wires the broker. It contains no vault token.
 type Config struct {
-	BaoAddr    string // must be https:// unless AllowInsecureHTTP
-	Identity   IdentitySource
-	Authz      Authorizer
-	Agents     map[string]Agent
-	DBs        map[string]DBTarget   // key "<tenant>/<alias>"
-	HTTP       map[string]HTTPTarget // key "<tenant>/<name>"; URL must be https:// unless AllowInsecureHTTP
-	Log        io.Writer
-	HTTPClient *http.Client // for OpenBao; default 10 s timeout; redirects are never followed
-	Upstream   *http.Client // for HTTPTarget calls; redirects never followed, no proxy
-	// AllowInsecureHTTP permits http:// for OpenBao and upstreams. Dev/test only.
-	AllowInsecureHTTP bool
+	BaoAddr string // must be https:// unless AllowInsecureTransport
+	// JWTMountAccessor of auth/jwt (not a credential). Terminate checks that
+	// each disabled entity really holds the scope's alias on this mount.
+	JWTMountAccessor string
+	Identity         IdentitySource
+	Authz            Authorizer
+	Agents           map[string]Agent
+	DBs              map[string]DBTarget   // key "<tenant>/<alias>"
+	HTTP             map[string]HTTPTarget // key "<tenant>/<name>"; URL must be https:// unless AllowInsecureTransport
+	Log              io.Writer
+	HTTPClient       *http.Client // for OpenBao; default 10 s timeout; redirects are never followed
+	Upstream         *http.Client // for HTTPTarget calls; redirects never followed, no proxy
+	// AllowInsecureTransport permits http:// for OpenBao and upstreams and DB
+	// DSNs without sslmode=verify-full. Dev/test only.
+	AllowInsecureTransport bool
 }
 
 // Request is what an agent sends. It names an operation, a registered target
@@ -144,11 +148,16 @@ func New(cfg Config) (*Broker, error) {
 		urls = append(urls, t.URL)
 	}
 	for _, u := range urls {
-		if !strings.HasPrefix(u, "https://") && !(cfg.AllowInsecureHTTP && strings.HasPrefix(u, "http://")) {
+		if checkURL(u, cfg.AllowInsecureTransport) != nil {
 			return nil, ErrConfig
 		}
 	}
-	if cfg.Identity == nil || cfg.Authz == nil {
+	for _, d := range cfg.DBs {
+		if checkDSN(d.DSN, cfg.AllowInsecureTransport) != nil {
+			return nil, ErrConfig
+		}
+	}
+	if cfg.Identity == nil || cfg.Authz == nil || cfg.JWTMountAccessor == "" {
 		return nil, ErrConfig
 	}
 	if err := validateRegistry(cfg.Agents, cfg.HTTP); err != nil {
@@ -485,13 +494,27 @@ func (b *Broker) Terminate(ctx context.Context, agent string) error {
 		}
 		var ent struct {
 			Data struct {
-				ID string `json:"id"`
+				ID      string `json:"id"`
+				Aliases []struct {
+					Name          string `json:"name"`
+					MountAccessor string `json:"mount_accessor"`
+				} `json:"aliases"`
 			} `json:"data"`
 		}
 		code, err := Call(ctx, b.cfg.HTTPClient, b.cfg.BaoAddr, http.MethodGet, tok, "identity/entity/name/"+EntityName(w), nil, &ent)
 		if err != nil || code != http.StatusOK || ent.Data.ID == "" {
 			// Not provisioned: fail loudly rather than leave the scope enabled.
 			errs = append(errs, fmt.Errorf("entity %s not found (HTTP %d)", EntityName(w), code))
+			continue
+		}
+		bound := false
+		for _, al := range ent.Data.Aliases {
+			bound = bound || (al.Name == w.Subject() && al.MountAccessor == b.cfg.JWTMountAccessor)
+		}
+		if !bound {
+			// The scope's alias lives on another (e.g. auto-created) entity:
+			// disabling this one would not stop its tokens.
+			errs = append(errs, fmt.Errorf("entity %s does not hold alias %s on the jwt mount", EntityName(w), w.Subject()))
 			continue
 		}
 		post("identity/entity/id/"+ent.Data.ID, map[string]any{"disabled": true}, 200, 204)
