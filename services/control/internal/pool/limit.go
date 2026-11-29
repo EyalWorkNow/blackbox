@@ -50,7 +50,12 @@ type Limiter interface {
 
 // PGLimiter keeps token buckets in PostgreSQL (migration 0102). One atomic
 // INSERT ... ON CONFLICT DO UPDATE per request; keys are stored as SHA-256.
-type PGLimiter struct{ DB *pgxpool.Pool }
+// Timeout bounds one decision (default 2 s); a timeout is an error, and the
+// caller then applies Limit.FailOpen.
+type PGLimiter struct {
+	DB      *pgxpool.Pool
+	Timeout time.Duration
+}
 
 var errBadLimit = errors.New("pool: invalid rate limit")
 
@@ -60,7 +65,11 @@ func (p PGLimiter) Take(ctx context.Context, key string, l Limit, consume bool) 
 		return 0, errBadLimit
 	}
 	h := sha256.Sum256([]byte("bb-ratelimit-v1\x00" + key))
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	to := p.Timeout
+	if to <= 0 {
+		to = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
 	var waitMS int64
 	if err := p.DB.QueryRow(ctx, `SELECT pool.rate_take($1, $2, $3, $4)`, h[:], l.Burst, every, consume).Scan(&waitMS); err != nil {

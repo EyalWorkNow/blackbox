@@ -196,4 +196,3 @@ func TestPoolCatalog(t *testing.T) {
 	}
 	t.Logf("catalog clean; %d mutations each detected; owner TRUNCATE refused on %d tables", len(mutations), len(poolTables))
 }
-

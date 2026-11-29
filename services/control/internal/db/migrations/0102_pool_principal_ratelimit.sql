@@ -250,11 +250,12 @@ BEGIN
     VALUES (p_key, p_burst - 1, t, t + p_every_ms * interval '1 millisecond')
     ON CONFLICT (key) DO UPDATE SET
       tokens = least(p_burst::pg_catalog.float8, b.tokens + greatest(0, extract(epoch FROM EXCLUDED.at - b.at)) * 1000 / p_every_ms) - 1,
-      at = greatest(b.at, EXCLUDED.at)
+      at = greatest(b.at, EXCLUDED.at),
+      full_at = greatest(b.at, EXCLUDED.at) + (p_burst - (least(p_burst::pg_catalog.float8,
+                b.tokens + greatest(0, extract(epoch FROM EXCLUDED.at - b.at)) * 1000 / p_every_ms) - 1)) * p_every_ms * interval '1 millisecond'
     WHERE least(p_burst::pg_catalog.float8, b.tokens + greatest(0, extract(epoch FROM EXCLUDED.at - b.at)) * 1000 / p_every_ms) >= 1
     RETURNING b.tokens INTO tk;
     IF FOUND THEN
-      UPDATE pool.rate_buckets b SET full_at = b.at + (p_burst - b.tokens) * p_every_ms * interval '1 millisecond' WHERE b.key = p_key;
       IF pg_catalog.random() < 0.01 THEN
         DELETE FROM pool.rate_buckets b WHERE b.key IN
           (SELECT x.key FROM pool.rate_buckets x WHERE x.full_at < t LIMIT 100 FOR UPDATE SKIP LOCKED);

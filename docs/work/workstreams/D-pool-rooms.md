@@ -38,7 +38,10 @@ Upstream items this slice had to stand in for (and must be replaced when their o
 | ROOM-01 templates + draft/published versions | INTEGRATION_TESTED, AI_REVIEWED | [ROOM-01](../evidence/ROOM-01.md) |
 | ROOM-02 single-use, expiring, identity-bound invitations, NDA | INTEGRATION_TESTED, ADVERSARIAL_TESTED (concurrency) | [ROOM-02](../evidence/ROOM-02.md), POOL-SEC-01 |
 | ROOM-02 step-up MFA (amr/acr + auth_time, RFC 9470), Keycloak TOTP | INTEGRATION_TESTED (real Keycloak) | POOL-SEC-01 |
-| Rate limiting (redemption, failed auth) | INTEGRATION_TESTED (single process) | POOL-SEC-01 |
+| Rate limiting (redemption, guest access, failed auth): shared PostgreSQL token bucket, explicit fail-closed | INTEGRATION_TESTED (two OS processes + two in-process instances on one key) | [POOL](../evidence/POOL.md) |
+| R1: redemption / tenant lookup take no caller identity (signed, transaction-bound principal assertion) | INTEGRATION_TESTED, ADVERSARIAL_TESTED | POOL |
+| Invitation revocation (`POST /v1/invitations/{id}/revoke`), closed rooms refuse redemption | INTEGRATION_TESTED, ADVERSARIAL_TESTED (race with redemption) | POOL |
+| Tracked changes in the request transaction (`Lifecycle.CheckTx` + `OpTx`), actor membership share-locked | INTEGRATION_TESTED, ADVERSARIAL_TESTED (removal ordering) | POOL |
 | Guest revocation API + permanent member removal (ledgered) | INTEGRATION_TESTED, ADVERSARIAL_TESTED (restore replay) | POOL-SEC-01 |
 | Denial audit events (`decision: deny`, `reason_code`) | INTEGRATION_TESTED | POOL-SEC-01 |
 | Fail closed when authorization state is not reconciled | INTEGRATION_TESTED, ADVERSARIAL_TESTED | POOL-SEC-01 |
@@ -74,7 +77,9 @@ All through `Routes()` (the production handler chain: correlation id, NOT_FOUND 
 - **No FOREIGN KEY onto `bb.assets`.** A pool FK onto `bb.assets` made `TRUNCATE bb.assets` fail with 0A000 before the core TRUNCATE guard (42501) runs, breaking `TestReview2OwnerTruncate`. References to assets are enforced by the `pool.require_asset` trigger (runs as the caller under RLS, `FOR KEY SHARE`). Coordination item for workstream A: consider asserting "TRUNCATE refused" rather than the exact SQLSTATE, then these can become real FKs.
 - **Grants:** additive hook `extraAppGrants` in `db.GrantApp` (3 lines); the pool grants live in `privileges_datapool.go` and revoke-then-grant on schema `pool`.
 - **Redemption without a tenant:** `pool.redeem_invitation` (SECURITY DEFINER, pinned search_path) looks the token hash up in an index table the runtime cannot read, signs a scope bound to the current backend and transaction for exactly that tenant, and restores the caller's scope on return (a sub-block reverts it on error). A `SET bb.scope` function clause would be cleaner but requires superuser for a placeholder GUC.
-- **Tracked changes after the request transaction.** `db.Lifecycle.Op` opens its own scoped transaction (check, ledger append, apply). Pool handlers authorize and queue (`actor.track`), then a continuation transaction writes the audit event and the response. `lifecycle.go` must not be edited from this track, so the request transaction cannot host the Op (see open item 9).
+- **Tracked changes inside the request transaction.** Handlers authorize, write their audit event and queue the change (`actor.track`). The wrapper then pre-checks every queued change (`Lifecycle.CheckTx`, row locks taken), applies each with `Lifecycle.OpTx` (ledger receipt), and runs the read-only continuation for the response. Anything that fails after the first append is reported as outcome unknown (503): the ledger entry still takes effect through reconciliation. The actor's membership row is read `FOR SHARE` (`auth.Load`), so a concurrent removal of the actor waits and is ordered after the actor's changes in the ledger.
+- **Identity reaches the database only signed.** `db.Scoper.BindPrincipal` sets `bb.principal` (subject, verified email, step-up, expiry, backend pid, transaction start, HMAC with the scope key, domain `bb-principal-v1`). `pool.redeem_invitation(bytea, boolean, text)` and `pool.subject_tenant_ids()` read nothing else.
+- **Shared rate limiter.** `pool.rate_take` is one atomic `INSERT … ON CONFLICT DO UPDATE … WHERE tokens >= 1` on `pool.rate_buckets` (SHA-256 keys, no RLS, no runtime privileges). Redemption and guest limits fail closed (503), the failed-auth limit fails open (the token is still verified).
 - **Fail closed.** `pool.authz_ready()` (SECURITY DEFINER wrapper) is checked in every scoped request, and `pool.redeem_invitation` raises BB503. The process running the API never holds owner credentials. The reconciler is a separate `control reconcile` worker.
 - **Step-up = RFC 9470.** There is no new error code: AUTH_REQUIRED plus the standard challenge header. AMR values come from the Keycloak AMR mapper with per-execution references (`pwd`, `otp`, maxAge 900 s).
 - **Response buffering:** handlers write into a buffer flushed only after COMMIT, so a failed commit never returns a success body.
@@ -84,21 +89,24 @@ All through `Routes()` (the production handler chain: correlation id, NOT_FOUND 
 - Assets are metadata only: no upload, bytes, download or view (POOL-02, ROOM-03, design only).
 - Provisioning of tenants and members is a dev script / test fixture, not an API (IAM).
 - Authorization is role + grant SQL, not a policy engine (POLICY).
-- Rate limits are per process and keyed by the TCP peer address (`X-Forwarded-For` is not trusted). Behind a proxy, all clients share one bucket. A throttled address is refused even with a valid token (deliberate, but a shared NAT can be locked out for a few seconds).
+- Rate limits are global (shared in PostgreSQL) and the address keys use the TCP peer address (`X-Forwarded-For` is not trusted). Behind a proxy, all clients share one bucket. A throttled address is refused even with a valid token (deliberate, but a shared NAT can be locked out for a few seconds).
 - `pool.subject_tenant_ids` returns at most 64 tenants per subject.
-- Room grants created by redemption do not expire. There is no invitation revocation (it is not a ledger kind; invitations still expire in ≤ 720 h).
+- Room grants created by redemption do not expire. Invitation revocation is a pool table, not a ledger kind: a database restore to before the revocation brings the invitation back until it expires (≤ 720 h).
+- The limiter adds one database round trip per redemption, guest request and failed authentication. Under a database outage the API is down anyway; the limiter's fail-closed answer is the same 503.
 - Unknown-token redemptions and requests without a membership have no tenant to audit into: they are logged (slog) only.
 - Keycloak dev stack runs `start-dev` (HTTP, dev-file DB). The OTP secrets of the dev users are generated into the git-ignored `secrets/`.
 
 ## Remaining security requirements (open)
 
 1. **Human SEC review** of `pool.redeem_invitation`, `pool.subject_tenant_ids`, `pool.authz_ready`, the index triggers and the two global index tables (directive §9; OPEN-003). Input: `docs/security/pool-privileged-functions.md`.
-2. **R1 (decision needed):** the database trusts the API's identity and step-up assertion (`p_subject`, `p_email`, `p_email_verified`, `p_strong_auth`). SQL execution as `bb_app` plus a leaked token can redeem it as anyone. A fix needs an identity assertion verified in the database with a key the API does not hold.
-3. Distributed rate limiting (shared store) and a trusted-proxy setting before more than one replica or a reverse proxy is deployed.
-4. Invitation revocation and room-grant expiry: need a new ledger kind (`invitation.revoke`) or an expiry on room grants (core change, workstream A).
+2. **R1' (decision needed):** R1 is fixed for SQL execution as `bb_app` WITHOUT the scope key (signed, transaction-bound assertion). The API process holds the scope key, so a compromised API process can still assert any identity and step-up. Closing that needs the database (or a separate signer) to verify the IdP token itself, with a key the API does not hold: a SEC/IAM decision.
+3. Trusted-proxy setting for the address keys before a reverse proxy is deployed. A SQL caller as `bb_app` can call `pool.rate_take` and exhaust another key's bucket (denial of service, not access).
+4. Room-grant expiry, and a ledgered invitation revocation (`invitation.revoke`) so a restore cannot resurrect a revoked invitation (core change, workstream A).
+4a. **Grant creation is not ledgered yet.** The direct inserts into `bb.grants` are exactly two: `insertAssetGrant` (Go, `internal/pool/catalog.go`) and the room-grant INSERT in `pool.redeem_invitation` (0102). When `grant.create` / `Lifecycle.CreateGrant` lands, the Go one switches in place; the SQL one needs the redemption to return before the grant and the API to call `CreateGrant` in the same transaction.
 5. `bb.access_allowed` ignores room grants: guests can never obtain a key through it. ROOM-03 depends on POLICY-02 extending it (core change).
 6. Classification-aware guest exposure (`restricted` never in browser view): ROOM-03.
 7. Replace dev provisioning with the IAM path. Make `X-BB-Tenant` selection part of the IAM contract tests.
 8. Audit-event contract: `actor.id` for callers without a membership (here the `bb.subjects` id) needs an ARCH decision.
-9. **Core change request (workstream A):** `db.Lifecycle.OpTx(ctx, tx, …)` or a pre-check hook, so authorization, the tracked change and its product audit event commit in ONE transaction. Today an admin removed between authorization and `Op` can complete one already-authorized change. An asset whose retention op fails after creation exists without its floor, and the caller gets an error.
+9. Done with DATA-04 `OpTx` (see design decisions). Residual: a failure after the ledger append (response read, COMMIT) is "outcome unknown" (503); for a new asset with a retention floor the ledger entry then refers to an asset that was rolled back (the reconciler records a conflict).
+11. MFA: step-up is required only for redemption; guest reads after redemption rely on the session token (no re-step-up, no device binding). Guest access ends only by explicit guest revocation or membership removal; room grants do not expire.
 10. Keycloak production profile: TLS, persistent DB, required OTP/WebAuthn enrolment for guests (here only the two dev investors are enrolled), brute-force settings review.
