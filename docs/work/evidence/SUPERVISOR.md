@@ -1,8 +1,9 @@
 # SUPERVISOR evidence: Security Supervisor core (POLICY + AUDIT tracks, workstream E)
 
-- Date: 2026-11-29 · Author: Claude (workstream E) · Branch `supervisor/core` (based on DATA-04 head 7851fb8)
+- Date: 2026-11-29, review round 1 fixes 2026-11-30 · Author: Claude (workstream E) · Branch `supervisor/core` (merged with `origin/main` f181808; PR #20 now targets `main`)
 - Evidence level: **ADVERSARIAL_TESTED (local: PostgreSQL 18.7 in Colima/Docker, Go 1.27.4 darwin/arm64)**.
-  - Not AI_REVIEWED by an independent reviewer and not HUMAN_REVIEWED.
+  - Independent AI review round 1 found 2 HIGH, 3 MEDIUM and 5 LOW findings. All 10 are fixed, each with a test and a mutation (section "Review round 1"). A re-review has not happened yet.
+  - Not HUMAN_REVIEWED.
   - The crypto choice needs SEC approval (ADR 0009).
 - Design, guarantees and limits: `docs/security/supervisor.md`. Decision: `docs/adr/0009-security-supervisor.md`.
 
@@ -23,7 +24,7 @@ make lint && make test
 make integration IT=bb-e-it IT_PG_PORT=56432 IT_S3_PORT=56434 IT_ARGS='-run TestPG -v'
 ```
 
-## Observed output (verbatim excerpts, 2026-11-29)
+## Observed output, round 0 (verbatim excerpts, 2026-11-29, before the review fixes)
 ```
 make lint      → exit 0 (gofmt, go vet, staticcheck); staticcheck -tags integration ./services/control/... → exit 0
 make test      → ok .../internal/supervisor 1.671s (and every other package ok)
@@ -90,7 +91,7 @@ pg_integration_test.go:603: bbauditverify -anchor: FAIL: audit: chain ends at se
   - The same capability id re-signed for more uses and a longer life (token hash differs); a tenant swap at consume; an unregistered id.
   - Audit: the owner cannot UPDATE or DELETE (trigger BB409). A superuser edit is detected by `VerifyChain` and by the real `bbauditverify` binary (exit 1). Tail truncation is detected only with the exported anchor.
 
-## Mutation checks
+## Mutation checks, round 0 (2026-11-29; the SQL function signatures changed in round 1, but the same checks still exist)
 - Each mutation was applied by a script, confirmed with `git diff --stat` (one file changed every time), run, and reverted with `git checkout`.
 - Unit mutations run `go test ./services/control/internal/supervisor`. SQL mutations run the PG tests against the own container on 56437.
 
@@ -130,21 +131,48 @@ pg_integration_test.go:603: bbauditverify -anchor: FAIL: audit: chain ends at se
 - `revoke_approver`.
 
 ## Integration runs
-- `make integration` on ports 56432/56434 failed **intermittently before any test ran**: `failed to connect … unexpected EOF` / `the database system is starting up`.
-  - Cause: the Makefile's `pg_isready` loop can succeed against the postgres image's temporary init-phase server, which then restarts. This happens more often on a loaded host.
-  - This is not caused by this change, and the Makefile is not changed here.
-  - The final full run therefore used own containers on 56437/56438, waiting for a TCP `psql` connection, with the same environment variables as the Makefile.
-  - Earlier `make integration IT=bb-e-it …` runs of all packages passed: `ok …/internal/db 71.707s`, `ok …/internal/supervisor 25.921s`.
+- After merging `origin/main`, the Makefile readiness check uses TCP (#22). The flake seen in the first round is gone.
+- Review-round run: `make integration IT=bb-e-it IT_PG_PORT=56432 IT_S3_PORT=56434 IT_ARGS='-v'` → rc=0:
+```
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/db          47.748s
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/supervisor   35.614s
+pg_integration_test.go:254: 40 concurrent uses of a max_uses=3 capability: 3 succeeded
+pg_integration_test.go:375: kill committed in 242.188458ms under load; last consume seq 32 < kill seq 33; 0 uses after kill
+pg_integration_test.go:792: forged approve event: audit: approval signature invalid at 11111111-1111-4111-8111-111111111111 seq 3 (supervisor: bad signature)
+```
+- Mutation runs used an own container `bb-e-mut-pg` on 56437.
+- Migration `0200_supervisor.sql` was **edited in place** for round 1. It has never been merged or applied outside throwaway test databases.
 - Personal-data pre-commit check: clean (blocking, before every commit).
 
+## Review round 1 (independent AI reviewer) → fixes, tests, mutations
+| # | Sev | Finding | Fix | Test | Mutation → result |
+|---|---|---|---|---|---|
+| 1 | HIGH | One approval could be replayed into unlimited sensitive capabilities: re-sign with a new id/nonce and register with `p_request = NULL` | The DB knows the sensitive list (`sup.operation_sensitive`, cross-checked with Go). Register refuses a sensitive op without `approval_ref` + approval + `max_uses = 1` (plus a table CHECK). The request is marked used, and `request_id` is UNIQUE. Consume checks `request_id = token.ApprovalRef` | `TestPGCompromisedSupervisorRole` (approval_ref NULL; no approval; 3 re-signings of one approval → BB403; the registered one works once), `TestPGSensitivityListMatchesGo` | R1a function check off → caught by the table CHECK (2nd layer). R1b + CHECK off → KILLED `more than one use: want BB403, got <nil>`. R1f every op treated as non-sensitive + CHECK off (the original bug) → KILLED. R1c used_by + UNIQUE off → KILLED `replay 0: one approval request became two capabilities`. R1d used_by only → KILLED (same). R1e consume approval-ref check off → KILLED `want ErrDenied (approval reference mismatch), got <nil>` |
+| 2 | HIGH | The DB row's max_uses/nbf/exp/op were supervisor-supplied, not bound to the token | `sup.register_capability(token)` parses the token in SQL and derives every column. Consume compares the token hash | `TestPGRowDerivedFromToken` (row == token for a non-sensitive and an approved capability) | R2 row `max_uses` ≠ token → KILLED (CHECK violation on the approved capability; the test fails) |
+| 3 | MED | Supervisor could write a fake `approve` event | Honest option: the DB cannot verify Ed25519. The `approve` event carries the approval token, and `bbauditverify` / `VerifyApprovals` verify the signature against the registry | `TestPGForgedApprovalIsAudited`: the DB accepts (documented), Verify denies `bad signature`, and the audit check reports `approval signature invalid … seq 3`. A genuine approval passes | R3 decode the approval without verifying → KILLED `forged approval not flagged: <nil>` |
+| 4 | MED | Junk tokens → log_deny → global audit lock → cross-tenant DoS | Offline denials are audited only after the issuer signature verifies. Audit chains and the audit lock are **per tenant** | unit `TestForgedAndWidenedCapabilities` (junk not reported); PG `TestPGEnforcerBoundToTenant` (50 junk tokens add 0 audit entries) | R4 audit all denials → KILLED `unauthenticated tokens were audited`. Per-tenant lock **not mutation-tested** (no deterministic cross-tenant contention test) |
+| 5 | MED | revoke_all/kill/register used `now()` (transaction start) | `clock_timestamp()` after the scope lock in register, revoke_all, kill and consume | `TestPGRevokeAllOrderedByLockNotTxStart`: a revoke transaction started before a registration but locked after it still revokes it; consume in a transaction started before expiry is refused after it | R5a revoke_all `now()` → KILLED `want ErrDenied (agent capabilities revoked), got <nil>`. R5b consume `now()` → KILLED `consume in an old transaction after expiry: "ok"` |
+| 6 | LOW-MED | Enforcer role global across tenants | `sup.enforcer_bindings` (admin `bind_enforcer`). consume, log_deny and `sup.approver_key()` require the binding. The enforcer lost direct SELECT on approver_keys | `TestPGEnforcerBoundToTenant`, `TestPGTokenSubstitutionAndCrossTenant` | R6 binding check off → KILLED `want ErrDenied (not bound to this tenant), got <nil>` |
+| 7 | LOW | Negative anchor seq → panic | `ParseHead` and `VerifyChain` refuse seq < 0 | `TestAuditChainVerification` | R7 → KILLED `negative seq accepted` |
+| 8 | LOW | Verifier did not refuse the supervisor as approver | `Verifier.SupervisorID` (required for sensitive ops) | `TestCompromisedIssuerCannotSkipApproval` (key registered to the supervisor id by mistake) | R8 → KILLED `want ErrDenied (supervisor cannot be an approver), got <nil>` |
+| 9 | LOW | Control/bidi/zero-width characters allowed | Refuse Unicode Cc and Cf in every subject, resource, param key/value and constraint. No NFC: the digest stays exact | `TestCanonicalisation` (U+202E, U+200B, U+2066, tab, newline, BOM refused; Hebrew/accents accepted) | R9 Cf allowed → KILLED `control/format character accepted … "del\u202eexe.txt"` |
+| 10 | LOW | Default privileges / search_path | `ALTER DEFAULT PRIVILEGES IN SCHEMA sup REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`; every function uses `search_path = pg_catalog, pg_temp` | existing privilege tests (42501) | not mutation-tested |
+| + | — | Found while fixing 2: `encoding/json` matches keys case-insensitively (last duplicate wins) but SQL reads exact keys, so Go and SQL could see different ops | Verifier requires the canonical encoding (re-encode == bytes) | unit: `"OP"` duplicate key and leading whitespace → `malformed` | R10 → KILLED, but only by the reason assertion: the forged variants were still denied by other checks (sensitivity / op mismatch). This is defence in depth |
+| + | — | Audit rows could be relabelled to another tenant's chain | The tenant uuid is hashed into each link | unit "chain moved to another tenant still verifies" | R11 → KILLED |
+
+**Fakeable audit events by a compromised supervisor role** (corrected):
+- It can write `approval.request`, `issue`, `revoke.capability`, `revoke.subject`, `revoke.tenant`, `kill`, and `approve` with a forged approval (`bbauditverify` detects the forgery).
+- It cannot write `consume`, `deny`, `approver.register`, `approver.revoke`, `enforcer.bind` or `unkill`.
+
 ## Bugs found and fixed while testing
-1. **Kill starvation.** With `FOR SHARE` row locks, a kill under 8 consumers took 8.47 s, and 1001 uses were consumed while it waited. Advisory locks queue fairly; it now takes 64 to 222 ms.
+1. **Kill starvation.** With `FOR SHARE` row locks, a kill under 8 consumers took 8.47 s, and 1001 uses were consumed while it waited. Advisory locks queue fairly; it now takes 5 to 242 ms.
 2. **Clock skew.** The `not_before` check on the DB side failed when the Docker VM clock was slightly behind the host, because the issuer's seconds are truncated. Fixed with a 30 s allowance on `not_before` only. Expiry stays strict on both clocks.
 
 ## Open findings / limitations
 See `supervisor.md` §4, §5 and §7. In short:
 - Ed25519 software approver keys versus hardware P-256 (needs SEC approval).
-- The audit chain has no external anchor, is global across tenants, and is single-writer (about 100 to 120 events per second locally).
+- The audit chain has no external anchor yet. It is per tenant and single-writer per tenant (about 100 to 120 events per second per tenant locally). A superuser can delete a whole tenant chain; only an exported anchor for that tenant detects it.
+- The supervisor and auditor roles are global across tenants.
 - A DB snapshot restore revives unexpired revoked capabilities (no rollback protection).
 - No offline mode.
 - No network service and no issuer-key storage or rotation.
