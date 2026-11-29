@@ -32,3 +32,19 @@ Criteria: functional fit · security architecture · commercial licence (incl. p
 | ClamAV | malware scan | INGEST-03 | GPL-2.0 — run as separate process only |
 | aws-sdk-go-v2 1.48.2 (service/s3 1.116.2, credentials 1.21.5, smithy-go 1.28.11) | S3 client: purge deletes every object version | DATA-04 | Apache-2.0 |
 | RustFS 1.0.6 (`rustfs/rustfs:1.0.6`) | real S3 store for integration tests only, not shipped (ADR-0002 fallback candidate) | DATA-04 | Apache-2.0 |
+
+## In use (Enterprise dev slice, workstream B — dev/integration only, not production; OPEN-008 open)
+
+| Component | Version | Licence | Upstream | Use | Modifications | Security notes | Justification |
+|---|---|---|---|---|---|---|---|
+| OpenTDF platform (KAS, policy, authorization, ERS) | `registry.opentdf.io/platform:v0.31.0@sha256:02e5356aecad0dba6d76a243ea9f76d5fb671837b252cb5e4d3e1c6cc4e9f0d7` | BSD-3-Clause-Clear (**no patent grant**, OPEN-008) | github.com/opentdf/platform | KAS in `infra/dev/opentdf` | none (config only: issuer = BLACKBOX gateway, DPoP enforced) | see opentdf-qualification.md G-OTDF-1..3 | only open TDF3 KAS |
+| OpenTDF Go SDK | `github.com/opentdf/platform/sdk` v0.36.0 | BSD-3-Clause-Clear | same | `bbhelper` protect/open, `bbent-admin` | none | allowlist + max-manifest set explicitly | official SDK |
+| OpenTDF protocol | `github.com/opentdf/platform/protocol/go` v0.44.0 | BSD-3-Clause-Clear | same | gateway request decoding | none | | wire types |
+| OpenTDF ocrypto (indirect) | `github.com/opentdf/platform/lib/ocrypto` v0.14.0 | BSD-3-Clause-Clear | same | via SDK | none | RSA-OAEP-SHA1 wrap (SEC-Q2) | |
+| lestrrat-go/jwx | v2.1.7 | MIT | github.com/lestrrat-go/jwx | JWT/JWS/JWK, DPoP proofs in gateway | none | no custom crypto | used by OpenTDF itself |
+| golang.org/x/oauth2 | v0.36.0 | BSD-3-Clause | go.googlesource.com/oauth2 | dev token grants | none | | standard |
+| connectrpc/connect-go (indirect) | v1.20.0 | Apache-2.0 | github.com/connectrpc/connect-go | via SDK | none | | |
+| google.golang.org/protobuf | v1.36.11 | BSD-3-Clause | github.com/protocolbuffers/protobuf-go | gateway re-encoding | none | | |
+| Keycloak (OpenTDF build) | `ghcr.io/opentdf/keycloak-standard:26.4.0@sha256:5f3fb534cde6bf006d79f5912473e5d2c828c707cdfc52e16972803aca9d43dd` | Apache-2.0 | github.com/opentdf/platform (keycloak image) / keycloak.org | dev IdP | none | ≠ ADR-0004 pin 26.8.2; dev only | matches upstream quickstart |
+| PostgreSQL | `postgres:15-alpine@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875` | PostgreSQL | postgresql.org | OpenTDF policy DB (dev) | none | ≠ 18.7 pin; upstream compose default | dev only |
+| distroless static | `gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab` | Apache-2.0 | github.com/GoogleContainerTools/distroless | gateway image base | none | nonroot | minimal |
