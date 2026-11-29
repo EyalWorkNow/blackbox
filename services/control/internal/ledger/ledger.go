@@ -8,6 +8,13 @@
 // read. The main database holds the same key and accepts a state change only
 // with a valid receipt (bb.apply_entry), so no tracked change can bypass the
 // ledger. Readers re-verify the chain and every MAC.
+//
+// Two keys (DATA-05 review F1): the RECEIPT key MACs entries (the main database
+// holds it, to verify receipts); the STATE key MACs the online answers of
+// ledger_target_state, on which every key-release decision depends. The state
+// key lives only in the ledger database and the control-plane process — never
+// in the main database — so a main-database owner who reads bb.ledger_key and
+// sits on the control→ledger link still cannot forge a decision answer.
 package ledger
 
 import (
@@ -36,11 +43,14 @@ const (
 	ObjectDeleted   = "version.object_deleted"
 	AssetHold       = "asset.hold"      // (on|off) — off is privileged
 	AssetRetention  = "asset.retention" // (unix µs) — shortening is privileged
+	GrantCreate     = "grant.create"    // (grant material digest, db.grantDigest) — DATA-05: a grant is effective only with this entry
+	GrantAdopt      = "grant.adopt"     // (same digest) — a pre-0006 grant, only while the tenant's adoption window is open
 	GrantRevoke     = "grant.revoke"
-	GrantExpiry     = "grant.expiry"      // (unix µs) — extending is privileged
-	MembershipState = "membership.status" // (active|suspended|removed)
-	DeviceState     = "device.state"      // (pending|approved|suspended|revoked)
-	TenantOffboard  = "tenant.offboard"   // privileged
+	GrantExpiry     = "grant.expiry"          // (unix µs) — extending is privileged
+	MembershipState = "membership.status"     // (active|suspended|removed)
+	DeviceState     = "device.state"          // (pending|approved|suspended|revoked)
+	TenantOffboard  = "tenant.offboard"       // privileged
+	AdoptionClose   = "tenant.adoption_close" // privileged, permanent: later grant.adopt entries never authorize
 )
 
 var (
@@ -68,6 +78,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE TABLE IF NOT EXISTS ledger_meta (id smallint PRIMARY KEY CHECK (id = 1), ledger_id uuid NOT NULL);
 INSERT INTO ledger_meta VALUES (1, gen_random_uuid()) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS ledger_key (id smallint PRIMARY KEY CHECK (id = 1), key bytea NOT NULL CHECK (length(key) >= 32));
+CREATE TABLE IF NOT EXISTS ledger_state_key (id smallint PRIMARY KEY CHECK (id = 1), key bytea NOT NULL CHECK (length(key) >= 32));
 CREATE TABLE IF NOT EXISTS entries (
   seq        bigint PRIMARY KEY CHECK (seq > 0),
   tenant_id  uuid NOT NULL,
@@ -139,7 +150,7 @@ CREATE INDEX IF NOT EXISTS entries_target ON entries (target_id, seq);
 CREATE OR REPLACE FUNCTION ledger_target_state(p_targets uuid[], p_nonce text)
   RETURNS TABLE (head bigint, entries text, mac bytea)
   LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
-DECLARE k pg_catalog.bytea; h pg_catalog.int8; e pg_catalog.text;
+DECLARE k pg_catalog.bytea; rk pg_catalog.bytea; h pg_catalog.int8; e pg_catalog.text;
 BEGIN
   IF p_nonce IS NULL OR p_nonce !~ '^[0-9a-f]{32,128}$' THEN
     RAISE EXCEPTION 'nonce must be 32-128 hex chars' USING ERRCODE = '22023';
@@ -147,8 +158,11 @@ BEGIN
   IF pg_catalog.cardinality(p_targets) NOT BETWEEN 1 AND 64 THEN
     RAISE EXCEPTION '1..64 targets' USING ERRCODE = '22023';
   END IF;
-  SELECT lk.key INTO k FROM public.ledger_key lk WHERE lk.id = 1;
-  IF k IS NULL THEN RAISE EXCEPTION 'ledger key not provisioned' USING ERRCODE = '55000'; END IF;
+  SELECT sk.key INTO k FROM public.ledger_state_key sk WHERE sk.id = 1;
+  SELECT lk.key INTO rk FROM public.ledger_key lk WHERE lk.id = 1;
+  IF k IS NULL OR k = rk THEN -- never answer under the receipt key the main database holds
+    RAISE EXCEPTION 'ledger state key not provisioned (or equal to the receipt key)' USING ERRCODE = '55000';
+  END IF;
   SELECT coalesce(max(x.seq), 0) INTO h FROM public.entries x;
   SELECT coalesce(string_agg(x.seq::pg_catalog.text || '|' || x.tenant_id::pg_catalog.text || '|' || x.kind || '|'
            || x.target_id::pg_catalog.text || '|' || x.detail, ';' ORDER BY x.seq), '')
@@ -159,7 +173,8 @@ BEGIN
   RETURN NEXT;
 END $f$;
 REVOKE ALL ON FUNCTION ledger_target_state(uuid[], text) FROM PUBLIC;
-REVOKE ALL ON ledger_key FROM PUBLIC;`
+REVOKE ALL ON ledger_key FROM PUBLIC;
+REVOKE ALL ON ledger_state_key FROM PUBLIC;`
 
 // Init creates the ledger schema (idempotent). Run as the ledger OWNER, which
 // must not be the role the application writes with.
@@ -170,12 +185,30 @@ func Init(ctx context.Context, owner *pgx.Conn) error {
 	return err
 }
 
-// SetKey installs the MAC key (owner only). The main database gets the same key (db.SetLedgerKey).
+// SetKey installs the RECEIPT key (owner only). The main database gets the same key (db.SetLedgerKey).
 func SetKey(ctx context.Context, owner *pgx.Conn, key []byte) error {
+	return setKey(ctx, owner, "ledger_key", "ledger_state_key", key)
+}
+
+// SetStateKey installs the STATE key (owner only): it authenticates
+// ledger_target_state answers. Give it to the control-plane process only
+// (Store.StateKey); never to the main database. It must differ from the receipt key.
+func SetStateKey(ctx context.Context, owner *pgx.Conn, key []byte) error {
+	return setKey(ctx, owner, "ledger_state_key", "ledger_key", key)
+}
+
+func setKey(ctx context.Context, owner *pgx.Conn, table, other string, key []byte) error {
 	if len(key) < 32 {
 		return errors.New("ledger key must be at least 32 bytes")
 	}
-	_, err := owner.Exec(ctx, `INSERT INTO ledger_key VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET key = EXCLUDED.key`, key)
+	var same bool
+	if err := owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+other+` WHERE key = $1)`, key).Scan(&same); err != nil {
+		return err
+	}
+	if same {
+		return errors.New("ledger receipt and state keys must differ")
+	}
+	_, err := owner.Exec(ctx, `INSERT INTO `+table+` VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET key = EXCLUDED.key`, key)
 	return err
 }
 
@@ -188,10 +221,11 @@ func GrantWriter(ctx context.Context, owner *pgx.Conn, role string) error {
 	return err
 }
 
-// Store is a ledger connection. Key is needed only to verify (readers); writers leave it nil.
+// Store is a ledger connection. Writers need neither key.
 type Store struct {
-	Pool *pgxpool.Pool
-	Key  []byte
+	Pool     *pgxpool.Pool
+	Key      []byte // receipt key: verifies entry MACs (Since; the reconciler)
+	StateKey []byte // state key: verifies TargetState answers (decisions); never stored in the main database
 }
 
 func (s Store) ID(ctx context.Context) (id string, err error) {
@@ -206,6 +240,21 @@ func (s Store) Append(ctx context.Context, tenantID, kind, targetID, detail stri
 		tenantID, kind, targetID, detail).Scan(&e.Seq, &e.At, &e.MAC, &e.TenantID, &e.TargetID)
 	e.Kind, e.Detail = kind, detail
 	return e, err
+}
+
+// Find returns the entries of kind about target for tenant, with their
+// receipts (seq, at, mac), in seq order. Not verified here: bb.apply_entry
+// verifies the MAC of any receipt it is given.
+func (s Store) Find(ctx context.Context, tenantID, kind, targetID string) ([]Entry, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT seq, tenant_id::text, kind, target_id::text, detail, at, mac FROM entries
+		WHERE tenant_id = $1 AND kind = $2 AND target_id = $3 ORDER BY seq`, tenantID, kind, targetID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (e Entry, err error) {
+		err = r.Scan(&e.Seq, &e.TenantID, &e.Kind, &e.TargetID, &e.Detail, &e.At, &e.MAC)
+		return
+	})
 }
 
 // Since returns, verified, every entry after seq. afterHash is the hash the
@@ -276,8 +325,8 @@ type Fact struct {
 // replayed, forged or truncated in transit. Any failure is an error: callers
 // must then deny (fail closed).
 func (s Store) TargetState(ctx context.Context, targets []string) (head int64, facts []Fact, err error) {
-	if len(s.Key) < 32 {
-		return 0, nil, errors.New("ledger: verification key not configured")
+	if len(s.StateKey) < 32 || bytes.Equal(s.StateKey, s.Key) {
+		return 0, nil, errors.New("ledger: state key not configured (or equal to the receipt key)")
 	}
 	nb := make([]byte, 16)
 	if _, err := rand.Read(nb); err != nil {
@@ -290,7 +339,7 @@ func (s Store) TargetState(ctx context.Context, targets []string) (head int64, f
 		Scan(&head, &text, &mac); err != nil {
 		return 0, nil, fmt.Errorf("ledger unavailable: %w", err)
 	}
-	m := hmac.New(sha256.New, s.Key)
+	m := hmac.New(sha256.New, s.StateKey)
 	m.Write([]byte("state|" + nonce + "|" + strconv.FormatInt(head, 10) + "|" + text))
 	if !hmac.Equal(m.Sum(nil), mac) {
 		return 0, nil, fmt.Errorf("%w: target-state answer not authentic", ErrTampered)
