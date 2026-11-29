@@ -398,3 +398,23 @@ See `docs/security/abuse-and-recovery.md`. Rule AR-1: no code path may modify, d
 
 ## 5. Maintenance
 Any task that adds a trust boundary or asset updates §1.3/§1.4 and adds STRIDE rows in the same PR. Rows flagged `(planned)` move to an exact test path when the test lands, mirrored in `docs/work/traceability.md`.
+
+---
+## Scope expansion (2026-11-29, master directive)
+The directive widens BLACKBOX from a file vault to secure infrastructure for secrets, devices and AI agents. New assets and adversaries, not yet analysed to the depth of the sections above:
+- **New assets:**
+  - remote-control sessions (terminal, GUI, screenshots, files)
+  - agent identities and their workspaces
+  - vault secrets (API keys, OAuth tokens, SSH keys, certificates)
+  - approval capabilities
+  - device keys (mobile, desktop)
+  - the revocation ledger and its MAC key
+  - update-signing keys
+- **New adversaries:**
+  - **A compromised relay or cloud:** may observe, drop, reorder and inject (E2EE must hold).
+  - **A prompt-injected agent:** obeys malicious content; must be contained by OS sandboxing and brokers, not by the model.
+  - **A malicious update distributor:** a critical threat, since the desktop agent has broad host access.
+  - **A same-user local process:** can read local secret stores.
+  - **An external model provider:** sees whatever the agent sends it.
+  - **An operator who restores backups:** handled by the revocation authority, except a joint DB+ledger rollback.
+- Boundaries: `trust-boundaries.md`. Invariants: `security-invariants.md`. Residual risks: `residual-risks.md`. Each new track (E2EE, VAULT, AGENT/SANDBOX) adds its own threat table; those tables must be merged here before its gate.
