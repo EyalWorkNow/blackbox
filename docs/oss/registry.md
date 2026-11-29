@@ -30,6 +30,11 @@ Criteria: functional fit · security architecture · commercial licence (incl. p
 | MinIO / S3-compatible | object store | OSS-03 (desk-qualified 2026-11-29, not yet tested); ADR-0002 proposed | **MinIO CE rejected, but not for AGPL**: repo archived/unmaintained, source-only, 2026 high CVEs fixed only in proprietary AIStor. Proposed: SaaS = managed cloud S3; on-prem = customer S3 passing our conformance suite, bundled default Ceph RGW via Rook (LGPL/Apache); fallback RustFS (Apache-2.0, young) then SeaweedFS (Apache-2.0, 57 advisories). Garage/Ozone lack versioning + Object Lock. See `docs/oss/object-storage-qualification.md` |
 | PDF.js / pdfium | PDF rendering | OSS-03 / VIEW-01 | Apache-2.0 / BSD |
 | ClamAV | malware scan | INGEST-03 | GPL-2.0 — run as separate process only |
+| OpenBao (secrets vault scope) | managed secrets vault for agents and humans (VAULT) | OSS-03 / VAULT | 2026-11-29 → **PROPOSED, not approved** ([secrets-vault-qualification.md](secrets-vault-qualification.md), ADR-0007 proposed). Pin v2.7.3 image `sha256:ba4b133e…`, MPL-2.0. Prototype PASS vs real container (`make vault-it`). Namespaces + control groups in open edition. Observed: role delete does not revoke tokens; set `token_no_default_policy` |
+| Infisical | (rejected as core) secrets manager | VAULT | v0.167.17, MIT core + proprietary `ee/` (dynamic secrets, rotation, audit logs, approvals, KMS, Agent Vault all gated). Not selected; possible external adapter |
+| HashiCorp Vault | (rejected for bundling) | VAULT | v2.2.2, BSL 1.1 (IBM), competitive hosted/embedded use excluded; namespaces Enterprise-only. Customer-run Vault only as external backend (counsel) |
+| vaultrs | Rust Vault-API client (Desktop Supervisor) | VAULT / OSS-03 | 0.8.0, MIT, community. Needs code review + OpenBao namespace compatibility test |
+| tpm2-tss / tss-esapi / go-tpm | Linux TPM2 local key protection | VAULT / DESKTOP | tpm2-tss 4.2.3 BSD-2 (12 advisories 2026-10-26; pin ≥4.2.3, ESAPI not FAPI); tss-esapi 7.7.0 Apache-2.0; go-tpm v0.9.8 Apache-2.0 |
 | aws-sdk-go-v2 1.48.2 (service/s3 1.116.2, credentials 1.21.5, smithy-go 1.28.11) | S3 client: purge deletes every object version | DATA-04 | Apache-2.0 |
 | RustFS 1.0.6 (`rustfs/rustfs:1.0.6`) | real S3 store for integration tests only, not shipped (ADR-0002 fallback candidate) | DATA-04 | Apache-2.0 |
 
