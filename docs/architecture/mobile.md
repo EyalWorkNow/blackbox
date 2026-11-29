@@ -4,7 +4,7 @@
 - Date: 2026-11-29. Author: Claude agent. Decision record: `docs/adr/0014-mobile-architecture.md` (proposed).
 - Inputs:
   - MASTER_DIRECTIVE §2 and §4 "Mobile client" (#10)
-  - `docs/security/e2ee-protocol.md` and ADR-0007-e2ee (#12)
+  - `docs/security/e2ee-protocol.md` and ADR-0008 (#12)
   - `docs/security/crypto-architecture-proposal.md` (main)
   - ADR-0006 and the TDF slice (#14)
   - `docs/security/revocation-recovery.md` (#7)
@@ -152,7 +152,7 @@
 - **Proposal: (c), then (a).** (b) is a possible interim.
 
 ## 8. Maturity dependencies (what must exist first)
-1. **E2EE protocol approved** (ADR-0007-e2ee, E2EE-Q1/Q2), E2EE-T2 (mobile builds plus UniFFI) and E2EE-T7 (real relay).
+1. **E2EE protocol approved** (ADR-0008, E2EE-Q1/Q2), E2EE-T2 (mobile builds plus UniFFI) and E2EE-T7 (real relay).
 2. **Device enrolment service** with attestation verification: App Attest, Android key attestation, Play Integrity. This is DEVICE-01, generalised beyond the Windows TPM.
 3. **Capability-bound approvals** (POLICY, gap G4): action, parameters, target, policy version, nonce, expiry and use count, verified at execution. The secrets-broker capability (#11) is a prototype of the verifier side only.
 4. **Revocation authority exposed to clients** (INV-D4) and the push channel for `lease.revoked`.

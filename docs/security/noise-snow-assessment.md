@@ -37,7 +37,7 @@ This is a proposal. Only a human SEC reviewer can make it a decision (HB-3, OPEN
 3. Use of `snow`'s `HandshakeState` and `TransportState`: no reuse after an error (E2EE-INV-4), and rekey handling.
 4. The `snow` handshake and transport code at the pinned commit (E2EE-Q2 names `4bb43f5`), including the `ring` dependency.
 5. Alternatives to keep in view if `snow` fails review:
-   - another Noise implementation, without wire changes (ADR-0007-e2ee mentions `clatter`; **not evaluated here**);
+   - another Noise implementation, without wire changes (ADR-0008 mentions `clatter`; **not evaluated here**);
    - a hybrid-PQ protocol version (ADR-0013 §5).
 
 ## 5. Decisions required from a human
