@@ -2,13 +2,18 @@ package secretsbroker
 
 import (
 	"context"
+	"crypto/rand"
 	"embed"
-	"errors"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
+	"sort"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Shipped OpenBao and PostgreSQL artifacts. The integration test provisions
@@ -102,7 +107,11 @@ type Provision struct {
 	AllowInsecureTransport bool
 }
 
-// Run provisions and returns the auth/jwt mount accessor.
+// Run provisions and returns the auth/jwt mount accessor. Pre-existing state
+// is never trusted: every object Run manages is read back and compared with
+// its expected definition, and unexpected auth mounts, ACL policies, JWT
+// roles and DB roles make Run fail. Run does not repair a mismatch; an
+// operator must remove the tampered object first.
 func (p Provision) Run(ctx context.Context) (string, error) {
 	if err := checkURL(p.Addr, p.AllowInsecureTransport); err != nil {
 		return "", err
@@ -118,28 +127,118 @@ func (p Provision) Run(ctx context.Context) (string, error) {
 	if err := validateRegistry(p.Agents, p.HTTPTargets); err != nil {
 		return "", err
 	}
-	hc := noRedirects(p.HTTP)
-	var err error
-	// do performs one call; codes in ok (default: any 2xx) are success.
-	do := func(method, path string, in, out any, ok ...int) int {
-		if err != nil {
-			return 0
-		}
-		code, e := Call(ctx, hc, p.Addr, method, p.Token, path, in, out)
-		if e == nil {
-			good := code >= 200 && code < 300
-			for _, c := range ok {
-				good = good || c == code
-			}
-			if !good {
-				e = fmt.Errorf("HTTP %d", code)
-			}
-		}
-		if e != nil {
-			err = fmt.Errorf("%s %s: %w", method, path, e)
-		}
-		return code
+	pr := &provisioner{p: p, ctx: ctx, hc: noRedirects(p.HTTP)}
+	acc := pr.run()
+	return acc, pr.err
+}
+
+type provisioner struct {
+	p   Provision
+	ctx context.Context
+	hc  *http.Client
+	err error
+}
+
+// do performs one call; codes in ok (default: any 2xx) are success. After
+// the first error every further call is skipped.
+func (r *provisioner) do(method, path string, in, out any, ok ...int) int {
+	if r.err != nil {
+		return 0
 	}
+	code, e := Call(r.ctx, r.hc, r.p.Addr, method, r.p.Token, path, in, out)
+	if e == nil {
+		good := code >= 200 && code < 300
+		for _, c := range ok {
+			good = good || c == code
+		}
+		if !good {
+			e = fmt.Errorf("HTTP %d", code)
+		}
+	}
+	if e != nil {
+		r.err = fmt.Errorf("%s %s: %w", method, path, e)
+	}
+	return code
+}
+
+func (r *provisioner) fail(format string, a ...any) {
+	if r.err == nil {
+		r.err = fmt.Errorf(format, a...)
+	}
+}
+
+// list returns the keys of a LIST endpoint (404 = empty).
+func (r *provisioner) list(path string) []string {
+	var out struct {
+		Data struct {
+			Keys []string `json:"keys"`
+		} `json:"data"`
+	}
+	r.do("GET", path+"?list=true", nil, &out, 404)
+	return out.Data.Keys
+}
+
+// onlyExpected fails if keys contains anything outside want.
+func (r *provisioner) onlyExpected(what string, keys []string, want map[string]bool) {
+	for _, k := range keys {
+		if !want[k] {
+			r.fail("unexpected %s %q present", what, k)
+		}
+	}
+}
+
+// ensureRole creates path/name from def if absent and then requires that the
+// stored definition equals, field for field, a reference role written from
+// the same def at a scratch name. This catches fields a partial update would
+// leave behind (token_period, groups_claim, renew statements, ...).
+func (r *provisioner) ensureRole(prefix, name string, def map[string]any) {
+	if r.do("GET", prefix+name, nil, nil, 404) == 404 {
+		r.do("POST", prefix+name, def, nil)
+	}
+	ref := prefix + "bb-ref-" + randSuffix()
+	var want, got struct {
+		Data map[string]any `json:"data"`
+	}
+	r.do("POST", ref, def, nil)
+	r.do("GET", ref, nil, &want)
+	if r.err == nil {
+		r.do("DELETE", ref, nil, nil)
+	}
+	r.do("GET", prefix+name, nil, &got)
+	if r.err != nil {
+		return
+	}
+	var diff []string
+	for k := range union(want.Data, got.Data) {
+		if !reflect.DeepEqual(want.Data[k], got.Data[k]) {
+			diff = append(diff, k)
+		}
+	}
+	if len(diff) > 0 {
+		sort.Strings(diff)
+		r.fail("%s%s differs from its expected definition in %v", prefix, name, diff)
+	}
+}
+
+func union(a, b map[string]any) map[string]bool {
+	u := map[string]bool{}
+	for k := range a {
+		u[k] = true
+	}
+	for k := range b {
+		u[k] = true
+	}
+	return u
+}
+
+func randSuffix() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (r *provisioner) run() string {
+	p := r.p
 	var mounts, auths struct {
 		Data map[string]struct {
 			Type     string            `json:"type"`
@@ -147,87 +246,146 @@ func (p Provision) Run(ctx context.Context) (string, error) {
 			Options  map[string]string `json:"options"`
 		} `json:"data"`
 	}
-	do("GET", "sys/mounts", nil, &mounts)
-	do("GET", "sys/auth", nil, &auths)
-	if err != nil {
-		return "", err
+	r.do("GET", "sys/mounts", nil, &mounts)
+	r.do("GET", "sys/auth", nil, &auths)
+	if r.err != nil {
+		return ""
 	}
 	for path, want := range map[string]string{"kv/": "kv", "database/": "database"} {
 		m, exists := mounts.Data[path]
 		switch {
 		case !exists && path == "kv/":
-			do("POST", "sys/mounts/kv", map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}, nil)
+			r.do("POST", "sys/mounts/kv", map[string]any{"type": "kv", "options": map[string]string{"version": "2"}}, nil)
 		case !exists:
-			do("POST", "sys/mounts/database", map[string]any{"type": "database"}, nil)
+			r.do("POST", "sys/mounts/database", map[string]any{"type": "database"}, nil)
 		case m.Type != want || (path == "kv/" && m.Options["version"] != "2"):
-			return "", fmt.Errorf("mount %s exists with unexpected type %q", path, m.Type)
+			r.fail("mount %s exists with unexpected type %q", path, m.Type)
+		}
+	}
+	for path := range auths.Data {
+		if path != "token/" && path != "jwt/" {
+			r.fail("unexpected auth mount %q present", path)
 		}
 	}
 	if j, exists := auths.Data["jwt/"]; !exists {
-		do("POST", "sys/auth/jwt", map[string]any{"type": "jwt"}, nil)
-		do("GET", "sys/auth", nil, &auths)
+		r.do("POST", "sys/auth/jwt", map[string]any{"type": "jwt"}, nil)
+		r.do("GET", "sys/auth", nil, &auths)
 	} else if j.Type != "jwt" {
-		return "", errors.New("auth mount jwt/ exists with unexpected type")
+		r.fail("auth mount jwt/ exists with unexpected type %q", j.Type)
 	}
 	acc := auths.Data["jwt/"].Accessor
-	if err != nil {
-		return "", err
+	if r.err != nil {
+		return ""
 	}
 	if acc == "" {
-		return "", errors.New("jwt mount accessor not found")
+		r.fail("jwt mount accessor not found")
+		return ""
 	}
-	// Config, policies and roles are upserts (idempotent by nature).
-	do("POST", "auth/jwt/config", map[string]any{"jwt_validation_pubkeys": []string{p.IssuerKeyPEM},
-		"jwt_supported_algs": []string{"EdDSA"}, "bound_issuer": p.Issuer}, nil)
+	// JWT auth config: written in full, then read back. Any other key source
+	// (jwks_url, OIDC discovery) or a default role is refused.
+	r.do("POST", "auth/jwt/config", map[string]any{"jwt_validation_pubkeys": []string{p.IssuerKeyPEM},
+		"jwt_supported_algs": []string{"EdDSA"}, "bound_issuer": p.Issuer, "default_role": "",
+		"jwks_url": "", "oidc_discovery_url": ""}, nil)
+	var jc struct {
+		Data struct {
+			Keys      []string `json:"jwt_validation_pubkeys"`
+			Algs      []string `json:"jwt_supported_algs"`
+			Issuer    string   `json:"bound_issuer"`
+			Default   string   `json:"default_role"`
+			JWKS      string   `json:"jwks_url"`
+			Discovery string   `json:"oidc_discovery_url"`
+		} `json:"data"`
+	}
+	r.do("GET", "auth/jwt/config", nil, &jc)
+	if r.err == nil && (len(jc.Data.Keys) != 1 || strings.TrimSpace(jc.Data.Keys[0]) != strings.TrimSpace(p.IssuerKeyPEM) ||
+		!reflect.DeepEqual(jc.Data.Algs, []string{"EdDSA"}) || jc.Data.Issuer != p.Issuer ||
+		jc.Data.Default != "" || jc.Data.JWKS != "" || jc.Data.Discovery != "") {
+		r.fail("auth/jwt/config differs from its expected definition")
+	}
+	// Policies are complete documents: an upsert replaces all of it.
 	for _, name := range []string{RoleAgentOp, RoleLeaseAdmin, RoleRotator} {
 		hcl, e := PolicyHCL(name, acc)
 		if e != nil {
-			return "", e
+			r.fail("%v", e)
+			return ""
 		}
 		if name == RoleRotator {
 			hcl += rotatorKVPaths(p.HTTPTargets)
 		}
-		do("POST", "sys/policies/acl/"+name, map[string]string{"policy": hcl}, nil)
-		do("POST", "auth/jwt/role/"+name, JWTRole(name), nil)
+		r.do("POST", "sys/policies/acl/"+name, map[string]string{"policy": hcl}, nil)
+		r.ensureRole("auth/jwt/role/", name, JWTRole(name))
 	}
 	for _, t := range p.Tenants {
-		// Never overwrite an existing connection: after rotate-root the
-		// configured password is the rotated one.
-		if do("GET", "database/config/"+t.Tenant, nil, nil, 404) == 404 {
-			do("POST", "database/config/"+t.Tenant, map[string]any{"plugin_name": "postgresql-database-plugin",
+		// Never overwrite an existing connection (after rotate-root its
+		// password is the rotated one); read it back and compare instead.
+		if r.do("GET", "database/config/"+t.Tenant, nil, nil, 404) == 404 {
+			r.do("POST", "database/config/"+t.Tenant, map[string]any{"plugin_name": "postgresql-database-plugin",
 				"connection_url": t.ConnectionURL, "username": t.RootUser, "password": t.RootPassword,
 				"allowed_roles": t.Tenant + ".*"}, nil)
 		}
-	}
-	for _, w := range registryScopes(p.Agents, p.HTTPTargets) {
-		if w.DB != "" {
-			do("POST", "database/roles/"+w.Tenant+"."+w.Agent+"."+w.DB, DBRole(w.Tenant, p.DBTTL, p.DBMaxTTL), nil)
-		}
-		// Pre-create the entity and alias so Terminate can always disable
-		// the identity, even for a scope that never logged in.
-		var ent, owner struct {
+		var dc struct {
 			Data struct {
-				ID string `json:"id"`
+				Plugin  string         `json:"plugin_name"`
+				Details map[string]any `json:"connection_details"`
+				Allowed []string       `json:"allowed_roles"`
+				RootRot []string       `json:"root_credentials_rotate_statements"`
 			} `json:"data"`
 		}
-		if do("GET", "identity/entity/name/"+EntityName(w), nil, &ent, 404) == 404 {
-			do("POST", "identity/entity", map[string]any{"name": EntityName(w)}, &ent)
-		}
-		do("POST", "identity/lookup/entity", map[string]string{"alias_name": w.Subject(), "alias_mount_accessor": acc}, &owner)
-		switch {
-		case err != nil:
-		case ent.Data.ID == "":
-			err = fmt.Errorf("entity %s: no id", EntityName(w))
-		case owner.Data.ID == "":
-			do("POST", "identity/entity-alias", map[string]any{"name": w.Subject(), "canonical_id": ent.Data.ID, "mount_accessor": acc}, nil)
-		case owner.Data.ID != ent.Data.ID:
-			// A login happened before provisioning and auto-created another
-			// entity for this subject. Terminate could not disable it via the
-			// named entity, so refuse instead of reporting success.
-			err = fmt.Errorf("alias %s is bound to another entity (%s), not %s", w.Subject(), owner.Data.ID, EntityName(w))
+		r.do("GET", "database/config/"+t.Tenant, nil, &dc)
+		if r.err == nil && (dc.Data.Plugin != "postgresql-database-plugin" || dc.Data.Details["connection_url"] != t.ConnectionURL ||
+			dc.Data.Details["username"] != t.RootUser || !reflect.DeepEqual(dc.Data.Allowed, []string{t.Tenant + ".*"}) || len(dc.Data.RootRot) != 0) {
+			r.fail("database/config/%s differs from its expected definition", t.Tenant)
 		}
 	}
-	return acc, err
+	dbRoles := map[string]bool{}
+	for _, w := range registryScopes(p.Agents, p.HTTPTargets) {
+		if w.DB != "" {
+			role := w.Tenant + "." + w.Agent + "." + w.DB
+			dbRoles[role] = true
+			r.ensureRole("database/roles/", role, DBRole(w.Tenant, p.DBTTL, p.DBMaxTTL))
+		}
+		r.ensureEntity(w, acc)
+	}
+	// Nothing else may grant access through these mounts.
+	r.onlyExpected("ACL policy", r.list("sys/policies/acl"), map[string]bool{"default": true, "root": true, RoleAgentOp: true, RoleLeaseAdmin: true, RoleRotator: true})
+	r.onlyExpected("JWT role", r.list("auth/jwt/role"), map[string]bool{RoleAgentOp: true, RoleLeaseAdmin: true, RoleRotator: true})
+	r.onlyExpected("database role", r.list("database/roles"), dbRoles)
+	return acc
+}
+
+// ensureEntity pre-creates the entity and alias for a scope, so Terminate can
+// always disable it, and refuses an existing entity that carries policies or
+// groups, is disabled, or whose alias belongs to another entity.
+func (r *provisioner) ensureEntity(w Workload, acc string) {
+	type entity struct {
+		Data struct {
+			ID       string   `json:"id"`
+			Policies []string `json:"policies"`
+			Groups   []string `json:"group_ids"`
+			Disabled bool     `json:"disabled"`
+		} `json:"data"`
+	}
+	var ent, owner entity
+	if r.do("GET", "identity/entity/name/"+EntityName(w), nil, &ent, 404) == 404 {
+		r.do("POST", "identity/entity", map[string]any{"name": EntityName(w)}, &ent)
+	}
+	r.do("POST", "identity/lookup/entity", map[string]string{"alias_name": w.Subject(), "alias_mount_accessor": acc}, &owner)
+	switch {
+	case r.err != nil:
+	case ent.Data.ID == "":
+		r.fail("entity %s: no id", EntityName(w))
+	case len(ent.Data.Policies) > 0 || len(ent.Data.Groups) > 0:
+		r.fail("entity %s carries policies %v / groups %v; agent identities get policies only from the agent-op role", EntityName(w), ent.Data.Policies, ent.Data.Groups)
+	case ent.Data.Disabled:
+		r.fail("entity %s is disabled (terminated agent still in the registry)", EntityName(w))
+	case owner.Data.ID == "":
+		r.do("POST", "identity/entity-alias", map[string]any{"name": w.Subject(), "canonical_id": ent.Data.ID, "mount_accessor": acc}, nil)
+	case owner.Data.ID != ent.Data.ID:
+		// A login happened before provisioning and auto-created another
+		// entity for this subject. Terminate could not disable it via the
+		// named entity, so refuse instead of reporting success.
+		r.fail("alias %s is bound to another entity (%s), not %s", w.Subject(), owner.Data.ID, EntityName(w))
+	}
 }
 
 // rotatorKVPaths grants the rotator create/update on exactly the KV secrets
@@ -277,18 +435,34 @@ func checkURL(u string, allowInsecure bool) error {
 	return ErrConfig
 }
 
-// checkDSN requires a postgres URL with sslmode=verify-full unless insecure
-// transport is explicitly allowed.
+// checkDSN requires a postgres URL that pgx itself resolves to TLS with
+// certificate and host verification and no plaintext fallback, unless
+// insecure transport is explicitly allowed. sslmode/ssl may appear once at
+// most: pgx keeps the LAST value, net/url returns the first.
 func checkDSN(dsn string, allowInsecure bool) error {
+	if allowInsecure {
+		return nil
+	}
 	// OpenBao connection URLs carry {{username}}/{{password}} templates.
-	u, err := url.Parse(strings.NewReplacer("{{username}}", "u", "{{password}}", "p").Replace(dsn))
+	dsn = strings.NewReplacer("{{username}}", "u", "{{password}}", "p").Replace(dsn)
+	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return ErrConfig
 	}
-	if allowInsecure || u.Query().Get("sslmode") == "verify-full" {
-		return nil
+	q := u.Query()
+	if len(q["sslmode"]) != 1 || q.Get("sslmode") != "verify-full" || len(q["ssl"]) != 0 {
+		return ErrConfig
 	}
-	return ErrConfig
+	pc, err := pgconn.ParseConfig(dsn)
+	if err != nil || pc.TLSConfig == nil || pc.TLSConfig.InsecureSkipVerify || pc.TLSConfig.ServerName == "" {
+		return ErrConfig
+	}
+	for _, f := range pc.Fallbacks {
+		if f.TLSConfig == nil || f.TLSConfig.InsecureSkipVerify {
+			return ErrConfig
+		}
+	}
+	return nil
 }
 
 // validateRegistry rejects any name that could alter a vault path or an ACL

@@ -218,8 +218,6 @@ func (e *itEnv) provision(cfg Config) {
 	}
 	t.Logf("provision ran twice: ok (registry includes two HTTP targets sharing one secret)")
 	e.jwtAcc = acc
-	// PROVISIONING (root): one extra short-TTL role for the expiry test.
-	e.ok("POST", e.root, "database/roles/tenant-a.agent-1.short", DBRole("tenant-a", "3s", "6s"), nil)
 }
 
 type upstream struct {
@@ -337,6 +335,82 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		return doCap(agent, r, authz.Grant(r.Op, Resource(cfg.Agents[agent].Tenant, agent, r)))
 	}
 	whoami := Request{Op: OpDBQuery, Target: "reporting", Query: "whoami"}
+
+	t.Run("provision_refuses_tampered_preexisting_state", func(t *testing.T) {
+		ctx := context.Background()
+		ent1 := EntityName(Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "reporting"})
+		// Each case: TAMPER (root) -> Provision must fail naming it -> revert.
+		for _, tc := range []struct {
+			name, want     string
+			tamper, revert func()
+		}{
+			{"preset token_period on the agent-op JWT role", "auth/jwt/role/agent-op differs",
+				func() {
+					e.ok("POST", e.root, "auth/jwt/role/agent-op", with(JWTRole(RoleAgentOp), "token_period", "1h"), nil)
+				},
+				func() { e.ok("DELETE", e.root, "auth/jwt/role/agent-op", nil, nil) }},
+			{"groups_claim preset on lease-admin", "auth/jwt/role/lease-admin differs",
+				func() {
+					e.ok("POST", e.root, "auth/jwt/role/lease-admin", with(JWTRole(RoleLeaseAdmin), "groups_claim", "groups"), nil)
+				},
+				func() { e.ok("DELETE", e.root, "auth/jwt/role/lease-admin", nil, nil) }},
+			{"renew statements preset on a DB role", "database/roles/tenant-a.agent-1.reporting differs",
+				func() {
+					e.ok("POST", e.root, "database/roles/tenant-a.agent-1.reporting", with(DBRole("tenant-a", "60s", "120s"), "renew_statements", []string{`ALTER ROLE "{{name}}" SUPERUSER;`}), nil)
+				},
+				func() { e.ok("DELETE", e.root, "database/roles/tenant-a.agent-1.reporting", nil, nil) }},
+			{"extra policy on an agent entity", "carries policies",
+				func() {
+					e.ok("POST", e.root, "identity/entity/name/"+ent1, map[string]any{"policies": []string{"rotator"}}, nil)
+				},
+				func() {
+					e.ok("POST", e.root, "identity/entity/name/"+ent1, map[string]any{"policies": []string{}}, nil)
+				}},
+			{"agent entity in a group", "carries policies",
+				func() {
+					var ent struct{ Data struct{ ID string } }
+					e.ok("GET", e.root, "identity/entity/name/"+ent1, nil, &ent)
+					e.ok("POST", e.root, "identity/group", map[string]any{"name": "evil", "policies": []string{"rotator"}, "member_entity_ids": []string{ent.Data.ID}}, nil)
+				},
+				func() { e.ok("DELETE", e.root, "identity/group/name/evil", nil, nil) }},
+			{"disabled entity still in the registry", "is disabled",
+				func() { e.ok("POST", e.root, "identity/entity/name/"+ent1, map[string]any{"disabled": true}, nil) },
+				func() { e.ok("POST", e.root, "identity/entity/name/"+ent1, map[string]any{"disabled": false}, nil) }},
+			{"allowed_roles=* on a DB connection", "database/config/tenant-a differs",
+				func() { e.ok("POST", e.root, "database/config/tenant-a", map[string]any{"allowed_roles": "*"}, nil) },
+				func() {
+					e.ok("POST", e.root, "database/config/tenant-a", map[string]any{"allowed_roles": "tenant-a.*"}, nil)
+				}},
+			{"extra ACL policy", `unexpected ACL policy "evil"`,
+				func() {
+					e.ok("POST", e.root, "sys/policies/acl/evil", map[string]string{"policy": `path "*" { capabilities = ["read"] }`}, nil)
+				},
+				func() { e.ok("DELETE", e.root, "sys/policies/acl/evil", nil, nil) }},
+			{"extra JWT role", `unexpected JWT role "evil"`,
+				func() { e.ok("POST", e.root, "auth/jwt/role/evil", JWTRole(RoleRotator), nil) },
+				func() { e.ok("DELETE", e.root, "auth/jwt/role/evil", nil, nil) }},
+			{"extra DB role", `unexpected database role "tenant-a.evil.reporting"`,
+				func() {
+					e.ok("POST", e.root, "database/roles/tenant-a.evil.reporting", DBRole("tenant-a", "60s", "120s"), nil)
+				},
+				func() { e.ok("DELETE", e.root, "database/roles/tenant-a.evil.reporting", nil, nil) }},
+			{"extra auth mount", `unexpected auth mount "userpass/"`,
+				func() { e.ok("POST", e.root, "sys/auth/userpass", map[string]any{"type": "userpass"}, nil) },
+				func() { e.ok("DELETE", e.root, "sys/auth/userpass", nil, nil) }},
+		} {
+			tc.tamper()
+			_, err := e.prov.Run(ctx)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: Provision returned %v, want error containing %q", tc.name, err, tc.want)
+			} else {
+				t.Logf("refused (%s): %v", tc.name, err)
+			}
+			tc.revert()
+			if _, err := e.prov.Run(ctx); err != nil {
+				t.Fatalf("%s: Provision after revert: %v", tc.name, err)
+			}
+		}
+	})
 
 	t.Run("db_query_with_dynamic_credentials_revoked_after_use", func(t *testing.T) {
 		code, res, _ := do("agent-1", Request{Op: OpDBQuery, Target: "reporting", Query: "count_orders"})
@@ -492,6 +566,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		// MISCONFIGURATION (root, provisioning mistake): a tenant-a-named role
 		// pointing at tenant-b's connection. allowed_roles must refuse it.
 		e.ok("POST", e.root, "database/roles/tenant-a.agent-1.evil", DBRole("tenant-b", "60s", "120s"), nil)
+		defer e.ok("DELETE", e.root, "database/roles/tenant-a.agent-1.evil", nil, nil)
 		if _, code := e.creds(e.root, "tenant-a.agent-1.evil"); code < 400 {
 			t.Fatalf("allowed_roles did not stop a cross-tenant role: %d", code)
 		}
@@ -533,6 +608,10 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 	})
 
 	t.Run("lease_ttl_expires_and_renew_is_capped", func(t *testing.T) {
+		// PROVISIONING (root): a short-TTL role for this test only; removed at
+		// the end so Provision's "no unexpected roles" check stays meaningful.
+		e.ok("POST", e.root, "database/roles/tenant-a.agent-1.short", DBRole("tenant-a", "3s", "6s"), nil)
+		defer e.ok("DELETE", e.root, "database/roles/tenant-a.agent-1.short", nil, nil)
 		tok, _ := e.leak(RoleAgentOp, Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "short"})
 		c, code := e.creds(tok, "tenant-a.agent-1.short")
 		if code != 200 || c.LeaseDuration > 3 {
@@ -703,7 +782,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		t.Logf("terminate refused: %v", err)
 		// Provision refuses the same situation instead of reporting success.
 		p := e.prov
-		p.Agents = cfgY.Agents
+		p.Agents = map[string]Agent{"agent-y": cfgY.Agents["agent-y"]}
 		if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "bound to another entity") {
 			t.Fatalf("provision with a pre-existing foreign alias: %v", err)
 		}
@@ -813,6 +892,16 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		t.Logf("checked %d secret values against %d bytes of broker logs+responses: %d allow, %d deny",
 			len(e.secrets), len(all), strings.Count(all, `"decision":"allow"`), strings.Count(all, `"decision":"deny"`))
 	})
+}
+
+// with returns a copy of def with one extra field (a tamper that a partial
+// update would leave behind).
+func with(def map[string]any, k string, v any) map[string]any {
+	out := map[string]any{k: v}
+	for kk, vv := range def {
+		out[kk] = vv
+	}
+	return out
 }
 
 type writerFunc func([]byte) (int, error)

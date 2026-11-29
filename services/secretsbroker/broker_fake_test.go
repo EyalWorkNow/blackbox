@@ -127,6 +127,13 @@ func TestNewRejectsUnsafeConfig(t *testing.T) {
 		},
 		"DB sslmode missing": func(c *Config) { c.DBs["tenant-a/reporting"] = DBTarget{DSN: "postgres://db.internal:5432/x"} },
 		"DB key=value DSN":   func(c *Config) { c.DBs["tenant-a/reporting"] = DBTarget{DSN: "host=db sslmode=verify-full"} },
+		"DB sslmode repeated, last disable": func(c *Config) {
+			c.DBs["tenant-a/reporting"] = DBTarget{DSN: "postgres://db.internal:5432/x?sslmode=verify-full&sslmode=disable"}
+		},
+		"DB ssl=true after verify-full": func(c *Config) {
+			c.DBs["tenant-a/reporting"] = DBTarget{DSN: "postgres://db.internal:5432/x?sslmode=verify-full&ssl=true"}
+		},
+		"DB ssl=true only": func(c *Config) { c.DBs["tenant-a/reporting"] = DBTarget{DSN: "postgres://db.internal:5432/x?ssl=true"} },
 	} {
 		c := base()
 		mod(&c)
@@ -257,6 +264,10 @@ func TestProvisionAndRotatorTransport(t *testing.T) {
 	if _, err := (Provision{Addr: "https://bao.internal", Tenants: []ProvisionTenant{{Tenant: "tenant-a",
 		ConnectionURL: "postgresql://{{username}}:{{password}}@db:5432/x?sslmode=disable"}}}).Run(ctx); !errors.Is(err, ErrConfig) {
 		t.Errorf("Provision DB connection without verify-full: %v", err)
+	}
+	if _, err := (Provision{Addr: "https://bao.internal", Tenants: []ProvisionTenant{{Tenant: "tenant-a",
+		ConnectionURL: "postgresql://{{username}}:{{password}}@db:5432/x?sslmode=verify-full&sslmode=disable"}}}).Run(ctx); !errors.Is(err, ErrConfig) {
+		t.Errorf("Provision DB connection with a repeated sslmode: %v", err)
 	}
 	if err := (Rotator{BaoAddr: "http://bao.internal", Identity: id}).RotateDBRoot(ctx, "tenant-a"); !errors.Is(err, ErrConfig) {
 		t.Errorf("Rotator over http: %v", err)
