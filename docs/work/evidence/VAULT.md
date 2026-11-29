@@ -166,4 +166,43 @@ ok  github.com/EyalWorkNow/blackbox/services/secretsbroker 8.119s
 - Operator identities are still global, not per tenant.
 - F1 is still open.
 
+## AI review round 3 (PR #18 @ 5f41ff4) → fixes (2026-11-30)
+Finding table: `docs/security/vault.md` §8.
+
+### Observed output (verbatim, clean tree)
+```
+refused (preset token_period on the agent-op JWT role): auth/jwt/role/agent-op differs from its expected definition in [token_period]
+refused (groups_claim preset on lease-admin): auth/jwt/role/lease-admin differs from its expected definition in [groups_claim]
+refused (renew statements preset on a DB role): database/roles/tenant-a.agent-1.reporting differs from its expected definition in [renew_statements]
+refused (extra policy on an agent entity): entity tenant-a.agent-1.db.reporting carries policies [rotator] / groups []; …
+refused (agent entity in a group): entity tenant-a.agent-1.db.reporting carries policies [] / groups [<id>]; …
+refused (disabled entity still in the registry): entity tenant-a.agent-1.db.reporting is disabled (terminated agent still in the registry)
+refused (allowed_roles=* on a DB connection): database/config/tenant-a differs from its expected definition
+refused (extra ACL policy): unexpected ACL policy "evil" present
+refused (extra JWT role): unexpected JWT role "evil" present
+refused (extra DB role): unexpected database role "tenant-a.evil.reporting" present
+refused (extra auth mount): unexpected auth mount "userpass/" present
+--- PASS: TestOpenBaoSecretsBroker (11.64s)     16/16 subtests (new: provision_refuses_tampered_preexisting_state)
+ok  github.com/EyalWorkNow/blackbox/services/secretsbroker 12.665s
+```
+- Unit tests: 13 PASS, with new DSN cases `sslmode=verify-full&sslmode=disable`, `sslmode=verify-full&ssl=true`, `ssl=true` and a repeated-sslmode Provision URL.
+- `make lint` is clean, `make test` passes for 8/8 packages, and `make vault-it` passes.
+
+### Mutations
+| # | Mutation | Result |
+|---|---|---|
+| T1a | query-string layer reduced to `q.Get("sslmode") == "verify-full"` | **survived**: the pgconn layer still rejects (last value `disable` gives no TLS; `ssl=true` gives require, i.e. InsecureSkipVerify) |
+| T1b | pgconn TLS layer removed | **survived**: the query-string layer still rejects |
+| T1c | both layers removed | `DB sslmode repeated, last disable: got <nil>`; `DB ssl=true after verify-full: got <nil>` |
+| T2 | role field comparison off | `preset token_period …: Provision returned <nil>`; also groups_claim and renew_statements |
+| T3 | entity policies/groups check off | `extra policy on an agent entity: … <nil>`; `agent entity in a group: … <nil>` |
+| T4 | disabled-entity check off | `disabled entity still in the registry: … <nil>` |
+| T5 | DB connection read-back off | `allowed_roles=* on a DB connection: … <nil>` |
+| T6 | unexpected-object check off | `extra ACL policy / extra JWT role / extra DB role: … <nil>` |
+| T7 | unexpected auth mount check off | `extra auth mount: Provision returned <nil>` |
+
+T1a and T1b show defence in depth: removing one DSN layer alone does not open the hole.
+
+**Not mutation-tested:** the JWT auth-config read-back. Provision rewrites that config in full every run, so a tamper of the checked fields is repaired before the read-back; there is no killing test, and this is documented in vault.md §3.
+
 personal-data pre-commit check: clean
