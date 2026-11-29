@@ -72,7 +72,7 @@ func TestReview2DefinerTempShadowing(t *testing.T) {
 func TestReview2LegalHoldTempPgClass(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	if err := f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error {
+	if err := f.sc.InTenant(ctx, f.owner, f.a.id, func(tx pgx.Tx) error { // tracked change: owner path since DATA-04
 		_, err := tx.Exec(ctx, `UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset)
 		return err
 	}); err != nil {
