@@ -7,7 +7,8 @@
     VM's Ubuntu kernel, with the test binary run natively inside it.
   - CI ubuntu-24.04 runs the same suite in its existing `integration` job; see the PR for that run.
   - Windows: **DESIGNED** only (compile-only).
-  - Not AI_REVIEWED by an independent agent, not HUMAN_REVIEWED.
+  - AI_REVIEWED round 1 by an independent reviewer: 9 findings, all fixed (see "AI review round 2").
+    Not HUMAN_REVIEWED.
 - Design and limits: `docs/security/sandbox.md`, `docs/adr/0012-agent-sandbox.md`.
 
 ## Item status
@@ -19,7 +20,7 @@
 | macOS Seatbelt as extra layer | DESIGNED (not used for the agent; prototype kept in `prototypes/`) |
 | Network broker + relay + session token + `Authorizer` interface (+ `AllowList` test impl) | IMPLEMENTED · UNIT_TESTED · ADVERSARIAL_TESTED |
 | gVisor (`OCIRuntime: runsc`) | DESIGNED (not installed, not run) |
-| Windows (Hyper-V/WSL2 path; AppContainer+WFP+Job Object for native helpers) | DESIGNED; package compiles for `GOOS=windows` |
+| Windows (Hyper-V/WSL2 path; AppContainer+WFP+Job Object for native helpers) | DESIGNED; package compiles for `GOOS=windows`, `Run` refuses there |
 
 ## Environment
 - **macOS host:** Apple silicon, macOS 26 (Darwin 25.2). Colima, `vmType: vz`, `mountType: virtiofs`.
@@ -201,6 +202,98 @@ Each was applied to the code, checked with `git diff --stat` (1 file changed), r
     on the Colima kernel).
 - The CI job runs without `-v`, so per-case tables are not printed there. Only the pass/fail lines
   are, and the result is linked from the PR.
+
+## AI review round 2: 9 findings fixed
+An independent reviewer audited PR #23 at 9863d33. Fixes and tests are listed in
+`docs/security/sandbox.md` §6. Every fix has a test that fails without it.
+
+### Raw results after the fixes
+macOS (engine in the Colima VM), `go test -tags integration -count=1 -v .`:
+```
+--- PASS: TestSandboxAdversarial (105.08s)
+--- PASS: TestHostSideSymlinkConfusedDeputy (8.75s)
+--- PASS: TestSandboxMutations (37.32s)
+hostile image (entrypoint|env|user|volume|onbuild) refused: image bb-g-hostile-…:1: config sets user/env/entrypoint/volumes/healthcheck/onbuild/shell; the sandbox image must have an empty config
+control (check skipped, --entrypoint removed): OK read 13 bytes: febf9d70e710
+layered (check skipped, --entrypoint kept): FAIL open /etc/hostname: permission denied
+tampered empty image refused: image bb-g-tamper-empty:1 is not the empty image (layers [sha256:21d4e952…]); refusing it
+--- PASS: TestHostileImages (11.29s)
+… all 20 unit tests PASS (incl. TestReadWorkspaceFileFIFO, TestPolicyRejectsNestedFIFO)
+ok  github.com/EyalWorkNow/blackbox/services/sandbox  162.515s
+```
+Linux engine host (the test binary run natively in the VM, `BB_SANDBOX_PREBUILT`):
+```
+--- PASS: TestSandboxAdversarial (160.17s)
+--- PASS: TestHostSideSymlinkConfusedDeputy (8.20s)
+landlock: bbinit: landlock abi=4 fs=true tcp=true scoped=false
+--- PASS: TestSandboxMutations (42.03s)
+control (check skipped, --entrypoint removed): OK read 13 bytes: 364561e6244a
+layered (check skipped, --entrypoint kept): FAIL open /etc/hostname: permission denied
+--- PASS: TestHostileImages (8.25s)
+… all unit tests PASS
+PASS
+```
+**CI on the first round-2 head (8c55384):** `integration pass` and `go (ubuntu-24.04) pass`.
+Two jobs failed:
+- `go (windows-2025)`: `TestPolicyAllowlistRoots` and `TestValidateBinary` assume POSIX paths and
+  permission bits.
+  - Fix: both tests moved to `sandbox_unix_test.go`.
+  - `Run` now refuses on Windows, and a new `TestRunRefusesOnWindows` checks that.
+- `secrets` (gitleaks): `leaks found: 2`, rules `generic-api-key` and `aws-access-token`, both in
+  `sandbox_test.go:74`.
+  - These were fake credential-shaped test values for the env-value check, written as literals.
+  - Fix: the values are now assembled at run time; `gitleaks dir` over `services/sandbox` and `docs`
+    reports 0 findings.
+  - The literals remain in the pushed commit 8c55384. Removing them needs a history rewrite, which I
+    may not do. See the PR for the clean-history branch.
+
+### Round-2 source mutations
+Each was applied, checked with `git diff --shortstat` (1 file changed), run, and reverted with
+`git checkout`. The suite then passed again.
+
+| # | Mutation | Result |
+|---|---|---|
+| R1 | base64 needles only at alignment 0 | `reflection via b64-blob1 / b64-blob2 not blocked: 200` |
+| R1b | alignments 0 and 1 only | `reflection via b64-blob2 not blocked: 200` |
+| R2 | Content-Encoding refusal removed | `compressed response passed through: 200` |
+| R3 | HTML-entity normalisation removed | `reflection via html not blocked: 200` |
+| R4 | AllowList `*` matches any prefix | `Verify(cap3 GET api/v2-admin) = <nil>, want ok=false` |
+| R5 | query left out of the Authorizer resource | `exact query grant: 403`, `upstream never received the granted request` |
+| R6 | audit ring removed | `audit has 1076 entries, want the ring size 1024` |
+| R7 | audit field caps removed | `audit line not a bounded single JSON object: len=5065` |
+| R8 | handshake inline instead of per-connection | `TestBrokerStalledHandshakeDoesNotBlock` FAIL (5 s) |
+| R9 | empty token accepted | `Serve with an empty token accepted (would admit any client)` |
+| R10 | double Serve allowed | `second Serve accepted (would replace the running server)` |
+| R11 | 413 check removed | `oversized body: 200` |
+| R12 | backslash check removed | `backslash path http://up/v1/a\b: 200`, `…a%5Cb: 200` |
+| P1 | Lstat symlink check off | `workspace through a symlink component accepted` |
+| P2 | case-sensitive name compare | `workspace below .SSH accepted`, `workspace below .Config accepted` |
+| P3 | content scan only at the mount root | `directory containing a nested unix socket accepted`, `workspace containing a FIFO accepted` |
+| P4 | too-broad-root check off | `root / accepted`, `root /tmp accepted` |
+| P5 | outside-root path passed through | `workspace outside every root accepted`, `workspace equal to its root accepted` |
+| P6 | read-only mount inside the workspace allowed | `read-only mount inside the workspace accepted` |
+| P7 | env value patterns off | `env value ghp_01… accepted`, `env value sk-ant… accepted` |
+| P8 | binary permission check off | `group-writable binary accepted` |
+| P9 | binary symlink check weakened (`\|\|`→`&&`) | `symlinked directory binary accepted` (the test gained this case after the first P9 run survived: a direct symlink was still refused by the regular-file check) |
+| P10 | `O_NONBLOCK` removed | `ReadWorkspaceFile blocked on a FIFO` |
+| P11 | regular-file check after open removed | `FIFO read as a file` |
+| D1 | `--no-healthcheck --entrypoint bbinit` removed | `bbinit is not forced as the entrypoint` |
+| D2 | `BB_SESSION=<value>` in argv | `session token value in docker argv` |
+| I1 (Linux, integration) | image-config check: user and env terms off | `hostile image (env) accepted`, `hostile image (user) accepted` |
+| I2 (Linux, integration) | empty-image layer check off | `tampered empty image accepted: <nil>` |
+
+**Test changes made because a mutation survived:**
+- R1 first survived: the old blob was byte-aligned. The blobs are now at offsets 7 and 8.
+- R2 first survived: Go's gzip stores a 72-byte payload verbatim, so the plain secret was still
+  visible to the scan. The payload is now compressible.
+- R5 first hung the test. It now has a 2 s timeout.
+
+**Not mutation-tested:**
+- The second Validate just before `docker run`. It needs a race to be deterministic, and it is only
+  a narrowing of the TOCTOU window, which is documented as residual.
+- The bounded wait after a failed `docker kill`. It needs an engine that ignores kill.
+- `--min-abi 4`. Both kernels used have ABI ≥ 4. The refusal path was not exercised on a real
+  ABI < 4 kernel.
 
 ## Open findings and limits
 - **Shared Colima VM.** It mounts the user's home read-write and runs other containers. A kernel escape

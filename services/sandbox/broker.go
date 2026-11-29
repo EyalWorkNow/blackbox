@@ -8,13 +8,17 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +31,8 @@ type Authorizer interface {
 }
 
 // AllowList is a static Authorizer for tests and single-user development. Each entry is
-// "capability operation resource"; resource may end in "*" for a prefix match.
+// "capability operation resource". A resource ending in "/*" matches everything below that
+// path segment ("api/v1/*" matches "api/v1/x", not "api/v1x"); any other "*" never matches.
 type AllowList []string
 
 func (a AllowList) Verify(capability, operation, resource string) error {
@@ -36,7 +41,13 @@ func (a AllowList) Verify(capability, operation, resource string) error {
 		if len(f) != 3 || f[0] != capability || f[1] != operation {
 			continue
 		}
-		if f[2] == resource || strings.HasSuffix(f[2], "*") && strings.HasPrefix(resource, strings.TrimSuffix(f[2], "*")) {
+		pat := f[2]
+		switch {
+		case strings.HasSuffix(pat, "/*") && !strings.Contains(strings.TrimSuffix(pat, "/*"), "*"):
+			if strings.HasPrefix(resource, strings.TrimSuffix(pat, "*")) {
+				return nil
+			}
+		case !strings.Contains(pat, "*") && pat == resource:
 			return nil
 		}
 	}
@@ -63,15 +74,62 @@ func (s *Secret) String() string { return "[REDACTED]" }
 // Reveal is used only for header injection and by test fixtures that play the upstream.
 func (s *Secret) Reveal() string { return string(s.b) }
 
-// Encodings are the forms of the secret the broker refuses to pass back to the agent.
+// Encodings are the needles the broker searches for (lower-cased) in a response before
+// handing it to the agent. They cover the secret and "Bearer <secret>" as raw, hex,
+// URL-escaped, and base64 (std/url alphabets, padded or not, at all three byte alignments,
+// so the secret is found inside a longer base64 blob). This is best-effort detection, not
+// a guarantee: a split, hashed, encrypted or otherwise transformed secret passes.
 func (s *Secret) Encodings() [][]byte {
-	return [][]byte{
-		s.b,
-		[]byte(base64.StdEncoding.EncodeToString(s.b)),
-		[]byte(base64.RawURLEncoding.EncodeToString(s.b)),
-		[]byte(hex.EncodeToString(s.b)),
-		[]byte(url.QueryEscape(string(s.b))),
+	var out [][]byte
+	add := func(b string) { out = append(out, []byte(strings.ToLower(b))) }
+	for _, v := range [][]byte{s.b, append([]byte("Bearer "), s.b...)} {
+		add(string(v))
+		add(hex.EncodeToString(v))
+		add(url.QueryEscape(string(v)))
+		add(url.PathEscape(string(v)))
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
+			for k := 0; k < 3; k++ {
+				e := enc.EncodeToString(append(make([]byte, k), v...))
+				skip := 0
+				if k > 0 {
+					skip = 4 // the first group mixes prefix bytes and secret bytes
+				}
+				if len(e)-4 > skip+16 {
+					// The last group depends on what follows (or on padding); drop it.
+					out = append(out, []byte(e[skip:len(e)-4])) // base64 is case-sensitive
+				}
+			}
+		}
 	}
+	return out
+}
+
+var jsonUnicode = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+
+// reflects reports whether body or header contain any encoding of the secret, also after
+// undoing JSON \u escapes, HTML entities and URL escaping.
+func (s *Secret) reflects(parts ...[]byte) bool {
+	var hay [][]byte
+	for _, p := range parts {
+		hay = append(hay, p)
+		hay = append(hay, jsonUnicode.ReplaceAllFunc(p, func(m []byte) []byte {
+			n, _ := strconv.ParseUint(string(m[2:]), 16, 32)
+			return []byte(string(rune(n)))
+		}))
+		hay = append(hay, []byte(html.UnescapeString(string(p))))
+		if u, err := url.QueryUnescape(string(p)); err == nil {
+			hay = append(hay, []byte(u))
+		}
+	}
+	for _, h := range hay {
+		lower := bytes.ToLower(h)
+		for _, n := range s.Encodings() {
+			if bytes.Contains(lower, n) || bytes.Contains(h, n) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Route is one allowlisted upstream. The agent addresses it as http://<Name>/<path>.
@@ -82,6 +140,11 @@ type Route struct {
 	Capability string   // passed to Authorizer.Verify for every request on this route
 }
 
+const (
+	auditMax      = 1024 // ring size: the audit never grows without bound
+	auditFieldMax = 200  // agent-controlled fields are truncated to this many bytes
+)
+
 // Broker is the Network broker: an HTTP proxy that is the sandbox's only way out.
 type Broker struct {
 	routes  map[string]Route
@@ -90,6 +153,7 @@ type Broker struct {
 	srv     *http.Server
 	mu      sync.Mutex
 	audit   []string
+	next    int
 	maxBody int64
 }
 
@@ -106,42 +170,80 @@ func NewBroker(auth Authorizer, routes ...Route) *Broker {
 			Timeout: 10 * time.Second,
 			// Never follow redirects: a redirect must not carry an injected credential elsewhere.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
+			Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true, DisableCompression: true},
 		},
 	}
 }
 
-// Serve accepts connections on ln. If token is non-empty every connection must start with
-// the preamble "BB-SESSION <token>\n" (written by cmd/bbfwd, never by the agent); others are
-// closed. That binds a listener reachable from the VM or bridge network to one session.
-func (b *Broker) Serve(ln net.Listener, token string) {
-	if token != "" {
-		ln = &sessionListener{Listener: ln, token: []byte(token), b: b}
+// Serve accepts connections on ln. Every connection must start with the preamble
+// "BB-SESSION <token>\n" (written by cmd/bbfwd, never by the agent); others are closed. The
+// handshake runs per connection, so a stalled client cannot block other clients.
+func (b *Broker) Serve(ln net.Listener, token string) error {
+	if token == "" {
+		return errors.New("broker: a session token is required")
 	}
-	b.srv = &http.Server{Handler: b, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = b.srv.Serve(ln) }()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.srv != nil {
+		return errors.New("broker: already serving")
+	}
+	sl := newSessionListener(ln, token, b)
+	b.srv = &http.Server{Handler: b, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8 << 10}
+	srv := b.srv
+	go func() { _ = srv.Serve(sl) }()
+	return nil
 }
 
 func (b *Broker) Close() error {
-	if b.srv == nil {
+	b.mu.Lock()
+	srv := b.srv
+	b.mu.Unlock()
+	if srv == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return b.srv.Shutdown(ctx)
+	return srv.Shutdown(ctx)
 }
 
-// Audit returns the audit lines. They never contain secret material.
+// Audit returns the retained audit records (at most auditMax, oldest first), one JSON
+// object per entry. Agent-controlled fields are escaped and truncated; secrets never appear.
 func (b *Broker) Audit() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return append([]string(nil), b.audit...)
+	if len(b.audit) < auditMax {
+		return append([]string(nil), b.audit...)
+	}
+	return append(append([]string(nil), b.audit[b.next:]...), b.audit[:b.next]...)
 }
 
-func (b *Broker) logf(format string, a ...any) {
+type auditRecord struct {
+	Event  string `json:"event"`
+	Route  string `json:"route,omitempty"`
+	Method string `json:"method,omitempty"`
+	Target string `json:"target,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+func capField(s string) string {
+	if len(s) > auditFieldMax {
+		return s[:auditFieldMax] + "…(truncated)"
+	}
+	return s
+}
+
+func (b *Broker) record(r auditRecord) {
+	r.Route, r.Method, r.Target, r.Detail = capField(r.Route), capField(r.Method), capField(r.Target), capField(r.Detail)
+	line, _ := json.Marshal(r) // escapes control characters: no forged lines
 	b.mu.Lock()
-	b.audit = append(b.audit, fmt.Sprintf(format, a...))
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	if len(b.audit) < auditMax {
+		b.audit = append(b.audit, string(line))
+		return
+	}
+	b.audit[b.next] = string(line)
+	b.next = (b.next + 1) % auditMax
 }
 
 // SessionPreamble is what cmd/bbfwd writes before relaying the agent's bytes.
@@ -160,6 +262,66 @@ type sessionListener struct {
 	net.Listener
 	token []byte
 	b     *Broker
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+	err   error
+}
+
+const maxPendingHandshakes = 64
+
+func newSessionListener(ln net.Listener, token string, b *Broker) *sessionListener {
+	l := &sessionListener{Listener: ln, token: []byte(token), b: b, conns: make(chan net.Conn), done: make(chan struct{})}
+	go l.loop()
+	return l
+}
+
+func (l *sessionListener) loop() {
+	sem := make(chan struct{}, maxPendingHandshakes)
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			l.err = err
+			l.once.Do(func() { close(l.done) })
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			l.b.record(auditRecord{Event: "connection_denied", Detail: "too many pending handshakes"})
+			c.Close()
+			continue
+		}
+		go func() {
+			defer func() { <-sem }()
+			pc, err := l.check(c)
+			if err != nil {
+				l.b.record(auditRecord{Event: "connection_denied", Detail: err.Error()})
+				c.Close()
+				return
+			}
+			select {
+			case l.conns <- pc:
+			case <-l.done:
+				pc.Close()
+			}
+		}()
+	}
+}
+
+func (l *sessionListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, l.err
+	}
+}
+
+func (l *sessionListener) Close() error {
+	err := l.Listener.Close()
+	l.once.Do(func() { close(l.done) })
+	return err
 }
 
 // preambleConn replays bytes the bufio.Reader read past the preamble.
@@ -171,23 +333,6 @@ type preambleConn struct {
 func (c *preambleConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 var errBadSession = errors.New("bad session preamble")
-
-// Accept checks the preamble inline. A slow client can delay other accepts by at most the
-// 2 s read deadline; acceptable for one sandbox per listener.
-func (l *sessionListener) Accept() (net.Conn, error) {
-	for {
-		c, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
-		}
-		pc, err := l.check(c)
-		if err == nil {
-			return pc, nil
-		}
-		l.b.logf("deny connection from %s: %v", c.RemoteAddr(), err)
-		c.Close()
-	}
-}
 
 func (l *sessionListener) check(c net.Conn) (net.Conn, error) {
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -213,7 +358,7 @@ func deny(w http.ResponseWriter, code int, reason string) {
 
 func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
-		b.logf("deny CONNECT %q (no blind tunnels)", r.Host)
+		b.record(auditRecord{Event: "connect_denied", Target: r.Host})
 		deny(w, http.StatusForbidden, "connect_not_allowed")
 		return
 	}
@@ -227,8 +372,14 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	route, ok := b.routes[strings.ToLower(host)]
 	if !ok {
-		b.logf("deny route %q not in allowlist", host)
+		b.record(auditRecord{Event: "not_allowlisted", Target: host})
 		deny(w, http.StatusForbidden, "destination_not_allowlisted")
+		return
+	}
+	// Backslashes are path separators to some upstreams; refuse rather than normalise.
+	if strings.ContainsRune(r.URL.Path, '\\') || strings.Contains(strings.ToLower(r.RequestURI), "%5c") {
+		b.record(auditRecord{Event: "bad_path", Route: route.Name, Target: r.RequestURI})
+		deny(w, http.StatusBadRequest, "bad_path")
 		return
 	}
 
@@ -236,24 +387,43 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// query; "//evil/x" or "../" cannot change scheme, host or escape the prefix.
 	target := *route.Base
 	clean := path.Clean("/" + r.URL.Path)
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		deny(w, http.StatusBadRequest, "bad_query")
+		return
+	}
 	target.Path = strings.TrimRight(route.Base.Path, "/") + clean
 	target.RawPath = ""
-	target.RawQuery = r.URL.RawQuery
+	target.RawQuery = q.Encode() // canonical: what is authorized is exactly what is sent
 	target.User = nil
 	target.Fragment = ""
+	resource := route.Name + clean
+	if target.RawQuery != "" {
+		resource += "?" + target.RawQuery
+	}
 
 	if b.auth == nil {
-		b.logf("deny %s %s%s: no authorizer configured", r.Method, route.Name, clean)
+		b.record(auditRecord{Event: "capability_denied", Route: route.Name, Method: r.Method, Target: resource, Detail: "no authorizer configured"})
 		deny(w, http.StatusForbidden, "capability_denied")
 		return
 	}
-	if err := b.auth.Verify(route.Capability, r.Method, route.Name+clean); err != nil {
-		b.logf("deny %s %s%s: %v", r.Method, route.Name, clean, err)
+	if err := b.auth.Verify(route.Capability, r.Method, resource); err != nil {
+		b.record(auditRecord{Event: "capability_denied", Route: route.Name, Method: r.Method, Target: resource, Detail: err.Error()})
 		deny(w, http.StatusForbidden, "capability_denied")
 		return
 	}
 
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), io.LimitReader(r.Body, b.maxBody))
+	reqBody, err := io.ReadAll(io.LimitReader(r.Body, b.maxBody+1))
+	if err != nil {
+		deny(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	if int64(len(reqBody)) > b.maxBody {
+		b.record(auditRecord{Event: "request_too_large", Route: route.Name, Method: r.Method, Target: resource})
+		deny(w, http.StatusRequestEntityTooLarge, "request_body_too_large")
+		return
+	}
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(reqBody))
 	if err != nil {
 		deny(w, http.StatusBadRequest, "bad_request")
 		return
@@ -264,8 +434,10 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.Header.Set(k, v)
 		}
 	}
+	// Compressed responses could hide a reflected credential from the check below.
+	out.Header.Set("Accept-Encoding", "identity")
 	if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
-		b.logf("stripped agent-supplied credential header on route %s", route.Name)
+		b.record(auditRecord{Event: "agent_credential_stripped", Route: route.Name})
 	}
 	if route.Secret != nil {
 		out.Header.Set("Authorization", "Bearer "+route.Secret.Reveal())
@@ -273,11 +445,16 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := b.client.Do(out)
 	if err != nil {
-		b.logf("upstream error on route %s: %T", route.Name, err)
+		b.record(auditRecord{Event: "upstream_error", Route: route.Name, Detail: fmt.Sprintf("%T", err)})
 		deny(w, http.StatusBadGateway, "upstream_error")
 		return
 	}
 	defer resp.Body.Close()
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		b.record(auditRecord{Event: "encoded_response_refused", Route: route.Name, Detail: ce})
+		deny(w, http.StatusBadGateway, "encoded_response_refused")
+		return
+	}
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, b.maxBody+1))
 	if err != nil || int64(len(respBody)) > b.maxBody {
 		deny(w, http.StatusBadGateway, "upstream_body_too_large")
@@ -288,12 +465,10 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route.Secret != nil {
 		var hdr bytes.Buffer
 		_ = resp.Header.Write(&hdr)
-		for _, enc := range route.Secret.Encodings() {
-			if bytes.Contains(respBody, enc) || bytes.Contains(hdr.Bytes(), enc) {
-				b.logf("BLOCKED response on route %s: upstream reflected the credential", route.Name)
-				deny(w, http.StatusBadGateway, "credential_reflection_blocked")
-				return
-			}
+		if route.Secret.reflects(respBody, hdr.Bytes()) {
+			b.record(auditRecord{Event: "reflection_blocked", Route: route.Name, Target: resource})
+			deny(w, http.StatusBadGateway, "credential_reflection_blocked")
+			return
 		}
 	}
 	if v := resp.Header.Get("Content-Type"); v != "" {
@@ -301,5 +476,5 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
-	b.logf("allow %s %s%s -> %d (credential injected: %t)", r.Method, route.Name, clean, resp.StatusCode, route.Secret != nil)
+	b.record(auditRecord{Event: "allow", Route: route.Name, Method: r.Method, Target: resource, Detail: fmt.Sprintf("status %d, credential injected: %t", resp.StatusCode, route.Secret != nil)})
 }
