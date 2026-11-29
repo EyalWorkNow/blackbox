@@ -8,7 +8,12 @@ Before, a restore of the main database that kept its fingerprint was caught only
 Now **every key-release decision consults the revocation ledger online**, as an independent revocation authority in a separate database with its own backup lineage. The decision:
 1. **The main DB must allow.** `bb.access_allowed` checks: reconciled, same fingerprint, fresh, active tenant, asset and membership, and an unrevoked and unexpired grant for the action.
 2. **The ledger must agree.** `ledger_target_state(targets, nonce)` returns every entry about the tenant, the asset, the membership and every candidate grant, up to the ledger head.
-   - The answer is HMAC-signed inside the ledger DB with a key no network peer holds, and bound to a fresh 128-bit nonce. It cannot be replayed, forged or truncated in transit.
+   - The answer is HMAC-signed inside the ledger DB with the **state key**, and bound to a fresh 128-bit nonce. It cannot be replayed, forged or truncated in transit.
+   - **Correction (DATA-05 review F1, HIGH):** until then the answer was signed with the same key the main DB holds to verify receipts (`bb.ledger_key`). A main-DB owner could read that key and, from a network position on the control→ledger link, forge an answer. Now there are two keys:
+     - the **receipt key** MACs entries; the main DB and the reconciler hold it;
+     - the **state key** MACs `ledger_target_state` answers; only the ledger DB and the decision process hold it (`BBKD_LEDGER_STATE_KEY`).
+
+     The ledger refuses to answer if the two keys are equal, and so does `Store.TargetState`. Test: `TestGrantReviewR1/F1`, which forges an answer with the main DB's key. It is accepted by a verifier keyed like before the fix (control) and rejected now.
    - `ledgerPermits` denies on any of:
      - an offboarded tenant
      - a tombstoned asset (or purged, which is permanent)
@@ -42,7 +47,7 @@ A rolled-back main database can resurrect *rows*. It cannot resurrect the ledger
 
 It does **not** hold if:
 - the ledger itself is rolled back or replaced together with its key (§5);
-- the ledger DB, the ledger owner credentials or the MAC key are compromised (the authority is a trust root);
+- the ledger DB, the ledger owner credentials or the **state key** are compromised (the authority is a trust root). The receipt key alone (held by the main DB) does not forge answers;
 - the attacker compromised the decision code or the KAS path (workstream TDF must keep KAS unreachable without the gateway).
 
 It does **not** recall keys or plaintext already released (directive §9). Revocation stops *future* releases only.
@@ -74,10 +79,17 @@ Status: **ADVERSARIAL_TESTED** (local PostgreSQL 18.7) · AI-authored, not human
 ### 7.1 Mechanism
 - `bb_app` has **no INSERT on `bb.grants`**. Creation is two steps in one transaction:
   1. `bb.stage_grant(asset, room, membership, actions, expires_at, policy)` (SECURITY DEFINER) inserts a **pending** row (`created_seq IS NULL`). The tenant comes from the scope. The asset and membership must be active (locked `FOR SHARE`, so creation serializes against tombstone and removal). The expiry must be later than the **database** clock. It returns the id and the material digest.
-  2. `Lifecycle.opTx('grant.create', id, digest)`: check → ledger append → live apply. `bb.apply_kind` recomputes the digest from the row and refuses a mismatch, a second creation (BB409) and a revoked row. Live apply sets `created_seq` to the ledger seq.
+  2. `createGrantTx` recomputes the digest in Go from the staged row and refuses a mismatch before the ledger (review F6). Then `Lifecycle.opTx('grant.create', id, digest)`: check → ledger append → live apply. `bb.apply_kind` recomputes the digest from the row and refuses a mismatch, a second creation (BB409) and a revoked row. Live apply sets `created_seq` to the ledger seq.
 - A BEFORE INSERT trigger makes **every** inserted row pending for every role, and sets `expires_at_initial := expires_at`. The revocation guard makes `expires_at_initial` immutable and `created_seq` write-once.
-- **Digest** (ledger detail): SHA-256 over `grant.v1|tenant|id|asset|room|membership|sorted actions|initial expiry µs|policy`, truncated to 160 bits and base32 encoded (lower case, no padding). That is exactly 32 characters of the existing closed alphabet `^[a-z0-9_]{0,32}$`, so the ledger schema, receipt format and answer format are unchanged. It is computed both in SQL (`bb.grant_digest`) and in Go (`grantDigest`). Every positive decision depends on the two agreeing, and this is tested under foreign `TimeZone`/`DateStyle` settings.
-- **Decision.** `AccessAllowed` reads the candidate rows, recomputes the digest **in Go** from the raw columns, and checks that the row names the requested asset, membership and action. `ledgerPermits` then allows a candidate only if:
+- **Who may create** (review F4): `grant.create` is accepted only for:
+  - a row inserted **in the same transaction**. The trigger records `staged_xact`, so this is the `stage_grant` path;
+  - a row with `legacy = true`. That flag is set only by migration 0006, for rows that existed when it ran, and it is immutable for every role while triggers are on. Adoption also requires tenant, membership and asset active and the expiry not passed (`TestGrantReviewR1/F4`, `TestGrantLegacyMigration`).
+
+  A DBA-inserted pending row can therefore not be "blessed" by `AdoptGrant`. Owner-side SQL (POOL) must call `bb.stage_grant` and then `CreateGrantTx` in the same transaction.
+- **Digest** (ledger detail, `grant.v2`): SHA-256 over `grant.v2|tenant|id|asset|room|membership|len:issuer|len:subject|sorted actions|initial expiry µs|policy`. Issuer and subject are the grantee's resolved identity, length-framed because they are free text (review F2). truncated to 160 bits and base32 encoded (lower case, no padding). That is exactly 32 characters of the existing closed alphabet `^[a-z0-9_]{0,32}$`, so the ledger schema, receipt format and answer format are unchanged. It is computed both in SQL (`bb.grant_digest`) and in Go (`grantDigest`). Every positive decision depends on the two agreeing, and this is tested under foreign `TimeZone`/`DateStyle` settings.
+- **Decision.** `AccessAllowed` reads the candidate rows and the grantee identity (`bb.grantee`, SECURITY DEFINER; `bb_app` still cannot read `bb.subjects`, but it can now read the issuer and subject of its own tenant's members). It recomputes the digest **in Go** and checks that the row names the requested asset, membership and action. `AccessAllowedAs(…, issuer, subject, …)` computes the digest with the **authenticated** identity from the verified token instead. `bbkasdecide` uses it.
+  - Re-pointing `memberships.subject_id`, or editing `bb.subjects`, therefore breaks the match (`TestGrantReviewR1/F2`).
+  - With `AccessAllowed`, the identity is what the main DB reports. A DBA who also **replaces `bb.grantee`** (code, not data) could make it report the old identity. `AccessAllowedAs` does not depend on that. `ledgerPermits` then allows a candidate only if:
   - the ledger holds **exactly one** `grant.create` for it, with that digest;
   - no `grant.revoke`;
   - min(initial expiry, every `grant.expiry`) is later than the **DB clock**.
@@ -112,23 +124,37 @@ Consequence, by design: a forged candidate whose id collides with another tenant
 **What remains (stated precisely):**
 1. **Holder of the ledger writer credential + DB write access.** `ledger_append` accepts any entry from the writer role (the app's credential), so such an actor can append a matching `grant.create`. Asserted as KNOWN_LIMITATION. The writer credential is a trust root, like the MAC key. Separation: the DBA must not hold it (INFRA/OPS).
 2. **Joint rollback** of the main DB and the ledger (§5): unchanged, not detected.
-3. **Compromised ledger owner / MAC key**: can forge anything (§3).
+3. **Compromised ledger owner or state key**: can forge anything (§3). The receipt key alone, which the main DB holds, cannot forge decision answers (review F1).
 4. **Orphan create entries.** If an abandon append fails (ledger down right after the create append), or a `CreateGrantTx` caller forgets `AbandonGrant`, the ledger holds a create entry for a row that never committed. Only someone who can write the main DB **and** reproduce the exact material (id + all fields) could use it. The error message says when abandoning failed.
 5. **Digest strength**: 160-bit truncated SHA-256: second preimage ~2^160, collision ~2^80. A collision attack needs an authorized creation of the colliding twin plus DB write access.
-6. **Device binding** is not part of the decision yet (POLICY-02).
-7. **`AdoptGrant` trusts the row as it is**: it is for pre-0006 rows and owner-side SQL inserts (POOL room grants), never for request-supplied ids. Existing rows stay pending, and therefore denied, until adopted. That is the upgrade step.
+6. **Device binding** is not part of the decision yet (POLICY-02). The digest binds the person (issuer, subject), not the device.
+7. **`AdoptGrant` trusts a legacy row as it is at upgrade time.** A DBA who tampered with it *before* the migration, or who flips `legacy` with triggers disabled, is adopted along with it, if someone calls `AdoptGrant` on that id. Run adoption once, at upgrade, on a reviewed list. Legacy rows stay denied until adopted.
+8. **Rooms and policies** (review F7): `bb.stage_grant` checks asset state but not **room** state, and `AccessAllowed` decides **asset grants only**. Room grants are created and ledgered, but nothing decides on them yet (POOL/ROOM). The digest binds the **policy id**, not the policy document: a DBA who edits the policy content is not detected here (POLICY-02).
+9. **Schema objects:** the ledger check binds what the main DB *reports*. A DBA who replaces views or functions (`bb.grantee`) changes reports, not ledger facts. `AccessAllowedAs` removes the identity part of that.
 
 ### 7.4 Clocks (`TestGrantClockSkew`, `TestLedgerPermitsClock`)
-- **Guarantee:** grant expiry is judged only against the **main database clock** (`now()` of the decision transaction), on both layers. The host clock feeds scope-token expiry only (`hostClock`). The ledger clock is used for receipts and replay timestamps, never for grant expiry.
-- Host clock 2 h **behind**, with a ledger-only expiry passed by the DB clock: DENY. Host clock 2 h **ahead**, expiry in 1 h: ALLOW. Mutation G3 (decision reads the host clock) flips both.
-- A client 1 year **ahead** asking `ShortenGrant(now+1h)`: refused as an extension, nothing reaches the ledger. A client 1 year **behind** creating `now+1h`: refused (already expired by the DB clock). A client ahead may still *create* a long grant: choosing the expiry is the creator's authority, not an extension.
-- Ledger clock ±1 year (valid entries with skewed `at`, written with the ledger owner and key):
-  - an expiry fact recorded "a year from now" but with expiry in 1 h does not expire early;
-  - one recorded "a year ago" with an expiry passed by the DB clock denies;
-  - a revocation at a skewed time denies. After replay, `revoked_at` carries the skewed date and is still revoked;
-  - a creation at +1 y replays into a pending row and works.
-- Session `TimeZone` (+14 / −12) and `DateStyle` on the app connection change nothing.
-- **Not covered:** a DB clock that is itself wrong. A DB clock far behind keeps expired grants alive until the clock is fixed; revocation is unaffected. No NTP-bound check exists (OPS).
+- **Guarantee (revised after review F3):** a grant is denied when it is expired by **either** clock. The ledger-side check uses max(DB `pg_catalog.now()`, host clock).
+  - A DBA who sets the DB clock back, or a host clock that runs behind, cannot keep an expired grant alive.
+  - **Trade-off:** a host clock running *ahead* denies grants early (availability, fail closed). Keep hosts on NTP (OPS).
+  - The DB-side check (`bb.access_allowed`, candidate filter) still uses the DB clock.
+- The decision transaction pins `search_path = pg_catalog, pg_temp` and calls `pg_catalog.now()`. A role-level `search_path` with a shadowing `evil.now()` (a day behind) plus a host 2 h behind → DENY.
+- Cases (ledger-only expiry, the DB never saw it):
+
+  | Host | Expiry by the DB clock | Result |
+  |---|---|---|
+  | 2 h behind | passed 1 s ago | DENY |
+  | 2 h ahead | in 1 h | DENY (expired by the host) |
+  | 2 h behind | in 1 h | ALLOW (control) |
+  | 2 h ahead | in 3 h | ALLOW (control) |
+
+  Mutations R3a (DB clock only) and R3b (host clock only) each flip one row.
+- **Client clocks:**
+  - a client 1 year **ahead** asking `ShortenGrant(now+1h)` is refused as an extension, and nothing reaches the ledger;
+  - a client 1 year **behind** creating `now+1h` is refused (already expired by the DB clock);
+  - a client ahead may still *create* a long grant: choosing the expiry is the creator's authority.
+- **Ledger clock ±1 year:** expiry facts carry absolute times, so the ledger's `at` never decides expiry. Revocation is timeless. A creation recorded at +1 y replays into a legacy row.
+- Session `TimeZone` (+14 / −12) and `DateStyle` change nothing.
+- **Not covered:** both clocks wrong in the same direction.
 
 ### 7.5 Transactions and concurrency (`TestGrantConcurrency`, run with `-race`)
 - 8×3 parallel creates on one asset/member: 24 distinct grants, each with exactly one create entry.
@@ -136,6 +162,7 @@ Consequence, by design: a forged candidate whose id collides with another tenant
 - Revocation vs concurrent decisions: no decision started after `RevokeGrant` returned released a key.
 - Six concurrent `AdoptGrant` of one pending row: exactly one `change` and one create entry; the rest `ErrConflict`.
 - Cross-tenant: create on B's asset or room, or for B's member; revoke, shorten or adopt B's grant. All are refused **before** the ledger (no entries about B's grant), and B is unaffected.
+- An append **error** on a creation is also treated as an unknown outcome: the entry may have committed with the reply lost. The id is abandoned (review F5, `TestGrantReviewR1/F5`).
 - `ErrOutcomeUnknown` for creation means "abandoned, create a new grant". This differs from the other kinds ("will be applied by reconciliation") because the row only exists in the lost transaction.
 
 ### 7.6 Restore / replay (`TestGrantReplay`)
@@ -151,4 +178,12 @@ After the backup is restored in place, reconciliation replays in seq order:
 **Limit:** the ledger carries a digest, not the material, so a grant created after the backup cannot be rebuilt from the ledger. It is lost, fail closed, and must be re-issued, like any asset created after the backup. Carrying the material would need a ledger schema change (human decision, not done).
 
 ### 7.7 RR-1 (residual risk register, plan branch `docs/security/residual-risks.md`)
-Proposed new text: *"A main-DB superuser or DBA bypasses RLS and triggers. Since DATA-05, a forged or edited grant row no longer authorizes a key release: the ledger must hold a matching `grant.create`. Remaining: DBA who also holds the ledger writer credential; joint DB+ledger rollback; ledger owner/key compromise; orphan create entries (§7.3); confidentiality of rows the DBA can read."*
+Proposed new text: *"A main-DB superuser or DBA bypasses RLS and triggers. Since DATA-05, a forged or edited grant row, a re-pointed membership or an edited subject no longer authorizes a key release. The ledger must hold a matching `grant.create`, bound to the grantee's identity, and its answers are signed with a state key the main DB does not hold. Remaining:*
+- *a DBA who also holds the ledger writer credential;*
+- *joint DB+ledger rollback;*
+- *compromise of the ledger owner or the state key;*
+- *orphan create entries;*
+- *legacy rows adopted after tampering;*
+- *replaced schema objects when `AccessAllowed` is used without the token identity;*
+- *policy content and device binding (POLICY-02);*
+- *confidentiality of rows the DBA can read."*
