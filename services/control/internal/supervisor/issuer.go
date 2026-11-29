@@ -12,7 +12,8 @@ import (
 // Store is the supervisor's persistence (PG implementation: PGSupervisor).
 type Store interface {
 	CreateRequest(ctx context.Context, r ApprovalRequest) error
-	RegisterCapability(ctx context.Context, c *Capability, tokenSHA256 []byte, approver, keyID string) error
+	// RegisterCapability stores the signed token; the database derives every field from it.
+	RegisterCapability(ctx context.Context, token string) error
 }
 
 // Spec is what an agent (or the runtime on its behalf) asks for.
@@ -124,7 +125,6 @@ func (s *Supervisor) Issue(ctx context.Context, sp Spec, approval string) (strin
 		Constraints: sp.Constraints, OpDigest: d, PolicyVersion: s.PolicyVersion,
 		NotBefore: now.Unix(), MaxUses: sp.MaxUses, Nonce: randHex(16)}
 	c.Scope, _ = canonicalScope(sp.Scope, sp.Operation.Sensitive()) // validated by digest()
-	var approver, keyID string
 	if sp.Operation.Sensitive() {
 		if approval == "" || sp.MaxUses != 1 {
 			return "", nil, deny("sensitive operation needs a single-use human approval")
@@ -137,14 +137,14 @@ func (s *Supervisor) Issue(ctx context.Context, sp Spec, approval string) (strin
 			return "", nil, deny("approval requester mismatch or self-approval")
 		}
 		exp = min(exp, a.ExpiresAt)
-		c.ApprovalRef, c.Approval, approver, keyID = a.RequestID, approval, a.Approver, a.KeyID
+		c.ApprovalRef, c.Approval = a.RequestID, approval
 	}
 	c.ExpiresAt = exp
 	tok, err := sign(key, capPrefix, capDomain, c)
 	if err != nil {
 		return "", nil, err
 	}
-	if err := s.Store.RegisterCapability(ctx, c, tokenDigest(tok), approver, keyID); err != nil {
+	if err := s.Store.RegisterCapability(ctx, tok); err != nil {
 		return "", nil, fmt.Errorf("register capability: %w", err)
 	}
 	return tok, c, nil

@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -114,8 +115,25 @@ var (
 	b64     = base64.RawURLEncoding
 )
 
+// checkText refuses invalid UTF-8 (the JSON encoder would replace it, making
+// distinct inputs collide) and control/format characters (Cc, Cf: NUL, bidi
+// overrides and isolates, zero-width characters), which could make what an
+// approver is shown differ from what is executed. No normalisation is applied:
+// the digest stays over the exact bytes.
+func checkText(s string) bool {
+	if len(s) > maxField || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
 func checkString(name, s string) error {
-	if s == "" || len(s) > maxField || !utf8.ValidString(s) || strings.ContainsRune(s, 0) {
+	if s == "" || !checkText(s) {
 		return fmt.Errorf("supervisor: invalid %s", name)
 	}
 	return nil
@@ -163,7 +181,7 @@ func checkMap(name string, m map[string]string) error {
 		if err := checkString(name+" key", k); err != nil {
 			return err
 		}
-		if len(v) > maxField || !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+		if !checkText(v) {
 			return fmt.Errorf("supervisor: invalid %s value", name)
 		}
 	}
@@ -247,6 +265,12 @@ func open(token, prefix, domain string, pub ed25519.PublicKey, dst any) ([]byte,
 		return nil, ErrMalformed
 	}
 	if _, err := dec.Token(); err != io.EOF {
+		return nil, ErrMalformed
+	}
+	// Only the canonical encoding is accepted. encoding/json matches keys case-
+	// insensitively and lets the last duplicate win; the database reads exact
+	// keys. Requiring re-encoding to reproduce the bytes makes both views equal.
+	if again, err := json.Marshal(dst); err != nil || !bytes.Equal(again, payload) {
 		return nil, ErrMalformed
 	}
 	return payload, nil

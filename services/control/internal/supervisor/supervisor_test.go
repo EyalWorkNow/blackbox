@@ -69,9 +69,7 @@ func (m *memStore) CreateRequest(_ context.Context, r ApprovalRequest) error {
 	m.reqs = append(m.reqs, r)
 	return nil
 }
-func (m *memStore) RegisterCapability(context.Context, *Capability, []byte, string, string) error {
-	return nil
-}
+func (m *memStore) RegisterCapability(context.Context, string) error { return nil }
 
 type env struct {
 	sup       *Supervisor
@@ -91,12 +89,13 @@ func newEnv(t *testing.T) *env {
 	reg := memApprovers{
 		tenantA + "/alice-phone": {human, apPub},
 		tenantA + "/agent-key":   {agent, agPub}, // misconfiguration the checks must survive
+		tenantA + "/sup-key":     {"supervisor:main", agPub},
 	}
 	e := &env{issuerA: privA, approverK: apPriv, agentK: agPriv, online: &memOnline{uses: map[string]int{}}, now: time.Unix(1_800_000_000, 0)}
 	clock := func() time.Time { return e.now }
 	e.sup = &Supervisor{ID: "supervisor:main", Keys: map[string]ed25519.PrivateKey{tenantA: privA, tenantB: privB},
 		Store: &memStore{}, Approvers: reg, PolicyVersion: 3, MaxTTL: time.Hour, Now: clock}
-	e.verA = &Verifier{Tenant: tenantA, IssuerKey: pubA, Approvers: reg, Online: e.online, PolicyVersion: 3, Now: clock}
+	e.verA = &Verifier{Tenant: tenantA, IssuerKey: pubA, SupervisorID: "supervisor:main", Approvers: reg, Online: e.online, PolicyVersion: 3, Now: clock}
 	return e
 }
 
@@ -225,7 +224,26 @@ func TestForgedAndWidenedCapabilities(t *testing.T) {
 	_, err = e.verA.Verify(ctx, tok[:len(tok)-3], req)
 	mustDeny(t, err, "")
 	if len(e.online.denied) == 0 {
-		t.Fatal("offline denials were not reported for audit")
+		t.Fatal("offline denials of signed tokens were not reported for audit")
+	}
+	// Unauthenticated garbage is never sent to the audit chain (flooding / DoS).
+	before := len(e.online.denied)
+	for _, junk := range []string{"", "bbcap1.x.y", forged, capPrefix + "AAAA.AAAA"} {
+		_, _ = e.verA.Verify(ctx, junk, req)
+	}
+	if len(e.online.denied) != before {
+		t.Fatalf("unauthenticated tokens were audited: %v", e.online.denied[before:])
+	}
+	// Non-canonical encodings of a correctly signed payload: a case-variant
+	// duplicate key ("OP" also maps to Operation in encoding/json, not in SQL),
+	// and whitespace.
+	raw2, _ := json.Marshal(c)
+	dup := append(raw2[:len(raw2)-1:len(raw2)-1], []byte(`,"OP":"fs.delete"}`)...)
+	ws := append([]byte(" "), raw2...)
+	for _, p := range [][]byte{dup, ws} {
+		sg := ed25519.Sign(e.issuerA, append([]byte(capDomain), p...))
+		_, err = e.verA.Verify(ctx, capPrefix+b64.EncodeToString(p)+"."+b64.EncodeToString(sg), Request{Subject: agent, Operation: "fs.delete", Resource: "fs:/work/proj/x"})
+		mustDeny(t, err, "malformed")
 	}
 }
 
@@ -312,7 +330,7 @@ func TestApprovalSeparationOfPowers(t *testing.T) {
 	mustDeny(t, err, "differ from the requester")
 	// The supervisor makes its own approver key (it has none registered).
 	_, supPriv := key(t)
-	_, _, err = e.sup.Issue(ctx, sp, e.approve(t, supPriv, "sup-key", e.sup.ID, sp, req))
+	_, _, err = e.sup.Issue(ctx, sp, e.approve(t, supPriv, "sup-own-key", e.sup.ID, sp, req))
 	mustDeny(t, err, "approver key")
 	// A registered key id, but the signature is someone else's.
 	_, _, err = e.sup.Issue(ctx, sp, e.approve(t, supPriv, "alice-phone", human, sp, req))
@@ -359,6 +377,17 @@ func TestCompromisedIssuerCannotSkipApproval(t *testing.T) {
 	_, err = e.verA.Verify(ctx, wt, Request{Subject: agent, Operation: "fs.delete", Resource: sp.Scope[0], Params: map[string]string{"recursive": "true"}})
 	mustDeny(t, err, "different operation")
 
+	// The supervisor's own identity as approver (a key registered to it by mistake):
+	// refused by the verifier independently of Issue.
+	supSp := sp
+	req := ApprovalRequest{ID: newUUID(), Requester: agent}
+	supApproval := e.approve(t, e.agentK, "sup-key", "supervisor:main", supSp, req)
+	sc := base
+	sc.ID, sc.Nonce, sc.ApprovalRef, sc.Approval = newUUID(), randHex(16), req.ID, supApproval
+	sct, _ := sign(e.issuerA, capPrefix, capDomain, sc)
+	_, err = e.verA.Verify(ctx, sct, r)
+	mustDeny(t, err, "supervisor cannot be an approver")
+
 	// Same approval, many uses.
 	multi := genuine
 	multi.ID, multi.Nonce, multi.MaxUses = newUUID(), randHex(16), 100
@@ -392,6 +421,17 @@ func TestCanonicalisation(t *testing.T) {
 			t.Fatalf("invalid UTF-8 subject/key accepted: %q %q", bad.sub, bad.key)
 		}
 	}
+	for _, bad := range []string{"del\u202Eexe.txt", "a\u200Bb", "x\u2066y", "tab\there", "nl\n", "bom\uFEFF"} {
+		if _, err := OpDigest(tenantA, agent, "fs.read", []string{"a"}, map[string]string{"p": bad}, nil, 1); err == nil {
+			t.Errorf("control/format character accepted in a param shown to approvers: %q", bad)
+		}
+		if _, err := OpDigest(tenantA, agent, "fs.read", []string{"fs:/" + bad}, nil, nil, 1); err == nil {
+			t.Errorf("control/format character accepted in a resource: %q", bad)
+		}
+	}
+	if _, err := OpDigest(tenantA, agent, "fs.read", []string{"fs:/שלום/é"}, map[string]string{"p": "ünïcode ok"}, nil, 1); err != nil {
+		t.Errorf("ordinary non-ASCII text refused: %v", err)
+	}
 	if _, err := OpDigest(tenantA, agent, "fs.read", []string{"a", "a"}, nil, nil, 1); err == nil {
 		t.Fatal("duplicate scope accepted")
 	}
@@ -408,12 +448,13 @@ func TestCanonicalisation(t *testing.T) {
 
 func chain(payloads ...string) []AuditEntry {
 	prev := make([]byte, 32)
+	tb, _ := uuidBytes(tenantA)
 	var out []AuditEntry
 	for i, p := range payloads {
 		var seq [8]byte
 		binary.BigEndian.PutUint64(seq[:], uint64(i))
-		h := sha256.Sum256(append(append(append([]byte{}, prev...), seq[:]...), p...))
-		out = append(out, AuditEntry{int64(i), []byte(p), prev, h[:]})
+		h := sha256.Sum256(append(append(append(append([]byte{}, prev...), tb...), seq[:]...), p...))
+		out = append(out, AuditEntry{tenantA, int64(i), []byte(p), prev, h[:]})
 		prev = h[:]
 	}
 	return out
@@ -442,5 +483,20 @@ func TestAuditChainVerification(t *testing.T) {
 	}
 	if h, err := ParseHead(head.String()); err != nil || h.Seq != head.Seq {
 		t.Fatal("head round trip", err)
+	}
+	// A negative anchor used to index entries[-1] and panic.
+	if _, err := ParseHead("-1:" + strings.Repeat("00", 32)); err == nil {
+		t.Fatal("negative seq accepted")
+	}
+	if _, err := VerifyChain(es, &Head{Seq: -1, Hash: head.Hash}); err == nil {
+		t.Fatal("negative anchor accepted")
+	}
+	// The same rows relabelled as another tenant's chain do not verify (tenant is hashed).
+	moved := append([]AuditEntry{}, es...)
+	for i := range moved {
+		moved[i].Tenant = tenantB
+	}
+	if _, err := VerifyChain(moved, nil); err == nil {
+		t.Fatal("chain moved to another tenant still verifies")
 	}
 }

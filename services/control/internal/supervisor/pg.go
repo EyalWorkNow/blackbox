@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,18 +23,18 @@ const (
 )
 
 var roleFuncs = map[Role][]string{
-	RoleSupervisor: {"sup.create_request(uuid, uuid, text, text, bytea, timestamptz)",
-		"sup.register_capability(uuid, uuid, text, text, bytea, bytea, bytea, integer, timestamptz, timestamptz, uuid, text, text)",
+	RoleSupervisor: {"sup.create_request(uuid, uuid, text, text, bytea, timestamptz)", "sup.register_capability(text)",
 		"sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
-	RoleEnforcer: {"sup.consume(uuid, uuid, text, text, bytea, bytea, text)", "sup.log_deny(uuid, uuid, text, text)"},
+	// Enforcers act only for tenants an admin bound them to (sup.bind_enforcer).
+	RoleEnforcer: {"sup.consume(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
+		"sup.approver_key(uuid, text)"},
 	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
-		"sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
+		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
 }
 
 var roleTables = map[Role]string{
-	RoleSupervisor: "GRANT SELECT ON sup.approver_keys TO %s",
-	RoleEnforcer:   "GRANT SELECT ON sup.approver_keys TO %s",
-	RoleAuditor:    "GRANT SELECT ON sup.audit TO %s",
+	RoleSupervisor: "GRANT SELECT ON sup.approver_keys TO %s",            // global: the supervisor serves every tenant
+	RoleAuditor:    "GRANT SELECT ON sup.audit, sup.approver_keys TO %s", // approver public keys: to verify 'approve' events
 }
 
 // Grant gives a login role exactly the privileges of kind (all earlier sup
@@ -98,15 +97,8 @@ func (p PGSupervisor) CreateRequest(ctx context.Context, r ApprovalRequest) erro
 	return mapErr(err)
 }
 
-func (p PGSupervisor) RegisterCapability(ctx context.Context, c *Capability, tokenSHA []byte, approver, keyID string) error {
-	d, err1 := hex.DecodeString(c.OpDigest)
-	n, err2 := hex.DecodeString(c.Nonce)
-	if err := errors.Join(err1, err2); err != nil {
-		return err
-	}
-	_, err := p.Pool.Exec(ctx, `SELECT sup.register_capability($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		c.ID, c.Tenant, c.Subject, string(c.Operation), d, tokenSHA, n, c.MaxUses,
-		time.Unix(c.NotBefore, 0), time.Unix(c.ExpiresAt, 0), nullable(c.ApprovalRef), nullable(approver), nullable(keyID))
+func (p PGSupervisor) RegisterCapability(ctx context.Context, token string) error {
+	_, err := p.Pool.Exec(ctx, `SELECT sup.register_capability($1)`, token)
 	return mapErr(err)
 }
 
@@ -133,14 +125,10 @@ func (p PGSupervisor) Kill(ctx context.Context, tenant, subject string) error {
 type PGEnforcer struct{ Pool *pgxpool.Pool }
 
 func (p PGEnforcer) Consume(ctx context.Context, c *Capability, tokenSHA []byte, resource string) error {
-	d, err := hex.DecodeString(c.OpDigest)
-	if err != nil {
-		return deny("bad digest")
-	}
 	var res string
 	if err := p.Pool.QueryRow(ctx, `SELECT sup.consume($1,$2,$3,$4,$5,$6,$7)`,
-		c.ID, c.Tenant, c.Subject, string(c.Operation), d, tokenSHA, resource).Scan(&res); err != nil {
-		return deny("online check unavailable: %v", err) // fail closed
+		c.ID, c.Tenant, c.Subject, string(c.Operation), nullable(c.ApprovalRef), tokenSHA, resource).Scan(&res); err != nil {
+		return deny("online check unavailable or refused: %v", err) // fail closed
 	}
 	if res != "ok" {
 		return deny("%s", res)
@@ -156,7 +144,12 @@ func (p PGEnforcer) Deny(ctx context.Context, tenant, capID, subject, reason str
 }
 
 func (p PGEnforcer) ApproverKey(ctx context.Context, tenant, keyID string) (string, ed25519.PublicKey, error) {
-	return approverKey(ctx, p.Pool, tenant, keyID)
+	var sub *string
+	var pub []byte
+	if err := p.Pool.QueryRow(ctx, `SELECT subject, public_key FROM sup.approver_key($1, $2)`, tenant, keyID).Scan(&sub, &pub); err != nil || sub == nil {
+		return "", nil, errors.New("unknown or revoked approver key, or enforcer not bound to tenant")
+	}
+	return *sub, ed25519.PublicKey(pub), nil
 }
 
 // PGApprovers reads the approver registry (for the supervisor's own pre-check).
@@ -187,6 +180,12 @@ func (p PGAdmin) RegisterApprover(ctx context.Context, tenant, keyID, subject st
 
 func (p PGAdmin) RevokeApprover(ctx context.Context, tenant, keyID string) error {
 	_, err := p.Pool.Exec(ctx, `SELECT sup.revoke_approver($1, $2)`, tenant, keyID)
+	return err
+}
+
+// BindEnforcer lets login role act as the enforcement point of tenant.
+func (p PGAdmin) BindEnforcer(ctx context.Context, role, tenant string) error {
+	_, err := p.Pool.Exec(ctx, `SELECT sup.bind_enforcer($1, $2)`, role, tenant)
 	return err
 }
 

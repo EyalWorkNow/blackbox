@@ -44,6 +44,7 @@ type Request struct {
 type Verifier struct {
 	Tenant        string
 	IssuerKey     ed25519.PublicKey // this tenant's supervisor issuer key
+	SupervisorID  string            // the issuer's own identity: never accepted as an approver
 	Approvers     ApproverKeys
 	Online        Online
 	PolicyVersion int
@@ -57,12 +58,10 @@ type Verifier struct {
 func (v *Verifier) Verify(ctx context.Context, token string, req Request) (*Capability, error) {
 	c, err := v.check(ctx, token, req)
 	if err != nil {
-		id := ""
-		if c != nil {
-			id = c.ID
-		}
-		if v.Online != nil {
-			v.Online.Deny(ctx, v.Tenant, id, req.Subject, err.Error())
+		// Only signature-verified tokens are audited (c != nil). Unauthenticated
+		// garbage is not written to the chain, so it cannot be used to flood it.
+		if c != nil && v.Online != nil {
+			v.Online.Deny(ctx, v.Tenant, c.ID, req.Subject, err.Error())
 		}
 		return nil, err
 	}
@@ -127,9 +126,15 @@ func (v *Verifier) check(ctx context.Context, token string, req Request) (*Capab
 		if c.MaxUses != 1 || c.Approval == "" {
 			return &c, deny("sensitive operation without a single-use approval")
 		}
+		if v.SupervisorID == "" {
+			return &c, deny("verifier has no SupervisorID configured")
+		}
 		a, err := verifyApproval(ctx, v.Approvers, c.Approval, c.Tenant, c.Subject, c.OpDigest, now)
 		if err != nil {
 			return &c, err
+		}
+		if a.Approver == v.SupervisorID {
+			return &c, deny("the supervisor cannot be an approver")
 		}
 		if a.RequestID != c.ApprovalRef || c.ExpiresAt > a.ExpiresAt {
 			return &c, deny("capability outlives or does not match its approval")
