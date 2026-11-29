@@ -141,6 +141,32 @@ rollback_integration_test.go:455: reconcile: refused (… ledger entries 1..70 a
 rollback_integration_test.go:314: 41 appends, 49 checkpoints, 317 allowed decisions, 75 reconciles, 0 false alarms
 ```
 
+## AI review round 2 (re-review at 4679c51, 2026-11-30) → fixes
+
+The re-review confirmed H1, M1, M2, L1, L2, L4, L6 and Info as FIXED, and could not break H1. Merged with DATA-05 (#21, `origin/data/grant-lifecycle` 9d9f75c) by a normal merge. The anchor stores and compares every kind generically, so `grant.create`, `grant.adopt` and `tenant.adoption_close` are covered. Decisions verify `TargetState` with the state key; the anchor needs no ledger key (`HashChain`).
+
+| Finding | Fix | Test | Mutation |
+|---|---|---|---|
+| N1 HIGH: doc overclaim (a main-DB INSERT of a new grant has no ledger fact) | Claims scoped to restore/backup operators and ledger row-level DML. Grant insertion is covered only with DATA-05 (merged). Membership re-pointing before grant creation remains (DATA-05 F2(a)) | DATA-05's `TestGrant*` on the merged tree | — (doc) |
+| L3/N3: the cold path bypassed the CAS; every caller cleared the flag | Single-flight for all refreshes; only the starter clears it; monotonicity and extension inside the flight | `TestAnchor/N3…`: 20 cold callers → 1 WORM read; 8 callers while 8 checkpoints land → no ErrInvalid | R-N3 → `20 cold callers: 20 WORM reads (want 1)` |
+| N2 MED: the cold start was bounded by `Timeout`; a timeout was stored as sticky | `ColdStartTimeout` (default 10 min); pre-first-success failures are not sticky; `Sync` for warm-up | `TestAnchor/N2…` (ledger 150 ms, Timeout 20 ms) | R-N2 → `warm-up longer than Timeout but within ColdStartTimeout: ledger unavailable: context deadline exceeded` |
+| N4 LOW: deliberate split of read permissions | 42501 on the verification read → sticky ErrInvalid. Other read failures → cache until MaxAge (documented) | `TestAnchor/N4…` | R-N4 → `permission error treated as an outage (cache kept): <nil>` |
+| N5 LOW: O(n) work per write; coalescing | Documented; at most one write in flight plus one pending | `TestRollbackAnchor/N5…`: `200 notifications → 3 checkpoints in total` | R-N5 (buffer 1000) → `200 notifications produced 67 checkpoints` |
+| L1 caveat: Bootstrap on a non-empty ledger | `BootstrapHead` is required when head > 0 and must equal the head; runbook makes it a one-time human action after inspection | `M2/L1/L2…` (missing head and wrong head refused) | R-L1c → `bootstrap on a non-empty ledger without BootstrapHead accepted` |
+
+R-M1 was re-run after the refresh redesign (the hook now calls `Anchor.Sync`): `decision: false rollback alarm`.
+
+Mutation not run: making pre-first-success failures sticky again. It is not observable, because a sticky failure also triggers a refresh on the next call.
+
+Observed (verbatim, merged tree):
+```
+rollback_integration_test.go:327: 50 appends, 55 checkpoints, 378 allowed decisions, 110 reconciles, 0 false alarms
+rollback_integration_test.go:393: 200 notifications → 3 checkpoints in total
+rollback_integration_test.go:495: plain paste refused by the ledger trigger: ERROR: ledger entries must extend the hash chain (SQLSTATE 42501)
+rollback_integration_test.go:521: without anchor: ALLOW (revocation r gone; head, row hash and MAC at the checkpoint all match)
+--- PASS: TestRollbackAnchor (8.18s)
+```
+
 ## Limits
 - **Local simulation.** The operator of the containers can delete RustFS data, read the DEV seed and use the OpenBao root token. Production needs a separate account/admin, COMPLIANCE retention and a KMS key policy (`rollback-resistance.md` §6). None of it was provisioned.
 - **Window.** Revocations after the newest checkpoint: normally ms, worst case the writer interval, or `MaxAge` during an outage. A cold reader can accept a recent-but-not-newest checkpoint (≤ `MaxAge`).

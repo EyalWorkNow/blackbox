@@ -3,6 +3,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -55,7 +56,7 @@ func TestRollbackAnchor(t *testing.T) {
 	mk := func(prefix string, store checkpoint.WORM, pub any) anchored {
 		w := &checkpoint.Writer{WORM: store, Signer: dev, Pub: dev.Public(), Ledger: l.ledger, LedgerID: l.ledgerID, Prefix: prefix,
 			Retain: time.Hour, ReaderMaxAge: time.Minute, Bootstrap: true}
-		an := &checkpoint.Anchor{WORM: store, Pub: pub, LedgerID: l.ledgerID, Prefix: prefix, Ledger: l.ledger,
+		an := &checkpoint.Anchor{WORM: store, Pub: pub, LedgerID: l.ledgerID, Prefix: prefix, Ledger: checkpoint.HashChain{Pool: l.ledger.Pool},
 			MaxAge: time.Minute, MaxSkew: 5 * time.Second, Refresh: time.Nanosecond, Timeout: 3 * time.Second}
 		app, rec := l.app, l.rec
 		app.Anchor, rec.Anchor = an, an
@@ -89,6 +90,17 @@ func TestRollbackAnchor(t *testing.T) {
 			l.resetPools()
 		}
 	}
+	// boot approves the current ledger head for a first checkpoint (Bootstrap is
+	// a one-time human action after inspecting the ledger).
+	boot := func(w *checkpoint.Writer) *checkpoint.Writer {
+		var h []byte
+		err := l.ledger.Pool.QueryRow(ctx, `SELECT hash FROM entries ORDER BY seq DESC LIMIT 1`).Scan(&h)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal(err)
+		}
+		w.BootstrapHead = h
+		return w
+	}
 	head := func() int64 {
 		var h int64
 		if err := l.ledger.Pool.QueryRow(ctx, `SELECT coalesce(max(seq), 0) FROM entries`).Scan(&h); err != nil {
@@ -101,7 +113,7 @@ func TestRollbackAnchor(t *testing.T) {
 		x := mk("j1/", worm, dev.Public())
 		asset, _, _ := l.newAsset(t, a, 0)
 		g := grantOf(asset)
-		if _, err := x.w.Write(ctx); err != nil {
+		if _, err := boot(x.w).Write(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if ok, err := x.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); !ok || err != nil {
@@ -208,7 +220,7 @@ func TestRollbackAnchor(t *testing.T) {
 		asset, _, _ := l.newAsset(t, a, 0)
 		other, _ := checkpoint.NewDevEd25519(make([]byte, 32))
 		forged := mk("forged/", worm, other.Public()) // checkpoints verify against a different pinned key
-		if _, err := forged.w.Write(ctx); err != nil {
+		if _, err := boot(forged.w).Write(ctx); err != nil {
 			t.Fatal(err)
 		}
 		down := checkpoint.S3{Client: s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String("http://127.0.0.1:1"), UsePathStyle: true,
@@ -231,7 +243,7 @@ func TestRollbackAnchor(t *testing.T) {
 		if _, err := l.rec.Run(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := x.w.Write(ctx); err != nil {
+		if _, err := boot(x.w).Write(ctx); err != nil {
 			t.Fatal(err)
 		}
 		rollback := jointSnapshot("_j2")
@@ -257,7 +269,7 @@ func TestRollbackAnchor(t *testing.T) {
 		}
 		target, _, _ := l.newAsset(t, a, 0)
 		busy, _, _ := l.newAsset(t, a, 0)
-		if _, err := x.w.Write(ctx); err != nil {
+		if _, err := boot(x.w).Write(ctx); err != nil {
 			t.Fatal(err)
 		}
 		x.app.Notify = x.w.Notify
@@ -307,9 +319,14 @@ func TestRollbackAnchor(t *testing.T) {
 				}
 			}
 		}()
-		time.Sleep(3 * time.Second)
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			if appends.Load() >= 20 && decisions.Load() >= 20 && reconciles.Load() >= 5 {
+				break // enough concurrent activity even on a loaded machine
+			}
+		}
 		stop()
 		wg.Wait()
+		_ = x.an.Sync(ctx)
 		c, _ := x.an.Latest(ctx)
 		t.Logf("%d appends, %d checkpoints, %d allowed decisions, %d reconciles, %d false alarms", appends.Load(), c.Counter, decisions.Load(), reconciles.Load(), alarms.Load())
 		if alarms.Load() != 0 {
@@ -330,7 +347,7 @@ func TestRollbackAnchor(t *testing.T) {
 			t.Fatal(err)
 		}
 		asset, _, _ := l.newAsset(t, a, 0)
-		if _, err := x.w.Write(ctx); err != nil {
+		if _, err := boot(x.w).Write(ctx); err != nil {
 			t.Fatal(err)
 		}
 		race := func() {
@@ -338,6 +355,9 @@ func TestRollbackAnchor(t *testing.T) {
 				t.Error(err)
 			}
 			if _, err := x.w.Write(ctx); err != nil {
+				t.Error(err)
+			}
+			if err := x.an.Sync(ctx); err != nil { // the anchor has picked up the newer checkpoint
 				t.Error(err)
 			}
 		}
@@ -351,6 +371,30 @@ func TestRollbackAnchor(t *testing.T) {
 		if _, err := rc.Run(ctx); err != nil {
 			t.Fatalf("reconcile: false rollback alarm: %v", err)
 		}
+	})
+
+	t.Run("N5 a burst of appends coalesces into at most one write in flight + one pending", func(t *testing.T) {
+		x := mk("n5/", worm, dev.Public())
+		if _, err := boot(x.w).Write(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); x.w.Run(rctx, time.Hour, nil) }() // writes once at start
+		for range 200 {
+			x.w.Notify()
+		}
+		time.Sleep(time.Second)
+		stop()
+		<-done
+		if err := x.an.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c, err := x.an.Latest(ctx)
+		if err != nil || c.Counter > 4 {
+			t.Fatalf("200 notifications produced %d checkpoints (want ≤ 4: bootstrap, Run start, one in flight, one pending): %v", c.Counter, err)
+		}
+		t.Logf("200 notifications → %d checkpoints in total", c.Counter)
 	})
 
 	t.Run("M2/L1/L2 configuration fails closed", func(t *testing.T) {
@@ -381,7 +425,15 @@ func TestRollbackAnchor(t *testing.T) {
 		if _, err := w.Write(ctx); err == nil {
 			t.Fatal("Retain <= ReaderMaxAge accepted")
 		}
-		w = mk("l1c/", worm, dev.Public()).w
+		w = mk("l1d/", worm, dev.Public()).w // Bootstrap set, head > 0, no approved head
+		if _, err := w.Write(ctx); err == nil {
+			t.Fatal("bootstrap on a non-empty ledger without BootstrapHead accepted")
+		}
+		w.BootstrapHead = bytes.Repeat([]byte{1}, 32)
+		if _, err := w.Write(ctx); err == nil {
+			t.Fatal("bootstrap with a BootstrapHead that is not the ledger head accepted")
+		}
+		w = boot(mk("l1c/", worm, dev.Public()).w)
 		w.WORM = failPut{worm}
 		if c, err := w.Write(ctx); err == nil || c.Counter != 0 || c.Sig != nil {
 			t.Fatalf("failed put returned a checkpoint: %+v %v", c, err)
@@ -399,7 +451,7 @@ func TestRollbackAnchor(t *testing.T) {
 		}
 		asset, _, _ := l.newAsset(t, a, 0)
 		g := grantOf(asset)
-		if _, err := x.w.Write(ctx); err != nil {
+		if _, err := boot(x.w).Write(ctx); err != nil {
 			t.Fatal(err)
 		}
 		rollback := jointSnapshot("_h1") // the backup, taken BEFORE revocation r
@@ -415,6 +467,9 @@ func TestRollbackAnchor(t *testing.T) {
 		}
 		if ok, _ := x.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); ok {
 			t.Fatal("revocation not effective")
+		}
+		if err := x.an.Sync(ctx); err != nil {
+			t.Fatal(err)
 		}
 		if got, err := x.an.Latest(ctx); err != nil || got.Seq != c.Seq { // warm: memory holds r
 			t.Fatalf("warm anchor: %+v %v", got, err)

@@ -30,10 +30,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var (
@@ -188,10 +190,13 @@ type Writer struct {
 	Retain       time.Duration // WORM retention per checkpoint; must exceed ReaderMaxAge
 	ReaderMaxAge time.Duration // the readers' Anchor.MaxAge
 	// Bootstrap allows the very first checkpoint when the prefix is empty.
-	// Set it only for a first deployment: otherwise an empty prefix (wrong
-	// bucket, deleted objects) would make the writer sign whatever ledger it sees.
-	Bootstrap bool
-	Now       func() time.Time
+	// A one-time human action: otherwise an empty prefix (wrong bucket,
+	// deleted objects) would make the writer sign whatever ledger it sees. On
+	// a ledger that already has entries it also needs BootstrapHead: the head
+	// hash a human inspected and approved; any other head is refused.
+	Bootstrap     bool
+	BootstrapHead []byte
+	Now           func() time.Time
 
 	once sync.Once
 	kick chan struct{}
@@ -224,6 +229,9 @@ func (w *Writer) Write(ctx context.Context) (Checkpoint, error) {
 	now := w.now()
 	prev, err := newest(ctx, w.WORM, w.Prefix, w.Pub, w.LedgerID, now, writerSkew)
 	if errors.Is(err, ErrNotFound) && w.Bootstrap {
+		if err := w.checkBootstrapHead(ctx); err != nil {
+			return Checkpoint{}, err
+		}
 		prev, err = Checkpoint{Hash: make([]byte, 32)}, nil
 	} else if errors.Is(err, ErrNotFound) {
 		return Checkpoint{}, fmt.Errorf("%w: refusing to start a new chain without Bootstrap", err)
@@ -265,7 +273,19 @@ func (w *Writer) Write(ctx context.Context) (Checkpoint, error) {
 	return c, nil
 }
 
-// Notify asks Run for a checkpoint now (non-blocking; bursts coalesce into one write).
+func (w *Writer) checkBootstrapHead(ctx context.Context) error {
+	entries, err := w.Ledger.Since(ctx, 0, nil)
+	if err != nil {
+		return fmt.Errorf("checkpoint: bootstrap: %w", err)
+	}
+	if n := len(entries); n > 0 && !bytes.Equal(entries[n-1].Hash, w.BootstrapHead) {
+		return fmt.Errorf("checkpoint: bootstrap refused: ledger head %d hash %x is not the approved BootstrapHead %x", entries[n-1].Seq, entries[n-1].Hash, w.BootstrapHead)
+	}
+	return nil
+}
+
+// Notify asks Run for a checkpoint now (non-blocking). Bursts coalesce: at
+// most one write in flight plus one pending, whatever the number of appends.
 func (w *Writer) Notify() {
 	w.once.Do(func() { w.kick = make(chan struct{}, 1) })
 	select {
@@ -299,6 +319,51 @@ type ChainSource interface {
 	Since(ctx context.Context, seq int64, afterHash []byte) ([]ledger.Entry, error)
 }
 
+// HashChain is a ChainSource that needs no ledger key: it verifies sequence
+// and hash links only. That suffices for the Anchor, whose chain must end in
+// the hash of a signed checkpoint. Use it where the process holds only the
+// ledger STATE key (e.g. the decision service).
+type HashChain struct{ Pool *pgxpool.Pool }
+
+func (h HashChain) Since(ctx context.Context, seq int64, after []byte) ([]ledger.Entry, error) {
+	prev := make([]byte, 32)
+	if seq > 0 {
+		prev = after
+	}
+	rows, err := h.Pool.Query(ctx, `SELECT seq, tenant_id::text, kind, target_id::text, detail, at, prev_hash, hash
+		FROM entries WHERE seq >= $1 ORDER BY seq`, max(seq, 1))
+	if err != nil {
+		return nil, err
+	}
+	all, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (e ledger.Entry, err error) {
+		err = r.Scan(&e.Seq, &e.TenantID, &e.Kind, &e.TargetID, &e.Detail, &e.At, &e.PrevHash, &e.Hash)
+		return
+	})
+	if err != nil {
+		return nil, err
+	}
+	if seq > 0 {
+		if len(all) == 0 || all[0].Seq != seq {
+			return nil, fmt.Errorf("%w: seq %d", ledger.ErrGap, seq)
+		}
+		if !bytes.Equal(all[0].Hash, after) {
+			return nil, fmt.Errorf("%w: seq %d differs from the verified hash", ledger.ErrTampered, seq)
+		}
+		all = all[1:]
+	}
+	for i, e := range all {
+		if e.Seq != seq+int64(i)+1 {
+			return nil, fmt.Errorf("%w: expected seq %d, got %d", ledger.ErrGap, seq+int64(i)+1, e.Seq)
+		}
+		sum := sha256.Sum256(append(append([]byte{}, prev...), e.Canonical()...))
+		if !bytes.Equal(e.PrevHash, prev) || !bytes.Equal(sum[:], e.Hash) {
+			return nil, fmt.Errorf("%w at seq %d", ledger.ErrTampered, e.Seq)
+		}
+		prev = e.Hash
+	}
+	return all, nil
+}
+
 // Anchor is the reader used on every decision and reconciliation. It keeps,
 // in process memory only, every ledger entry up to the newest checkpoint,
 // verified from genesis against the signed checkpoints (never against values
@@ -317,18 +382,23 @@ type Anchor struct {
 	MaxAge   time.Duration // the newest checkpoint must be younger: bounds WORM and writer outages
 	MaxSkew  time.Duration // tolerated writer-clock lead (> 0)
 	Refresh  time.Duration // WORM is re-read at most this often (> 0, ≤ MaxAge/4)
-	Timeout  time.Duration // bound on one refresh (WORM read + chain extension); default 2 s
-	Now      func() time.Time
+	Timeout  time.Duration // bound on one warm refresh (WORM read + chain extension); default 2 s
+	// ColdStartTimeout bounds the first refresh, which verifies the whole
+	// ledger from genesis; default 10 min. Call Sync at process start to warm up.
+	ColdStartTimeout time.Duration
+	Now              func() time.Time
 
-	mu         sync.RWMutex
-	cur        *Checkpoint
-	read       time.Time // when cur was last confirmed (monotonic when Now is nil)
-	bad        error     // sticky verification failure: every call re-reads until a good refresh
-	seq        int64     // verified chain: entries 1..seq, ending in hash
-	hash       []byte
-	facts      map[string][]ledger.Fact // verified entries by target id (append-only)
-	extendMu   sync.Mutex
-	refreshing atomic.Bool
+	mu      sync.RWMutex
+	cur     *Checkpoint
+	read    time.Time // when cur was last confirmed (monotonic when Now is nil)
+	bad     error     // sticky integrity failure: denies until a later refresh verifies
+	lastErr error     // last refresh failure while nothing is verified yet (not sticky)
+	seq     int64     // verified chain: entries 1..seq, ending in hash
+	hash    []byte
+	facts   map[string][]ledger.Fact // verified entries by target id (append-only)
+
+	flightMu sync.Mutex
+	flight   chan struct{} // closed when the single in-flight refresh ends
 }
 
 func (a *Anchor) now() time.Time {
@@ -361,33 +431,62 @@ type Snapshot struct {
 
 // Snapshot returns the newest verified checkpoint state, failing closed when
 // the checkpoint cannot be verified, goes backwards, does not match the
-// ledger chain, or is older than MaxAge. Only one caller refreshes at a time
-// (bounded by Timeout); the others use the cached state, still bounded by
-// MaxAge. A cold anchor or one with a sticky failure refreshes in-line.
+// ledger chain, or is older than MaxAge.
+//
+// Refreshes are single-flight and run detached, bounded by Timeout (or
+// ColdStartTimeout before the first success). A warm caller never waits: it
+// uses the cached state, bounded by MaxAge. A caller with nothing verified
+// (cold, or after an integrity failure) waits for the in-flight refresh up to
+// its own ctx deadline, then denies.
 func (a *Anchor) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err := a.validate(); err != nil {
 		return Snapshot{}, err
 	}
 	now := a.now()
 	a.mu.RLock()
-	cold := a.cur == nil || a.bad != nil
-	due := cold || now.Sub(a.read) >= a.Refresh || now.Before(a.read)
+	ready := a.cur != nil && a.bad == nil
+	due := !ready || now.Sub(a.read) >= a.Refresh || now.Before(a.read)
 	a.mu.RUnlock()
-	if due && (a.refreshing.CompareAndSwap(false, true) || cold) {
-		a.refresh(ctx, now)
+	if due {
+		ch := a.startRefresh(now)
+		if !ready {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return Snapshot{}, fmt.Errorf("checkpoint: anchor not ready (refresh in progress): %w", ctx.Err())
+			}
+		}
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.bad != nil {
+	switch {
+	case a.bad != nil:
 		return Snapshot{}, a.bad
-	}
-	if a.cur == nil {
+	case a.cur == nil && a.lastErr != nil:
+		return Snapshot{}, a.lastErr
+	case a.cur == nil:
 		return Snapshot{}, fmt.Errorf("%w: no checkpoint verified yet", ErrNotFound)
 	}
 	if age := now.Sub(time.UnixMicro(a.cur.At)); age > a.MaxAge {
 		return Snapshot{}, fmt.Errorf("%w: %s old (max %s)", ErrStale, age.Round(time.Millisecond), a.MaxAge)
 	}
 	return Snapshot{a: a, Seq: a.seq, hash: a.hash}, nil
+}
+
+// Sync runs (or joins) a refresh and waits for it: use it to warm up at
+// process start (e.g. go anchor.Sync(ctx)) so the from-genesis verification
+// is done before decisions arrive.
+func (a *Anchor) Sync(ctx context.Context) error {
+	if err := a.validate(); err != nil {
+		return err
+	}
+	select {
+	case <-a.startRefresh(a.now()):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	_, err := a.Snapshot(ctx)
+	return err
 }
 
 // Latest returns the newest verified checkpoint (Snapshot plus its contents).
@@ -400,15 +499,44 @@ func (a *Anchor) Latest(ctx context.Context) (Checkpoint, error) {
 	return *a.cur, nil
 }
 
-func (a *Anchor) refresh(ctx context.Context, now time.Time) {
-	defer a.refreshing.Store(false)
+// startRefresh starts a refresh unless one is in flight, and returns the
+// channel closed when that refresh ends. Only the starter clears the flight.
+func (a *Anchor) startRefresh(now time.Time) chan struct{} {
+	a.flightMu.Lock()
+	defer a.flightMu.Unlock()
+	if a.flight != nil {
+		return a.flight
+	}
+	ch := make(chan struct{})
+	a.flight = ch
+	a.mu.RLock()
+	cold := a.cur == nil
+	a.mu.RUnlock()
 	t := a.Timeout
 	if t <= 0 {
 		t = 2 * time.Second
 	}
-	rctx, cancel := context.WithTimeout(ctx, t)
-	defer cancel()
-	c, err := newest(rctx, a.WORM, a.Prefix, a.Pub, a.LedgerID, now, a.MaxSkew)
+	if cold {
+		if t = a.ColdStartTimeout; t <= 0 {
+			t = 10 * time.Minute
+		}
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), t)
+		a.refresh(ctx, now)
+		cancel()
+		a.flightMu.Lock()
+		a.flight = nil
+		a.flightMu.Unlock()
+		close(ch)
+	}()
+	return ch
+}
+
+// refresh runs only inside the single flight: the monotonicity checks and the
+// extension see the state no other refresh can change meanwhile.
+func (a *Anchor) refresh(ctx context.Context, now time.Time) {
+	c, err := newest(ctx, a.WORM, a.Prefix, a.Pub, a.LedgerID, now, a.MaxSkew)
 	a.mu.RLock()
 	cur := a.cur
 	a.mu.RUnlock()
@@ -421,15 +549,17 @@ func (a *Anchor) refresh(ctx context.Context, now time.Time) {
 		err = fmt.Errorf("%w: checkpoints disappeared from WORM", ErrInvalid)
 	}
 	if err == nil {
-		err = a.extend(rctx, c)
+		err = a.extend(ctx, c)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch {
 	case err == nil:
-		a.cur, a.read, a.bad = &c, now, nil
-	case errors.Is(err, ErrInvalid) || errors.Is(err, ErrRolledBack) || errors.Is(err, ErrNotFound) || a.cur == nil:
-		a.bad = err
+		a.cur, a.read, a.bad, a.lastErr = &c, now, nil, nil
+	case errors.Is(err, ErrInvalid) || errors.Is(err, ErrRolledBack) || errors.Is(err, ledger.ErrTampered):
+		a.bad = err // integrity: sticky
+	case a.cur == nil:
+		a.lastErr = err // not ready yet (timeout, unreachable, nothing stored): retried by the next call
 	default:
 		a.read = now // WORM or ledger unreachable: keep the cache, bounded by MaxAge
 	}
@@ -438,8 +568,6 @@ func (a *Anchor) refresh(ctx context.Context, now time.Time) {
 // extend verifies the ledger entries after the in-memory chain up to c.Seq,
 // linked from the in-memory hash (not from any stored value), ending in c.Hash.
 func (a *Anchor) extend(ctx context.Context, c Checkpoint) error {
-	a.extendMu.Lock()
-	defer a.extendMu.Unlock()
 	a.mu.RLock()
 	seq, hash := a.seq, a.hash
 	a.mu.RUnlock()
@@ -460,10 +588,15 @@ func (a *Anchor) extend(ctx context.Context, c Checkpoint) error {
 		after = hash
 	}
 	entries, err := a.Ledger.Since(ctx, seq, after)
-	if errors.Is(err, ledger.ErrGap) || errors.Is(err, ledger.ErrTampered) {
+	var pe *pgconn.PgError
+	switch {
+	case errors.Is(err, ledger.ErrGap) || errors.Is(err, ledger.ErrTampered):
 		return fmt.Errorf("%w: %v", ErrRolledBack, err)
-	}
-	if err != nil {
+	case errors.As(err, &pe) && pe.Code == "42501":
+		// The ledger answers decisions but refuses the verification read: a
+		// deliberate split, treated as an integrity failure, not an outage.
+		return fmt.Errorf("%w: ledger refused the chain verification read: %v", ErrInvalid, err)
+	case err != nil:
 		return fmt.Errorf("ledger unavailable: %w", err)
 	}
 	n := int(c.Seq - seq)

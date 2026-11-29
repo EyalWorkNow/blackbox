@@ -1,6 +1,6 @@
 # Rollback resistance: external checkpoints of the revocation ledger (ROLLBACK)
 
-Status: **INTEGRATION_TESTED (local simulation only) · ADVERSARIAL_TESTED** (mutations, including the round-1 review fixes; see evidence) · AI_REVIEWED by one independent reviewer (round 1: H1, M1, M2, L1–L6 fixed). AI-authored, **not human-reviewed**.
+Status: **INTEGRATION_TESTED (local simulation only) · ADVERSARIAL_TESTED** (mutations, including both review rounds; see evidence) · AI_REVIEWED by one independent reviewer. Round 1: H1, M1, M2, L1–L6 fixed. Round 2: N1 scoped, N2–N5 and the L1 caveat fixed. AI-authored, **not human-reviewed**. Merged with DATA-05 (#21: `grant.create`, split receipt/state keys).
 
 - Code: `services/control/internal/checkpoint/`; hooks in `db/lifecycle.go` (`Lifecycle.Anchor`, `Notify`, `DisableAnchor`) and `db/reconcile.go` (`Reconciler.Anchor`, `DisableAnchor`); ledger INSERT trigger in `ledger/ledger.go`.
 - Tests: `TestAnchor` (unit), `TestS3ObjectLockWORM`, `TestBaoTransitSigner`, `TestRollbackAnchor` (integration).
@@ -20,6 +20,8 @@ The DATA-04 revocation ledger is an online authority, so a restore of the main d
   - **`Since`**: the entries after `prev.Seq` link from that hash, and their MACs verify.
 - **On failure** it refuses (`ErrRolledBack`). This covers a rolled-back ledger, a row-pasted ledger and a re-appended fork alike.
 - **Empty prefix:** refused unless `Bootstrap` is set. Otherwise a wrong bucket or deleted objects would make it sign whatever ledger it sees.
+  - Bootstrap is a **one-time human action**.
+  - On a ledger with entries it also needs `BootstrapHead`: the head hash a human inspected. Any other head is refused.
 - **Retention:** `Retain` must exceed the readers' `MaxAge`.
 - **Failed write:** a failed WORM put returns no checkpoint.
 
@@ -51,7 +53,19 @@ The DATA-04 revocation ledger is an online authority, so a restore of the main d
   - `MaxAge`, `MaxSkew` and `Refresh` must all be > 0, with `Refresh` ≤ `MaxAge`/4;
   - `Prefix` ends in `/`;
   - the ledger is set.
-- **Refresh concurrency.** One caller refreshes at a time, bounded by `Timeout` (default 2 s). The other callers use the cached state, still bounded by `MaxAge`. A slow WORM therefore does not stall decisions (review L3).
+- **Refresh concurrency (review L3, N3).**
+  - Every refresh, warm or cold, is **single-flight** and detached from the caller. Only its starter clears the flight.
+  - The monotonicity checks and the chain extension run inside it, so they always compare against the state after the previous extension.
+  - A **warm** caller never waits: it uses the cached state, bounded by `MaxAge`.
+  - A caller with nothing verified (cold, or after an integrity failure) waits for the in-flight refresh up to its **own ctx deadline**, then denies.
+- **Cold start (review N2).**
+  - The first refresh verifies the whole ledger from genesis. It is bounded by `ColdStartTimeout` (default 10 min), not by `Timeout` (default 2 s, which bounds warm refreshes).
+  - A timeout or outage before the first success is **not sticky**: the next call retries.
+  - Call `Anchor.Sync` at process start as a warm-up.
+- **Keys.** The anchor needs no ledger key. `checkpoint.HashChain` verifies sequence and hash links only, and the chain must end in a signed checkpoint hash. Decisions still use `TargetState`, authenticated with the DATA-05 **state key**.
+- **Split permissions (review N4).**
+  - If the ledger answers `ledger_target_state` but refuses the verification read with a permission error (42501), that is treated as an integrity failure (sticky deny), not as an outage.
+  - Any other read failure of the chain extension, with the state answer still working, is treated as an outage. The cached chain is then used until `MaxAge`, which extends the window to `MaxAge`.
 
 **Required, not optional (review M2).** `Lifecycle` and `Reconciler` refuse to decide or reconcile without an `Anchor` unless `DisableAnchor` is set explicitly. That flag is for tests and dev tools only. `cmd/bbkasdecide` requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only`: its anchor wiring is not implemented, so it runs without joint-rollback detection and says so.
 
@@ -75,14 +89,18 @@ All of these are shown in `TestRollbackAnchor`.
    - **During a writer, WORM or KMS outage:** up to `MaxAge`, then decisions close.
    - `TestRollbackAnchor/RESIDUAL_WINDOW` asserts the window.
 2. **Recent-but-not-newest checkpoint.** A cold reader shown an older but valid checkpoint younger than `MaxAge` (e.g. a WORM listing rewritten on the network path) accepts it. The window then grows to ≤ `MaxAge`. Use TLS to the WORM endpoint.
-3. **Ledger SQL operator.** An operator who can change the ledger's SQL functions or catalog (e.g. make `ledger_target_state` or the `VerifyPrefix` query lie), together with the ledger MAC key, is **out of scope**. Such an operator already breaks DATA-04's authority.
+3. **Main-DB rows that the ledger never saw (review N1).** The anchor protects ledger *facts*. On its own it does nothing against a DBA who INSERTs a **new** grant or membership row into the main DB: there is no ledger fact to compare.
+   - This is covered only together with DATA-05 (#21, merged into this branch): a grant is effective only with a `grant.create` / `grant.adopt` entry whose digest matches the row.
+   - **Remaining (DATA-05 F2(a)):** re-pointing a membership to another subject *before* the grant is created. Not closed here.
+   - The claims of this document are therefore scoped to **restore/backup operators and ledger row-level DML**.
+4. **Ledger SQL operator.** An operator who can change the ledger's SQL functions or catalog (e.g. make `ledger_target_state` or the `VerifyPrefix` query lie), together with the ledger MAC key, is **out of scope**. Such an operator already breaks DATA-04's authority.
    - Row-level DML, restores and pastes are in scope.
    - Without the MAC key, a forged `ledger_target_state` answer fails its MAC.
-4. **Anchor infrastructure.** An attacker who controls the WORM account (can delete locked objects or the whole account) or can use the signing key, **and** can roll back the databases.
-5. **Control-plane compromise.** The writer's credential can use the KMS key, and the control plane makes the decisions. Protection is against **DB and backup operators**, not against the control plane.
-6. **Dev tools** that set `DisableAnchor`.
-7. **Every anchor at once.** A rollback of DB, ledger, WORM and KMS together. Never claimed.
-8. **Already released.** Keys or plaintext already released stay released.
+5. **Anchor infrastructure.** An attacker who controls the WORM account (can delete locked objects or the whole account) or can use the signing key, **and** can roll back the databases.
+6. **Control-plane compromise.** The writer's credential can use the KMS key, and the control plane makes the decisions. Protection is against **DB and backup operators**, not against the control plane.
+7. **Dev tools** that set `DisableAnchor`.
+8. **Every anchor at once.** A rollback of DB, ledger, WORM and KMS together. Never claimed.
+9. **Already released.** Keys or plaintext already released stay released.
 
 ## 4. Availability and clocks
 
@@ -102,11 +120,12 @@ All of these are shown in `TestRollbackAnchor`.
 **Costs.**
 - The cold-start chain verification reads the whole ledger once per process.
 - Memory holds one fact per entry.
-- `VerifyPrefix` is one O(entries) scan inside the ledger DB per reconcile and per checkpoint write.
+- `VerifyPrefix` is one O(entries) scan inside the ledger DB per reconcile and per checkpoint write (review N5).
+- Writes are coalesced: at most one in flight plus one pending, however many appends `Notify` (`TestRollbackAnchor/N5`: 200 notifications → 3 checkpoints).
 - A decision adds no ledger round-trip, only an in-memory comparison.
 - Segment snapshots are the planned remedy when ledgers grow large (ponytail note in code).
 
-**Suggested defaults:** `interval` 10 s, `Refresh` 1 s, `Timeout` 2 s, `MaxAge` 60 s, `MaxSkew` 5 s.
+**Suggested defaults:** `interval` 10 s, `Refresh` 1 s, `Timeout` 2 s, `ColdStartTimeout` 10 min, `MaxAge` 60 s, `MaxSkew` 5 s.
 
 ## 5. Local simulation is NOT production proof
 The tests use these local stand-ins:

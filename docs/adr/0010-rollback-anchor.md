@@ -25,6 +25,9 @@
    - Deny if the checkpoint is unverifiable, goes backwards, is future-dated beyond `MaxSkew`, or is older than `MaxAge` (default 60 s).
    - Bounded staleness when WORM is unavailable: the cached checkpoint is used until `MaxAge`. One refresher at a time, bounded by `Timeout`.
    - The anchor is **required**. `DisableAnchor` is an explicit opt-out for tests and dev tools (review M2).
+   - Refreshes are single-flight. A cold start gets its own `ColdStartTimeout`, and its failures are not sticky.
+   - A permission error on the verification read is an integrity failure.
+   - The anchor needs no ledger key (`HashChain`). Decisions use the DATA-05 state key.
 3. **Tiny provider-independent interfaces.**
    - `WORM{PutOnce, First}`.
    - `Signer{Sign}`, plus local verification with a **pinned** public key.
@@ -49,7 +52,10 @@
   - an unmodified historical snapshot of the main DB and the ledger;
   - a restore modified at row level (pasted rows, edited or removed rows, re-appended forks).
 
-  DB and backup operators are covered, provided WORM and KMS are administered separately. Out of scope: an operator who can rewrite the ledger's SQL functions or catalog and holds the ledger MAC key.
+  Scope: **restore/backup operators and ledger row-level DML**, provided WORM and KMS are administered separately.
+  - Main-DB INSERT of a new grant is covered only together with DATA-05 (`grant.create`, #21, merged).
+  - Membership→subject re-pointing before grant creation remains open (DATA-05 F2(a)).
+  - Out of scope: an operator who can rewrite the ledger's SQL functions or catalog and holds the ledger key.
 - **Negative.**
   - Key releases now also depend on the WORM (bounded by `MaxAge`) and on the writer staying alive.
   - Each decision costs an in-memory comparison, plus a WORM list+get at most once per `Refresh`. That adds up to `Refresh` to the window.

@@ -16,7 +16,8 @@ Status: the procedures below are **DESIGNED**. Only the local setup (§2) has be
 | Anchor `Timeout` | 2 s | Bound on one refresh (WORM read + chain extension). The other callers use the cache meanwhile |
 | Anchor `Ledger` | ledger store with the MAC key | The chain is verified from genesis at process start. This costs one O(entries) read and memory |
 | Writer `ReaderMaxAge` | = Anchor `MaxAge` | `Retain` must exceed it |
-| Writer `Bootstrap` | `true` only for the very first run of a new ledger | With an empty prefix and no `Bootstrap`, the writer refuses (wrong bucket or deleted objects must not restart the chain) |
+| Writer `Bootstrap` | `true` only for the very first run, then removed | **One-time human action.** First inspect the ledger: verify the chain (`ledger.Store.Since(0)`), and compare its head with the latest ledger backups and the audit trail. On a ledger with entries, also set `BootstrapHead` to the inspected head hash; any other head is refused. With an empty prefix and no `Bootstrap`, the writer refuses. A wrong bucket or deleted objects must not restart the chain |
+| Anchor `ColdStartTimeout` | 10 min | Bounds the from-genesis verification at process start. Run `go anchor.Sync(ctx)` at startup to warm up; decisions deny until it completes |
 | Prefix | must end in `/` | |
 | Public key | pinned PEM in config | Never fetched from the KMS at runtime |
 

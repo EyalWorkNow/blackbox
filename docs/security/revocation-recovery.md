@@ -60,6 +60,7 @@ It does **not** recall keys or plaintext already released (directive §9). Revoc
 Periodically checkpoint `(seq, hash)` of the ledger head to **WORM storage**: S3 Object Lock in COMPLIANCE mode, in an account the tenant operator cannot administer, signed with a KMS key whose audit log is external. The reader verifies the chain from genesis up to the newest checkpoint, in its own memory. It refuses any ledger whose answer differs from that chain: a rollback, a row paste or a fork. It fails closed if the checkpoint store is unreachable for longer than a bound.
 - **Residual:**
   - a rollback within the checkpoint interval plus `Refresh`;
+  - main-DB INSERT of a new grant is covered only with DATA-05 `grant.create` (merged); membership re-pointing before grant creation remains (DATA-05 F2(a));
   - an attacker who controls the WORM account or the KMS key;
   - a ledger-SQL operator who can rewrite the ledger's functions or catalog and holds the MAC key.
 - **What we will never claim:** protection against a rollback of *every* anchor together.
