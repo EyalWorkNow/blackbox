@@ -82,7 +82,7 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 // append-only for the app (audit delivery path); leasing is the relay's job (GrantRelay).
 var appPrivileges = map[string]string{
 	"tenants":        "SELECT",
-	"workspaces":     "SELECT, INSERT, UPDATE",
+	"workspaces":     "SELECT, INSERT (tenant_id, id, name), UPDATE (name)", // ingestion_mode: owner only (DATA-03)
 	"memberships":    "SELECT, INSERT, UPDATE",
 	"devices":        "SELECT, INSERT, UPDATE",
 	"assets":         "SELECT, INSERT, UPDATE",

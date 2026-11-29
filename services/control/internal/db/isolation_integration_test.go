@@ -357,7 +357,7 @@ func TestTenantIsolation(t *testing.T) {
 		}{
 			{"insert row labelled B", `INSERT INTO bb.workspaces(tenant_id,name) VALUES($1,'x')`, []any{f.b.id}, []string{"42501"}},
 			{"A asset in B workspace", `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id) VALUES($1,$2,$3)`, []any{f.a.id, f.b.ws, f.a.mem}, []string{"23503"}},
-			{"A version of B asset", `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state) VALUES($1,$2,9,$3,decode(repeat('00',32),'hex'),0,'opaque_unscanned')`, []any{f.a.id, f.b.asset, randHex(32)}, []string{"23503"}},
+			{"A version of B asset", `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state) VALUES($1,$2,9,$3,decode(repeat('00',32),'hex'),0,'opaque_unscanned')`, []any{f.a.id, f.b.asset, randHex(32)}, []string{"23503", "42501"}}, // FK, or scan guard: B's workspace invisible
 			{"A grant to B member", `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.a.asset, f.b.mem}, []string{"23503"}},
 			{"A grant on B room", `INSERT INTO bb.grants(tenant_id,room_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.b.room, f.a.mem}, []string{"23503"}},
 			{"relabel own row to B", `UPDATE bb.assets SET tenant_id=$1, version=version+1 WHERE id=$2`, []any{f.b.id, f.a.asset}, []string{"42501"}},

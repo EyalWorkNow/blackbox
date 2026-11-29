@@ -56,6 +56,20 @@ Pre-review run (3× `-count`, 8 writers × 5 edits on one row): 181 / 168 / 181 
 (The first M2 attempt did not apply because of gofmt alignment, so it was re-run with a regex. Recorded so a "survived" mutation is never misread.)
 DATA-01/02 tests updated: asset UPDATEs bump `version` so each still fails only for the reason it tests.
 
+## Final review (2026-11-29, product-owner request) → fixes
+Exact guarantees and limits: `docs/security/data-guarantees.md`.
+| Finding | Fix | Test |
+|---|---|---|
+| App could un-revoke a grant (`revoked_at = NULL`), widen it, or extend expiry | `revocation_guard` (all roles) | `TestSecuritySensitiveUpdates/grants` |
+| App could reinstate a removed membership or swap its subject (takeover) | same | `/memberships` |
+| App could re-approve a revoked device, swap its key, or claim TPM assurance | same | `/devices` |
+| App could insert or mark content `clean` (quarantine/scan bypass) | `scan_state_guard`; verdict owner-only | `/scan_state_and_opaque_mode` |
+| App could classify content as opaque with no authorization | `workspaces.ingestion_mode` (owner-only column); publish rechecks the mode | same |
+| Publish into a tombstoned asset; lock order vs. lifecycle | asset locked first, must be `active` | same |
+| SECURITY DEFINER search_path hole (temp-schema shadowing) | merged review-2 (`0002`); my functions pinned `pg_catalog, pg_temp` | `TestReview2Catalog` |
+| No delivery mechanism, so no delivery claim was testable | `Relay` (lease, SKIP LOCKED, MaxAttempts, Batch, DeadLetters) | `TestOutboxDelivery` |
+Mutations M8–M13 (guard or check removed one at a time): every one fails the suite. Output is in the commit log of this PR.
+
 ## Review checklist
 - Concurrency: covered above. Retry: callers loop on `ErrConflict` / 40001; outbox idempotent. Cancellation: `pgx.BeginFunc` rolls back on ctx cancel.
 - Observability: outbox events carry ids + version only, no policy document (privacy). Upgrade: forward-only migration, additive triggers.

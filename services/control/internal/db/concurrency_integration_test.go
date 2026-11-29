@@ -212,7 +212,7 @@ func TestTransactionBoundaries(t *testing.T) {
 
 	newVersion := func(t *testing.T, seq int, scan string) (id string) {
 		t.Helper()
-		in(t, pool, f.a.id, func(tx pgx.Tx) error {
+		in(t, f.owner, f.a.id, func(tx pgx.Tx) error { // owner = scanner path: records the verdict
 			return tx.QueryRow(ctx, `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state)
 				VALUES((SELECT bb.current_tenant()),$1,$2,$3,decode(repeat('ab',32),'hex'),1,$4) RETURNING id`,
 				f.a.asset, seq, randHex(32), scan).Scan(&id)
@@ -221,6 +221,9 @@ func TestTransactionBoundaries(t *testing.T) {
 	}
 
 	t.Run("publication is once, atomic and immutable", func(t *testing.T) {
+		if err := exec(f.owner, f.a.id, `UPDATE bb.asset_versions SET scan_state='clean' WHERE id=$1`, f.a.version); err != nil {
+			t.Fatal(err) // seed is opaque in a scanned workspace: not publishable until the scanner says clean
+		}
 		ev0 := outbox(t, f.a.id, "version.published")
 		var wins, conflicts int
 		var mu sync.Mutex
