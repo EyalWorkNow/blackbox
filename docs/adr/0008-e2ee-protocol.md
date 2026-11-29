@@ -1,4 +1,4 @@
-# ADR-0007: Mobile ↔ desktop E2EE protocol
+# ADR-0008: Mobile ↔ desktop E2EE protocol
 
 - Status: **proposed. Requires human SEC approval** (E2EE-Q1..Q9 in `docs/security/e2ee-protocol.md` §13; MASTER_DIRECTIVE §18 "cryptographic approval")
 - Date: 2026-11-29

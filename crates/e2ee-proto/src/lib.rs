@@ -1,7 +1,7 @@
 //! BLACKBOX E2EE transport prototype.
 //!
 //! Status: **PROPOSED / prototype**. Not SEC-approved, not production code. See
-//! `docs/security/e2ee-protocol.md` and `docs/adr/0007-e2ee-protocol.md`.
+//! `docs/security/e2ee-protocol.md` and `docs/adr/0008-e2ee-protocol.md`.
 //!
 //! Rule: this crate invents no cryptography. All key exchange, AEAD and hashing is
 //! done by `snow` (Noise Protocol Framework rev 34). Device-identity signatures use

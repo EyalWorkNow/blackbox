@@ -9,7 +9,7 @@
 | Prototype | `crates/e2ee-proto` is **UNIT_TESTED** on `aarch64-apple-darwin` only. It is not IMPLEMENTED in any product component |
 | Track | E2EE |
 | Date / author | 2026-11-29, Claude agent |
-| Evidence | `docs/oss/e2ee-transport-qualification.md`; ADR-0007 (proposed); `crates/e2ee-proto` tests |
+| Evidence | `docs/oss/e2ee-transport-qualification.md`; ADR-0008 (proposed); `crates/e2ee-proto` tests |
 | Rule | No new cryptography. Primitives and handshakes come from the Noise Protocol Framework rev 34 (`snow` 0.10.0), RFC 9180 HPKE and platform P-256 ECDSA. This design only composes them: prologue contents, framing, policy, key storage |
 
 ## 1. Scope and trust boundaries
