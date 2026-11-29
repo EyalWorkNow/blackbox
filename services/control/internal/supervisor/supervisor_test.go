@@ -500,3 +500,10 @@ func TestAuditChainVerification(t *testing.T) {
 		t.Fatal("chain moved to another tenant still verifies")
 	}
 }
+
+// Re-review #3: an event VerifyApprovals cannot decode is a failure, not a skip.
+func TestVerifyApprovalsFailsClosedOnUndecodable(t *testing.T) {
+	if err := VerifyApprovals([]AuditEntry{{Seq: 1, Payload: []byte("{not json")}}, nil); err == nil {
+		t.Fatal("undecodable audit event was skipped")
+	}
+}

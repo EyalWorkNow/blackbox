@@ -885,3 +885,34 @@ func TestPGEnforcerBoundToTenant(t *testing.T) {
 		t.Fatalf("junk tokens added %d audit entries", len(after)-len(before))
 	}
 }
+
+// Re-review #10: PUBLIC EXECUTE cannot be revoked per schema by default
+// privileges, so every function in sup must be revoked from PUBLIC explicitly.
+// A later migration that forgets it fails here.
+func TestPGNoPublicExecuteInSup(t *testing.T) {
+	e := pgSetup(t)
+	rows, err := e.owner.Query(context.Background(), `
+		SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p
+		  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+		 WHERE n.nspname = 'sup' AND p.proname <> 'operation_sensitive'
+		   AND (p.proacl IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a
+		                                     WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var open []string
+	for rows.Next() {
+		var f string
+		if err := rows.Scan(&f); err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, f)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(open) > 0 {
+		t.Fatalf("sup functions executable by PUBLIC: %v", open)
+	}
+}

@@ -31,7 +31,7 @@ PostgreSQL schema sup ◄── role: enforcer, bound to ONE tenant ── Enfor
 3. `not_before ≤ now < expires_at` on the enforcement point's clock.
 4. The resource is in scope:
    - An entry matches exactly, or it ends in `/` and is a prefix of the resource.
-   - Resources containing `.` or `..` segments, invalid UTF-8, or control/format characters (Unicode Cc and Cf: NUL, bidi overrides and isolates, zero-width characters, BOM) are refused. The same applies to every subject, param and constraint, so what an approver is shown cannot hide characters. There is no normalisation (NFC); the digest is over the exact bytes.
+   - Resources containing `.` or `..` segments, invalid UTF-8, or control/format characters (Unicode Cc and Cf: NUL, bidi overrides and isolates, zero-width characters, BOM) are refused. The same applies to every subject, param and constraint, so an approver's view cannot contain invisible or reordering characters. Homoglyphs, unusual spaces (U+00A0, U+3000), combining marks and U+2028/U+2029 are still allowed; approver UIs must show the exact code points for security-relevant fields. There is no normalisation (NFC); the digest is over the exact bytes.
 5. The operation digest recomputed from the **actual** params equals the signed one. Any change to a parameter, the scope, a constraint, the subject, the operation, the tenant or the policy version therefore fails.
 6. For a sensitive operation:
    - The embedded approval verifies under an **unrevoked approver key registered in this tenant**.

@@ -139,7 +139,10 @@ type KeyLookup func(tenant, keyID string) (subject string, pub ed25519.PublicKey
 func VerifyApprovals(entries []AuditEntry, keys KeyLookup) error {
 	for _, e := range entries {
 		ev, err := DecodeEvent(e.Payload)
-		if err != nil || ev.Kind != "approve" {
+		if err != nil {
+			return fmt.Errorf("audit: undecodable event at seq %d: %w", e.Seq, err) // fail closed
+		}
+		if ev.Kind != "approve" {
 			continue
 		}
 		var d struct {

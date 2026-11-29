@@ -11,7 +11,10 @@
 -- tenants.
 
 CREATE SCHEMA sup;
-ALTER DEFAULT PRIVILEGES IN SCHEMA sup REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+-- PUBLIC EXECUTE on new functions cannot be revoked per schema (ALTER DEFAULT
+-- PRIVILEGES IN SCHEMA only adds to the global defaults). Every sup function is
+-- revoked from PUBLIC explicitly below, and TestPGNoPublicExecuteInSup fails if a
+-- later migration adds one that is not.
 
 -- Closed operation vocabulary; MUST equal supervisor.operations (tested).
 CREATE FUNCTION sup.operation_sensitive(p_op text) RETURNS boolean
