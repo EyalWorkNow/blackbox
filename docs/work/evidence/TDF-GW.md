@@ -132,6 +132,13 @@ ALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U).
 --- PASS: TestEnterpriseDemo (56.49s)
 ent-demo: exit 0
 ```
+Demo-level mutants re-run after rev 2 (`MUTANTS=M6,M4,M10 ... make ent-mutation`, 3/3 killed):
+```
+mutation M4: KILLED at step T5 (FAIL [T5] admin client cert on the re-check endpoint -> HTTP 401)
+mutation M6: KILLED at step G5 (FAIL [G5] attacker-signed token claiming sub=alice ... -> HTTP OK capability=issued; release attempt -> HTTP 200 permit=true dek_share_bytes=32)
+mutation M10: KILLED at step G0 (FAIL [G0] ... NON-gateway client cert (bb-ent-admin) -> HTTP OK capability=issued)
+```
+M1, M2, M7, M8, M9 were run before rev 2 (table above); the lines they mutate are unchanged by rev 2.
 `make integration IT=bb-b-it IT_PG_PORT=56236 IT_S3_PORT=56238`: all packages ok (db 54 s, includes the catalog check that
 every SECURITY DEFINER function pins `search_path = pg_catalog, pg_temp`, which caught a first draft of migration 0006).
 
