@@ -90,3 +90,18 @@ Mutations:
 - **R9** (grant.revoke fact ignored) → `TestLedgerPermits: grant revoked: got true want false`.
 
 Full suite after the change: `ok …/internal/db 25.166s`, and `make ci` green.
+
+## Multi-tenant purge scheduler
+`make integration IT_ARGS="-run TestPurgeScheduler"` → ok. The test covers:
+- 2 due assets across 2 tenants are started.
+- Held, not-due and live assets are untouched.
+- Dry run changes nothing.
+- `Max=1` caps a run.
+- A second run is a no-op.
+- A hold placed after listing is honoured by the database.
+
+The listing role is refused (42501) on: other columns, other tables, UPDATE, the ledger key, and `apply_entry`.
+
+Mutations:
+- **R10** (full SELECT for the role) → `SELECT owner_id … want 42501, got ""`.
+- **R11** (guard not widened) → `due=[]`.

@@ -270,15 +270,15 @@ func TestTenantIsolation(t *testing.T) {
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
-			case "outbox_relay": // role oids of relay roles, readable by design (policy input)
+			case "outbox_relay", "purge_scheduler": // role oids, readable by design (policy input)
 			default:
 				if !rls || !force || !restrictive {
 					t.Errorf("%s: rls=%v force=%v restrictive=%v", name, rls, force, restrictive)
 				}
 			}
 		}
-		if seen != len(tenantTables)+7 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+7, seen)
+		if seen != len(tenantTables)+8 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+8, seen)
 		}
 	})
 

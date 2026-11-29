@@ -92,7 +92,7 @@ Nothing in this lifecycle deletes rows: no DELETE privilege for the app, asset r
 - **Key lifecycle** (rotation, custody, destruction records) is CRYPTO-03/04. This document makes no claim about it.
 
 ## 6. Not built yet (downstream)
-- A cross-tenant scheduler that finds due purges (needs a sanctioned cross-tenant role like the outbox relay; OPS).
+- ~~Cross-tenant purge scheduler~~ **done** (`0005_purge_scheduler.sql`, `scheduler.go`, `TestPurgeScheduler`). A dedicated listing role sees 6 lifecycle columns of all tenants and nothing else. Each purge still goes through the ledger and is re-validated under the lock. It has `Max` and `DryRun` and is idempotent. Still open: running it on a schedule (OPS), and alerting on `Failed`.
 - Storage reconciliation of orphans, e.g. after `confirm_object_deleted` was called without a real delete (STORAGE-04).
 - A dedicated storage-worker role. Today `bb_app` may append `version.object_deleted` without deleting, so a compromised app could leave an orphan. That is not exposure: the decision function denies it.
 - Storage keys are `<tenant_id>/<object_key>`, derived by the DB under RLS. The upload path (STORAGE-01) must write the same layout.
