@@ -33,7 +33,7 @@ func dsnFor(base, dbName, user, pass string) (string, error) {
 
 func devBootstrap(ctx context.Context, out io.Writer) error {
 	e, err := need("BBKD_SUPER_DSN", "BBKD_OWNER_PASSWORD", "BBKD_APP_PASSWORD", "BBKD_LEDGER_OWNER_PASSWORD", "BBKD_LEDGER_WRITER_PASSWORD",
-		"BBKD_SCOPE_KEY", "BBKD_LEDGER_KEY", "BBKD_IDP_ISSUER", "BB_TENANT_A", "BB_TENANT_B", "BB_ALICE_SUB", "BB_BOB_SUB", "BB_CAROL_SUB")
+		"BBKD_SCOPE_KEY", "BBKD_LEDGER_KEY", "BBKD_LEDGER_STATE_KEY", "BBKD_IDP_ISSUER", "BB_TENANT_A", "BB_TENANT_B", "BB_ALICE_SUB", "BB_BOB_SUB", "BB_CAROL_SUB")
 	if err != nil {
 		return err
 	}
@@ -42,6 +42,10 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	lk, err := hexKey("BBKD_LEDGER_KEY", e["BBKD_LEDGER_KEY"])
+	if err != nil {
+		return err
+	}
+	lsk, err := hexKey("BBKD_LEDGER_STATE_KEY", e["BBKD_LEDGER_STATE_KEY"])
 	if err != nil {
 		return err
 	}
@@ -65,12 +69,13 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 	base := e["BBKD_SUPER_DSN"]
 	ownerDSN, _ := dsnFor(base, "blackbox", "bb_owner", e["BBKD_OWNER_PASSWORD"])
 	lgownDSN, _ := dsnFor(base, "bb_ledger", "bb_lgown", e["BBKD_LEDGER_OWNER_PASSWORD"])
+	lgwDSN, _ := dsnFor(base, "bb_ledger", "bb_lgw", e["BBKD_LEDGER_WRITER_PASSWORD"])
 
 	lc, err := pgx.Connect(ctx, lgownDSN)
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lk), ledger.GrantWriter(ctx, lc, "bb_lgw")); err != nil {
+	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lk), ledger.SetStateKey(ctx, lc, lsk), ledger.GrantWriter(ctx, lc, "bb_lgw")); err != nil {
 		lc.Close(ctx)
 		return err
 	}
@@ -99,6 +104,12 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 	}
 	defer owner.Close()
 	sc := db.Scoper{Key: sk, TTL: 30 * time.Second}
+	lw, err := pgxpool.New(ctx, lgwDSN)
+	if err != nil {
+		return err
+	}
+	defer lw.Close()
+	life := db.Lifecycle{Sc: sc, Pool: owner, Ledger: ledger.Store{Pool: lw}} // grants are created through the ledger (DATA-05)
 	iss := e["BBKD_IDP_ISSUER"]
 	type seeded struct{ ws, owner, member, asset, grant string }
 	seed := func(tenant, slug, ownerSub, memberSub string) (s seeded, err error) {
@@ -129,9 +140,11 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 					return err
 				}
 			}
-			return errors.Join(
-				q(&s.asset, `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id,classification) VALUES($1,$2,$3,'confidential') RETURNING id::text`, tenant, s.ws, s.owner),
-				q(&s.grant, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}') RETURNING id::text`, tenant, s.asset, s.owner))
+			if err := q(&s.asset, `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id,classification) VALUES($1,$2,$3,'confidential') RETURNING id::text`, tenant, s.ws, s.owner); err != nil {
+				return err
+			}
+			s.grant, err = life.CreateGrantTx(ctx, tx, tenant, db.GrantSpec{Asset: s.asset, Membership: s.owner, Actions: []string{"view"}})
+			return err
 		})
 		return
 	}
