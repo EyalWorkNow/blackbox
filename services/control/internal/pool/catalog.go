@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 )
 
@@ -23,7 +24,7 @@ import (
 // expects $1 = membership id, $2 = is-admin.
 const visibleAsset = `(a.lifecycle <> 'purged' AND ($2::bool OR (a.lifecycle = 'active' AND (a.owner_id = $1::uuid OR EXISTS (
 	SELECT 1 FROM bb.grants g WHERE g.asset_id = a.id AND g.membership_id = $1::uuid
-	  AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'metadata' = ANY (g.actions))))))`
+	  AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'metadata' = ANY (g.actions))))))`
 
 type Workspace struct {
 	ID   string `json:"id"`
@@ -463,8 +464,18 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if _, err := loadAsset(ctx, tx, a, asset); err != nil {
 		return err
 	}
-	g, err := insertAssetGrant(ctx, tx, asset, in.MembershipID, in.Actions, in.ExpiresAt)
+	spec := db.GrantSpec{Asset: asset, Membership: in.MembershipID, Actions: in.Actions}
+	if in.ExpiresAt != nil {
+		spec.ExpiresAt = *in.ExpiresAt
+	}
+	id, err := s.Life.CreateGrantTx(ctx, tx, a.TenantID, spec) // ledgered (grant.create); the wrapper abandons it if the tx fails
 	if err != nil {
+		return err
+	}
+	a.fx.created = append(a.fx.created, id)
+	g := Grant{}
+	if err := tx.QueryRow(ctx, `SELECT id::text, asset_id::text, membership_id::text, actions, expires_at, revoked_at FROM bb.grants WHERE id = $1`, id).
+		Scan(&g.ID, &g.AssetID, &g.MembershipID, &g.Actions, &g.ExpiresAt, &g.RevokedAt); err != nil {
 		return err
 	}
 	if err := audit(ctx, tx, a, "grant.create", "grant", g.ID); err != nil {
@@ -474,17 +485,3 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	return nil
 }
 
-// insertAssetGrant is the ONLY place in Go that inserts into bb.grants (the
-// other is the room grant inside pool.redeem_invitation). When grant creation
-// becomes a ledgered change (grant.create, Lifecycle.CreateGrant), this
-// function switches to it; callers do not change. The grantee must be an
-// active membership of the current tenant (RLS + status), else NOT_FOUND.
-func insertAssetGrant(ctx context.Context, tx pgx.Tx, asset, membership string, actions []string, expires *time.Time) (Grant, error) {
-	g := Grant{}
-	err := tx.QueryRow(ctx, `INSERT INTO bb.grants(tenant_id, asset_id, membership_id, actions, expires_at)
-		SELECT (SELECT bb.current_tenant()), $1, m.id, $3, $4 FROM bb.memberships m WHERE m.id = $2 AND m.status = 'active'
-		FOR SHARE OF m
-		RETURNING id::text, asset_id::text, membership_id::text, actions, expires_at, revoked_at`,
-		asset, membership, actions, expires).Scan(&g.ID, &g.AssetID, &g.MembershipID, &g.Actions, &g.ExpiresAt, &g.RevokedAt)
-	return g, err
-}

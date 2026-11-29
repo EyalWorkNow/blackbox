@@ -263,7 +263,7 @@ func TestPoolRedeemR1Adversarial(t *testing.T) {
 		}
 	})
 
-	t.Run("no role escalation: an existing member keeps its role and gets only the room grant", func(t *testing.T) {
+	t.Run("no role escalation: an existing member keeps its role; the function itself creates no grant", func(t *testing.T) {
 		_, h4 := invite(room, "acme-analyst@example.test")
 		p := db.Principal{SubjectID: e.subject(t, "acme-analyst"), Email: "acme-analyst@example.test", EmailVerified: true, StepUp: true}
 		if n := redeemIn(t, h4, bind(e.sc, p)); n != 1 {
@@ -277,9 +277,11 @@ func TestPoolRedeemR1Adversarial(t *testing.T) {
 				Scan(&role, &memberships); err != nil {
 				return err
 			}
-			return tx.QueryRow(ctx, `SELECT actions FROM bb.grants WHERE room_id = $1 AND membership_id = $2`, room, analyst).Scan(&actions)
+			// DATA-05: the room grant is created by the API (Lifecycle.CreateGrantTx, fixed
+			// actions {metadata, view}) in the same transaction, never by the SQL function.
+			return tx.QueryRow(ctx, `SELECT coalesce(array_agg(a), '{}') FROM bb.grants g, unnest(g.actions) a WHERE room_id = $1 AND membership_id = $2`, room, analyst).Scan(&actions)
 		})
-		if err != nil || role != "member" || memberships != 1 || strings.Join(actions, ",") != "metadata,view" {
+		if err != nil || role != "member" || memberships != 1 || len(actions) != 0 {
 			t.Fatalf("role %s, memberships %d, actions %v (%v)", role, memberships, actions, err)
 		}
 		// and the runtime role cannot change a role directly

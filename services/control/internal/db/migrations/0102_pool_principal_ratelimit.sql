@@ -102,12 +102,12 @@ DROP FUNCTION pool.redeem_invitation(bytea, uuid, text, boolean, boolean, boolea
 -- Every refusal returns zero rows (no oracle) and, for a known token and an
 -- authentic assertion, records a deny event with a reason code in the inviting
 -- tenant. 'nda_required' goes only to the rightful, strongly authenticated invitee.
--- On success, atomically: invitation redeemed, guest membership (if none; an
--- existing membership keeps its role, nothing is ever upgraded), room grant
--- {metadata, view}, NDA acceptance, audit events.
---
--- The grant INSERT below is the only direct grant insert in SQL; it moves to the
--- ledgered grant.create path when DATA-04 adds it (see D-pool-rooms.md).
+-- On success: invitation redeemed, guest membership (if none; an existing
+-- membership keeps its role, nothing is ever upgraded), NDA acceptance, audit
+-- events. The room grant {metadata, view} is NOT created here: since DATA-05 a
+-- grant needs a grant.create ledger entry, so the API creates it in the SAME
+-- transaction right after this call (Lifecycle.CreateGrantTx); if that fails
+-- the whole redemption rolls back.
 CREATE FUNCTION pool.redeem_invitation(p_token_sha256 bytea, p_nda_accepted boolean, p_correlation text)
   RETURNS TABLE (r_status text, r_tenant uuid, r_room uuid, r_membership uuid, r_invitation uuid)
   LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -192,8 +192,6 @@ BEGIN
               pool.audit_event(inv.tenant_id, 'guest', mem.id, 'membership.create', 'membership', mem.id, p_correlation),
               'membership.create:' || mem.id::pg_catalog.text);
     END IF;
-    INSERT INTO bb.grants(tenant_id, room_id, membership_id, actions)
-    VALUES (inv.tenant_id, inv.room_id, mem.id, ARRAY['metadata', 'view']);
     IF nda IS NOT FALSE THEN
       INSERT INTO pool.nda_acceptances(tenant_id, room_id, membership_id, invitation_id)
       VALUES (inv.tenant_id, inv.room_id, mem.id, inv.id);

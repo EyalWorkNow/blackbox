@@ -18,7 +18,7 @@ muts = [
  ("M5 no deny audit for redemptions (SQL)", C+"internal/db/migrations/0102_pool_principal_ratelimit.sql", "      INSERT INTO bb.outbox(tenant_id, kind, payload, idem_key)\n      SELECT inv.tenant_id, 'audit.event', e, 'deny:' || (e ->> 'event_id')\n        FROM pool.audit_deny(inv.tenant_id, CASE WHEN mem.role IS NULL OR mem.role = 'guest' THEN 'guest' ELSE 'user' END,\n                             coalesce(mem.id, who.subject), 'invitation.redeem', 'invitation', inv.id, reason, p_correlation) e;\n", ''),
  ("M6 invitation not single-use (SQL)", C+"internal/db/migrations/0102_pool_principal_ratelimit.sql", "      WHEN inv.redeemed_at IS NOT NULL THEN 'INVITATION_USED'\n", ''),
  ("M7 invitation never expires (SQL)", C+"internal/db/migrations/0102_pool_principal_ratelimit.sql", "      WHEN inv.expires_at <= pg_catalog.now() THEN 'INVITATION_EXPIRED'\n", ''),
- ("M8 no fail-closed authz check", C+"internal/pool/service.go", '\t\t\t\tif !ready {\n\t\t\t\t\treturn db.ErrAuthzPending\n\t\t\t\t}\n', ''),
+ ("M8 no fail-closed authz check", C+"internal/pool/service.go", '\t\t\tif !ready {\n\t\t\t\treturn db.ErrAuthzPending\n\t\t\t}\n', ''),
  ("M9 tombstone/restore not applied", C+"internal/pool/lifecycle.go", '\ta.track(kind, id, "")\n', ''),
  ("M10 retention floor not set", C+"internal/pool/catalog.go", '\ta.track(ledger.AssetRetention, id, micros(floor))\n', '\t_, _ = floor, ledger.AssetRetention\n'),
  ("M11 member removal not applied", C+"internal/pool/lifecycle.go", '\ta.track(ledger.MembershipState, id, "removed")\n', ''),
@@ -35,6 +35,8 @@ muts = [
  ("M22 guest limiter fails open", C+"internal/pool/service.go", '\t\t\t\t\treturn fail(apierr.DependencyUnavailable)\n', '\t\t\t\t\terr = nil\n'),
  ("M23 redeem limiter fails open", C+"internal/pool/limit.go", '\tcase err != nil && l.FailOpen:\n', '\tcase err != nil:\n'),
  ("M24 tracked change not pre-checked/applied in the request tx (OpTx skipped)", C+"internal/pool/service.go", '\t\t\t\tif _, err := s.Life.OpTx(ctx, tx, tid, op.kind, op.target, op.detail); err != nil {\n', '\t\t\t\tif _, err := op.kind, error(nil); err != nil {\n'),
+ ("M25 unledgered asset grant counts (created_seq filter dropped)", C+"internal/pool/catalog.go", "\t  AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL", "\t  AND g.revoked_at IS NULL"),
+ ("M26 unledgered room grant counts (created_seq filter dropped in roomAccess)", C+"internal/pool/rooms.go", [("\t\t            AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions)))))`,", "\t\t            AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions)))))`,")], None)
 ]
 only = sys.argv[2:] 
 for name, f, old, new in muts:
@@ -46,7 +48,7 @@ for name, f, old, new in muts:
         mut = mut.replace(o, n)
     open(f, "w").write(mut)
     try:
-        cmd = ["go", "test", "-count=1", "-tags", "integration", "-run", "TestDataPoolE2E|TestPoolRestore|TestPoolRedeemR1Adversarial|TestPoolRateLimiterDistributed|TestPoolLimiterFailsClosed|TestPoolRemovalOrdered|TestPoolConcurrency|TestStepUp", "-timeout", "300s", "./services/control/cmd/control/", "./services/control/internal/auth/"]
+        cmd = ["go", "test", "-count=1", "-tags", "integration", "-run", "TestDataPoolE2E|TestPoolRestore|TestPoolRedeemR1Adversarial|TestPoolRateLimiterDistributed|TestPoolLimiterFailsClosed|TestPoolRemovalOrdered|TestPoolConcurrency|TestPoolGrantWithoutLedgerEntryDenies|TestStepUp", "-timeout", "300s", "./services/control/cmd/control/", "./services/control/internal/auth/"]
         p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
         out = p.stdout + p.stderr
         fails = [l.strip() for l in out.splitlines() if l.strip().startswith("--- FAIL")]

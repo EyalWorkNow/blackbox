@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -109,6 +110,7 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	h := sha256.Sum256([]byte(in.Token))
 	var status, tenant, room, mem *string
 	refused := false
+	grant := ""
 	// A refusal is zero rows, not an error: the transaction must COMMIT so the
 	// deny event the function wrote into the inviting tenant is kept.
 	err := pgx.BeginFunc(r.Context(), s.DB, func(tx pgx.Tx) error {
@@ -124,8 +126,22 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 			refused = true
 			return nil
 		}
+		if err != nil || *status != "ok" {
+			return err
+		}
+		// DATA-05: the room grant needs a grant.create ledger entry. Same
+		// transaction, scoped to the tenant the function derived from the token;
+		// nothing fallible follows but COMMIT.
+		if err := s.Scoper.BindTenant(r.Context(), tx, *tenant); err != nil {
+			return err
+		}
+		grant, err = s.Life.CreateGrantTx(r.Context(), tx, *tenant, db.GrantSpec{Room: *room, Membership: *mem, Actions: []string{"metadata", "view"}})
 		return err
 	})
+	if err != nil && grant != "" {
+		s.abandon(r.Context(), *tenant, []string{grant}, corrID(w))
+		err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
+	}
 	switch {
 	case err != nil:
 		s.writeErr(w, r, err)

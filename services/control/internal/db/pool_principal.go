@@ -66,6 +66,25 @@ func (s Scoper) BindPrincipal(ctx context.Context, tx pgx.Tx, p Principal) error
 	return err
 }
 
+// BindTenant scopes an already open transaction to tenantID, exactly as
+// InTenant does for a new one (token bound to this backend and transaction).
+// For a transaction that learns its tenant from the database itself (the
+// invitation redemption); tenantID must come from the database, never from a
+// client.
+func (s Scoper) BindTenant(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	var pid uint32
+	var xs int64
+	if err := tx.QueryRow(ctx, bindingSQL).Scan(&pid, &xs); err != nil {
+		return err
+	}
+	tok, err := s.tokenFor(tenantID, pid, xs)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, tok)
+	return err
+}
+
 // CheckTx validates one tracked change under the target's row lock without
 // recording anything (bb.apply_entry mode 'check'). Callers with several
 // changes check all of them first, then OpTx each, so nothing fallible but

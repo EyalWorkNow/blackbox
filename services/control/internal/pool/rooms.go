@@ -65,7 +65,7 @@ func roomAccess(ctx context.Context, tx pgx.Tx, a actor, room string) error {
 		r.state <> 'closed'
 		AND EXISTS (SELECT 1 FROM pool.room_versions v WHERE v.room_id = r.id AND v.published_at IS NOT NULL)
 		AND EXISTS (SELECT 1 FROM bb.grants g WHERE g.room_id = r.id AND g.membership_id = $2
-		            AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions)))))`,
+		            AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions)))))`,
 		room, a.MembershipID, a.IsAdmin()).Scan(&ok)
 	if err != nil {
 		return err
@@ -176,7 +176,7 @@ func (s *Service) listRooms(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 		r.state <> 'closed'
 		AND EXISTS (SELECT 1 FROM pool.room_versions v WHERE v.room_id = r.id AND v.published_at IS NOT NULL)
 		AND EXISTS (SELECT 1 FROM bb.grants g WHERE g.room_id = r.id AND g.membership_id = $1
-		            AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions)))
+		            AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions)))
 		ORDER BY r.name, r.id LIMIT 200`, a.MembershipID, a.IsAdmin())
 	if err != nil {
 		return err

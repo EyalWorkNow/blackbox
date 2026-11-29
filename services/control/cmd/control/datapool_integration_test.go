@@ -526,7 +526,7 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatalf("after revoke: %s", r.raw)
 		}
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/grants/"+gID+"/revoke", nil), 404, "NOT_FOUND") // once
-		if k := e.ledgerKinds(t, gID); !slices.Equal(k, []string{"grant.revoke"}) {
+		if k := kindsOnly(e.ledgerKinds(t, gID)); !slices.Equal(k, []string{"grant.create", "grant.revoke"}) {
 			t.Fatalf("revocation not in the ledger exactly once: %v", k)
 		}
 		// no path around the ledger: the runtime role cannot touch tracked columns
@@ -980,7 +980,7 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatalf("revoked guest still lists %s", l.raw)
 		}
 		e.want(t, e.do(t, "investor-two", "POST", "/v1/rooms/"+roomID+"/questions", map[string]any{"body": "still here?"}), 404, "NOT_FOUND")
-		if k := e.ledgerKinds(t, gs[0].(string)); !slices.Equal(k, []string{"grant.revoke"}) {
+		if k := kindsOnly(e.ledgerKinds(t, gs[0].(string))); !slices.Equal(k, []string{"grant.create", "grant.revoke"}) {
 			t.Fatalf("guest revocation ledger %v", k)
 		}
 		e.want(t, e.do(t, "acme-admin", "POST", rv, nil), 404, "NOT_FOUND")                             // nothing left to revoke
@@ -1197,6 +1197,17 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Logf("%-16s acme rows=%d, globex own=%d, foreign-visible-to-globex=%d", tbl, acmeRows, own, foreign)
 		}
 	})
+}
+
+// kindsOnly drops the detail of grant.create entries (the material digest):
+// DATA-05 records every grant's creation in the ledger.
+func kindsOnly(k []string) []string {
+	for i, x := range k {
+		if strings.HasPrefix(x, "grant.create:") {
+			k[i] = "grant.create"
+		}
+	}
+	return k
 }
 
 func sortedOf(v ...string) []string { slices.Sort(v); return v }

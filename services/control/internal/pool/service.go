@@ -246,8 +246,9 @@ type actor struct {
 // continuation that writes the response. A continuation must not write
 // anything (audit events belong in the handler, before the change).
 type effects struct {
-	ops  []trackedOp
-	then tenantHandler
+	ops     []trackedOp
+	then    tenantHandler
+	created []string // grants created with Lifecycle.CreateGrantTx: abandoned if the transaction fails
 }
 
 type trackedOp struct{ kind, target, detail string }
@@ -387,6 +388,10 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			}
 			return nil
 		})
+		if err != nil {
+			s.abandon(ctx, tid, fx.created, corrID(w))
+			appended = appended || len(fx.created) > 0
+		}
 		if err != nil && appended && !errors.Is(err, db.ErrOutcomeUnknown) {
 			err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
 		}
@@ -396,6 +401,16 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			return
 		}
 		resp.flush(w) // only after COMMIT: a failed commit never leaks a success body
+	}
+}
+
+// abandon records in the ledger that grants created in a transaction that did
+// not commit must never become effective (DATA-05 AbandonGrant).
+func (s *Service) abandon(ctx context.Context, tenant string, grants []string, corr string) {
+	for _, g := range grants {
+		if err := s.Life.AbandonGrant(context.WithoutCancel(ctx), tenant, g); err != nil {
+			s.Log.Error("abandoning grant failed: its create entry stays in the ledger", "correlation_id", corr, "grant", g, "err", err)
+		}
 	}
 }
 
