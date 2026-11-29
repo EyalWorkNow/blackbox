@@ -48,11 +48,12 @@ Local result (final tree): vitest `23 passed`; cargo: lib `33 passed`, capabilit
 |---|---|---|
 | Windows CI run 1: `ipc_acl` exe exited `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND` | tauri-build embeds the Common-Controls-v6 manifest into the main binary only; test executables linking the app lack it | `build.rs` embeds `windows-app-manifest.xml` into every linked target (`/MANIFEST:EMBED /MANIFESTINPUT`, `/WX`) |
 | Isolation pattern broke IPC in the real WebView (macOS: no `get_state` event; Windows CI run 2: only `open allow`, forensic step failed) | explicit `frame-src isolation: http://isolation.localhost` overrode the origin Tauri appends to `default-src` for its isolation frame | `frame-src` removed (frames now governed by `default-src 'none'` + Tauri's isolation origin); test asserts it stays absent. Diagnosed by bisecting builds: without isolation → works; isolation + pass-through hook → broken; isolation without `frame-src` → works; real hook without `frame-src` → works |
+| Per-run WebView2 folder survived a graceful close on Windows (DESKTOP-03) | wipe ran while WebView2 processes held files | wipe after `run_return`, bounded retries (b9d673c) |
 | Parallel ACL tests shared one picker counter | test bug | separate counters |
 | gitleaks `generic-api-key` on a fake 32-hex token literal in `isolation.test.ts` (commit `d253eee`), failing the `secrets` job for all PRs (reported by workstream A) | high-entropy literal in a fixture | fixtures now built at runtime (`"0a".repeat(16)`); `gitleaks dir apps/desktop` → `no leaks found`. History not rewritten; the existing commit is left for the product owner to decide |
 
 ## 6. Windows CI
-See the PR checks for the final run; results of each run are recorded in [C-desktop.md](../workstreams/C-desktop.md) §7.
+Final run 46288810107 on commit b9d673c: `desktop-windows` **pass** (cargo test lib 35, capabilities 5, denied_open 6, ipc_acl 6, session_forensics 1; vitest; Tauri build of unsigned NSIS + MSI; real WebView2 reached `get_state` and `take_document` through the isolation frame), `desktop-linux` **pass** (fmt, clippy `-D warnings`, tests, `cargo audit`: 0 vulnerabilities, 3 informational warnings). History of failing runs: [C-desktop.md](../workstreams/C-desktop.md) §7.
 - Capture exclusion read-back on the runner (`windows-2025`, run 46286356071): `capture-exclusion status on this host: Active (affinity read-back = 0x11)`. This shows only that the API accepted and reported the flag on that VM. No capture tool was run; **no screenshot protection is claimed**.
 
 ## 7. Not proven / residual

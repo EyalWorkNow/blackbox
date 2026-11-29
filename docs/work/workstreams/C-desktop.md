@@ -73,3 +73,14 @@ The helper boundary is the integration point with workstream B: `packages/contra
 7. Crash-dump policy beyond the per-user WER exclusion (LocalDumps, third-party handlers); pagefile/hibernation guidance for managed endpoints (VIEW-03).
 8. Fuzzing of the helper output parser and path validator (QA-02).
 9. Independent AI review and human SEC review of this workstream.
+
+## 7. CI run log (PR #6, GitHub-hosted runners)
+
+| Run | Commit | desktop-linux | desktop-windows | Notes |
+|---|---|---|---|---|
+| 46285742810 | 09e3fe4 | pass | **fail** | `ipc_acl` test exe `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND` (missing Common-Controls manifest in test binaries) → fixed in d253eee |
+| 46286356071 | d253eee | pass | **fail** | tests, Tauri build, association check pass; forensic step failed because explicit `frame-src` broke the isolation frame (no `get_state` from the real WebView) → fixed in 1ea2a3f. `secrets` fails from here on: gitleaks `generic-api-key` on a fake token literal added in d253eee (history not rewritten, product owner to decide) |
+| 46287532003 | 1ea2a3f | pass | **fail** | real WebView now reaches IPC (`get_state`, `take_document served`), marker scan CLEAN, but the per-run WebView2 folder survived a graceful close → fixed in b9d673c (wipe after `run_return`, bounded retries) |
+| 46288810107 | b9d673c | **pass** | **pass** | cargo test 35+5+6+6+1 passed on Windows; capture read-back `Active (0x11)`; unsigned NSIS + MSI built; association present; real app: `open allow`, `get_state`, `take_document served`, `session wipe ok`, container hash unchanged, after-exit scan `CLEAN` |
+
+`ci-ok` does not depend on the desktop jobs (the existing gate was left unchanged; whether to add them is a branch-protection decision for the owner). `ci-ok` currently fails only because of `secrets` (above).
