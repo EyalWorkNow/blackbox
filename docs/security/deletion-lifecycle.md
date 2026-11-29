@@ -16,7 +16,7 @@ active ⇄ archived ─┐
 | purging | no | **no** (BB409) | being deleted |
 | purged | no, forever | no | no object in storage; only the minimal asset row, grants and audit events remain |
 
-The transition table is enforced by a trigger for **every role**, including the owner and the reconciler. The app has no column privilege on `lifecycle`; every transition goes through `bb.tombstone_asset / restore_asset / begin_purge / confirm_object_deleted`. All of them lock the asset row first, the same order as `publish_version`.
+The transition table is enforced by a trigger for **every role**, including the owner and the reconciler. **Every tracked change** (lifecycle, legal hold, retention, grant revocation/expiry, membership status, device state, offboarding) goes through a single function, `bb.apply_entry`, and requires a ledger receipt (§4). `bb_app` has no UPDATE privilege on any tracked column. The target row is always locked first (the same order as `publish_version`), then `bb.ledger_applied`.
 
 ## 2. Retention, legal hold, purge
 - **Records retention** `assets.retain_until`: tombstone and purge are refused before it (BB425). Non-owners can only extend it.
@@ -40,19 +40,26 @@ Nothing in this lifecycle deletes rows: no DELETE privilege for the app, asset r
 
 **Mechanism.**
 1. **Authoritative ledger.** A separate database, append-only (trigger, all non-superuser roles), contiguous `seq`, SHA-256 hash chain, plus a ledger identity (`ledger_id`). It must have its own backup lineage and a retention **longer than the longest main-DB backup retention** (`tenants.backup_retention`, default 35 days). There is no pruning yet.
-2. **Ledger before commit.** Every revocation (grant, membership, device), lifecycle change (tombstone, restore, purge start/end), hold change and offboarding is decided and row-locked in the main DB. It is then appended to the ledger, durable, and only then committed in the main DB. A crash can leave the ledger ahead of the DB, never behind it.
+2. **Receipts: the ledger cannot be bypassed.** Every tracked change runs in one main-DB transaction:
+   - `apply_entry(…,'check')`: lock the target and validate. Invalid requests never reach the ledger.
+   - Append to the ledger through `ledger_append`, a SECURITY DEFINER function owned by the ledger owner. It canonicalizes the ids, sets a contiguous seq, extends the hash chain, and computes an **HMAC with a key the writer cannot read**.
+   - `apply_entry(…,'live')` with that receipt. The main DB verifies the HMAC with its copy of the key and refuses otherwise (42501).
+   - Commit.
+
+   Per target, receipts apply strictly in seq order. A receipt at or below the target's applied seq is `skipped`, so an old receipt cannot be replayed to undo a newer change. A receipt is bound to its tenant.
+
+   **Outcome when the commit fails after the append:** the entry is valid (it was checked under the lock), so the reconciler *will* apply it. The caller gets `ErrOutcomeUnknown` and must re-read. Every request is appended, even when the DB reports a no-op. A later contrary request (e.g. re-tombstoning after a failed restore) therefore lands after it and wins. Tested.
 3. **Decisions fail closed** (`bb.access_allowed` raises BB503 → `ErrAuthzPending`) unless all of these hold:
    - the DB was reconciled against the ledger within `max_staleness` (default 60 s), and
    - the DB fingerprint (cluster system id, timeline, database oid) equals the fingerprint recorded at reconcile time. It changes on a logical restore (pg_restore / new database) and on a PITR promotion (new timeline), and
    - the clock has not been moved backwards past the reconcile time.
 4. **Reconciler** (run at startup before serving, then every ≤ max_staleness/2):
-   - locks `bb.assets` against concurrent lifecycle changes,
-   - verifies the ledger identity and the hash anchor of its last position,
-   - reads and verifies the chain after it,
-   - applies everything in **one transaction**: revocations (monotonic), and the final lifecycle/hold state per asset ("set state" records, so replay converges),
-   - then stamps the fingerprint and time.
+   - checks the ledger identity against a **configured** `LedgerID`,
+   - verifies the anchor hash, the chain and **every HMAC**,
+   - replays everything after its position **in seq order, in one transaction, through the same `bb.apply_entry` (mode `replay`)**. Replay therefore obeys exactly the live rules: retention, hold, due dates and tenant state are evaluated at the entry's time. An entry that is invalid at its point in history becomes a reported conflict instead of an error.
+   - stamps the fingerprint and time.
 
-   A `purge_started` entry for an asset now under hold is skipped and reported as a conflict; deletion never starts on a held asset. A `purged` entry is authoritative: objects are recorded as deleted and the asset as purged.
+   There is no table lock: per-target row locks plus per-target seq ordering make concurrent live changes safe, and `lock_timeout` is 5 s. Offboarding stamps every target it touched with its seq, so an older uncommitted request can never undo it.
 5. **When authoritative state cannot be established, it fails closed:**
 
 | Situation | Behaviour (tested in `TestRestoreReconciliation`) |
@@ -68,7 +75,8 @@ Nothing in this lifecycle deletes rows: no DELETE privilege for the app, asset r
 **Limits (stated precisely):**
 - A restore that keeps the fingerprint (a block-level disk snapshot of the same database, same timeline) is **not** detected instantly. It is closed only when the restored `reconciled_at` is older than `max_staleness`. So the guarantee is: such a restore never serves decisions from pre-restore state for longer than `max_staleness` after the snapshot's last reconcile time. Operators must still run the restore runbook (stop the service, reconcile, start).
 - During normal operation the same `max_staleness` bounds how long a DB-commit failure after a ledger append can go un-applied. Live revocations take effect at commit; they are not delayed by this.
-- The ledger and the reconciler are trusted components. A compromised ledger *writer* can append revocations (a DoS, fail-safe) and can append `asset.restored` for a tombstoned asset (re-exposure). Ledger write credentials are therefore privileged.
+- The application holds ledger *writer* credentials, so a compromised application can append arbitrary valid requests. They are recorded, MACed and auditable, but a recorded "restore" re-exposes the asset. The ledger makes changes **complete and tamper-evident; it does not authorize them.** Authorization of who may restore or suspend is POLICY/ADMIN work. The ledger owner credentials and the MAC key are privileged secrets (KMS at INFRA).
+- The ledger owner can still disable the append-only trigger, and a superuser can too. The HMAC prevents *undetected* edits for anyone who lacks the key; the hash chain plus the stored anchor detects truncation and reordering.
 - A superuser on the **main** DB can bypass all of this (see `data-guarantees.md` §0).
 - The decision function is minimal: asset grant, active membership, active tenant, active asset. Devices, rooms and policy documents come with POLICY-02.
 
@@ -85,5 +93,8 @@ Nothing in this lifecycle deletes rows: no DELETE privilege for the app, asset r
 ## 6. Not built yet (downstream)
 - A cross-tenant scheduler that finds due purges (needs a sanctioned cross-tenant role like the outbox relay; OPS).
 - Storage reconciliation of orphans, e.g. after `confirm_object_deleted` was called without a real delete (STORAGE-04).
-- A dedicated storage-worker role. Today `bb_app` may call `confirm_object_deleted`, so a compromised app could mark objects deleted that still exist. That causes an orphan, not exposure: the decision function still denies them.
+- A dedicated storage-worker role. Today `bb_app` may append `version.object_deleted` without deleting, so a compromised app could leave an orphan. That is not exposure: the decision function denies it.
+- Storage keys are `<tenant_id>/<object_key>`, derived by the DB under RLS. The upload path (STORAGE-01) must write the same layout.
+- Membership role changes are not tracked kinds yet. bb_app has no UPDATE on `role`; IAM must add `membership.role` before allowing downgrades.
+- `pg_restore --clean` into the **same** database keeps the fingerprint (same cluster, timeline and oid). It is caught only by `max_staleness`, like a disk snapshot.
 - Dual approval for hold release and offboarding (THREAT-04/ADMIN).

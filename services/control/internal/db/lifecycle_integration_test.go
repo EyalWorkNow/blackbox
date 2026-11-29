@@ -29,7 +29,9 @@ import (
 type lc struct {
 	*fixture
 	ledgerDB   string
-	ledgerDSN  string
+	ledgerDSN  string // writer credentials
+	ledgerKey  []byte
+	ledgerID   string
 	ledger     ledger.Store
 	appPool    *pgxpool.Pool
 	app, owner Lifecycle
@@ -42,37 +44,51 @@ func setupLifecycle(t *testing.T) *lc {
 	ctx := context.Background()
 	f := setup(t)
 	l := &lc{fixture: f, ledgerDB: f.dbName + "_ledger"}
-	role, pass := "bb_ledger_"+randHex(4), randHex(16)
+	owner, opass := "bb_lgown_"+randHex(4), randHex(16)
+	writer, wpass := "bb_lgw_"+randHex(4), randHex(16)
 	for _, s := range []string{
-		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", role, pass),
-		fmt.Sprintf("CREATE DATABASE %s OWNER %s", l.ledgerDB, role),
+		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", owner, opass),
+		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", writer, wpass),
+		fmt.Sprintf("CREATE DATABASE %s OWNER %s", l.ledgerDB, owner),
 	} {
 		mustExec(t, f.super, s)
 	}
-	f.extra = append(f.extra, role)
+	f.extra = append(f.extra, writer, owner)
 	t.Cleanup(func() { _, _ = f.super.Exec(ctx, "DROP DATABASE IF EXISTS "+l.ledgerDB+" WITH (FORCE)") })
-	l.ledgerDSN = withUser(t, f.dsn, l.ledgerDB, role, pass, "")
-	c, err := pgx.Connect(ctx, l.ledgerDSN)
+	c, err := pgx.Connect(ctx, withUser(t, f.dsn, l.ledgerDB, owner, opass, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ledger.Init(ctx, c); err != nil {
+	l.ledgerKey = []byte(randHex(32))
+	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, l.ledgerKey), ledger.GrantWriter(ctx, c, writer)); err != nil {
 		t.Fatal(err)
 	}
 	c.Close(ctx)
+	oc, err := f.owner.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetLedgerKey(ctx, oc.Conn(), l.ledgerKey); err != nil {
+		t.Fatal(err)
+	}
+	oc.Release()
+	l.ledgerDSN = withUser(t, f.dsn, l.ledgerDB, writer, wpass, "")
 	lp, err := pgxpool.New(ctx, l.ledgerDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(lp.Close)
-	l.ledger = ledger.Store{Pool: lp}
+	l.ledger = ledger.Store{Pool: lp, Key: l.ledgerKey}
+	if l.ledgerID, err = l.ledger.ID(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if l.appPool, err = NewPool(ctx, withUser(t, f.dsn, f.dbName, f.appRole, f.appPass, "pool_max_conns=8")); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(l.appPool.Close)
 	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger}
 	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger}
-	l.rec = Reconciler{Owner: f.owner, Sc: f.sc, Ledger: l.ledger}
+	l.rec = Reconciler{Owner: f.owner, Sc: f.sc, Ledger: l.ledger, LedgerID: l.ledgerID}
 	l.s3 = newBucket(t)
 	return l
 }
@@ -158,6 +174,7 @@ func (l *lc) newAsset(t *testing.T, tenant tenantRows, n int) (asset string, ver
 		key := randHex(32)
 		l.query(t, tenant.id, []any{&v}, `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state)
 			VALUES($1,$2,$3,$4,decode(repeat('ab',32),'hex'),4,'clean') RETURNING id`, tenant.id, asset, i, key)
+		key = tenant.id + "/" + key // storage key is tenant-namespaced (bb.purge_target)
 		for range 2 {
 			if _, err := l.s3.Client.PutObject(ctx, &s3.PutObjectInput{Bucket: &l.s3.Bucket, Key: &key, Body: bytes.NewReader([]byte("data"))}); err != nil {
 				t.Fatal(err)
@@ -215,7 +232,7 @@ func TestDeletionLifecycle(t *testing.T) {
 
 	t.Run("soft delete and restore", func(t *testing.T) {
 		asset, _, _ := l.newAsset(t, a, 1)
-		for i, want := range []bool{true, false} {
+		for i, want := range []string{"change", "noop"} {
 			if changed, err := l.app.Tombstone(ctx, a.id, asset); err != nil || changed != want {
 				t.Fatalf("tombstone #%d: changed=%v err=%v", i, changed, err)
 			}
@@ -223,7 +240,7 @@ func TestDeletionLifecycle(t *testing.T) {
 		if l.allowed(t, a, asset) {
 			t.Fatal("tombstoned asset must deny")
 		}
-		if changed, err := l.app.Restore(ctx, a.id, asset); err != nil || !changed {
+		if changed, err := l.app.Restore(ctx, a.id, asset); err != nil || changed != "change" {
 			t.Fatalf("restore: %v %v", changed, err)
 		}
 		if !l.allowed(t, a, asset) {
@@ -236,26 +253,29 @@ func TestDeletionLifecycle(t *testing.T) {
 		if c := pgCode(err); c != "42501" {
 			t.Fatalf("app sets lifecycle directly: want 42501, got %q", c)
 		}
-		if got := strings.Join(l.ledgerKinds(t, asset), ","); got != "asset.tombstoned,asset.restored" {
-			t.Fatalf("ledger: %s (idempotent repeat must not append)", got)
+		// Every request is recorded, including the no-op repeat: the last request wins on replay.
+		if got := strings.Join(l.ledgerKinds(t, asset), ","); got != "asset.tombstone,asset.tombstone,asset.restore" {
+			t.Fatalf("ledger: %s", got)
 		}
 	})
 
 	t.Run("retention blocks deletion", func(t *testing.T) {
 		asset, _, _ := l.newAsset(t, a, 0)
-		inApp := func(sql string) error {
-			return l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, asset); return err })
-		}
-		if err := inApp(`UPDATE bb.assets SET retain_until=now()+interval '1 day', version=version+1 WHERE id=$1`); err != nil {
+		day := time.Now().Add(24 * time.Hour)
+		if _, err := l.app.SetRetention(ctx, a.id, asset, day); err != nil {
 			t.Fatal(err)
 		}
+		n0 := len(l.ledgerKinds(t, asset))
 		if _, err := l.app.Tombstone(ctx, a.id, asset); !errors.Is(err, ErrRetained) {
 			t.Fatalf("tombstone under retention: want ErrRetained, got %v", err)
 		}
-		if c := pgCode(inApp(`UPDATE bb.assets SET retain_until=now(), version=version+1 WHERE id=$1`)); c != "42501" {
-			t.Fatalf("app shortened retention: %q", c)
+		if n := len(l.ledgerKinds(t, asset)); n != n0 {
+			t.Fatalf("refused operation reached the ledger (%d → %d entries)", n0, n)
 		}
-		if err := inApp(`UPDATE bb.assets SET retain_until=now()+interval '2 days', version=version+1 WHERE id=$1`); err != nil {
+		if _, err := l.app.SetRetention(ctx, a.id, asset, time.Now()); pgCode(err) != "42501" {
+			t.Fatalf("app shortened retention: %v", err)
+		}
+		if _, err := l.app.SetRetention(ctx, a.id, asset, day.Add(24*time.Hour)); err != nil {
 			t.Fatalf("extend retention: %v", err)
 		}
 	})
@@ -277,7 +297,7 @@ func TestDeletionLifecycle(t *testing.T) {
 		if _, err := l.owner.SetLegalHold(ctx, a.id, asset, false); err != nil {
 			t.Fatalf("privileged release: %v", err)
 		}
-		if st, err := l.app.BeginPurge(ctx, a.id, asset); err != nil || st != "purging" {
+		if st, err := l.app.BeginPurge(ctx, a.id, asset); err != nil || st != "change" {
 			t.Fatalf("purge after release: %q %v", st, err)
 		}
 		if _, err := l.app.SetLegalHold(ctx, a.id, asset, true); err == nil {
@@ -302,7 +322,7 @@ func TestDeletionLifecycle(t *testing.T) {
 			switch {
 			case holdErr == nil && errors.Is(purgeErr, ErrLegalHold) && h && life == "tombstoned":
 				held++
-			case purgeErr == nil && holdErr != nil && !h && life == "purging":
+			case purgeErr == nil && errors.Is(holdErr, ErrWrongState) && !h && life == "purging":
 				purged++
 			default:
 				t.Fatalf("inconsistent outcome: hold=%v purge=%v held=%v lifecycle=%s", holdErr, purgeErr, h, life)
@@ -369,7 +389,7 @@ func TestDeletionLifecycle(t *testing.T) {
 		if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
 			t.Fatal(err)
 		}
-		if st, err := l.app.BeginPurge(ctx, a.id, asset); err != nil || st != "purging" {
+		if st, err := l.app.BeginPurge(ctx, a.id, asset); err != nil || st != "change" {
 			t.Fatalf("begin purge: %q %v", st, err)
 		}
 		if st, err := l.app.BeginPurge(ctx, a.id, asset); err != nil || st != "noop" {
@@ -380,7 +400,7 @@ func TestDeletionLifecycle(t *testing.T) {
 		if queued != 2 {
 			t.Fatalf("delete requests queued: %d", queued)
 		}
-		if st, err := l.app.DeleteObject(ctx, a.id, versions[0], l.s3); err != nil || st != "pending" {
+		if st, err := l.app.DeleteObject(ctx, a.id, versions[0], l.s3); err != nil || st != "change" {
 			t.Fatalf("first object: %q %v", st, err)
 		}
 		// --- worker "crashes" here; the event is redelivered ---
@@ -390,15 +410,18 @@ func TestDeletionLifecycle(t *testing.T) {
 		if l.allowed(t, a, asset) {
 			t.Fatal("purging asset must deny")
 		}
-		if st, err := l.app.DeleteObject(ctx, a.id, versions[1], l.s3); err != nil || st != "purged" {
+		if st, err := l.app.DeleteObject(ctx, a.id, versions[1], l.s3); err != nil || st != "change" {
 			t.Fatalf("last object: %q %v", st, err)
+		}
+		if life, _ := l.state(t, a.id, asset); life != "purged" {
+			t.Fatalf("after last object: %s", life)
 		}
 		for _, k := range keys {
 			if n := storedVersions(t, l.s3, k); n != 0 {
 				t.Fatalf("object %s: %d versions/markers still stored after purge", k, n)
 			}
 		}
-		if got := strings.Join(l.ledgerKinds(t, asset), ","); got != "asset.tombstoned,asset.purge_started,asset.purged" {
+		if got := strings.Join(l.ledgerKinds(t, asset), ","); got != "asset.tombstone,asset.purge,asset.purge" { // the repeated request is recorded too
 			t.Fatalf("ledger: %s", got)
 		}
 		if _, err := l.app.Restore(ctx, a.id, asset); !errors.Is(err, ErrConflict) {
@@ -467,7 +490,7 @@ func TestTenantOffboarding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("purge %s: %v", as, err)
 			}
-			if st == "purging" {
+			if st == "change" {
 				var vs []string
 				_ = l.sc.InTenant(ctx, l.appPool, b.id, func(tx pgx.Tx) error {
 					rows, err := tx.Query(ctx, `SELECT id::text FROM bb.asset_versions WHERE asset_id=$1`, as)
@@ -567,9 +590,9 @@ func TestRestoreReconciliation(t *testing.T) {
 	steps := []error{}
 	_, err := l.app.RevokeGrant(ctx, a.id, grant)
 	steps = append(steps, err)
-	_, err = l.app.RemoveMembership(ctx, a.id, mem2)
+	_, err = l.app.SetMembershipStatus(ctx, a.id, mem2, "removed")
 	steps = append(steps, err)
-	_, err = l.app.RevokeDevice(ctx, a.id, dev)
+	_, err = l.app.SetDeviceState(ctx, a.id, dev, "revoked")
 	steps = append(steps, err)
 	_, err = l.app.Tombstone(ctx, a.id, gone)
 	steps = append(steps, err)
@@ -597,6 +620,11 @@ func TestRestoreReconciliation(t *testing.T) {
 	mustExec(t, l.super, fmt.Sprintf(`ALTER DATABASE %s RENAME TO %s`, backup, l.dbName))
 
 	l.resetPools()
+	var stillOpen bool // non-vacuous: the restored DB really holds the pre-revocation state
+	l.query(t, a.id, []any{&stillOpen}, `SELECT revoked_at IS NULL FROM bb.grants WHERE id=$1`, grant)
+	if !stillOpen {
+		t.Fatal("test setup: restored database should still contain the revoked grant as active")
+	}
 	if _, err := l.app.AccessAllowed(ctx, a.id, a.asset, a.mem, "view"); !errors.Is(err, ErrAuthzPending) {
 		t.Fatalf("restored database answered a decision before reconciliation: %v", err)
 	}
@@ -620,17 +648,17 @@ func TestRestoreReconciliation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(p.Close)
-		return ledger.Store{Pool: p}
+		return ledger.Store{Pool: p, Key: l.ledgerKey}
 	}
 	down := ledgerAt("no_such_ledger_db")
-	expectClosed("ledger unreachable", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: down}, nil)
+	expectClosed("ledger unreachable", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: down, LedgerID: l.ledgerID}, nil)
 
 	mustExec(t, l.super, fmt.Sprintf(`CREATE DATABASE %s_other OWNER %s`, l.ledgerDB, l.ownerRole))
 	oc, err := pgx.Connect(ctx, withUser(t, l.dsn, l.ledgerDB+"_other", l.ownerRole, l.ownerPass, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ledger.Init(ctx, oc); err != nil {
+	if err := errors.Join(ledger.Init(ctx, oc), ledger.SetKey(ctx, oc, l.ledgerKey)); err != nil {
 		t.Fatal(err)
 	}
 	oc.Close(ctx)
@@ -641,8 +669,8 @@ func TestRestoreReconciliation(t *testing.T) {
 		}
 		t.Cleanup(p.Close)
 		return p
-	}()}
-	expectClosed("different ledger", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: otherLedger}, ErrWrongLedger)
+	}(), Key: l.ledgerKey}
+	expectClosed("different ledger", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: otherLedger, LedgerID: l.ledgerID}, ErrWrongLedger)
 
 	snapshot(l.ledgerDB, l.ledgerDB+"_tampered")
 	tc, err := pgx.Connect(ctx, onDB(t, l.dsn, l.ledgerDB+"_tampered")) // superuser: can disable triggers
@@ -650,13 +678,13 @@ func TestRestoreReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []string{`ALTER TABLE entries DISABLE TRIGGER append_only`,
-		`UPDATE entries SET kind='asset.restored' WHERE kind='asset.tombstoned' AND seq=(SELECT max(seq) FROM entries WHERE kind='asset.tombstoned')`} {
+		`UPDATE entries SET kind='asset.restore' WHERE seq=(SELECT max(seq) FROM entries WHERE kind='asset.tombstone')`} {
 		if _, err := tc.Exec(ctx, s); err != nil {
 			t.Fatal(err)
 		}
 	}
 	tc.Close(ctx)
-	expectClosed("tampered ledger (superuser edited an entry)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(l.ledgerDB + "_tampered")}, ledger.ErrTampered)
+	expectClosed("tampered ledger (superuser edited an entry)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(l.ledgerDB + "_tampered"), LedgerID: l.ledgerID}, ledger.ErrTampered)
 
 	// ---- reconcile against the authoritative ledger ----
 	rep, err := l.rec.Run(ctx)
@@ -697,7 +725,7 @@ func TestRestoreReconciliation(t *testing.T) {
 	}
 
 	// Ledger restored from an older backup than the database → gap → closed.
-	expectClosed("ledger rolled back (older than the database)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(ledgerAtBackup)}, ledger.ErrGap)
+	expectClosed("ledger rolled back (older than the database)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(ledgerAtBackup), LedgerID: l.ledgerID}, ledger.ErrGap)
 	if _, err := l.rec.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -718,4 +746,147 @@ func TestRestoreReconciliation(t *testing.T) {
 	if !allowedFor(other, a.mem) {
 		t.Fatal("fresh reconcile must reopen decisions")
 	}
+}
+
+// DATA-04 AI review round 1: one test per finding.
+func TestLifecycleReviewRound1(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a, b := l.a, l.b
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failing := l.app
+	failing.afterAppend = func() error { return errors.New("simulated crash after ledger append") }
+
+	t.Run("H1 phantom restore is superseded by the next request", func(t *testing.T) {
+		asset, _, _ := l.newAsset(t, a, 0)
+		if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := failing.Restore(ctx, a.id, asset); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("want ErrOutcomeUnknown, got %v", err)
+		}
+		if life, _ := l.state(t, a.id, asset); life != "tombstoned" {
+			t.Fatalf("not committed, yet %s", life)
+		}
+		if st, err := l.app.Tombstone(ctx, a.id, asset); err != nil || st != "noop" { // user re-affirms the deletion
+			t.Fatalf("re-tombstone: %q %v", st, err)
+		}
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if life, _ := l.state(t, a.id, asset); life != "tombstoned" {
+			t.Fatalf("phantom restore re-exposed the asset after reconcile: %s", life)
+		}
+	})
+
+	t.Run("H2 no tracked change without a ledger receipt; old receipts cannot be replayed", func(t *testing.T) {
+		asset, _, _ := l.newAsset(t, a, 0)
+		if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		all, err := l.ledger.Since(ctx, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := all[len(all)-1] // the tombstone receipt
+		if _, err := l.app.Restore(ctx, a.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		var res string
+		if err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT bb.apply_entry($1,$2,$3,$4,$5,$6,'live')`, old.Seq, old.Kind, old.TargetID, old.Detail, old.At, old.MAC).Scan(&res)
+		}); err != nil || res != "skipped" {
+			t.Fatalf("replayed old receipt: %q %v", res, err)
+		}
+		if life, _ := l.state(t, a.id, asset); life != "active" {
+			t.Fatalf("old receipt changed state: %s", life)
+		}
+		forged := old
+		forged.Seq = all[len(all)-1].Seq + 1000
+		err = l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `SELECT bb.apply_entry($1,$2,$3,$4,$5,$6,'live')`, forged.Seq, forged.Kind, forged.TargetID, forged.Detail, forged.At, forged.MAC)
+			return err
+		})
+		if pgCode(err) != "42501" {
+			t.Fatalf("receipt with altered seq accepted: %v", err)
+		}
+		err = l.sc.InTenant(ctx, l.appPool, b.id, func(tx pgx.Tx) error { // genuine receipt of tenant A, used in tenant B
+			_, err := tx.Exec(ctx, `SELECT bb.apply_entry($1,$2,$3,$4,$5,$6,'live')`, old.Seq, old.Kind, old.TargetID, old.Detail, old.At, old.MAC)
+			return err
+		})
+		if err == nil {
+			t.Fatal("tenant A receipt accepted in tenant B")
+		}
+	})
+
+	t.Run("M3 offboarding is not undone by an older phantom restore", func(t *testing.T) {
+		asset, _, _ := l.newAsset(t, b, 0)
+		if _, err := l.app.Tombstone(ctx, b.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := failing.Restore(ctx, b.id, asset); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatal(err)
+		}
+		if err := l.owner.Offboard(ctx, b.id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if life, _ := l.state(t, b.id, asset); life != "tombstoned" {
+			t.Fatalf("offboarded tenant has a %s asset after reconcile", life)
+		}
+		if _, err := l.app.Restore(ctx, b.id, asset); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("restore in an offboarding tenant: %v", err)
+		}
+	})
+
+	t.Run("M5 non-canonical ids are canonicalized, the chain stays valid", func(t *testing.T) {
+		asset, _, _ := l.newAsset(t, a, 0)
+		if _, err := l.app.Tombstone(ctx, strings.ToUpper(a.id), strings.ToUpper(asset)); err == nil {
+			t.Log("upper-case ids accepted and canonicalized")
+		}
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatalf("ledger poisoned: %v", err)
+		}
+	})
+
+	t.Run("M6 no new versions on a non-active asset", func(t *testing.T) {
+		asset, _, _ := l.newAsset(t, a, 0)
+		if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
+			t.Fatal(err)
+		}
+		err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state)
+				VALUES((SELECT bb.current_tenant()),$1,1,$2,decode(repeat('ab',32),'hex'),1,'pending')`, asset, randHex(32))
+			return err
+		})
+		if pgCode(err) != "55000" {
+			t.Fatalf("version added to tombstoned asset: %v", err)
+		}
+	})
+
+	t.Run("M8 a tenant cannot purge another tenant's object by reusing its key", func(t *testing.T) {
+		l.asOwner(t, b.id, `UPDATE bb.tenants SET state='active', tombstone_retention='0 seconds' WHERE id=$1`, b.id)
+		_, _, aKeys := l.newAsset(t, a, 1)
+		raw := strings.TrimPrefix(aKeys[0], a.id+"/")
+		var bAsset, bVersion string
+		l.query(t, b.id, []any{&bAsset}, `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id) VALUES($1,$2,$3) RETURNING id`, b.id, b.ws, b.mem)
+		l.query(t, b.id, []any{&bVersion}, `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state)
+			VALUES($1,$2,1,$3,decode(repeat('ab',32),'hex'),1,'clean') RETURNING id`, b.id, bAsset, raw)
+		for _, step := range []func() (string, error){
+			func() (string, error) { return l.app.Tombstone(ctx, b.id, bAsset) },
+			func() (string, error) { return l.app.BeginPurge(ctx, b.id, bAsset) },
+			func() (string, error) { return l.app.DeleteObject(ctx, b.id, bVersion, l.s3) },
+		} {
+			if _, err := step(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := storedVersions(t, l.s3, aKeys[0]); n != 2 {
+			t.Fatalf("tenant A's object was touched by tenant B's purge: %d versions left", n)
+		}
+	})
 }

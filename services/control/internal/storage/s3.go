@@ -20,51 +20,27 @@ type S3 struct {
 	Bucket string
 }
 
-// DeleteAllVersions removes every stored version of key. Absent key = success.
+// DeleteAllVersions removes every stored version and delete marker of key
+// (unversioned objects are listed as version "null"). Absent key = success.
+// Never issues a version-less DELETE, which would add a delete marker.
 // ponytail: one key per call; batch DeleteObjects when purge volume needs it.
+// Multipart uploads are aborted by STORAGE-01's upload lifecycle, not here.
 func (s S3) DeleteAllVersions(ctx context.Context, key string) error {
-	listed := false
-	p := s3.NewListObjectVersionsPaginator(s.Client, &s3.ListObjectVersionsInput{Bucket: &s.Bucket, Prefix: &key})
-	for p.HasMorePages() {
-		page, err := p.NextPage(ctx)
-		if err != nil {
-			return err
-		}
-		var ids []types.ObjectIdentifier
-		for _, v := range page.Versions {
-			if aws.ToString(v.Key) == key {
-				ids = append(ids, types.ObjectIdentifier{Key: v.Key, VersionId: v.VersionId})
-			}
-		}
-		for _, m := range page.DeleteMarkers {
-			if aws.ToString(m.Key) == key {
-				ids = append(ids, types.ObjectIdentifier{Key: m.Key, VersionId: m.VersionId})
-			}
-		}
-		listed = listed || len(ids) > 0
-		for _, id := range ids {
-			if _, err := s.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.Bucket, Key: id.Key, VersionId: id.VersionId}); err != nil {
-				return err
-			}
-		}
-	}
-	if !listed { // store that does not list unversioned objects as versions: plain delete (idempotent)
-		if _, err := s.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.Bucket, Key: &key}); err != nil {
-			return err
-		}
-	}
-	return s.verifyGone(ctx, key)
-}
-
-func (s S3) verifyGone(ctx context.Context, key string) error {
-	out, err := s.Client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: &s.Bucket, Prefix: &key})
+	ids, err := s.versions(ctx, key)
 	if err != nil {
 		return err
 	}
-	for _, v := range out.Versions {
-		if aws.ToString(v.Key) == key {
-			return fmt.Errorf("object %s: version %s still stored after delete", key, aws.ToString(v.VersionId))
+	for _, id := range ids {
+		if _, err := s.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.Bucket, Key: id.Key, VersionId: id.VersionId}); err != nil {
+			return err
 		}
+	}
+	left, err := s.versions(ctx, key)
+	if err != nil {
+		return err
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("object %s: %d versions/markers still stored after delete", key, len(left))
 	}
 	_, err = s.Client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &s.Bucket, Key: &key})
 	var nf *types.NotFound
@@ -75,4 +51,26 @@ func (s S3) verifyGone(ctx context.Context, key string) error {
 		return nil
 	}
 	return err
+}
+
+// versions lists every version and delete marker whose key is exactly key (all pages).
+func (s S3) versions(ctx context.Context, key string) (ids []types.ObjectIdentifier, err error) {
+	p := s3.NewListObjectVersionsPaginator(s.Client, &s3.ListObjectVersionsInput{Bucket: &s.Bucket, Prefix: &key})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range page.Versions {
+			if aws.ToString(v.Key) == key {
+				ids = append(ids, types.ObjectIdentifier{Key: v.Key, VersionId: v.VersionId})
+			}
+		}
+		for _, m := range page.DeleteMarkers {
+			if aws.ToString(m.Key) == key {
+				ids = append(ids, types.ObjectIdentifier{Key: m.Key, VersionId: m.VersionId})
+			}
+		}
+	}
+	return ids, nil
 }

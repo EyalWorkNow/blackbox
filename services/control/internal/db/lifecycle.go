@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
@@ -11,19 +13,28 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// DATA-04 lifecycle. Every state change that removes access or destroys data
-// is decided and locked in the main database, then appended to the revocation
-// ledger, and only then committed. A crash between the two leaves the ledger
-// ahead; Reconciler re-applies it. The ledger is never behind a commit.
+// DATA-04 lifecycle. Every tracked change runs, in ONE main-DB transaction:
+//  1. bb.apply_entry(mode 'check'): lock the target, validate (refuse invalid ops before they reach the ledger)
+//  2. ledger append (durable, in the separate ledger DB) → signed receipt
+//  3. bb.apply_entry(mode 'live') with the receipt → state change
+//  4. commit
+// The database refuses step 3 without a valid receipt and bb_app has no other
+// way to change a tracked column, so the ledger is complete.
+//
+// Outcome when step 4 fails after step 2: the change is in the ledger and the
+// reconciler WILL apply it (it was valid under the lock). The caller gets
+// ErrOutcomeUnknown and must re-read; a later contrary request is appended
+// after it and wins (requests always append, even when the DB says no-op).
 
 var (
-	ErrLegalHold    = errors.New("db: legal hold")
-	ErrRetained     = errors.New("db: retention period or tombstone window not over")
-	ErrWrongState   = errors.New("db: wrong lifecycle state")
-	ErrAuthzPending = errors.New("db: authorization state not reconciled — failing closed")
+	ErrLegalHold      = errors.New("db: legal hold")
+	ErrRetained       = errors.New("db: retention period or tombstone window not over")
+	ErrWrongState     = errors.New("db: wrong lifecycle state")
+	ErrAuthzPending   = errors.New("db: authorization state not reconciled — failing closed")
+	ErrOutcomeUnknown = errors.New("db: recorded in the ledger but not committed; it will be applied by reconciliation — re-read state")
 )
 
-var lifecycleCodes = map[string]error{"BB423": ErrLegalHold, "BB425": ErrRetained, "BB503": ErrAuthzPending}
+var lifecycleCodes = map[string]error{"BB423": ErrLegalHold, "BB425": ErrRetained, "BB503": ErrAuthzPending, "BB422": ErrWrongState}
 
 func mapLifecycleErr(err error) error {
 	var pe *pgconn.PgError
@@ -31,74 +42,98 @@ func mapLifecycleErr(err error) error {
 		if e, ok := lifecycleCodes[pe.Code]; ok {
 			return fmt.Errorf("%w: %s", e, pe.Message)
 		}
-		if pe.Code == "BB422" {
-			return fmt.Errorf("%w: %s", ErrWrongState, pe.Message)
-		}
 	}
 	return mapErr(err)
 }
 
-// Lifecycle runs lifecycle operations for one pool (bb_app for user actions,
-// the owner pool for privileged ones: hold release, offboarding).
+// Lifecycle runs tracked changes through one pool: bb_app for user actions,
+// the owner pool for privileged ones (hold release, retention shortening, offboarding).
 type Lifecycle struct {
 	Sc     Scoper
 	Pool   *pgxpool.Pool
-	Ledger ledger.Store
+	Ledger ledger.Store // writer credentials; Key not needed
+
+	afterAppend func() error // test hook: simulate a failure between ledger append and commit
 }
 
-// do runs fn in a tenant transaction; if fn reports a change, the ledger entry
-// is appended (and durable) before the transaction commits.
-func (l Lifecycle) do(ctx context.Context, tenant, kind, target string, fn func(pgx.Tx) (bool, error)) (bool, error) {
-	var changed bool
-	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) (err error) {
-		if changed, err = fn(tx); err != nil || !changed {
+// Op applies one tracked change. Returns "change" or "noop" as decided under the lock.
+func (l Lifecycle) Op(ctx context.Context, tenant, kind, target, detail string) (string, error) {
+	var res string
+	appended := false
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, kind, target, detail).Scan(&res); err != nil {
 			return err
 		}
-		_, err = l.Ledger.Append(ctx, tenant, kind, target)
-		return err
-	})
-	return changed, mapLifecycleErr(err)
-}
-
-func scalarBool(ctx context.Context, sql string, args ...any) func(pgx.Tx) (bool, error) {
-	return func(tx pgx.Tx) (b bool, err error) { err = tx.QueryRow(ctx, sql, args...).Scan(&b); return }
-}
-
-func rowsChanged(ctx context.Context, sql string, args ...any) func(pgx.Tx) (bool, error) {
-	return func(tx pgx.Tx) (bool, error) {
-		tag, err := tx.Exec(ctx, sql, args...)
-		return tag.RowsAffected() > 0, err
-	}
-}
-
-// Tombstone soft-deletes an asset (restorable until purge). Idempotent.
-func (l Lifecycle) Tombstone(ctx context.Context, tenant, asset string) (bool, error) {
-	return l.do(ctx, tenant, ledger.AssetTombstoned, asset, scalarBool(ctx, `SELECT bb.tombstone_asset($1)`, asset))
-}
-
-// Restore undoes a tombstone. ErrConflict once purge has started. Idempotent.
-func (l Lifecycle) Restore(ctx context.Context, tenant, asset string) (bool, error) {
-	return l.do(ctx, tenant, ledger.AssetRestored, asset, scalarBool(ctx, `SELECT bb.restore_asset($1)`, asset))
-}
-
-// BeginPurge starts irreversible destruction of a due, unheld, tombstoned
-// asset. Returns "noop", "purging" (object deletions queued) or "purged".
-func (l Lifecycle) BeginPurge(ctx context.Context, tenant, asset string) (state string, err error) {
-	err = l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT bb.begin_purge($1)`, asset).Scan(&state); err != nil {
-			return err
+		e, err := l.Ledger.Append(ctx, tenant, kind, target, detail)
+		if err != nil {
+			return fmt.Errorf("ledger append: %w", err)
 		}
-		switch state {
-		case "purging":
-			_, err = l.Ledger.Append(ctx, tenant, ledger.AssetPurgeStarted, asset)
-		case "purged":
-			if _, err = l.Ledger.Append(ctx, tenant, ledger.AssetPurgeStarted, asset); err == nil {
-				_, err = l.Ledger.Append(ctx, tenant, ledger.AssetPurged, asset)
+		appended = true
+		if l.afterAppend != nil {
+			if err := l.afterAppend(); err != nil {
+				return err
 			}
 		}
-		return err
+		var applied string
+		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`,
+			e.Seq, kind, target, detail, e.At, e.MAC).Scan(&applied); err != nil {
+			return err
+		}
+		return nil
 	})
-	return state, mapLifecycleErr(err)
+	if err != nil && appended {
+		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
+	}
+	return res, mapLifecycleErr(err)
+}
+
+func micros(t time.Time) string { return strconv.FormatInt(t.UnixMicro(), 10) }
+
+func (l Lifecycle) Tombstone(ctx context.Context, tenant, asset string) (string, error) {
+	return l.Op(ctx, tenant, ledger.AssetTombstone, asset, "")
+}
+
+func (l Lifecycle) Restore(ctx context.Context, tenant, asset string) (string, error) {
+	return l.Op(ctx, tenant, ledger.AssetRestore, asset, "")
+}
+
+// BeginPurge starts irreversible destruction of a due, unheld, tombstoned asset.
+func (l Lifecycle) BeginPurge(ctx context.Context, tenant, asset string) (string, error) {
+	return l.Op(ctx, tenant, ledger.AssetPurge, asset, "")
+}
+
+func (l Lifecycle) SetLegalHold(ctx context.Context, tenant, asset string, on bool) (string, error) {
+	d := "off"
+	if on {
+		d = "on"
+	}
+	return l.Op(ctx, tenant, ledger.AssetHold, asset, d)
+}
+
+func (l Lifecycle) SetRetention(ctx context.Context, tenant, asset string, until time.Time) (string, error) {
+	return l.Op(ctx, tenant, ledger.AssetRetention, asset, micros(until))
+}
+
+func (l Lifecycle) RevokeGrant(ctx context.Context, tenant, grant string) (string, error) {
+	return l.Op(ctx, tenant, ledger.GrantRevoke, grant, "")
+}
+
+func (l Lifecycle) ShortenGrant(ctx context.Context, tenant, grant string, until time.Time) (string, error) {
+	return l.Op(ctx, tenant, ledger.GrantExpiry, grant, micros(until))
+}
+
+func (l Lifecycle) SetMembershipStatus(ctx context.Context, tenant, membership, status string) (string, error) {
+	return l.Op(ctx, tenant, ledger.MembershipState, membership, status)
+}
+
+func (l Lifecycle) SetDeviceState(ctx context.Context, tenant, device, state string) (string, error) {
+	return l.Op(ctx, tenant, ledger.DeviceState, device, state)
+}
+
+// Offboard starts tenant deletion (owner pool only).
+func (l Lifecycle) Offboard(ctx context.Context, tenant string) error {
+	_, err := l.Op(ctx, tenant, ledger.TenantOffboard, tenant, "")
+	return err
 }
 
 // ObjectStore deletes an object and every stored version / delete marker of
@@ -107,10 +142,10 @@ type ObjectStore interface {
 	DeleteAllVersions(ctx context.Context, key string) error
 }
 
-// DeleteObject is the storage worker step for one object.delete_requested
-// event. The object key comes from the database (bb.purge_target), never from
-// the event, so a stale or forged event cannot delete a live object. Safe to
-// run any number of times. Returns the asset state: "noop", "pending", "purged".
+// DeleteObject is the storage-worker step for one object.delete_requested
+// event. The storage key ("<tenant>/<object_key>") comes from the database,
+// never from the event, so a stale or forged event cannot delete a live or
+// foreign object. Safe to run any number of times.
 func (l Lifecycle) DeleteObject(ctx context.Context, tenant, version string, store ObjectStore) (string, error) {
 	var key *string
 	if err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
@@ -123,55 +158,7 @@ func (l Lifecycle) DeleteObject(ctx context.Context, tenant, version string, sto
 			return "", fmt.Errorf("object store: %w", err) // retried via outbox redelivery
 		}
 	}
-	var state, asset string
-	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT bb.confirm_object_deleted($1), (SELECT asset_id::text FROM bb.asset_versions WHERE id = $1)`,
-			version).Scan(&state, &asset); err != nil {
-			return err
-		}
-		if state == "purged" {
-			_, err := l.Ledger.Append(ctx, tenant, ledger.AssetPurged, asset)
-			return err
-		}
-		return nil
-	})
-	return state, mapLifecycleErr(err)
-}
-
-// SetLegalHold places a hold (bb_app may; release is owner-only — use an owner Lifecycle).
-func (l Lifecycle) SetLegalHold(ctx context.Context, tenant, asset string, on bool) (bool, error) {
-	kind := ledger.AssetHeld
-	if !on {
-		kind = ledger.AssetHoldReleased
-	}
-	return l.do(ctx, tenant, kind, asset, rowsChanged(ctx,
-		`UPDATE bb.assets SET legal_hold = $2, version = version + 1 WHERE id = $1 AND legal_hold <> $2`, asset, on))
-}
-
-func (l Lifecycle) RevokeGrant(ctx context.Context, tenant, grant string) (bool, error) {
-	return l.do(ctx, tenant, ledger.GrantRevoked, grant, rowsChanged(ctx,
-		`UPDATE bb.grants SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`, grant))
-}
-
-func (l Lifecycle) RemoveMembership(ctx context.Context, tenant, membership string) (bool, error) {
-	return l.do(ctx, tenant, ledger.MembershipRemoved, membership, rowsChanged(ctx,
-		`UPDATE bb.memberships SET status = 'removed', version = version + 1 WHERE id = $1 AND status <> 'removed'`, membership))
-}
-
-func (l Lifecycle) RevokeDevice(ctx context.Context, tenant, device string) (bool, error) {
-	return l.do(ctx, tenant, ledger.DeviceRevoked, device, rowsChanged(ctx,
-		`UPDATE bb.devices SET state = 'revoked', version = version + 1 WHERE id = $1 AND state <> 'revoked'`, device))
-}
-
-// Offboard starts tenant deletion (owner pool only): revokes every grant,
-// membership and device and tombstones every asset, due immediately. Purge
-// then proceeds per asset; holds and retention still block it.
-func (l Lifecycle) Offboard(ctx context.Context, tenant string) error {
-	_, err := l.do(ctx, tenant, ledger.TenantOffboarded, tenant, func(tx pgx.Tx) (bool, error) {
-		_, err := tx.Exec(ctx, `SELECT bb.offboard_tenant()`)
-		return true, err
-	})
-	return err
+	return l.Op(ctx, tenant, ledger.ObjectDeleted, version, "")
 }
 
 // AccessAllowed is the minimal decision for the KAS path (POLICY-02 extends it).

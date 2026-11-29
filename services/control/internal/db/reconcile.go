@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
@@ -13,70 +14,33 @@ import (
 // Reconciler makes the main database agree with the revocation ledger and
 // then (only then) marks authorization ready. Run it at startup before serving
 // decisions and at least every max_staleness/2 afterwards. If it cannot run —
-// ledger unreachable, ledger identity or hash chain wrong, an entry cannot be
-// applied — it returns an error and decisions fail closed once the previous
-// mark expires (immediately on a restored database: its fingerprint differs).
+// ledger unreachable, wrong ledger, broken chain or MAC — decisions fail
+// closed: immediately on integrity failures and on a restored database
+// (fingerprint), and after max_staleness when the ledger is merely unreachable.
 type Reconciler struct {
-	Owner  *pgxpool.Pool // schema owner: bound by RLS, so every entry is applied under its tenant's scope
-	Sc     Scoper
-	Ledger ledger.Store
+	Owner    *pgxpool.Pool // schema owner: bound by RLS, so every entry is applied under its tenant's scope
+	Sc       Scoper
+	Ledger   ledger.Store // with Key: every entry's MAC is verified
+	LedgerID string       // expected ledger identity, configured out of band
 }
 
-var ErrWrongLedger = errors.New("reconcile: database was reconciled against a different ledger")
+var ErrWrongLedger = errors.New("reconcile: not the configured revocation ledger")
 
 type ReconcileReport struct {
 	FromSeq, ToSeq int64
 	Entries        int
-	// Conflicts are ledger entries that could not be honoured safely and were
-	// skipped (e.g. purge_started for an asset that is now under legal hold).
+	Applied        int
+	// Conflicts are entries that were invalid when replayed in order (e.g. a
+	// purge of an asset that is under legal hold at that point) and were skipped.
 	Conflicts []string
 }
 
-// Run reconciles everything after the recorded position in ONE transaction:
-// readers never see a half-applied history. Per target, only the final state
-// of the replayed suffix is applied (asset lifecycle/hold are "set state"
-// records); revocations are monotonic and always applied.
+// Run replays everything after the recorded position, in seq order, in ONE
+// transaction, through the same bb.apply_entry the live path uses: no reader
+// sees a half-applied history and replay obeys exactly the live rules.
 func (r Reconciler) Run(ctx context.Context) (rep ReconcileReport, err error) {
-	ledgerID, err := r.Ledger.ID(ctx)
-	if err != nil {
-		return rep, fmt.Errorf("ledger unavailable: %w", err)
-	}
-	err = pgx.BeginFunc(ctx, r.Owner, func(tx pgx.Tx) error {
-		// Wait for in-flight asset changes (they append to the ledger before
-		// committing) and block new ones while we read and apply: otherwise a
-		// change committed after our ledger read could be overwritten with the
-		// older state we read (a wrong ALLOW until the next run).
-		if _, err := tx.Exec(ctx, `LOCK TABLE bb.assets IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return err
-		}
-		var have *string
-		var hash []byte
-		// FOR UPDATE: concurrent reconcilers serialize.
-		if err := tx.QueryRow(ctx, `SELECT ledger_id::text, reconciled_seq, reconciled_hash FROM bb.authz_state WHERE id = 1 FOR UPDATE`).
-			Scan(&have, &rep.FromSeq, &hash); err != nil {
-			return err
-		}
-		if have != nil && *have != ledgerID {
-			return ErrWrongLedger
-		}
-		entries, err := r.Ledger.Since(ctx, rep.FromSeq, hash)
-		if err != nil {
-			return err
-		}
-		rep.Entries, rep.ToSeq = len(entries), rep.FromSeq
-		if len(entries) > 0 {
-			rep.ToSeq, hash = entries[len(entries)-1].Seq, entries[len(entries)-1].Hash
-		}
-		if rep.Conflicts, err = r.apply(ctx, tx, entries); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `UPDATE bb.authz_state SET ledger_id = $1, reconciled_seq = $2, reconciled_hash = $3,
-			reconciled_at = now(), fingerprint = bb.db_fingerprint() WHERE id = 1`, ledgerID, rep.ToSeq, hash)
-		return err
-	})
+	rep, err = r.run(ctx)
 	if errors.Is(err, ErrWrongLedger) || errors.Is(err, ledger.ErrGap) || errors.Is(err, ledger.ErrTampered) {
-		// Integrity failure: close decisions now instead of after max_staleness.
-		// (An unreachable ledger only stops refreshing; decisions close when stale.)
 		if _, cerr := r.Owner.Exec(ctx, `UPDATE bb.authz_state SET reconciled_at = NULL WHERE id = 1`); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
@@ -84,127 +48,65 @@ func (r Reconciler) Run(ctx context.Context) (rep ReconcileReport, err error) {
 	return rep, err
 }
 
-type assetFinal struct {
-	tenant          string
-	lifecycle, hold *ledger.Entry
-}
-
-func (r Reconciler) apply(ctx context.Context, tx pgx.Tx, entries []ledger.Entry) (conflicts []string, err error) {
-	pid, xs, err := bindingOf(ctx, tx)
+func (r Reconciler) run(ctx context.Context) (rep ReconcileReport, err error) {
+	if r.LedgerID == "" {
+		return rep, errors.New("reconcile: LedgerID not configured")
+	}
+	id, err := r.Ledger.ID(ctx)
 	if err != nil {
-		return nil, err
+		return rep, fmt.Errorf("ledger unavailable: %w", err)
 	}
-	scope := func(tenant string) error {
-		tok, err := r.Sc.tokenFor(tenant, pid, xs)
-		if err == nil {
-			_, err = tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, tok)
-		}
-		return err
+	if id != r.LedgerID {
+		return rep, ErrWrongLedger
 	}
-	exec := func(e ledger.Entry, sql string, args ...any) error {
-		if err := scope(e.TenantID); err != nil {
+	err = pgx.BeginFunc(ctx, r.Owner, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, sql, args...); err != nil {
-			return fmt.Errorf("apply seq %d %s %s: %w", e.Seq, e.Kind, e.TargetID, err)
+		var have *string
+		var hash []byte
+		if err := tx.QueryRow(ctx, `SELECT ledger_id::text, reconciled_seq, reconciled_hash FROM bb.authz_state WHERE id = 1 FOR UPDATE`).
+			Scan(&have, &rep.FromSeq, &hash); err != nil {
+			return err
 		}
-		return nil
-	}
-	assets := map[string]*assetFinal{}
-	var order []string
-	for i := range entries {
-		e := entries[i]
-		switch e.Kind {
-		case ledger.GrantRevoked:
-			err = exec(e, `UPDATE bb.grants SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, e.TargetID, e.At)
-		case ledger.MembershipRemoved:
-			err = exec(e, `UPDATE bb.memberships SET status = 'removed', version = version + 1 WHERE id = $1 AND status <> 'removed'`, e.TargetID)
-		case ledger.DeviceRevoked:
-			err = exec(e, `UPDATE bb.devices SET state = 'revoked', version = version + 1 WHERE id = $1 AND state <> 'revoked'`, e.TargetID)
-		case ledger.TenantOffboarded:
-			err = exec(e, `SELECT bb.offboard_tenant()`)
-		case ledger.AssetTombstoned, ledger.AssetRestored, ledger.AssetPurgeStarted, ledger.AssetPurged, ledger.AssetHeld, ledger.AssetHoldReleased:
-			a := assets[e.TargetID]
-			if a == nil {
-				a = &assetFinal{tenant: e.TenantID}
-				assets[e.TargetID] = a
-				order = append(order, e.TargetID)
-			}
-			if e.Kind == ledger.AssetHeld || e.Kind == ledger.AssetHoldReleased {
-				a.hold = &entries[i]
-			} else if a.lifecycle == nil || !(a.lifecycle.Kind == ledger.AssetPurged && e.Kind == ledger.AssetPurgeStarted) {
-				a.lifecycle = &entries[i] // purged stays purged
-			}
-		default:
-			err = fmt.Errorf("apply seq %d: unknown kind %q — refusing to mark reconciled", e.Seq, e.Kind)
+		if have != nil && *have != r.LedgerID {
+			return ErrWrongLedger
 		}
+		entries, err := r.Ledger.Since(ctx, rep.FromSeq, hash)
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
-	for _, id := range order {
-		a := assets[id]
-		if h := a.hold; h != nil {
-			if err := exec(*h, `UPDATE bb.assets SET legal_hold = $2, version = version + 1
-				WHERE id = $1 AND legal_hold <> $2 AND lifecycle NOT IN ('purging', 'purged')`, id, h.Kind == ledger.AssetHeld); err != nil {
-				return nil, err
-			}
-		}
-		e := a.lifecycle
-		if e == nil {
-			continue
-		}
-		var l string
-		var held bool
-		if err := scope(a.tenant); err != nil {
-			return nil, err
-		}
-		if err := tx.QueryRow(ctx, `SELECT lifecycle, legal_hold FROM bb.assets WHERE id = $1 FOR UPDATE`, id).Scan(&l, &held); errors.Is(err, pgx.ErrNoRows) {
-			continue // created after the backup: nothing to reconcile
-		} else if err != nil {
-			return nil, err
-		}
-		tombstone := `UPDATE bb.assets SET lifecycle = 'tombstoned', tombstoned_at = $2, purge_after = $2, version = version + 1
-			WHERE id = $1 AND lifecycle IN ('active', 'archived')`
-		switch e.Kind {
-		case ledger.AssetTombstoned:
-			err = exec(*e, tombstone, id, e.At)
-		case ledger.AssetRestored:
-			err = exec(*e, `UPDATE bb.assets SET lifecycle = 'active', tombstoned_at = NULL, purge_after = NULL, version = version + 1
-				WHERE id = $1 AND lifecycle = 'tombstoned'`, id)
-		case ledger.AssetPurgeStarted, ledger.AssetPurged:
-			if l == "purged" || (l == "purging" && e.Kind == ledger.AssetPurgeStarted) {
-				continue
-			}
-			if held {
-				conflicts = append(conflicts, fmt.Sprintf("seq %d: %s skipped, asset %s is under legal hold", e.Seq, e.Kind, id))
-				continue
-			}
-			if err = exec(*e, tombstone, id, e.At); err != nil {
-				return nil, err
-			}
-			if err = exec(*e, `UPDATE bb.assets SET lifecycle = 'purging', version = version + 1 WHERE id = $1 AND lifecycle = 'tombstoned'`, id); err != nil {
-				return nil, err
-			}
-			if e.Kind == ledger.AssetPurgeStarted {
-				// Re-drive deletion of objects the restored state still references.
-				err = exec(*e, `INSERT INTO bb.outbox(tenant_id, kind, payload, idem_key)
-					SELECT x.tenant_id, 'object.delete_requested', jsonb_build_object('asset_id', x.asset_id, 'version_id', x.id), x.id::text
-					  FROM bb.asset_versions x WHERE x.asset_id = $1 AND x.object_deleted_at IS NULL
-					ON CONFLICT (tenant_id, kind, idem_key) DO NOTHING`, id)
-			} else {
-				// The ledger is the authority that the objects are gone.
-				if err = exec(*e, `UPDATE bb.asset_versions SET object_deleted_at = $2 WHERE asset_id = $1 AND object_deleted_at IS NULL`, id, e.At); err != nil {
-					return nil, err
-				}
-				err = exec(*e, `UPDATE bb.assets SET lifecycle = 'purged', purged_at = $2, version = version + 1 WHERE id = $1 AND lifecycle = 'purging'`, id, e.At)
-			}
-		}
+		rep.Entries, rep.ToSeq = len(entries), rep.FromSeq
+		pid, xs, err := bindingOf(ctx, tx)
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
-	return conflicts, nil
+		for _, e := range entries {
+			tok, err := r.Sc.tokenFor(e.TenantID, pid, xs)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT set_config('bb.scope', $1, true)`, tok); err != nil {
+				return err
+			}
+			var res string
+			if err := tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'replay')`,
+				e.Seq, e.Kind, e.TargetID, e.Detail, e.At, e.MAC).Scan(&res); err != nil {
+				return fmt.Errorf("replay seq %d %s: %w", e.Seq, e.Kind, err)
+			}
+			switch {
+			case strings.HasPrefix(res, "conflict"):
+				rep.Conflicts = append(rep.Conflicts, fmt.Sprintf("seq %d %s %s: %s", e.Seq, e.Kind, e.TargetID, res))
+			case res == "change":
+				rep.Applied++
+			}
+			rep.ToSeq, hash = e.Seq, e.Hash
+		}
+		_, err = tx.Exec(ctx, `UPDATE bb.authz_state SET ledger_id = $1, reconciled_seq = $2, reconciled_hash = $3,
+			reconciled_at = now(), fingerprint = bb.db_fingerprint() WHERE id = 1`, r.LedgerID, rep.ToSeq, hash)
+		return err
+	})
+	return rep, err
 }
 
 func bindingOf(ctx context.Context, tx pgx.Tx) (pid uint32, xs int64, err error) {

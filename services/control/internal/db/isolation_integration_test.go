@@ -116,6 +116,9 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.sc = Scoper{Key: key, TTL: time.Minute}
+	if err := SetLedgerKey(ctx, oc, []byte(randHex(32))); err != nil { // DATA-04 tests replace it with the ledger's key
+		t.Fatal(err)
+	}
 
 	if f.owner, err = pgxpool.New(ctx, ownerDSN); err != nil {
 		t.Fatal(err)
@@ -263,7 +266,7 @@ func TestTenantIsolation(t *testing.T) {
 				t.Errorf("%s: app role has DELETE", name)
 			}
 			switch name {
-			case "subjects", "scope_key", "authz_state":
+			case "subjects", "scope_key", "authz_state", "ledger_key", "ledger_applied":
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
@@ -274,8 +277,8 @@ func TestTenantIsolation(t *testing.T) {
 				}
 			}
 		}
-		if seen != len(tenantTables)+5 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+5, seen)
+		if seen != len(tenantTables)+7 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+7, seen)
 		}
 	})
 
@@ -412,7 +415,11 @@ func TestTenantIsolation(t *testing.T) {
 		inA := func(sql string, args ...any) error {
 			return f.sc.InTenant(ctx, f.app, f.a.id, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, args...); return err })
 		}
-		if err := inA(`UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset); err != nil {
+		// Placing the hold is a tracked change (bb.apply_entry + ledger, DATA-04); here the owner places it directly.
+		if err := f.sc.InTenant(ctx, f.owner, f.a.id, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE bb.assets SET legal_hold=true, version=version+1 WHERE id=$1`, f.a.asset)
+			return err
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if c := pgCode(inA(`UPDATE bb.assets SET legal_hold=false, lifecycle='purged', version=version+1 WHERE id=$1`, f.a.asset)); c != "42501" {

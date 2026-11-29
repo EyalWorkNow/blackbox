@@ -1,7 +1,7 @@
 # DATA-04 evidence: deletion lifecycle and restore reconciliation
 
 - Date: 2026-11-29 · Author: Claude (BE, workstream A) · Branch `data-04-deletion-lifecycle` (stacked on PR #5)
-- Evidence level: **INTEGRATION_TESTED (local: PostgreSQL 18.7 + RustFS 1.0.6 versioned bucket; CI: see PR)**. AI_REVIEWED: not yet. Not HUMAN_REVIEWED, so not VERIFIED (OPEN-003).
+- Evidence level: **INTEGRATION_TESTED (local: PostgreSQL 18.7 + RustFS 1.0.6 versioned bucket; CI: see PR) · AI_REVIEWED round 1: 2 High + 7 Medium fixed, redesigned (ledger receipts)**. Not HUMAN_REVIEWED, so not VERIFIED (OPEN-003).
 - Acceptance: *Legal hold blocks purge, and restore does not resurrect revoked access.* Design and limits: `docs/security/deletion-lifecycle.md`.
 
 ## Commands
@@ -56,3 +56,21 @@ See `deletion-lifecycle.md` §4 limits and §6. Main items:
 - There is no cross-tenant purge scheduler.
 - A compromised app can mark objects deleted that still exist (an orphan, not exposure).
 - The ledger needs separate infrastructure in production (INFRA).
+
+## AI review round 1 → redesign (ledger receipts)
+| Finding | Sev | Fix | Test (TestLifecycleReviewRound1 unless named) | Mutation |
+|---|---|---|---|---|
+| Commit fails after append: a phantom restore or hold release is applied by the reconciler | High | `ErrOutcomeUnknown`; every request appends; per-target seq order → the next contrary request wins | `H1 phantom restore is superseded` | — |
+| bb_app could change lifecycle, hold, retention, expiry, status or state without a ledger entry | High | all tracked changes only via `bb.apply_entry` + HMAC receipt; app UPDATE privileges revoked | `TestSecuritySensitiveUpdates/app_has_no_direct_path`, `H2 …` (forged, altered-seq, cross-tenant and replayed receipts) | R1 order check off → old receipt re-applied; R2 MAC off → forged accepted; R3 app UPDATE legal_hold → accepted |
+| Reconciler collapse reordered offboarding after asset entries | Med | replay strictly in seq order; offboarding stamps every target it touched | `M3 offboarding is not undone…` | R4 survived alone (tenant-state check is a second layer); stamp + tenant check removed together → `offboarded tenant has a active asset` |
+| Replay lost the tombstone window and the retention re-check | Med | replay = the same `apply_kind` as live, evaluated at entry time | shared code path (no separate test) | — |
+| Non-canonical UUID poisons the ledger forever | Med | the ledger DB canonicalizes ids inside `ledger_append`; Go reads values back | `M5 …` | not expressible (cast enforced by the DB) |
+| Versions can be inserted on non-active assets | Med | `version_insert_guard` (FOR SHARE, all roles) | `M6 …` | R6 guard off → accepted |
+| LOCK TABLE could deadlock / stall | Med | table lock removed; row locks + seq order; `lock_timeout` 5 s | concurrency tests | — |
+| S3 keys not namespaced per tenant | Med | storage key `<tenant>/<object_key>` from the DB under RLS | `M8 …` | not expressible (RLS hides foreign rows from the definer) |
+| Unkeyed chain; writer = owner; ledger_id pinned on first use | Med | HMAC with an owner-only key; writer only EXECUTE `ledger_append` + SELECT; `LedgerID` configured | `tampered ledger`, `different ledger` | earlier M20 (verification off → tamper accepted) |
+| S3 stray delete markers; verify ignored markers/pagination | Low | no version-less DELETE; paginated verify incl. markers | purge test (0 versions/markers) | earlier M18 |
+| Restore test could pass vacuously | Low | asserts the restored DB still holds the grant as active before reconcile | `TestRestoreReconciliation` | R7 reconciler skips grant.revoke → `RESURRECTED: revoked grant allowed after restore` |
+| Hold race test accepted any error | Low | requires `ErrWrongState` | race test | — |
+
+Post-redesign run: `make integration` → `ok github.com/EyalWorkNow/blackbox/services/control/internal/db 11.573s` (all packages ok).
