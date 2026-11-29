@@ -1,0 +1,24 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  background: #f6f4f0;
+  color: #1d1d24;
+}
+html, body { margin: 0; height: 100%; }
+body { user-select: none; -webkit-user-select: none; }
+#app { min-height: 100%; outline: none; }
+.bb-center { max-width: 34rem; margin: 0 auto; padding: 3rem 1.5rem; text-align: center; }
+.bb-cat svg { width: 240px; max-width: 70vw; height: auto; }
+.bb-reason { font-size: 1.1rem; }
+.bb-code, .bb-note { color: #55556a; font-size: 0.9rem; }
+.bb-button { font: inherit; padding: 0.6rem 1.2rem; border-radius: 6px; border: 1px solid #2b2b33; background: #2b2b33; color: #fff; cursor: pointer; }
+.bb-button:focus-visible { outline: 3px solid #f3c34f; outline-offset: 2px; }
+.bb-capture { font-size: 0.8rem; color: #55556a; }
+.bb-doc { position: relative; min-height: 100vh; overflow: hidden; }
+.bb-pages { display: flex; flex-direction: column; align-items: center; gap: 1rem; padding: 1rem; }
+.bb-page { box-shadow: 0 1px 4px rgba(0,0,0,.2); background: #fff; max-width: 100%; height: auto; pointer-events: none; }
+.bb-watermark-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 10; }
+.bb-watermark-tile { position: absolute; transform: rotate(-24deg); color: rgba(40,40,60,.10); font-size: 14px; white-space: nowrap; }
+.bb-watermark-mover { position: absolute; color: rgba(160,40,40,.28); font-size: 16px; font-weight: 600; white-space: nowrap; transition: left 1.2s, top 1.2s; }
+/* Any print path that bypasses window.print() prints a blank page. */
+@media print { body * { display: none !important; } }
