@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	osexec "os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -546,6 +548,20 @@ func TestPGTamperedAuditDetected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The separate tool, run as the auditor role (SELECT on sup.audit only).
+	bin := filepath.Join(t.TempDir(), "bbauditverify")
+	if out, err := osexec.Command("go", "build", "-o", bin, "../../cmd/bbauditverify").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	tool := func(args ...string) (string, error) {
+		c := osexec.Command(bin, args...)
+		c.Env = append(os.Environ(), "BLACKBOX_AUDIT_DSN="+e.dsns["auditor"])
+		out, err := c.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	if out, err := tool(); err != nil || !strings.HasPrefix(out, "OK ") {
+		t.Fatalf("bbauditverify on a clean chain: %v %s", err, out)
+	}
 	// The owner cannot edit or delete (trigger), even though it owns the table.
 	if _, err := e.owner.Exec(ctx, `UPDATE sup.audit SET payload = payload WHERE seq = 1`); code(err) != "BB409" {
 		t.Fatalf("owner update: %v", err)
@@ -566,6 +582,11 @@ func TestPGTamperedAuditDetected(t *testing.T) {
 		t.Fatalf("edited entry not detected: %v", err)
 	}
 	t.Logf("edit detected: %v", must(VerifyChain(es, nil)))
+	if out, err := tool(); err == nil {
+		t.Fatalf("bbauditverify accepted an edited chain: %s", out)
+	} else {
+		t.Logf("bbauditverify: %s (%v)", out, err)
+	}
 	exec(t, sc, `DELETE FROM sup.audit WHERE seq >= 2`)
 	es, _ = ReadAudit(ctx, e.aud)
 	if _, err := VerifyChain(es, nil); err != nil {
@@ -576,6 +597,11 @@ func TestPGTamperedAuditDetected(t *testing.T) {
 		t.Fatal("tail truncation not detected with the exported anchor")
 	}
 	t.Logf("truncation detected only with anchor: %v", err)
+	if out, err := tool("-anchor", anchor.String()); err == nil {
+		t.Fatalf("bbauditverify accepted a truncated chain: %s", out)
+	} else {
+		t.Logf("bbauditverify -anchor: %s (%v)", out, err)
+	}
 }
 
 func must(_ Head, err error) error { return err }
