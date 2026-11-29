@@ -484,4 +484,3 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	writeJSON(w, http.StatusCreated, g)
 	return nil
 }
-
