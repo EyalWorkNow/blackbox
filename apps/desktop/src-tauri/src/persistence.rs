@@ -43,14 +43,35 @@ pub fn session_data_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// How long exit waits for WebView2's child processes to release the folder.
+pub const WIPE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Removes the per-run folder. Called on exit; it does not run on a crash or
 /// kill (a later start removes leftovers older than [`STALE_AFTER`]).
-pub fn wipe_session_dir(dir: Option<&Path>) {
-    if let Some(d) = dir
-        && d.file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with(SESSION_PREFIX))
+///
+/// On Windows the WebView2 browser/renderer processes outlive the app's exit
+/// event by a moment and keep files open, so a single `remove_dir_all` fails
+/// (observed on the windows-2025 runner: the folder survived a graceful
+/// close). Retry until it is gone or `timeout` passes. Returns whether the
+/// folder is gone.
+pub fn wipe_session_dir(dir: Option<&Path>, timeout: std::time::Duration) -> bool {
+    let Some(d) = dir else { return true };
+    if !d
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(SESSION_PREFIX))
     {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    loop {
         let _ = fs::remove_dir_all(d);
+        if !d.exists() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -121,7 +142,7 @@ mod tests {
         let d = session_data_dir().expect("dir");
         assert!(d.is_dir());
         fs::write(d.join("cache.bin"), b"x").unwrap();
-        wipe_session_dir(Some(&d));
+        assert!(wipe_session_dir(Some(&d), WIPE_TIMEOUT));
         assert!(!d.exists());
     }
 
@@ -129,7 +150,7 @@ mod tests {
     fn wipe_refuses_foreign_dirs() {
         let d = std::env::temp_dir().join(format!("not-ours-{}", crate::state::random_hex(6)));
         fs::create_dir(&d).unwrap();
-        wipe_session_dir(Some(&d));
+        assert!(!wipe_session_dir(Some(&d), WIPE_TIMEOUT));
         assert!(d.exists());
         fs::remove_dir(&d).unwrap();
     }

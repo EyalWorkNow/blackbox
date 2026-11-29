@@ -42,7 +42,8 @@ echo "== scan DURING session (informational: the per-run WebView2 folder is expe
 
 echo "== graceful close (WM_CLOSE, no /F)"
 taskkill //IM blackbox-viewer.exe || true
-for _ in $(seq 1 30); do
+# Exit includes up to 15 s of wipe retries while WebView2 releases files.
+for _ in $(seq 1 40); do
   kill -0 "$pid" 2>/dev/null || break
   sleep 1
 done
@@ -63,6 +64,7 @@ cat "$work/viewer.log"
 grep -q "bbviewer: open allow" "$work/viewer.log"
 grep -q "bbviewer: get_state" "$work/viewer.log"
 test "$(grep -c "bbviewer: take_document served" "$work/viewer.log")" = 1
+grep -q "bbviewer: session wipe ok" "$work/viewer.log"
 after="$(sha256sum "$container" | cut -d' ' -f1)"
 echo "container sha256 before=$before after=$after"
 test "$before" = "$after"

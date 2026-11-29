@@ -17,8 +17,7 @@ use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{
-    AppHandle, Builder, Emitter, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Builder, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
 pub const INVALID_PATH: &str = "INVALID_PATH";
@@ -234,11 +233,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build BLACKBOX viewer");
 
-    app.run(move |_, e| {
-        if let RunEvent::Exit = e {
-            persistence::wipe_session_dir(session_dir.as_deref());
-        }
-    });
+    // run_return: the event loop and the WebView2 controller are torn down
+    // before we wipe, so the browser processes can release the per-run folder.
+    let code = app.run_return(|_, _| {});
+    if persistence::wipe_session_dir(session_dir.as_deref(), persistence::WIPE_TIMEOUT) {
+        event("session wipe ok");
+    } else {
+        event("session wipe failed");
+    }
+    std::process::exit(code);
 }
 
 #[cfg(test)]
