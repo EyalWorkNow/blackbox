@@ -147,3 +147,27 @@ Server-side KAS authorization is not mutated here (owned by PR #14's `make ent-m
 5. GHSA-wrw7-89jp-8q8g (glib 0.18, Linux): fix needs tauri 2.13.0, which is younger than the 14-day pin rule;
    tested locally on macOS, not committed — human decision (docs/security/desktop-dependency-advisories.md).
 6. Release signing: inner exe signing before MSI/NSIS packing (`signCommand`) not wired; no credentials exist.
+
+## Review round 1 (independent review of PR #19) — fixes, 2026-11-30
+
+Status after fixes: same levels as above (macOS INTEGRATION_TESTED, CI UNIT_TESTED); the release
+workflow is IMPLEMENTED but has never run (no secrets, environment protection not configured by a human).
+
+| # | Finding | Fix | Killing test (mutation result) |
+|---|---|---|---|
+| 1 | `valid_login_url` used a HashMap (last value wins; IdP reads first): duplicate `redirect_uri`/`response_type`, `request`, `request_uri`, `response_mode`, foreign `client_id`, redirect with userinfo/query accepted | every key at most once; only `response_type, client_id, redirect_uri, scope, state, code_challenge, code_challenge_method` (+ optional `nonce`); `client_id == BB_CLIENT_ID`; `redirect_uri` string-equal to `http://127.0.0.1:<port>/callback` | `session::tests::only_pkce_requests_…` with all reviewer cases (MR5 duplicate check removed → KILLED; MR6 client_id check removed → KILLED) |
+| 2 | Windows reported SIGNED while installer payload exes were unsigned | release overlay `bundle.windows.signCommand` signs app + sidecar during bundling; `verify-windows-payload.sh` extracts MSI (`msiexec /a`) and NSIS (7-Zip) and verifies the inner exes; `SIGNED` only after that | CI step "payload verifier detects unsigned inner executables (must fail on this build)": `UNSIGNED payload: blackbox-viewer.exe / bbhelper.exe in … .msi / -setup.exe`, `verifier exit 1` (a verifier that passed would fail the step). Real signing path not run |
+| 3 | signing secrets injected into pull_request jobs | removed from `ci.yml` entirely; new `release-desktop.yml` (tag `desktop-v*`, `environment: desktop-release`, `BB_RELEASE=1`) | `grep 'secrets\.' ci.yml` → only the `ci-ok` result check. Environment protection: **human action required** (docs/ops/code-signing.md) |
+| 4 | Credential Manager 2560-byte blob limit; save failures silent | binary `set_secret` chunks ≤ 2000 bytes (`ChunkedStore`), stale tail chunks deleted, save returns bool, viewer prints one fixed warning | `large_sessions_survive_a_credential_manager_sized_store` (mock rejects > 2560 B; sessions up to 20 kB) (MR8 no chunking → KILLED); `store_failure_is_reported_and_leaves_nothing` |
+| 5 | no user dimension / no logout | single active session per (endpoint, client) + `sign_out` IPC command and button | `ipc_acl::sign_out_deletes_the_cached_session` (MR12 → KILLED); isolation + view tests |
+| 6 | no client cap; DEPENDENCY_UNAVAILABLE kept a rejected session | 10-min reuse cap from storage time; helper emits `session_rejected`, viewer clears on it or on AUTH_REQUIRED | `reuse_is_capped_client_side` (MR9 → KILLED); `rejected_session_is_cleared_even_when_the_open_fails_otherwise` (MR10 → KILLED) |
+| 7 | first matching stderr line opened | `BB_LOGIN_URL <nonce> <url>` with per-run `BB_LOGIN_NONCE`; Go `loginLine` echoes only a 32-hex nonce | `only_the_nonce_framed_valid_login_url_is_opened_once` with valid-URL decoys (MR7 → first run SURVIVED because decoys were also invalid URLs; decoys made valid, rerun → KILLED); `TestLoginLineCarriesOnlyAValidNonce` (MG5 → KILLED) |
+| 8 | mismatched-state callback aborted login | ignored with HTTP 400; keep listening | `TestMismatchedStateCallbackIsIgnored` (MG4 old behaviour → KILLED: "login aborted: … state mismatch") |
+| 9 | 330 s total could kill a helper after a successful login | 60 s base; +360 s counted from the moment the login URL is opened | `login_extends_the_deadline_beyond_the_base_timeout` (MR11 → KILLED) |
+| 10 | `sleep(200ms)` in test | `run_helper` waits (bounded) for the stderr watcher before returning | same test, no sleep |
+| docs | Credential Manager "CI tested", zeroize wording, Trusted Signing dlib comment, PFX | corrected in leakage doc / code-signing.md / script headers; PFX imported via SecureString, signed by thumbprint | — |
+
+Re-run after the fixes (macOS, `bash scripts/e2e-real.sh`, run 8): all of E2E-1…7 PASS (Keychain now holds
+chunked binary entries; login URL opened via the nonce-framed line), 85351 full scans of the helper TMPDIR with 0 hits, forensic
+`result: CLEAN`, unified-log 0, Spotlight 0, `e2e-real: PASS`.
+CI run 46319759865 (head 2c33392): all 8 jobs success; Windows payload verifier lines above are from it.
