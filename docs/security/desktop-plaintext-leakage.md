@@ -1,0 +1,60 @@
+# Desktop plaintext and credential leakage (viewer + bbhelper)
+
+Status: **INTEGRATION_TESTED on macOS (arm64, local dev stack)** for the items marked *tested*;
+everything else is *analysed only*. Windows and Linux: unit/contract tests in CI only, **no end-to-end
+decrypt on a real Windows or Linux desktop**. Nothing here is a guarantee against an attacker who already
+runs code as the same user with debugging rights, or as root/admin.
+
+## Data path (what holds plaintext, and where)
+
+```
+.blackbox (ciphertext, read-only) -> bbhelper (Go): KAS rewrap via gateway -> AES-GCM decrypt into a
+bytes.Buffer -> base64 -> stdout pipe -> viewer (Rust) buffer -> base64-decode -> one-shot slot (AppState)
+-> IPC Response (take_document, token-bound, once) -> WebView (pdf.js, canvas only)
+```
+
+Credentials: the helper performs OAuth authorization code + PKCE S256 with a 127.0.0.1 loopback redirect;
+the viewer opens the authorization URL in the system browser only if it passes `session::valid_login_url`
+(exact configured endpoint, https, `response_type=code`, `code_challenge_method=S256`, loopback
+`/callback` redirect). The DPoP-bound access token and its private DPoP key ("session") travel helper ->
+viewer on stdout and viewer -> helper on stdin; at rest they exist **only in the OS keystore**.
+
+## Per-vector findings
+
+| Vector | macOS | Windows | Linux | Evidence |
+|---|---|---|---|---|
+| Temp / any file written by the helper | No plaintext file. *Tested*: 91 960 full scans of the helper's `TMPDIR` while it decrypted (4 opens), 0 hits; post-run scan of system temp, `~/Library/{Application Support,Caches,WebKit,HTTPStorages,Saved Application State}/dev.blackbox.viewer`, `~/Library/Logs/DiagnosticReports` | Analysed: same Go code path; WebView2 per-run folder wiped on exit (DESKTOP-03, CI forensic run with the test-double helper) | Analysed | `scripts/e2e-real.sh` E2E-6a + forensic_scan; `tests/session_forensics.rs` |
+| Logs | Helper stderr is never logged by the viewer: it is read only to find one `BB_LOGIN_URL` line, everything else is discarded. Viewer event lines are a fixed vocabulary (no paths/tokens/content). Helper audit JSONL carries actor `sub`, ids and decision, never content or token. *Tested*: run dir incl. audit logs scanned for marker, access token, DPoP `d` → 0 hits; macOS unified log (last 10 min) grep for the marker → 0 | Analysed | Analysed | E2E-6b, unified-log step |
+| Clipboard | WebView blocks copy/cut/selectstart/contextmenu and Ctrl/Cmd+C/X/A/S/P (`hardening.ts`); pdf.js renders to canvas only (no text layer). OS screenshot then OCR is not prevented on macOS (capture exclusion is Windows-only, DESKTOP-04) | same + `SetWindowDisplayAffinity` | same | `src/isolation.test.ts`, `views.test.ts` (existing) |
+| Crash reports / core dumps | Viewer and helper set `RLIMIT_CORE` 0/0 at start. macOS ReportCrash still writes a `.ips` text report (stack, registers, image list — no heap) to DiagnosticReports | Viewer excluded from WER (per user). **Open: bbhelper.exe is not WER-excluded** | `RLIMIT_CORE` 0 + `PR_SET_DUMPABLE` 0 (also blocks same-user ptrace under Yama 1) | `harden_unix_test.go`, `persistence::tests::core_dumps_are_disabled` (mutation-killed) |
+| OS indexing (Spotlight / Windows Search / tracker) | Nothing hits disk, so nothing to index. *Tested*: `mdfind <marker>` after the run → 0 hits | Analysed (nothing written) | Analysed | E2E Spotlight step |
+| Session/token at rest | macOS Keychain (login keychain; item ACL trusts the creating binary — an unsigned, rebuilt viewer is a different binary and will prompt). *Tested*: stored after login, reused (no 2nd browser login), deleted at the end | Credential Manager (DPAPI-protected, per user): CI unit tests only; real store not exercised | Secret Service (needs a running keyring daemon; without one nothing is cached — no file fallback): not exercised | E2E-1/2/7; `tests/login_session.rs` |
+| Process memory | Best effort only, see below | same | same | — |
+| Swap / hibernation / pagefile | Not prevented (no `mlock`; macOS swap is encrypted by default) | Not prevented (pagefile, hiberfil) | Not prevented | analysed |
+
+## Memory: what is zeroed and what cannot be
+
+Zeroed where the code owns the buffer: helper decrypt buffer (`wipe`) after base64 encoding; viewer helper
+stdout buffer, the base64 `content_b64` string and session strings (`zeroize::Zeroizing`); rejected non-PDF
+plaintext. **Not** guaranteed:
+
+- Go is garbage-collected and moves/copies (bytes.Buffer growth, base64 output string, JSON encoder buffers,
+  SDK-internal buffers, TLS records). Copies may stay in freed heap until reused.
+- The viewer's stdout reader grows a `Vec` (reallocation leaves old copies), `serde_json` parses into its own
+  allocations, and the decoded `Vec<u8>` plaintext lives in `AppState` until handed to the WebView, then is
+  dropped without zeroing. The WebView (WebKit / WebView2 / WebKitGTK, JS heap, pdf.js worker, canvas
+  backing stores, GPU) holds plaintext and rendered pixels under engine control.
+- Any same-user process with debugging rights, root/admin, or a kernel/DMA attacker can read all of this.
+
+## Honest limits / open findings
+
+1. Windows: `bbhelper.exe` not excluded from WER; real Credential Manager, real login and decrypt not E2E
+   tested on a Windows desktop.
+2. Linux: no E2E; Secret Service availability varies by desktop; Wayland/X11 screenshots not prevented.
+3. The WebView rendering step was not part of the macOS E2E (the harness drives the native open
+   pipeline; WebView fetch/render is covered by the Windows CI forensic run with the test-double helper).
+4. A user who can read the screen can photograph it; revocation stops future key releases, not data already
+   shown (see demo note in `docs/work/evidence/DESKTOP.md`).
+5. The cached session lets the helper skip the browser for up to the access-token lifetime (300 s in the dev
+   realm). It is never authorization: every open is a fresh KAS rewrap decided server-side (E2E-5 shows a
+   valid cached session denied after revocation).

@@ -77,6 +77,7 @@ BB_E2E_USER=alice BB_E2E_PASSWORD="$BB_ALICE_PASSWORD" "$bin/bbhelper" protect -
 echo "  plaintext sha256=$plain_sha; container $(wc -c <"$box" | tr -d ' ') bytes"
 if grep -q "$marker" "$box"; then echo "marker visible in container" >&2; exit 1; fi
 echo "  marker not present in the container bytes (encrypted)"
+rm -f "$work/fixture.pdf" # from here on the plaintext must exist nowhere on disk
 
 step "viewer open pipeline end-to-end"
 TMPDIR="$work/tmp" BB_E2E_HELPER="$bin/bbhelper" BB_E2E_BROWSER="$bin/bbent-browser" BB_E2E_ADMIN="$BB_ENT_STATE/bin/bbent-admin" \
@@ -92,8 +93,8 @@ if [ "$(uname)" = Darwin ]; then
   n="$(log show --last 10m --style compact 2>/dev/null | grep -c "$marker" || true)"
   echo "  unified-log lines containing marker: $n"; test "$n" = 0
   step "Spotlight: mdfind for the marker"
-  m="$(mdfind "$marker" 2>/dev/null | grep -v "^$work/fixture.pdf\$" | wc -l | tr -d ' ')"
-  echo "  Spotlight hits outside the plaintext fixture: $m"; test "$m" = 0
+  m="$( { mdfind "$marker" 2>/dev/null || true; } | wc -l | tr -d ' ')"
+  echo "  Spotlight hits (fixture already deleted): $m"; test "$m" = 0
 fi
 rm -rf "$work"
 echo; echo "e2e-real: PASS"
