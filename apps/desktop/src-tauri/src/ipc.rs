@@ -95,7 +95,8 @@ mod tests {
 
     #[test]
     fn take_document_args_are_exact() {
-        let t = "0a".repeat(16);
+        let owned = "0a".repeat(16);
+        let t = owned.as_str();
         assert_eq!(take_document_args(&j(json!({"token": t}))).unwrap(), t);
         let bad = [
             json!({}),
