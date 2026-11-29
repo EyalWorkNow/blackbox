@@ -168,8 +168,8 @@ func TestRevocationAuthority(t *testing.T) {
 		}
 		defer down.Close()
 		for name, st := range map[string]ledger.Store{
-			"unreachable": {Pool: down, Key: l.ledgerKey},
-			"wrong key":   {Pool: l.ledger.Pool, Key: []byte(randHex(32))},
+			"unreachable":     {Pool: down, Key: l.ledgerKey, StateKey: l.stateKey},
+			"wrong state key": {Pool: l.ledger.Pool, Key: l.ledgerKey, StateKey: []byte(randHex(32))},
 		} {
 			lc := l.app
 			lc.Ledger = st

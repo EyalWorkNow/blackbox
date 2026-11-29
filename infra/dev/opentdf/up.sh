@@ -30,6 +30,7 @@ BB_LEDGER_OWNER_PASSWORD=$(r)
 BB_LEDGER_WRITER_PASSWORD=$(r)
 BB_SCOPE_KEY=$(k)
 BB_LEDGER_KEY=$(k)
+BB_LEDGER_STATE_KEY=$(k)
 S
 fi
 set -a; source "$STATE/secrets.env"; set +a
@@ -131,7 +132,7 @@ step "bootstrapping control-plane database (TLS verify-full)"
 BBKD_SUPER_DSN="postgres://postgres:$BB_ENT_DB_PASSWORD@localhost:18103/postgres?sslmode=verify-full&sslrootcert=${T// /%20}/ca.pem" \
 BBKD_OWNER_PASSWORD=$BB_OWNER_DB_PASSWORD BBKD_APP_PASSWORD=$BB_APP_DB_PASSWORD \
 BBKD_LEDGER_OWNER_PASSWORD=$BB_LEDGER_OWNER_PASSWORD BBKD_LEDGER_WRITER_PASSWORD=$BB_LEDGER_WRITER_PASSWORD \
-BBKD_SCOPE_KEY=$BB_SCOPE_KEY BBKD_LEDGER_KEY=$BB_LEDGER_KEY BBKD_IDP_ISSUER=https://localhost:18180/auth/realms/blackbox \
+BBKD_SCOPE_KEY=$BB_SCOPE_KEY BBKD_LEDGER_KEY=$BB_LEDGER_KEY BBKD_LEDGER_STATE_KEY=$BB_LEDGER_STATE_KEY BBKD_IDP_ISSUER=https://localhost:18180/auth/realms/blackbox \
   "$STATE/bin/bbkasdecide-host" bootstrap >"$STATE/control.env"
 set -a; source "$STATE/control.env"; set +a
 
