@@ -144,40 +144,51 @@ jobs:
         run: cargo test --locked --lib capture -- --nocapture
       - name: tauri build (NSIS + MSI)
         run: npx tauri build --ci
-      # No signing secrets in pull_request CI (they live only in release-desktop.yml's
-      # protected environment). This exercises the skip path and proves the payload
-      # verifier sees the unsigned inner executables.
+      # No signing secrets in pull_request CI (they live only in the signing jobs of
+      # release-desktop.yml). This exercises the skip path, the payload verifier and the
+      # split-pipeline repack that the release workflow relies on.
       - name: Authenticode skip path (PR CI never has signing secrets)
         run: |
           t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
+          mkdir -p "$RUNNER_TEMP/payload" && cp "$t/blackbox-viewer.exe" "$t/bbhelper.exe" "$RUNNER_TEMP/payload/"
           mapfile -t files < <(find "$t/bundle" -type f \( -name '*.msi' -o -name '*-setup.exe' \))
-          bash scripts/sign-windows.sh release "$RUNNER_TEMP/signing-status.txt" "${files[@]}"
+          bash scripts/sign-windows.sh release "$RUNNER_TEMP/signing-status.txt" "$RUNNER_TEMP/payload" "${files[@]}"
           echo "signing status: $(cat "$RUNNER_TEMP/signing-status.txt")"
           grep -q '^UNSIGNED:' "$RUNNER_TEMP/signing-status.txt"
-      - name: payload verifier detects unsigned inner executables (must fail on this build)
+      - name: payload verifier finds the unsigned inner executables by hash (must fail on this build)
         run: |
           t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
           mapfile -t files < <(find "$t/bundle" -type f \( -name '*.msi' -o -name '*-setup.exe' \))
-          set +e; out="$(bash scripts/verify-windows-payload.sh "${files[@]}")"; rc=$?; set -e
+          set +e; out="$(bash scripts/verify-windows-payload.sh installer "$RUNNER_TEMP/payload" "${files[@]}")"; rc=$?; set -e
           echo "$out"; echo "verifier exit $rc"
           test "$rc" = 1
-          for f in "${files[@]}"; do for p in blackbox-viewer.exe bbhelper.exe; do
-            grep -qx "UNSIGNED payload: $p in $(basename "$f")" <<<"$out"
-          done; done
-      - name: list artifacts
+          for f in "${files[@]}"; do
+            grep -qx "UNSIGNED installer: $(basename "$f")" <<<"$out"
+            for p in blackbox-viewer.exe bbhelper.exe; do grep -qx "UNSIGNED payload: $p in $(basename "$f")" <<<"$out"; done
+          done
+          # Release mode fails closed without a signer pin and refuses NSIS.
+          set +e; out="$(BB_RELEASE=1 bash scripts/verify-windows-payload.sh installer "$RUNNER_TEMP/payload" "${files[@]}")"; set -e
+          echo "$out" | grep -E '^(SIGNER PIN|NSIS)'
+          grep -qx "SIGNER PIN NOT SET: BB_WINDOWS_SIGNER_SHA1 is required for a release" <<<"$out"
+          grep -q "^NSIS NOT RELEASABLE" <<<"$out"
+      - name: split-pipeline repack (release package job) puts replaced executables into the MSI
         run: |
           t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
-          ls -la "$t"/*.exe
-          find "$t/bundle" -type f \( -name '*.msi' -o -name '*.exe' \) -exec sha256sum {} \;
-      - name: installers register the .blackbox association (DESKTOP-02)
-        run: |
-          t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
-          wxs="$(find "$t/wix" -name 'main.wxs' | head -1)"
-          nsi="$(find "$t/nsis" -name 'installer.nsi' | head -1)"
-          echo "WiX: $wxs"; grep -n -i 'blackbox' "$wxs" | grep -i -E 'extension|progid|verb|%1' | head -20
-          grep -q -i 'Extension Id="blackbox"' "$wxs"
-          echo "NSIS: $nsi"; grep -n -i -E 'APP_ASSOCIATE.*blackbox' "$nsi" | head -10
-          grep -q -i -E 'APP_ASSOCIATE.*"blackbox"' "$nsi"
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          mv "$t" "$t.full"; mkdir -p "$t" "$RUNNER_TEMP/repack"
+          cp src-tauri/binaries/bbhelper-$triple.exe "$RUNNER_TEMP/staged-helper.exe"
+          # Stand-ins for the signed executables: same binaries plus trailing bytes.
+          for f in blackbox-viewer.exe bbhelper.exe; do
+            cp "$t.full/$f" "$RUNNER_TEMP/repack/$f"; printf 'BB-REPACK-STANDIN' >>"$RUNNER_TEMP/repack/$f"
+            cp "$RUNNER_TEMP/repack/$f" "$t/$f"
+          done
+          cp "$RUNNER_TEMP/repack/bbhelper.exe" "src-tauri/binaries/bbhelper-$triple.exe"
+          npx tauri bundle --ci --bundles msi
+          msi="$(find "$t/bundle/msi" -name '*.msi' | head -1)"; echo "repacked: $msi"
+          set +e; out="$(bash scripts/verify-windows-payload.sh installer "$RUNNER_TEMP/repack" "$msi")"; rc=$?; set -e
+          echo "$out"; test "$rc" = 1
+          for p in blackbox-viewer.exe bbhelper.exe; do grep -qx "UNSIGNED payload: $p in $(basename "$msi")" <<<"$out"; done
+          rm -rf "$t"; mv "$t.full" "$t"; cp "$RUNNER_TEMP/staged-helper.exe" "src-tauri/binaries/bbhelper-$triple.exe"
       - name: real-app session forensic check (DESKTOP-03)
         run: bash scripts/forensic-session.sh
 
@@ -210,6 +221,9 @@ jobs:
       - name: bbhelper gofmt/vet/unit tests (incl. ent-tagged tools build)
         working-directory: services/bbhelper
         run: test -z "$(gofmt -l .)" && go vet ./... && go vet -tags ent ./... && go test -count=1 -race ./...
+      - name: release pipeline invariants (no secrets in PR CI; secrets never with build code)
+        working-directory: .
+        run: ruby apps/desktop/scripts/check-release-workflow.rb
       - name: rustfmt
         working-directory: apps/desktop/src-tauri
         run: cargo fmt --check

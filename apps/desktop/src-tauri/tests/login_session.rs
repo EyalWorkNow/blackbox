@@ -199,3 +199,36 @@ fn malformed_session_from_helper_is_not_stored() {
     assert!(allowed(&p.outcome));
     assert!(p.session.is_none() && !p.session_rejected);
 }
+
+#[test]
+fn session_returned_after_sign_out_is_not_stored() {
+    let store = Arc::new(MemStore::default());
+    let c = HelperConfig {
+        session: Some(store.clone()),
+        ..cfg()
+    };
+    let (d, f) = container("late.blackbox", "MODE:sessionslow");
+    let c2 = c.clone();
+    let t = std::thread::spawn(move || open_pipeline(Some(&c2), &f));
+    std::thread::sleep(Duration::from_millis(300)); // the open is in flight
+    helper::sign_out(&c);
+    assert!(allowed(&t.join().unwrap()));
+    assert!(
+        store.value.lock().unwrap().is_none(),
+        "a session from an open that started before sign-out was stored"
+    );
+    // Control: without a sign-out the same open stores its session.
+    let (d2, f2) = container("late2.blackbox", "MODE:sessionslow");
+    assert!(allowed(&open_pipeline(Some(&c), &f2)));
+    assert!(
+        store
+            .value
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|s| s.contains("late-token"))
+    );
+    for d in [d, d2] {
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

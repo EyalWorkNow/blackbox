@@ -152,8 +152,8 @@ fn sign_out(
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
     ipc::no_args(request.body())?;
-    if let Some(store) = ctx.helper.as_ref().and_then(|h| h.session.as_ref()) {
-        store.clear();
+    if let Some(h) = ctx.helper.as_ref() {
+        helper::sign_out(h);
     }
     event("sign_out");
     Ok(())

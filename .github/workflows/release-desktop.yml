@@ -1,14 +1,24 @@
 name: release-desktop
-# Signed desktop release builds. The ONLY workflow that receives signing secrets.
+# Signed desktop release builds, split so that NO job that holds signing secrets runs project
+# build code, and no job that runs project build code holds signing secrets:
 #
-# Trigger: a pushed tag `desktop-v*` (never pull_request, never a fork). Secrets live in the
-# GitHub environment `desktop-release`, not in repository secrets. A HUMAN must configure that
-# environment before any secret is added (docs/ops/code-signing.md §Release environment):
-# required reviewers, "deployment branches and tags" limited to `desktop-v*` tags, and tag
-# protection/rulesets for `desktop-v*`. This workflow cannot enforce that on its own.
+#   build-*           no environment, no secrets: checkout the tag, npm ci, cargo, tauri build
+#                     (UNSIGNED). Uploads the executables / .app as artifacts.
+#   sign-*            environment desktop-release (secrets): checks out ONLY the signing
+#                     scripts from the DEFAULT BRANCH (not the tag, not build output), downloads
+#                     artifacts, signs and verifies. No npm, no cargo, no build output executed.
+#   package-windows   no environment, no secrets: `tauri bundle --bundles msi` with the SIGNED
+#                     executables dropped in (no rebuild), so the MSI carries signed payloads.
+#   sign-windows-installer  environment desktop-release: signs the MSI, verifies it and the
+#                     payloads inside (7-Zip extraction + hash match + pinned signer).
 #
-# BB_RELEASE=1: every skip (missing secret), ad-hoc signature, missing notarization or an
-# unsigned inner payload fails the job. No artifact is uploaded unless signing succeeded.
+# NSIS is not released: its uninstaller is produced by makensis inside the installer and is not
+# signed by this pipeline (verify-windows-payload.sh refuses NSIS under BB_RELEASE=1).
+#
+# Prerequisites a HUMAN must configure (docs/ops/code-signing.md §Release environment):
+# environment `desktop-release` with required reviewers, prevent self-review and deployments
+# limited to tags `desktop-v*`; a tag ruleset for `desktop-v*`; environment (not repository)
+# secrets, including the signer pins APPLE_TEAM_ID and BB_WINDOWS_SIGNER_SHA1.
 on:
   push:
     tags: ["desktop-v*"]
@@ -17,14 +27,13 @@ permissions:
 concurrency:
   group: release-desktop-${{ github.ref }}
   cancel-in-progress: false
+env:
+  BB_RELEASE: "1"
 
 jobs:
-  macos:
+  build-macos:
     runs-on: macos-15
-    environment: desktop-release
     timeout-minutes: 60
-    env:
-      BB_RELEASE: "1"
     defaults:
       run:
         shell: bash
@@ -41,21 +50,55 @@ jobs:
           go-version-file: services/bbhelper/go.mod
           cache: false
       - run: rustup toolchain install && rustc -vV
-      # Build steps run with NO secrets in their environment.
       - run: npm ci
       - run: bash scripts/stage-helper.sh
       - run: npx tauri build --ci --bundles app
-      - name: codesign + notarize (secrets only in this step)
+      - name: archive unsigned .app
+        run: |
+          app="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/unsigned-app.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-unsigned
+          path: ${{ runner.temp }}/unsigned-app.zip
+          if-no-files-found: error
+
+  sign-macos:
+    needs: build-macos
+    runs-on: macos-15
+    environment: desktop-release
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: signing scripts from the default branch only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: |
+            apps/desktop/scripts
+            apps/desktop/src-tauri/macos
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-unsigned
+          path: ${{ runner.temp }}/in
+      - name: codesign + notarize + verify (pinned Team ID)
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_CERTIFICATE_P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_B64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_P8_B64: ${{ secrets.APPLE_API_KEY_P8_B64 }}
         run: |
-          app="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)"
-          bash scripts/sign-macos.sh "$app" "$RUNNER_TEMP/signing-status.txt"
+          mkdir -p "$RUNNER_TEMP/app" && ditto -x -k "$RUNNER_TEMP/in/unsigned-app.zip" "$RUNNER_TEMP/app"
+          app="$(find "$RUNNER_TEMP/app" -maxdepth 1 -name '*.app' | head -1)"
+          bash trusted/apps/desktop/scripts/sign-macos.sh "$app" "$RUNNER_TEMP/signing-status.txt"
           grep -q '^SIGNED+NOTARIZED:' "$RUNNER_TEMP/signing-status.txt"
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/BLACKBOX-Viewer-macos.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -64,12 +107,9 @@ jobs:
           path: ${{ runner.temp }}/BLACKBOX-Viewer-macos.zip
           if-no-files-found: error
 
-  windows:
+  build-windows:
     runs-on: windows-2025
-    environment: desktop-release
     timeout-minutes: 60
-    env:
-      BB_RELEASE: "1"
     defaults:
       run:
         shell: bash
@@ -88,13 +128,39 @@ jobs:
       - run: rustup toolchain install && rustc -vV
       - run: npm ci
       - run: bash scripts/stage-helper.sh
-      - name: release overlay config (signCommand signs app + sidecar before packaging)
+      - run: npx tauri build --ci --bundles msi
+      - name: collect unsigned executables
         run: |
-          s="$(cygpath -m "$GITHUB_WORKSPACE/apps/desktop/scripts/sign-windows.sh")"
-          printf '{"bundle":{"windows":{"signCommand":{"cmd":"bash","args":["%s","file","%%1"]}}}}\n' "$s" >"$RUNNER_TEMP/tauri.release.json"
-          cat "$RUNNER_TEMP/tauri.release.json"
-      # Secrets are needed here because Tauri calls signCommand during bundling.
-      - name: tauri build with signCommand
+          mkdir -p "$RUNNER_TEMP/exes"
+          cp src-tauri/target/release/blackbox-viewer.exe src-tauri/target/release/bbhelper.exe "$RUNNER_TEMP/exes/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-unsigned-exes
+          path: ${{ runner.temp }}/exes/
+          if-no-files-found: error
+
+  sign-windows-exes:
+    needs: build-windows
+    runs-on: windows-2025
+    environment: desktop-release
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: signing scripts from the default branch only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: apps/desktop/scripts
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-unsigned-exes
+          path: ${{ runner.temp }}/exes
+      - name: sign + verify executables (pinned signer)
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -104,8 +170,75 @@ jobs:
           TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
           WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: npx tauri build --ci --config "$RUNNER_TEMP/tauri.release.json"
-      - name: sign installers, verify installers + inner payloads
+          BB_WINDOWS_SIGNER_SHA1: ${{ secrets.BB_WINDOWS_SIGNER_SHA1 }}
+        run: bash trusted/apps/desktop/scripts/sign-windows.sh file "$RUNNER_TEMP/exes/blackbox-viewer.exe" "$RUNNER_TEMP/exes/bbhelper.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-signed-exes
+          path: ${{ runner.temp }}/exes/
+          if-no-files-found: error
+
+  package-windows:
+    needs: sign-windows-exes
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: rustup toolchain install && rustc -vV
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-signed-exes
+          path: ${{ runner.temp }}/exes
+      - name: bundle the MSI around the signed executables (no rebuild)
+        run: |
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          mkdir -p src-tauri/target/release src-tauri/binaries
+          cp "$RUNNER_TEMP/exes/blackbox-viewer.exe" "$RUNNER_TEMP/exes/bbhelper.exe" src-tauri/target/release/
+          cp "$RUNNER_TEMP/exes/bbhelper.exe" "src-tauri/binaries/bbhelper-$triple.exe"
+          npx tauri bundle --ci --bundles msi
+          mkdir -p "$RUNNER_TEMP/msi" && cp src-tauri/target/release/bundle/msi/*.msi "$RUNNER_TEMP/msi/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-unsigned-msi
+          path: ${{ runner.temp }}/msi/
+          if-no-files-found: error
+
+  sign-windows-installer:
+    needs: package-windows
+    runs-on: windows-2025
+    environment: desktop-release
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: signing scripts from the default branch only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: apps/desktop/scripts
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-unsigned-msi
+          path: ${{ runner.temp }}/msi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-signed-exes
+          path: ${{ runner.temp }}/exes
+      - name: sign MSI, verify MSI + payloads (pinned signer, hash-matched)
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -115,13 +248,13 @@ jobs:
           TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
           WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          BB_WINDOWS_SIGNER_SHA1: ${{ secrets.BB_WINDOWS_SIGNER_SHA1 }}
         run: |
-          mapfile -t files < <(find src-tauri/target/release/bundle -type f \( -name '*.msi' -o -name '*-setup.exe' \))
-          bash scripts/sign-windows.sh release "$RUNNER_TEMP/signing-status.txt" "${files[@]}"
+          mapfile -t msis < <(find "$RUNNER_TEMP/msi" -name '*.msi')
+          bash trusted/apps/desktop/scripts/sign-windows.sh release "$RUNNER_TEMP/signing-status.txt" "$RUNNER_TEMP/exes" "${msis[@]}"
           grep -q '^SIGNED:' "$RUNNER_TEMP/signing-status.txt"
-          mkdir -p "$RUNNER_TEMP/out" && cp "${files[@]}" "$RUNNER_TEMP/out/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blackbox-viewer-windows-signed
-          path: ${{ runner.temp }}/out/
+          path: ${{ runner.temp }}/msi/
           if-no-files-found: error

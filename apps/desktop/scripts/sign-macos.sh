@@ -8,6 +8,7 @@
 #   APPLE_SIGNING_IDENTITY  e.g. "Developer ID Application: <Org> (<TEAMID>)"; "-" = ad-hoc
 #                           (local dry run of the codesign invocation only, never distributable)
 #   APPLE_API_KEY_ID, APPLE_API_ISSUER, APPLE_API_KEY_P8_B64  App Store Connect API key (notarytool)
+#   APPLE_TEAM_ID           expected TeamIdentifier of every signed binary (pin; required for a release)
 #
 # usage: sign-macos.sh <path/to/BLACKBOX Viewer.app> [status-file]
 set -euo pipefail
@@ -48,6 +49,16 @@ if [ "$id" = "-" ]; then
   echo "ADHOC: codesign invocation verified; not distributable, not notarized" >"$status"
   [ "${BB_RELEASE:-0}" = 1 ] && { echo "release build refused: ad-hoc signature" >&2; exit 1; }
   cat "$status"; exit 0
+fi
+# Signer pin: the bundle and the sidecar must carry the expected Team ID.
+team="${APPLE_TEAM_ID:-}"
+if [ -z "$team" ]; then
+  [ "${BB_RELEASE:-0}" = 1 ] && { echo "release build refused: APPLE_TEAM_ID (signer pin) not set" >&2; exit 1; }
+else
+  for b in "$app" "$app"/Contents/MacOS/*; do
+    got="$(codesign -dv "$b" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    [ "$got" = "$team" ] || { echo "WRONG SIGNER: $(basename "$b") TeamIdentifier=$got, want $team" >&2; exit 1; }
+  done
 fi
 [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY_P8_B64:-}" ] || fail_or_skip "notarization API key not set (signed but NOT notarized)"
 key="$RUNNER_TEMP/AuthKey.p8"; printf '%s' "$APPLE_API_KEY_P8_B64" | base64 -d >"$key"

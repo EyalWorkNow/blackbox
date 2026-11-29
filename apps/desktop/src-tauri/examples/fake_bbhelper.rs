@@ -12,6 +12,7 @@
 //!                       and one valid `BB_LOGIN_URL <nonce> <url>` line, then allow
 //!                       (endpoint from BBFAKE_AUTH_EP, nonce from BB_LOGIN_NONCE)
 //!   MODE:loginslow   -> valid login line, then 1.5 s "browser login", then allow
+//!   MODE:sessionslow -> sleeps 1 s, then allow + new session (sign-out race test)
 //!   MODE:rejected    -> deny DEPENDENCY_UNAVAILABLE with session_rejected=true
 //!   MODE:session     -> needs --session-stdin: if stdin holds the session it handed
 //!                       out before, allow without a new one; else allow + new session
@@ -100,6 +101,13 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
             allow(&mut out, "");
+        }
+        "MODE:sessionslow" => {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            allow(
+                &mut out,
+                r#","session":{"dpop_jwk":{"kty":"EC","d":"k"},"access_token":"late-token","expires_at":4102444800}"#,
+            );
         }
         "MODE:rejected" => {
             let _ = write!(

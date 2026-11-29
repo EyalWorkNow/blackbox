@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Authenticode signing for the Windows build (docs/ops/code-signing.md). Secrets reach this
-# script ONLY in the tag-triggered release workflow (.github/workflows/release-desktop.yml,
-# protected environment); pull_request CI never has them and exercises the skip path only.
+# script ONLY in the signing jobs of the tag-triggered release workflow
+# (.github/workflows/release-desktop.yml, protected environment). Those jobs run this script
+# from the DEFAULT BRANCH checkout and never run project build code (no npm, no cargo).
+# Pull-request CI never has secrets and exercises the skip path only.
 #
-#   sign-windows.sh file <path>
-#       Sign one file. Used as Tauri's bundle.windows.signCommand (release overlay config),
-#       so the app and the bbhelper sidecar are signed BEFORE they are packed into the
-#       MSI/NSIS installers. No secrets: prints SKIPPED, exit 0 (exit 1 with BB_RELEASE=1).
-#   sign-windows.sh release <status-file> <installer>...
-#       Sign the installers, `signtool verify /pa` them, then extract each installer and
-#       verify the payload executables inside (scripts/verify-windows-payload.sh). Writes
-#       SIGNED to the status file only if every check passed; any verify failure exits 1.
+#   sign-windows.sh file <exe>...
+#       Sign standalone executables (the unsigned app + bbhelper built by the no-secrets
+#       build job), then verify them against the pinned signer. No secrets: SKIPPED, exit 0
+#       (exit 1 with BB_RELEASE=1).
+#   sign-windows.sh release <status-file> <payload-dir> <installer>...
+#       Sign the installers, then verify (scripts/verify-windows-payload.sh installer):
+#       installer signature + pinned signer, and every *.exe of <payload-dir> present inside
+#       byte-for-byte and signed by the pinned signer. SIGNED is written only if all passed;
+#       any verify failure exits 1.
 #
 # Signing back ends (first whose inputs exist wins):
 #   A) Azure Trusted Signing: AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
@@ -72,19 +75,17 @@ skip() {
 
 case "$mode" in
   file)
-    f="${1:?file path}"
-    [ "$(backend)" != none ] || skip "no signing secrets (file $(basename "$f"))"
-    sign_files "$f"
-    "$signtool" verify /pa "$f" >/dev/null
-    echo "signed + verified: $(basename "$f")" ;;
+    [ "$#" -gt 0 ] || { echo "no files given" >&2; exit 2; }
+    [ "$(backend)" != none ] || skip "no signing secrets (files: $*)"
+    sign_files "$@"
+    bash "$here/verify-windows-payload.sh" file "$@" ;;
   release)
-    status="${1:?status file}"; shift
+    status="${1:?status file}"; payloads="${2:?payload dir}"; shift 2
     [ "$#" -gt 0 ] || { echo "no installers given" >&2; exit 2; }
     [ "$(backend)" != none ] || skip "no signing secrets (Trusted Signing with dlib, or PFX) configured"
     sign_files "$@"
-    for f in "$@"; do "$signtool" verify /pa /v "$f"; done
-    # Inner payloads must already be signed (signCommand); never report SIGNED otherwise.
-    SIGNTOOL="$signtool" bash "$here/verify-windows-payload.sh" "$@"
-    echo "SIGNED: $(backend); installers and inner payloads verified" >"$status"; cat "$status" ;;
+    # Never report SIGNED unless the installers AND the payloads inside verify.
+    bash "$here/verify-windows-payload.sh" installer "$payloads" "$@"
+    echo "SIGNED: $(backend); installers and inner payloads verified (signer ${BB_WINDOWS_SIGNER_SHA1:-unpinned})" >"$status"; cat "$status" ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

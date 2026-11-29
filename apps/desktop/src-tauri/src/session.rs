@@ -253,6 +253,9 @@ const REQUIRED: [&str; 7] = [
     "code_challenge_method",
 ];
 const OPTIONAL: [&str; 1] = ["nonce"];
+/// The exact scope values bbhelper requests (idp.PKCELogin: `openid`). Anything wider
+/// (e.g. `offline_access`) is refused.
+const ALLOWED_SCOPES: [&str; 1] = ["openid"];
 
 fn token_chars(s: &str, extra: &[u8]) -> bool {
     s.bytes()
@@ -323,8 +326,7 @@ pub fn valid_login_url(candidate: &str, policy: &LoginPolicy) -> bool {
         && !state.is_empty()
         && state.len() <= 512
         && token_chars(state, b"")
-        && g("scope").split(' ').any(|s| s == "openid")
-        && token_chars(g("scope"), b" ")
+        && ALLOWED_SCOPES.contains(&g("scope"))
         && get
             .get("nonce")
             .is_none_or(|n| !n.is_empty() && n.len() <= 512 && token_chars(n, b""))
@@ -374,6 +376,8 @@ mod tests {
             good().replace("%2Fcallback", "%2Fx"),
             good().replace("&state=abc", ""),
             good().replace("&scope=openid", ""),
+            good().replace("scope=openid", "scope=openid%20offline_access"),
+            good().replace("scope=openid", "scope=email"),
             good().replace(&"x".repeat(43), "short"),
             format!("{}#frag", good()),
             good().replace("https://", "https://user:pw@"),

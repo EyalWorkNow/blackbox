@@ -171,3 +171,13 @@ Re-run after the fixes (macOS, `bash scripts/e2e-real.sh`, run 8): all of E2E-1�
 chunked binary entries; login URL opened via the nonce-framed line), 85351 full scans of the helper TMPDIR with 0 hits, forensic
 `result: CLEAN`, unified-log 0, Spotlight 0, `e2e-real: PASS`.
 CI run 46319759865 (head 2c33392): all 8 jobs success; Windows payload verifier lines above are from it.
+
+## Review round 2 (re-review at 20f3e6b: 8/10 fixed) — remaining items
+
+| # | Finding | Fix | Killing test |
+|---|---|---|---|
+| N1 MED | release workflow exposed signing secrets to project build code (Windows `tauri build` with `signCommand`; macOS sign step after `npm ci` in one job) | release split into `build-*` (no environment, no secrets) → `sign-*` (environment `desktop-release`, scripts from a default-branch sparse checkout, artifacts only, no npm/cargo) → `package-windows` (no secrets; `tauri bundle --bundles msi` around the signed exes, no rebuild) → `sign-windows-installer`. `signCommand` removed | `scripts/check-release-workflow.rb` in desktop-linux: fails on any `${{ secrets.* }}` in ci.yml, on secrets + build code in one job, on secrets without `desktop-release`, on scripts not from `trusted/` (mutations run locally: secret added to `build-windows` → 4 VIOLATIONs, rc 1; secret line in ci.yml → VIOLATION). CI repack step proves the package job's mechanism: target dir emptied except two modified stand-in exes → `tauri bundle` → verifier finds exactly those stand-ins in the MSI |
+| N3 LOW | verifier accepted any trusted publisher; NSIS uninstaller unchecked | `BB_WINDOWS_SIGNER_SHA1` / `APPLE_TEAM_ID` pins (missing pin = failure under `BB_RELEASE=1`); payloads matched by SHA-256 after 7-Zip extraction (no `msiexec`); NSIS refused for release (uninstaller not signable without secrets in packaging) | CI: `SIGNER PIN NOT SET: …` and `NSIS NOT RELEASABLE …` under `BB_RELEASE=1`; `UNSIGNED installer:` / `UNSIGNED payload:` lines. Real pinned-signer match not testable without a certificate |
+| N2 LOW | `sign_out` during an in-flight open → session re-saved | `session_epoch` counter: `helper::sign_out` bumps it and clears; an open whose epoch changed never stores its session | `session_returned_after_sign_out_is_not_stored` (MR13 epoch ignored → KILLED) |
+| N4 info | scope not pinned | `scope` must be exactly `openid` (the only value bbhelper requests) | `only_pkce_requests_…` (+`openid offline_access`, `email`) (MR14 → KILLED) |
+| 3b | environment + tag ruleset are human prerequisites | kept and expanded in docs/ops/code-signing.md and the workflow header | — |

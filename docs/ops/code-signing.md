@@ -10,12 +10,22 @@ Nothing in this document was bought or activated.
   (`npm ci` install scripts, `build.rs`, tests); handing them secrets would let any PR exfiltrate them. PR CI
   runs the signing scripts with no secrets only, to test the skip path, the macOS ad-hoc dry run and the
   Windows payload verifier.
-- **Only `.github/workflows/release-desktop.yml`** references secrets. It runs on a pushed tag `desktop-v*`
-  and every job uses the GitHub environment **`desktop-release`**. Secrets must be stored as *environment*
-  secrets of `desktop-release`, never as repository secrets. Secrets are put into the `env` of the signing
-  steps only; checkout, `npm ci` and staging the helper run without them. On Windows, `tauri build`
-  needs them because Tauri calls `signCommand` while bundling, so the tagged commit's build code runs with
-  secrets in its environment. The tag must therefore point at reviewed code.
+- **Only `.github/workflows/release-desktop.yml`** references secrets (tag `desktop-v*`). It is split so
+  that **no job holding secrets runs project build code, and no job running build code holds secrets**:
+
+  | Job | Environment / secrets | Runs |
+  |---|---|---|
+  | `build-macos`, `build-windows` | none | tag checkout, `npm ci`, cargo, `tauri build` (unsigned); uploads `.app` / exes |
+  | `sign-macos`, `sign-windows-exes` | `desktop-release` | signing scripts from a **default-branch** sparse checkout (`trusted/`), downloaded artifacts only; codesign/notarytool or signtool; verify with pinned signer |
+  | `package-windows` | none | `tauri bundle --bundles msi` around the **signed** exes (no rebuild) |
+  | `sign-windows-installer` | `desktop-release` | default-branch scripts; sign MSI; verify MSI + payloads (7-Zip extraction, SHA-256 match to the signed exes, pinned signer) |
+
+  Signing jobs never run `npm`, `cargo`, the tag's scripts or anything from build output; files from
+  artifacts are only read (codesign/signtool/7-Zip), never executed. Each job is a fresh runner, so build
+  jobs cannot persist anything (`$GITHUB_ENV`, `$GITHUB_PATH`, edited scripts) into a signing job.
+  PR CI enforces these invariants with `apps/desktop/scripts/check-release-workflow.rb` (desktop-linux).
+  Residual risk: signing runs on GitHub-hosted runners with GitHub's actions (`checkout`,
+  `download-artifact`), pinned by commit SHA.
 
 ### Release environment — a human must configure this (not done; not changeable by an agent)
 
@@ -37,13 +47,14 @@ without approval (and fail, because the secrets do not exist).
   (Windows, `scripts/verify-windows-payload.sh`). Any failure exits 1. `SIGNED`/`SIGNED+NOTARIZED` is
   written only after all checks pass, and the release workflow refuses to upload anything else.
 
-What has been tested (no credentials): the skip paths (rc 0 without `BB_RELEASE`, rc 1 with it); the macOS
-ad-hoc dry run (`APPLE_SIGNING_IDENTITY=-`, real `codesign --options runtime --entitlements`, inside-out
-order, `codesign --verify`) in PR CI; on the Windows runner, the payload verifier is run against the unsigned
-MSI and NSIS installers and must report `UNSIGNED payload: blackbox-viewer.exe` and `... bbhelper.exe` for
-each and exit 1. A verifier that passed unsigned payloads would fail that CI step.
-Not tested: Developer ID signing, `notarytool`, `stapler`, any real Authenticode signature, the
-`signCommand` path and the release workflow itself (it has never run).
+What has been tested (no credentials), in PR CI: the skip paths (rc 0 without `BB_RELEASE`, rc 1 with
+it); the macOS ad-hoc dry run (`APPLE_SIGNING_IDENTITY=-`); on Windows, the payload verifier against the
+unsigned MSI and NSIS (must report `UNSIGNED installer:` and `UNSIGNED payload: blackbox-viewer.exe|bbhelper.exe`
+found by hash, exit 1; with `BB_RELEASE=1` must report `SIGNER PIN NOT SET` and `NSIS NOT RELEASABLE`); the
+split-pipeline repack (target dir emptied except two modified stand-in exes, `tauri bundle --bundles msi`, the
+verifier must find exactly those stand-ins inside the new MSI); the workflow invariants checker.
+Not tested: Developer ID signing, `notarytool`, `stapler`, any real Authenticode signature, the pinned-signer
+match on a real certificate, and the release workflow itself (it has never run).
 
 ## macOS (Developer ID + notarization)
 
@@ -60,12 +71,22 @@ Developer Program** membership. A `.dmg` is not built yet.
 
 ## Windows (Authenticode)
 
-Inner executables are signed **before** packaging: the release workflow writes a Tauri overlay config with
-`bundle.windows.signCommand = bash scripts/sign-windows.sh file %1`, so Tauri signs `blackbox-viewer.exe`,
-the `bbhelper.exe` sidecar and the NSIS uninstaller as it bundles. Then
-`scripts/sign-windows.sh release <status> <installers>` signs the MSI and `-setup.exe`, verifies them and
-runs the payload verifier on both installers (MSI via `msiexec /a` administrative extraction, NSIS via
-7-Zip); only if all inner `blackbox-viewer.exe`/`bbhelper.exe` verify is `SIGNED` written.
+Inner executables are signed **before** packaging, in a separate job: `sign-windows-exes` signs the
+unsigned `blackbox-viewer.exe` and `bbhelper.exe` from `build-windows`; `package-windows` (no secrets) runs
+`tauri bundle --bundles msi` with those signed files in place; `sign-windows-installer` runs
+`sign-windows.sh release <status> <signed-exes-dir> <msi>`, which signs the MSI and then calls
+`verify-windows-payload.sh installer`: the MSI must be validly signed by the pinned signer, it is extracted
+with 7-Zip (including its embedded CAB; nothing in it is executed, no `msiexec`), every signed exe must be
+found inside **byte-for-byte** (SHA-256), and each found copy must be validly signed by the pinned signer.
+Only then is `SIGNED` written.
+
+**Signer pin:** `BB_WINDOWS_SIGNER_SHA1` (expected certificate thumbprint) and `APPLE_TEAM_ID` (expected
+TeamIdentifier). Validity alone (`/pa`, any trusted publisher) is not accepted for a release: with
+`BB_RELEASE=1` a missing pin fails closed.
+
+**NSIS is not released.** Its uninstaller is produced by makensis inside the installer and would need
+signing during packaging (secrets in a build job). `verify-windows-payload.sh` refuses NSIS under
+`BB_RELEASE=1`; PR CI still builds and checks NSIS unsigned.
 
 Back ends (first available wins):
 

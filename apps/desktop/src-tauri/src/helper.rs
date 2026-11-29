@@ -45,6 +45,9 @@ pub struct HelperConfig {
     pub max_stdout: usize,
     /// Login session cache (OS keystore). `None`: the helper logs in on every open.
     pub session: Option<Arc<dyn SessionStore>>,
+    /// Bumped by [`sign_out`]; an open that started before a sign-out never stores the
+    /// session it gets back.
+    pub session_epoch: Arc<AtomicU64>,
     /// Which login URLs may be opened in the system browser. `None`: none are.
     pub login: Option<LoginPolicy>,
 }
@@ -68,6 +71,7 @@ impl HelperConfig {
             login_budget: DEFAULT_LOGIN_BUDGET,
             max_stdout: DEFAULT_MAX_STDOUT,
             session: None,
+            session_epoch: Arc::new(AtomicU64::new(0)),
             login: None,
         }
     }
@@ -392,6 +396,7 @@ fn try_open_login(line: &[u8], policy: &LoginPolicy, nonce: &str) -> bool {
 /// `AUTH_REQUIRED`) is deleted; a session handed back after a fresh login is stored. A
 /// store failure is reported with one fixed, non-sensitive line.
 pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
+    let epoch = cfg.session_epoch.load(Ordering::SeqCst);
     let stdout = match run_helper(cfg, file) {
         Ok(s) => Zeroizing::new(s),
         Err(_) => return deny(DEPENDENCY_UNAVAILABLE),
@@ -403,13 +408,25 @@ pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
         if p.session_rejected || auth_required {
             store.clear();
         }
+        // A sign-out happened while this open ran: drop the returned session.
+        let signed_out = cfg.session_epoch.load(Ordering::SeqCst) != epoch;
         if let Some(s) = p.session
+            && !signed_out
             && !store.save(&s)
         {
             eprintln!("bbviewer: session cache unavailable; next open will ask to sign in");
         }
     }
     p.outcome
+}
+
+/// Deletes the cached session and invalidates any open still in flight, so a session it
+/// returns later is not stored.
+pub fn sign_out(cfg: &HelperConfig) {
+    cfg.session_epoch.fetch_add(1, Ordering::SeqCst);
+    if let Some(store) = &cfg.session {
+        store.clear();
+    }
 }
 
 /// Sidecar location: next to the viewer executable (Tauri `externalBin`).
