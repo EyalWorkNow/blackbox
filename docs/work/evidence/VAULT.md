@@ -129,4 +129,41 @@ Found while fixing (not in the review):
 - The kill flag is in memory; the durable kill is the disabled entity.
 - F1 (issuer binds the JWT to a capability) is still open.
 
+## AI review round 2 (PR #18 @ e1bf9de) → fixes (2026-11-30)
+Finding table: `docs/security/vault.md` §7.
+
+### Observed output (verbatim, clean tree)
+```
+broker_bao_test.go:219: provision ran twice: ok (registry includes two HTTP targets sharing one secret)
+broker_bao_test.go:459: 26 over-scope probes denied; positive controls allowed
+broker_bao_test.go:673: OBSERVED: login for a disabled entity is refused (jwt login refused)
+broker_bao_test.go:703: terminate refused: entity tenant-a.agent-y.db.reporting does not hold alias tenant-a/agent-y/db/reporting on the jwt mount
+broker_bao_test.go:767: old root password after rotate-root: SQLSTATE 28P01
+--- PASS: TestOpenBaoSecretsBroker (7.09s)     15/15 subtests (new: terminate_refuses_entity_without_the_scope_alias)
+ok  github.com/EyalWorkNow/blackbox/services/secretsbroker 8.119s
+```
+- Unit tests: 13 PASS. New: `TestProvisionAndRotatorTransport` and `TestRotatorPolicyIsPerSecret`; `TestNewRejectsUnsafeConfig` gains DSN and jwt-accessor cases.
+- `make lint` is clean, `make test` passes for 8/8 packages, and `make vault-it` passes.
+
+### Mutations
+| # | Mutation | Result |
+|---|---|---|
+| S1a | entity read-before-create removed | `provision re-run: … err entity tenant-a.agent-1.db.reporting: no id` |
+| S1b | kv mount always created | `provision re-run: … err POST sys/mounts/kv: HTTP 400` |
+| S1c | scope de-duplication removed | `entities disabled: [… kv.billing-token … kv.billing-token]` |
+| S2 | rotator KV path → `kv/data/+/+` | `OPERATOR OVER-SCOPE not denied by ACL: POST kv/data/tenant-a/other-secret -> 200` |
+| S3b | Terminate alias check skipped | `terminate reported <nil> for an entity that does not hold the scope's alias` (the first variant, S3, could not trigger and **survived**; re-run as S3b) |
+| S4a | Provision uses the caller's client unwrapped | `redirect followed by Provision/Rotator: 6 request(s) reached the redirect target` |
+| S4b | Rotator https check removed | `Rotator over http: Post "http://bao.internal/v1/auth/jwt/login": …` |
+| S5 | `ALTER DEFAULT PRIVILEGES` removed | `table created after provisioning not readable: … (SQLSTATE 42501)` |
+| S6 | DSN check in `New` disabled | `DB sslmode=disable / require / missing / key=value DSN: got <nil>, want ErrConfig` |
+| S7 | any sslmode accepted | `DB sslmode=disable: got <nil>`; `Provision DB connection without verify-full: …` |
+| S8 | Provision foreign-alias check removed | `provision with a pre-existing foreign alias: <nil>` |
+
+**Limits** (vault.md §3):
+- Default privileges cover only tables created by the role that ran the tenant SQL.
+- `Provision` adds scopes but never removes them.
+- Operator identities are still global, not per tenant.
+- F1 is still open.
+
 personal-data pre-commit check: clean
