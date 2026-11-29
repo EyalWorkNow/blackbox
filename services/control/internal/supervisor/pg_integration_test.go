@@ -415,7 +415,16 @@ func TestPGFailClosedWhenOffline(t *testing.T) {
 // (compromised process holding the supervisor role) is still refused.
 func TestPGCompromisedSupervisorRole(t *testing.T) {
 	e := pgSetup(t)
+	const carol = "https://idp.test#carol" // the human who launched the agent and asks for the delete
+	adm := PGAdmin{e.adm}
+	for id, sub := range map[string]string{"carol-key": carol, "agent-key": agent} { // registry misconfigurations
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		if err := adm.RegisterApprover(ctx, tenantA, id, sub, pub); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sp := deleteSpec()
+	sp.Requester = carol
 	req, err := e.supervisor.RequestApproval(ctx, sp)
 	if err != nil {
 		t.Fatal(err)
@@ -429,7 +438,8 @@ func TestPGCompromisedSupervisorRole(t *testing.T) {
 	flipped := append([]byte{}, d...)
 	flipped[0] ^= 1
 	for name, err := range map[string]error{
-		"self-approval (approver = requester)": reg(agent, "alice-phone", d, 1),
+		"self-approval (approver = requester)": reg(carol, "carol-key", d, 1),
+		"agent approves itself (= subject)":    reg(agent, "agent-key", d, 1),
 		"unregistered approver":                reg("supervisor:main", "sup-key", d, 1),
 		"key of another approver":              reg(other, "alice-phone", d, 1),
 		"different operation digest":           reg(human, "alice-phone", flipped, 1),
