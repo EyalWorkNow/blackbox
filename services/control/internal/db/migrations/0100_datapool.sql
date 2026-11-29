@@ -152,9 +152,11 @@ DECLARE
   v pg_catalog.uuid := CASE WHEN TG_OP = 'DELETE' THEN OLD.room_version_id ELSE NEW.room_version_id END;
 BEGIN
   -- FOR SHARE: serialize against a concurrent publication of the version.
+  -- Lock the version row unconditionally (FOR SHARE conflicts with the publish
+  -- UPDATE), then test published_at on the locked row.
   PERFORM 1 FROM pool.room_versions rv
-    WHERE rv.tenant_id = t AND rv.id = v AND rv.published_at IS NOT NULL FOR SHARE;
-  IF FOUND THEN
+    WHERE rv.tenant_id = t AND rv.id = v AND rv.published_at IS NULL FOR SHARE;
+  IF NOT FOUND THEN
     RAISE EXCEPTION 'published room version is immutable' USING ERRCODE = 'BB409';
   END IF;
   IF TG_OP = 'UPDATE' AND (NEW.tenant_id, NEW.room_id, NEW.room_version_id, NEW.asset_id)
@@ -353,6 +355,12 @@ BEGIN
 END $$;
 CREATE TRIGGER pool_freeze_subject BEFORE UPDATE ON bb.memberships
   FOR EACH ROW EXECUTE FUNCTION pool.freeze_membership_subject();
+
+-- Backfill the indexes from rows that existed before this migration.
+INSERT INTO pool.subject_tenants(subject_id, tenant_id)
+  SELECT m.subject_id, m.tenant_id FROM bb.memberships m ON CONFLICT DO NOTHING;
+INSERT INTO pool.invitation_tokens(token_sha256, tenant_id, invitation_id)
+  SELECT i.token_sha256, i.tenant_id, i.id FROM bb.invitations i ON CONFLICT DO NOTHING;
 
 -- Tenant ids in which p_subject has a membership row. Ids only; the caller must
 -- still read the membership under that tenant's scope (status, role).

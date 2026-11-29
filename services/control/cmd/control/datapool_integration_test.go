@@ -398,6 +398,18 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Errorf("analyst dataset (single) count: %s", one.raw)
 		}
 		e.want(t, e.do(t, "acme-analyst", "GET", "/v1/assets/"+a2, nil), 404, "NOT_FOUND")
+		// a dataset/folder without any visible asset is itself invisible to a member
+		hid := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": acmeWS, "name": "Acquisition target X"})
+		e.want(t, hid, 201, "")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/datasets/"+hid.str("id")+"/folders", map[string]any{"name": "secret"}), 201, "")
+		e.want(t, e.do(t, "acme-analyst", "GET", "/v1/datasets/"+hid.str("id"), nil), 404, "NOT_FOUND")
+		e.want(t, e.do(t, "acme-analyst", "GET", "/v1/datasets/"+hid.str("id")+"/folders", nil), 404, "NOT_FOUND")
+		if r := e.do(t, "acme-analyst", "GET", "/v1/datasets", nil); len(r.items()) != 1 || strings.Contains(string(r.raw), "Acquisition") {
+			t.Fatalf("analyst sees hidden dataset: %s", r.raw)
+		}
+		if r := e.do(t, "acme-admin", "GET", "/v1/datasets", nil); len(r.items()) != 2 {
+			t.Fatalf("admin datasets: %s", r.raw)
+		}
 		e.want(t, e.do(t, "acme-analyst", "GET", "/v1/assets/"+a1, nil), 200, "")
 		tag := e.do(t, "acme-analyst", "GET", "/v1/assets?tag=cap-table", nil)
 		if got := ids(tag.items(), "id"); !slices.Equal(got, []string{a1}) {

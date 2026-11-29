@@ -158,11 +158,16 @@ const datasetCols = `d.id::text, d.workspace_id::text, d.name, d.description, d.
 	(SELECT count(*) FROM pool.asset_meta m JOIN bb.assets a ON a.tenant_id = m.tenant_id AND a.id = m.asset_id
 	  WHERE m.dataset_id = d.id AND ` + visibleAsset + `)::int`
 
+// datasetVisible: admins see every dataset; members only datasets holding at
+// least one asset they may see (names and descriptions are metadata too).
+const datasetVisible = `($2::bool OR EXISTS (SELECT 1 FROM pool.asset_meta m JOIN bb.assets a ON a.tenant_id = m.tenant_id AND a.id = m.asset_id
+	  WHERE m.dataset_id = d.id AND ` + visibleAsset + `))`
+
 func (s *Service) listDatasets(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireCatalog(a); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT `+datasetCols+` FROM pool.datasets d ORDER BY d.name, d.id LIMIT 500`, a.MembershipID, a.IsAdmin())
+	rows, err := tx.Query(ctx, `SELECT `+datasetCols+` FROM pool.datasets d WHERE `+datasetVisible+` ORDER BY d.name, d.id LIMIT 500`, a.MembershipID, a.IsAdmin())
 	if err != nil {
 		return err
 	}
@@ -182,7 +187,7 @@ func (s *Service) getDataset(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 	if err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT `+datasetCols+` FROM pool.datasets d WHERE d.id = $3`, a.MembershipID, a.IsAdmin(), id)
+	rows, err := tx.Query(ctx, `SELECT `+datasetCols+` FROM pool.datasets d WHERE d.id = $3 AND `+datasetVisible+``, a.MembershipID, a.IsAdmin(), id)
 	if err != nil {
 		return err
 	}
@@ -229,7 +234,8 @@ func (s *Service) listFolders(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 		return err
 	}
 	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pool.datasets WHERE id = $1)`, ds).Scan(&exists); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pool.datasets d WHERE d.id = $3 AND `+datasetVisible+`)`,
+		a.MembershipID, a.IsAdmin(), ds).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
@@ -238,7 +244,8 @@ func (s *Service) listFolders(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	rows, err := tx.Query(ctx, `SELECT f.id::text, f.dataset_id::text, f.parent_id::text, f.name,
 		(SELECT count(*) FROM pool.asset_meta m JOIN bb.assets a ON a.tenant_id = m.tenant_id AND a.id = m.asset_id
 		  WHERE m.folder_id = f.id AND `+visibleAsset+`)::int
-		FROM pool.folders f WHERE f.dataset_id = $3 ORDER BY f.name, f.id LIMIT 1000`, a.MembershipID, a.IsAdmin(), ds)
+		FROM pool.folders f WHERE f.dataset_id = $3 AND ($2::bool OR EXISTS (SELECT 1 FROM pool.asset_meta m JOIN bb.assets a
+		  ON a.tenant_id = m.tenant_id AND a.id = m.asset_id WHERE m.folder_id = f.id AND `+visibleAsset+`)) ORDER BY f.name, f.id LIMIT 1000`, a.MembershipID, a.IsAdmin(), ds)
 	if err != nil {
 		return err
 	}

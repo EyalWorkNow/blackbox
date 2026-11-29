@@ -1,7 +1,7 @@
 # ROOM-02 evidence: invitations
 
 - Date: 2026-11-29 · Author: Claude (BE, workstream D)
-- Evidence level: **INTEGRATION_TESTED** for single-use, identity, room and expiry binding and NDA acknowledgment (real PostgreSQL 18.7 + real Keycloak 26.8.2 with a second real user, local). **MFA requirement: NOT IMPLEMENTED.** AI review: see POOL-01. Not HUMAN_REVIEWED, not VERIFIED.
+- Evidence level: **INTEGRATION_TESTED** for single-use, identity, room and expiry binding and NDA acknowledgment (real PostgreSQL 18.7 + real Keycloak 26.8.2 with a second real user, local). **MFA requirement: NOT IMPLEMENTED.** **AI_REVIEWED** (round 1, shared with POOL-01; findings and fixes listed there). Not HUMAN_REVIEWED, not VERIFIED.
 - Acceptance (scenario E09): *A forwarded link alone grants no access.*
 
 ## Starting state

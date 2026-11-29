@@ -1,7 +1,7 @@
 # ROOM-01 evidence: room templates, draft and published versions
 
 - Date: 2026-11-29 · Author: Claude (BE, workstream D)
-- Evidence level: **INTEGRATION_TESTED** (real PostgreSQL 18.7 + real Keycloak 26.8.2, local). AI review: see POOL-01. Not HUMAN_REVIEWED, not VERIFIED.
+- Evidence level: **INTEGRATION_TESTED** (real PostgreSQL 18.7 + real Keycloak 26.8.2, local). **AI_REVIEWED** (round 1, shared with POOL-01; findings and fixes listed there). Not HUMAN_REVIEWED, not VERIFIED.
 - Acceptance: *Only explicitly published versions are visible to authorized guests.*
 
 ## Starting state

@@ -1,7 +1,7 @@
 # POOL-01 evidence: workspace and catalog
 
 - Date: 2026-11-29 · Author: Claude (BE, workstream D)
-- Evidence level: **INTEGRATION_TESTED** (real PostgreSQL 18.7 + real Keycloak 26.8.2, local; the same test runs in CI with an in-process OIDC issuer). AI review: see "AI review" below. Not HUMAN_REVIEWED, not VERIFIED.
+- Evidence level: **INTEGRATION_TESTED** (real PostgreSQL 18.7 + real Keycloak 26.8.2, local; the same test runs in CI with an in-process OIDC issuer). **AI_REVIEWED** (round 1, fixes applied). Not HUMAN_REVIEWED, not VERIFIED.
 - Acceptance: *User sees only authorized metadata and counts.*
 
 ## Starting state
@@ -67,6 +67,7 @@ Unit tests added: `auth` (BearerToken parsing, verifier refuses incomplete confi
 == M10 tenant header accepted without membership: KILLED
     tenant_comes_from_membership_only: got 403 ACCESS_DENIED (want 404) — the in-transaction membership
     re-read still denies, so the mutation changes the error, not the isolation
+== M12 dataset/folder names shown to members without visible assets: KILLED (added after AI review R2)
 ```
 
 ## Failures during development and fixes
@@ -76,6 +77,19 @@ Unit tests added: `auth` (BearerToken parsing, verifier refuses incomplete confi
 | `TestReview2OwnerTruncate`: want 42501, got 0A000 | pool FKs onto `bb.assets` make PostgreSQL refuse TRUNCATE with an FK error before the guard trigger runs | asset references enforced by `pool.require_asset` trigger instead of FKs |
 | Redeem returned 500: `function pg_catalog.coalesce(text, unknown) does not exist` | `COALESCE` is a keyword, not a schema-qualified function | unqualified `COALESCE` |
 | Python script could not log into Keycloak over http (400) | cookie handling of the stdlib jar | token helper written in Go (same flow as the test) |
+
+## AI review (round 1, independent reviewer agent, read-only, given the code not the conclusions)
+No cross-tenant leak, authorization bypass, token-handling flaw or SECURITY DEFINER scope leak found. Findings and dispositions:
+| # | Finding | Disposition | Test |
+|---|---|---|---|
+| R1 | Index tables `pool.subject_tenants` / `pool.invitation_tokens` not backfilled: on a database that already holds memberships/invitations every member would get ACCESS_DENIED (fail-closed outage) | **fixed**: idempotent backfill INSERTs in 0100 | migration runs on DATA-seeded DBs (db tests green) |
+| R2 | Dataset and folder names/descriptions visible to every member, only counts filtered | **fixed**: `datasetVisible` / folder predicate; members see a dataset or folder only if it holds an asset they may see | new assertions in `POOL-01 user sees only authorized metadata and counts`; mutation M12 KILLED (`got 200 {"name":"Acquisition target X"...}`) |
+| R3 | Guest access cannot be withdrawn via API (room grants, invitations, room close, membership suspend) | **open** (requirement 3 in the workstream file) | - |
+| R4 | `guard_room_item` locked only already-published versions; a parallel publish would not conflict | **fixed**: locks the version row unconditionally `FOR SHARE` and tests `published_at` on the locked row (handlers also serialize on the room row) | M11 still KILLED |
+| R5 | `subject_tenant_ids` truncates at 64 tenants | **accepted** for the slice, documented limitation | - |
+| R6 | `redeem_invitation` trusts its caller's subject/email arguments | **accepted** design note (only the Go service holds bb_app); listed for human SEC review | - |
+
+Post-fix runs: `go test -count=1 -tags integration ./...` all ok (local issuer); Keycloak run `--- PASS: TestDataPoolE2E (1.97s)`; all 12 mutations KILLED; `make ci` smoke OK.
 
 ## Residual risk
 See `docs/work/workstreams/D-pool-rooms.md` (limitations, open security requirements). POOL-01 specific: classification does not restrict members beyond grants (POLICY not built); no audit of denials; metadata filters only (POOL-03).
