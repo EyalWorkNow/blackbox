@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -195,4 +196,100 @@ func TestPoolCatalog(t *testing.T) {
 		t.Fatalf("catalog not clean after the mutation run: %v", v)
 	}
 	t.Logf("catalog clean; %d mutations each detected; owner TRUNCATE refused on %d tables", len(mutations), len(poolTables))
+}
+
+// Adversarial calls of pool.redeem_invitation straight through SQL as the
+// runtime role (what an injection in the API could do): the function must not
+// leave its self-signed scope behind, must not leak another tenant's rows to a
+// scoped caller, and must refuse a known token without step-up even when the
+// caller lies about everything else.
+func TestPoolRedeemFunctionAdversarial(t *testing.T) {
+	e := setupE2E(t)
+	ctx := context.Background()
+	acme, ws := e.provision(t, "acme", "acme-admin")
+	globex, _ := e.provision(t, "globex", "globex-admin")
+	room := e.do(t, "acme-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": ws, "name": "r", "template": "empty", "nda_required": false})
+	e.want(t, room, 201, "")
+	inv := e.do(t, "acme-admin", "POST", "/v1/rooms/"+room.str("id")+"/invitations", map[string]any{"email": "investor-one@example.test", "expires_in_hours": 1})
+	e.want(t, inv, 201, "")
+	hash := sha256Of(inv.str("token"))
+	sub := e.subject(t, "investor-one")
+	corr := strings.Repeat("a", 32)
+	call := func(tx pgx.Tx, strong bool) (n int) {
+		t.Helper()
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM pool.redeem_invitation($1, $2, 'investor-one@example.test', true, $3, false, $4)`,
+			hash, sub, strong, corr).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	tenantNow := func(tx pgx.Tx) (cur *string) {
+		t.Helper()
+		if err := tx.QueryRow(ctx, `SELECT bb.current_tenant()::text`).Scan(&cur); err != nil {
+			t.Fatal(err)
+		}
+		return cur
+	}
+
+	// 1. unscoped caller: success, but no scope is left behind
+	tx, err := e.app.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) // releases the connection even when a check fails (pool Close would wait)
+	if call(tx, false) != 0 {
+		t.Fatal("redeemed without step-up")
+	}
+	if n := call(tx, true); n != 1 {
+		t.Fatalf("rightful redemption: %d rows", n)
+	}
+	var visible int
+	if cur := tenantNow(tx); cur != nil {
+		t.Fatalf("function left scope %s behind", *cur)
+	}
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM bb.memberships`).Scan(&visible); err != nil || visible != 0 {
+		t.Fatalf("unscoped caller sees %d memberships after redemption (%v)", visible, err)
+	}
+	_ = tx.Rollback(ctx)
+
+	// 2. caller scoped to globex: still globex afterwards, acme rows invisible
+	err = e.sc.InTenant(ctx, e.app, globex, func(tx pgx.Tx) error {
+		if n := call(tx, true); n != 1 {
+			t.Errorf("redemption from a globex-scoped tx: %d rows", n)
+		}
+		if cur := tenantNow(tx); cur == nil || *cur != globex {
+			t.Errorf("scope after call %v, want globex", cur)
+		}
+		var foreign int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM bb.memberships WHERE tenant_id = $1`, acme).Scan(&foreign); err != nil || foreign != 0 {
+			t.Errorf("globex scope sees %d acme memberships (%v)", foreign, err)
+		}
+		return errors.New("rollback")
+	})
+	if err == nil || err.Error() != "rollback" {
+		t.Fatal(err)
+	}
+
+	// 3. the step-up refusal is audited in acme (committed), the invitation untouched
+	tx, err = e.app.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if call(tx, false) != 0 {
+		t.Fatal("redeemed without step-up")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range e.outboxEvents(t, acme) {
+		found = found || (ev["decision"] == "deny" && ev["reason_code"] == "STEP_UP_REQUIRED")
+	}
+	if !found {
+		t.Fatal("no STEP_UP_REQUIRED deny event")
+	}
+	if ev := e.outboxEvents(t, globex); len(ev) != 0 {
+		t.Fatalf("acme denial landed in globex: %v", ev)
+	}
 }

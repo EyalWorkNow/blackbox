@@ -1,7 +1,7 @@
 # ROOM-02 evidence: invitations
 
 - Date: 2026-11-29 · Author: Claude (BE, workstream D)
-- Evidence level: **INTEGRATION_TESTED** for single-use, identity, room and expiry binding and NDA acknowledgment (real PostgreSQL 18.7 + real Keycloak 26.8.2 with a second real user, local). **MFA requirement: NOT IMPLEMENTED.** **AI_REVIEWED** (round 1, shared with POOL-01; findings and fixes listed there). Not HUMAN_REVIEWED, not VERIFIED.
+- Evidence level: **INTEGRATION_TESTED** for single-use, identity, room and expiry binding and NDA acknowledgment (real PostgreSQL 18.7 + real Keycloak 26.8.2 with a second real user, local). MFA requirement: implemented 2026-11-29 as step-up (amr/acr + auth_time), see [POOL-SEC-01](POOL-SEC-01.md). **AI_REVIEWED** (round 1, shared with POOL-01; findings and fixes listed there). Not HUMAN_REVIEWED, not VERIFIED.
 - Acceptance (scenario E09): *A forwarded link alone grants no access.*
 
 ## Starting state
@@ -37,6 +37,6 @@
 ```
 
 ## Residual risk / open
-- **MFA (`require configured MFA`) not implemented**: needs `acr`/`amr` policy and Keycloak step-up; open requirement 1 in the workstream file.
+- MFA: done as step-up in POOL-SEC-01 (real Keycloak TOTP). Open: production enrolment policy for guests (D-pool-rooms.md item 10).
 - No invitation revocation API; no rate limiting on the redeem endpoint.
 - If the IdP lets a user set an unverified email and later mark it verified without proof, the binding is only as strong as the IdP's verification (Keycloak dev realm: users created with emailVerified=true by script).

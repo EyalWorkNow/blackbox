@@ -1,45 +1,54 @@
 # Workstream D: Startup Data Pool and investor data rooms
 
-Owner: Claude (BE). Branch `pool/vertical-slice`, stacked on `data-03-tx-boundaries` (PR #5).
+Owner: Claude (BE, POOL track). Branch `pool/vertical-slice` (draft PR #8), **based on `data-04-deletion-lifecycle` (PR #7)**, which itself is stacked on #5. Integration order: #5 → #7 → #8.
 Scope: a real HTTP API vertical slice in the control service (POOL-01, ROOM-01, ROOM-02, ROOM-04), exercised end to end against real PostgreSQL and real OIDC.
 
 ## Dependency graph
 
 ```mermaid
 graph LR
-  DATA01[DATA-01/02 schema + RLS] --> D0100[0100_datapool.sql schema pool]
+  DATA01[DATA-01/02 schema + RLS] --> D0100[0100 schema pool]
   DATA03[DATA-03 tx boundaries, outbox] --> D0100
-  IAM01[IAM-01 OIDC verifier, membership resolver<br/>built here, slice only] --> API
-  D0100 --> POOL01[POOL-01 catalog]
+  DATA04[DATA-04 lifecycle, ledger receipts, reconciler<br/>PR #7] --> D0101[0101 authz_ready, redeem v2, deny audit]
+  D0100 --> D0101
+  IAM01[IAM-01 OIDC verifier + StepUp<br/>slice only] --> API
+  KC[Keycloak realm: TOTP + AMR mapper<br/>dev only] -.-> IAM01
+  D0101 --> POOL01[POOL-01 catalog + retention/tombstone]
   POOL01 --> ROOM01[ROOM-01 rooms + versions]
-  ROOM01 --> ROOM02[ROOM-02 invitations]
+  ROOM01 --> ROOM02[ROOM-02 invitations: single-use, expiring, step-up, rate-limited]
+  ROOM02 --> REV[guest revocation + member removal, ledgered]
   ROOM02 --> ROOM04[ROOM-04 Q&A]
-  POOL01 --> API[pool HTTP API + openapi.yaml]
-  ROOM01 --> API
-  ROOM02 --> API
-  ROOM04 --> API
-  STORAGE[STORAGE / INGEST not built] -.-> POOL02[POOL-02 upload UX]
-  VIEW[VIEW / WATER not built] -.-> ROOM03[ROOM-03 guest viewing]
-  POLICY[POLICY not built] -.-> POOL01
+  POOL01 & ROOM01 & ROOM02 & REV & ROOM04 --> API[pool HTTP API + openapi.yaml]
+  STORAGE[STORAGE / INGEST] -.blocked.-> POOL02[POOL-02 upload]
+  TDF[TDF #9 + POLICY-02: access_allowed for room grants] -.blocked.-> ROOM03[ROOM-03 secure viewing]
+  VIEW[VIEW / DESKTOP #6] -.blocked.-> ROOM03
+  POOL02 -.-> ROOM03
 ```
 
 Upstream items this slice had to stand in for (and must be replaced when their owners land): IAM provisioning (tenants and members are created by `infra/dev/datapool/provision.sh` or test fixtures as the schema owner), POLICY (authorization is grant/role based in SQL, no policy engine), STORAGE/INGEST (assets are metadata only, no bytes).
 
-## Backlog
+## Backlog (statuses: master directive §16)
 
-| Task | State | Evidence |
+| Task | Status | Evidence |
 |---|---|---|
-| POOL-01 workspace + catalog (datasets, folders, assets, tags, provenance, owner, classification, retention; authorized metadata and counts) | INTEGRATION_TESTED | [POOL-01](../evidence/POOL-01.md) |
-| ROOM-01 templates (company/financial/legal/IP/product/team) + draft/published versions | INTEGRATION_TESTED | [ROOM-01](../evidence/ROOM-01.md) |
-| ROOM-02 single-use, identity-bound invitations, NDA acknowledgment | INTEGRATION_TESTED (MFA requirement **not** implemented) | [ROOM-02](../evidence/ROOM-02.md) |
-| ROOM-04 private Q&A with approved answers | INTEGRATION_TESTED | [ROOM-04](../evidence/ROOM-04.md) |
-| IAM-01 subset: OIDC access-token verifier + membership-derived tenant | INTEGRATION_TESTED (as part of the slice) | POOL-01 evidence |
-| POOL-02 upload/version UX | NOT STARTED (needs STORAGE/INGEST) | - |
-| POOL-03 search | NOT STARTED (metadata filters only: dataset, folder, tag) | - |
-| POOL-04 lifecycle controls (archive/restore/legal hold/export) | NOT STARTED (lifecycle column honoured in reads only) | - |
-| ROOM-03 guest viewing (watermarked view) | NOT STARTED (needs VIEW/WATER) | - |
+| Rebase onto DATA-04 with no path around the ledger | INTEGRATION_TESTED, AI_REVIEWED | [POOL-SEC-01](../evidence/POOL-SEC-01.md) |
+| POOL-01 catalog (datasets, folders, assets, tags, provenance, classification; authorized metadata and counts) | INTEGRATION_TESTED, AI_REVIEWED | [POOL-01](../evidence/POOL-01.md) |
+| POOL-04 subset: retention floor + tombstone/restore via `db.Lifecycle` | INTEGRATION_TESTED, ADVERSARIAL_TESTED | POOL-SEC-01 |
+| POOL-04 rest (archive, legal hold, export, purge scheduling from the pool UI) | NOT_STARTED (DATA-04 primitives exist) | - |
+| ROOM-01 templates + draft/published versions | INTEGRATION_TESTED, AI_REVIEWED | [ROOM-01](../evidence/ROOM-01.md) |
+| ROOM-02 single-use, expiring, identity-bound invitations, NDA | INTEGRATION_TESTED, ADVERSARIAL_TESTED (concurrency) | [ROOM-02](../evidence/ROOM-02.md), POOL-SEC-01 |
+| ROOM-02 step-up MFA (amr/acr + auth_time, RFC 9470), Keycloak TOTP | INTEGRATION_TESTED (real Keycloak) | POOL-SEC-01 |
+| Rate limiting (redemption, failed auth) | INTEGRATION_TESTED (single process) | POOL-SEC-01 |
+| Guest revocation API + permanent member removal (ledgered) | INTEGRATION_TESTED, ADVERSARIAL_TESTED (restore replay) | POOL-SEC-01 |
+| Denial audit events (`decision: deny`, `reason_code`) | INTEGRATION_TESTED | POOL-SEC-01 |
+| Fail closed when authorization state is not reconciled | INTEGRATION_TESTED, ADVERSARIAL_TESTED | POOL-SEC-01 |
+| Catalog tripwires for schema `pool` | INTEGRATION_TESTED (+18 self-mutations) | `TestPoolCatalog` |
+| Review of privileged functions | AI_REVIEWED, **HUMAN_REVIEWED pending** | [pool-privileged-functions.md](../../security/pool-privileged-functions.md) |
+| ROOM-04 private Q&A | INTEGRATION_TESTED, AI_REVIEWED | [ROOM-04](../evidence/ROOM-04.md) |
+| POOL-02 upload / ROOM-03 secure viewing | DESIGNED, BLOCKED (STORAGE, INGEST, TDF, VIEW) | [pool-upload-viewing-design.md](../../security/pool-upload-viewing-design.md) |
+| POOL-03 search | NOT_STARTED (metadata filters only) | - |
 
-Evidence level of every task above: INTEGRATION_TESTED (local, real PostgreSQL 18.7 and real Keycloak 26.8.2) and AI_REVIEWED round 1 (6 findings: 3 fixed, 1 open, 2 accepted; see POOL-01 evidence). Nothing is HUMAN_REVIEWED or VERIFIED.
+Nothing is HUMAN_REVIEWED, SECURITY_APPROVED or PRODUCTION_READY. CI has not run this branch since the rebase.
 
 ## Demonstrated capabilities
 
@@ -55,32 +64,41 @@ All through `Routes()` (the production handler chain: correlation id, NOT_FOUND 
 - Every mutation writes a contract-valid `audit.event` to `bb.outbox` in the same transaction.
 - `control migrate` plus `BLACKBOX_DATAPOOL=enabled` start the real binary against the compose stack (`infra/dev/datapool/up.sh`); `/v1/me`, dataset and room creation were exercised with a Keycloak token obtained via Authorization Code + PKCE.
 
+- Every tracked change (asset-grant revoke, guest revoke, member removal, tombstone/restore, retention) runs through `db.Lifecycle` with a ledger receipt. The ledger entries are asserted. After a restore to a pre-revocation backup the API fails closed (503), and reconciliation re-applies the revocation.
+- Redemption needs step-up: real Keycloak TOTP users pass, and password-only users get `401` + `WWW-Authenticate: Bearer error="insufficient_user_authentication"` without consuming the invitation.
+- Denials of mutations and refused redemptions of known tokens are audited (`decision: deny`, `reason_code`). No token, email or credential appears in any payload.
+
 ## Design decisions
 
 - **Schema `pool`, not `bb`.** The core catalog test pins the table set of schema `bb` (`seen != len(tenantTables)+4`), and DATA tests must not be edited. All pool tables follow the 0001 pattern exactly and have their own catalog test (`schema pool catalog`).
 - **No FOREIGN KEY onto `bb.assets`.** A pool FK onto `bb.assets` made `TRUNCATE bb.assets` fail with 0A000 before the core TRUNCATE guard (42501) runs, breaking `TestReview2OwnerTruncate`. References to assets are enforced by the `pool.require_asset` trigger (runs as the caller under RLS, `FOR KEY SHARE`). Coordination item for workstream A: consider asserting "TRUNCATE refused" rather than the exact SQLSTATE, then these can become real FKs.
 - **Grants:** additive hook `extraAppGrants` in `db.GrantApp` (3 lines); the pool grants live in `privileges_datapool.go` and revoke-then-grant on schema `pool`.
 - **Redemption without a tenant:** `pool.redeem_invitation` (SECURITY DEFINER, pinned search_path) looks the token hash up in an index table the runtime cannot read, signs a scope bound to the current backend and transaction for exactly that tenant, and restores the caller's scope on return (a sub-block reverts it on error). A `SET bb.scope` function clause would be cleaner but requires superuser for a placeholder GUC.
+- **Tracked changes after the request transaction.** `db.Lifecycle.Op` opens its own scoped transaction (check, ledger append, apply). Pool handlers authorize and queue (`actor.track`), then a continuation transaction writes the audit event and the response. `lifecycle.go` must not be edited from this track, so the request transaction cannot host the Op (see open item 9).
+- **Fail closed.** `pool.authz_ready()` (SECURITY DEFINER wrapper) is checked in every scoped request, and `pool.redeem_invitation` raises BB503. The process running the API never holds owner credentials. The reconciler is a separate `control reconcile` worker.
+- **Step-up = RFC 9470.** There is no new error code: AUTH_REQUIRED plus the standard challenge header. AMR values come from the Keycloak AMR mapper with per-execution references (`pwd`, `otp`, maxAge 900 s).
 - **Response buffering:** handlers write into a buffer flushed only after COMMIT, so a failed commit never returns a success body.
 
 ## Limitations
 
-- Assets are metadata only. No upload, no bytes, no versions of content, no download or view (POOL-02, ROOM-03).
+- Assets are metadata only: no upload, bytes, download or view (POOL-02, ROOM-03, design only).
 - Provisioning of tenants and members is a dev script / test fixture, not an API (IAM).
-- Authorization is role + grant SQL, not a policy engine; classification does not yet restrict members beyond grants (POLICY).
+- Authorization is role + grant SQL, not a policy engine (POLICY).
+- Rate limits are per process and keyed by the TCP peer address (`X-Forwarded-For` is not trusted). Behind a proxy, all clients share one bucket. A throttled address is refused even with a valid token (deliberate, but a shared NAT can be locked out for a few seconds).
 - `pool.subject_tenant_ids` returns at most 64 tenants per subject.
-- Room grants created by redemption do not expire and there is no API to revoke a guest or an invitation, or to close a room.
-- No idempotency keys on POST endpoints (cross-cutting contract item; the schema in the earlier draft was dropped as unused).
-- Denials are not audited (only successful mutations); failed redemptions have no tenant to audit into.
-- Q&A answers are private replies only; there is no "publish answer to all guests" option.
-- Keycloak dev stack runs `start-dev` (HTTP, dev-file DB).
+- Room grants created by redemption do not expire. There is no invitation revocation (it is not a ledger kind; invitations still expire in ≤ 720 h).
+- Unknown-token redemptions and requests without a membership have no tenant to audit into: they are logged (slog) only.
+- Keycloak dev stack runs `start-dev` (HTTP, dev-file DB). The OTP secrets of the dev users are generated into the git-ignored `secrets/`.
 
 ## Remaining security requirements (open)
 
-1. ROOM-02 "require configured MFA": not implemented. Needs an `acr`/`amr` requirement per room or tenant, Keycloak step-up/LoA configuration, and a test with a non-MFA token.
-2. Rate limiting and lockout for `/v1/invitations/redeem` (256-bit tokens make guessing infeasible, but the endpoint is an unauthenticated-tenant path and should be throttled per subject/IP).
-3. Guest revocation (AI review R3) (room grant revoke, membership suspend via API) and invitation revocation, with tests that a revoked guest loses access immediately.
-4. Audit of denials (`decision: deny`, `reason_code`) per SHARED-CONTRACTS 7.
-5. Human SEC review of `pool.redeem_invitation` (self-signed scope inside a SECURITY DEFINER function) and of the two global index tables (`pool.invitation_tokens`, `pool.subject_tenants`). With SQL injection in the app, `pool.subject_tenant_ids` reveals the tenant ids (only ids) of any subject.
-6. Classification-aware guest exposure (e.g. `restricted` never in browser view) belongs to ROOM-03 and is not enforced yet.
-7. Replace dev provisioning with the IAM path; make `X-BB-Tenant` selection part of the IAM contract tests.
+1. **Human SEC review** of `pool.redeem_invitation`, `pool.subject_tenant_ids`, `pool.authz_ready`, the index triggers and the two global index tables (directive §9; OPEN-003). Input: `docs/security/pool-privileged-functions.md`.
+2. **R1 (decision needed):** the database trusts the API's identity and step-up assertion (`p_subject`, `p_email`, `p_email_verified`, `p_strong_auth`). SQL execution as `bb_app` plus a leaked token can redeem it as anyone. A fix needs an identity assertion verified in the database with a key the API does not hold.
+3. Distributed rate limiting (shared store) and a trusted-proxy setting before more than one replica or a reverse proxy is deployed.
+4. Invitation revocation and room-grant expiry: need a new ledger kind (`invitation.revoke`) or an expiry on room grants (core change, workstream A).
+5. `bb.access_allowed` ignores room grants: guests can never obtain a key through it. ROOM-03 depends on POLICY-02 extending it (core change).
+6. Classification-aware guest exposure (`restricted` never in browser view): ROOM-03.
+7. Replace dev provisioning with the IAM path. Make `X-BB-Tenant` selection part of the IAM contract tests.
+8. Audit-event contract: `actor.id` for callers without a membership (here the `bb.subjects` id) needs an ARCH decision.
+9. **Core change request (workstream A):** `db.Lifecycle.OpTx(ctx, tx, …)` or a pre-check hook, so authorization, the tracked change and its product audit event commit in ONE transaction. Today an admin removed between authorization and `Op` can complete one already-authorized change. An asset whose retention op fails after creation exists without its floor, and the caller gets an error.
+10. Keycloak production profile: TLS, persistent DB, required OTP/WebAuthn enrolment for guests (here only the two dev investors are enrolled), brute-force settings review.
