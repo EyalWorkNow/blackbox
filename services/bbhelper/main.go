@@ -29,6 +29,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/opentdf/platform/sdk"
@@ -102,6 +103,10 @@ func config() (cfg, error) {
 }
 
 func main() {
+	if err := hardenProcess(); err != nil {
+		fmt.Fprintln(os.Stderr, "bbhelper: process hardening failed")
+		os.Exit(2)
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -306,16 +311,18 @@ func subject(tok *oauth2.Token) string {
 }
 
 type openResult struct {
-	Decision   string `json:"decision"`
-	Mime       string `json:"mime,omitempty"`
-	ContentB64 string `json:"content_b64,omitempty"`
-	ReasonCode string `json:"reason_code,omitempty"`
-	Message    string `json:"message,omitempty"`
+	Decision   string   `json:"decision"`
+	Mime       string   `json:"mime,omitempty"`
+	ContentB64 string   `json:"content_b64,omitempty"`
+	ReasonCode string   `json:"reason_code,omitempty"`
+	Message    string   `json:"message,omitempty"`
+	Session    *session `json:"session,omitempty"`
 }
 
 func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	file := fs.String("file", "", ".blackbox file")
+	sessIn := fs.Bool("session-stdin", false, "exchange the login session with the caller (stdin in, result field out)")
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		return usageError{err.Error()}
@@ -344,12 +351,13 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 
 	var actor audit.Actor
 	var cont profile.Container
+	var out *session // set only after a fresh login with --session-stdin
 	deny := func(code string) error {
 		target := audit.Target{Type: "asset_version", ID: cont.VersionID}
 		if err := sink.Emit(audit.New(cont.Tenant, actor, "asset.open", target, "deny", code, corr)); err != nil {
 			return fmt.Errorf("audit unavailable: %w", err)
 		}
-		return json.NewEncoder(stdout).Encode(openResult{Decision: "deny", ReasonCode: code, Message: errs.Message(code)})
+		return json.NewEncoder(stdout).Encode(openResult{Decision: "deny", ReasonCode: code, Message: errs.Message(code), Session: out})
 	}
 
 	// 1. Profile validation BEFORE any network call.
@@ -365,21 +373,63 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		return deny(errs.UnsupportedFormat)
 	}
 
-	// 2. Authenticate.
-	key, tok, err := login(ctx, c)
-	actor = audit.Actor{Type: "user", ID: subject(tok)}
-	if errors.Is(err, idp.ErrRejected) {
-		return deny(errs.AuthRequired)
-	} else if err != nil {
-		return deny(errs.DependencyUnavailable)
+	// 2. Authenticate: reuse the caller's session if it is still valid, else log in.
+	var key jwk.Key
+	var tok *oauth2.Token
+	reused := false
+	if *sessIn {
+		key, tok, reused = readSession(os.Stdin, time.Now())
 	}
-	s, err := newSDK(c, key, tok)
-	if err != nil {
-		return deny(classify(err))
+	fresh := func() string {
+		k, t, err := login(ctx, c)
+		actor = audit.Actor{Type: "user", ID: subject(t)}
+		if errors.Is(err, idp.ErrRejected) {
+			return errs.AuthRequired
+		} else if err != nil {
+			return errs.DependencyUnavailable
+		}
+		key, tok = k, t
+		if *sessIn {
+			out = encodeSession(k, t)
+		}
+		return ""
 	}
-	defer s.Close()
+	if reused {
+		actor = audit.Actor{Type: "user", ID: subject(tok)}
+	} else if code := fresh(); code != "" {
+		return deny(code)
+	}
 
 	// 3. Key release (KAS rewrap via the BLACKBOX gateway) and authenticated decrypt.
+	plain, code := decrypt(ctx, c, key, tok, f)
+	if code == errs.AuthRequired && reused {
+		// The server no longer accepts the cached session: log in once and retry.
+		if code = fresh(); code == "" {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return deny(errs.Internal)
+			}
+			plain, code = decrypt(ctx, c, key, tok, f)
+		}
+	}
+	if code != "" {
+		return deny(code)
+	}
+	if err := sink.Emit(audit.New(cont.Tenant, actor, "asset.open", audit.Target{Type: "asset_version", ID: cont.VersionID}, "allow", "", corr)); err != nil {
+		wipe(plain)
+		return fmt.Errorf("audit unavailable: %w", err)
+	}
+	res := openResult{Decision: "allow", Mime: cont.MimeType, ContentB64: base64.StdEncoding.EncodeToString(plain), Session: out}
+	wipe(plain)
+	return json.NewEncoder(stdout).Encode(res)
+}
+
+// decrypt releases the key through KAS and returns the plaintext, or a contract code.
+func decrypt(ctx context.Context, c cfg, key jwk.Key, tok *oauth2.Token, f io.ReadSeeker) ([]byte, string) {
+	s, err := newSDK(c, key, tok)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer s.Close()
 	r, err := s.LoadTDF(f,
 		sdk.WithKasAllowlist(c.kasAllowlist),
 		sdk.WithIgnoreAllowlist(false),
@@ -387,26 +437,20 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		sdk.WithSchemaValidation(sdk.Strict),
 	)
 	if err != nil {
-		return deny(classify(err))
+		return nil, classify(err)
 	}
 	if err := r.Init(ctx); err != nil {
-		return deny(classify(err))
+		return nil, classify(err)
 	}
 	var buf bytes.Buffer
 	if _, err := r.WriteTo(&limitWriter{w: &buf, n: maxOpenBytes}); err != nil {
 		wipe(buf.Bytes())
 		if errors.Is(err, errTooLarge) {
-			return deny(errs.UnsupportedFormat)
+			return nil, errs.UnsupportedFormat
 		}
-		return deny(classify(err))
+		return nil, classify(err)
 	}
-	if err := sink.Emit(audit.New(cont.Tenant, actor, "asset.open", audit.Target{Type: "asset_version", ID: cont.VersionID}, "allow", "", corr)); err != nil {
-		wipe(buf.Bytes())
-		return fmt.Errorf("audit unavailable: %w", err)
-	}
-	res := openResult{Decision: "allow", Mime: cont.MimeType, ContentB64: base64.StdEncoding.EncodeToString(buf.Bytes())}
-	wipe(buf.Bytes())
-	return json.NewEncoder(stdout).Encode(res)
+	return buf.Bytes(), ""
 }
 
 // classify maps SDK/transport errors to contract codes. Unknown errors fail closed.

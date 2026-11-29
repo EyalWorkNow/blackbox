@@ -1,0 +1,145 @@
+//! Login-URL policy and session cache through the real helper-process plumbing
+//! (examples/fake_bbhelper.rs as the helper; an in-memory store and a recording opener).
+
+use blackbox_viewer_lib::helper::{self, HelperConfig, Outcome};
+use blackbox_viewer_lib::open_pipeline;
+use blackbox_viewer_lib::session::{LoginPolicy, SessionStore};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+const EP: &str = "https://idp.example.test:8443/auth/realms/blackbox/protocol/openid-connect/auth";
+
+fn fake_helper() -> PathBuf {
+    // Examples land in <target-dir>/<profile>/examples; CARGO_TARGET_TMPDIR is <target-dir>/tmp.
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let p = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .unwrap()
+        .join(profile)
+        .join("examples")
+        .join(format!("fake_bbhelper{}", std::env::consts::EXE_SUFFIX));
+    assert!(p.is_file(), "fake helper not built at {}", p.display());
+    p
+}
+
+#[derive(Default)]
+struct MemStore {
+    value: Mutex<Option<String>>,
+    loads: Mutex<u32>,
+    clears: Mutex<u32>,
+}
+impl SessionStore for MemStore {
+    fn load(&self) -> Option<Zeroizing<String>> {
+        *self.loads.lock().unwrap() += 1;
+        self.value.lock().unwrap().clone().map(Zeroizing::new)
+    }
+    fn save(&self, s: &str) {
+        *self.value.lock().unwrap() = Some(s.to_string());
+    }
+    fn clear(&self) {
+        *self.clears.lock().unwrap() += 1;
+        *self.value.lock().unwrap() = None;
+    }
+}
+
+fn container(name: &str, mode: &str) -> (PathBuf, PathBuf) {
+    let d = std::env::temp_dir().join(format!(
+        "bblogin-{}",
+        blackbox_viewer_lib::state::random_hex(8)
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join(name);
+    std::fs::write(&f, format!("{mode}\n")).unwrap();
+    (d, f)
+}
+
+fn cfg() -> HelperConfig {
+    HelperConfig {
+        timeout: Duration::from_secs(5),
+        ..HelperConfig::new(fake_helper())
+    }
+}
+
+fn allowed(o: &Outcome) -> bool {
+    matches!(o, Outcome::Allow { .. })
+}
+
+#[test]
+fn only_the_valid_login_url_is_opened_once() {
+    // SAFETY: tests in this binary that read the variable all set the same value.
+    unsafe { std::env::set_var("BBFAKE_AUTH_EP", EP) };
+    let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+    let rec = opened.clone();
+    let c = HelperConfig {
+        login: Some(LoginPolicy {
+            auth_endpoint: EP.to_string(),
+            opener: Arc::new(move |u: &str| {
+                rec.lock().unwrap().push(u.to_string());
+                true
+            }),
+        }),
+        ..cfg()
+    };
+    let (d, f) = container("login.blackbox", "MODE:login");
+    assert!(allowed(&open_pipeline(Some(&c), &f)));
+    std::thread::sleep(Duration::from_millis(200)); // stderr watcher thread
+    let v = opened.lock().unwrap().clone();
+    assert_eq!(v.len(), 1, "exactly one URL opened: {v:?}");
+    assert!(v[0].starts_with(EP) && !v[0].contains("second=1"));
+    assert!(!v.iter().any(|u| u.contains("evil.invalid")));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn without_login_policy_nothing_is_opened_and_stderr_is_not_read() {
+    let (d, f) = container("login.blackbox", "MODE:login");
+    assert!(allowed(&open_pipeline(Some(&cfg()), &f)));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn session_is_stored_reused_and_cleared_on_auth_required() {
+    let store = Arc::new(MemStore::default());
+    let c = HelperConfig {
+        session: Some(store.clone()),
+        ..cfg()
+    };
+    let (d, f) = container("s.blackbox", "MODE:session");
+    // 1st open: no session yet -> helper logs in and hands one back -> stored.
+    assert!(allowed(&open_pipeline(Some(&c), &f)));
+    let saved = store.value.lock().unwrap().clone().expect("session stored");
+    assert!(saved.contains("fresh-token"));
+    // 2nd open: the stored session reaches the helper on stdin (fake hands none back).
+    assert!(allowed(&open_pipeline(Some(&c), &f)));
+    assert_eq!(store.value.lock().unwrap().as_deref(), Some(saved.as_str()));
+    assert_eq!(*store.loads.lock().unwrap(), 2);
+    // Server says the session is no longer good -> cleared.
+    let (d2, f2) = container("a.blackbox", "MODE:authreq");
+    assert_eq!(
+        open_pipeline(Some(&c), &f2),
+        helper::deny(helper::AUTH_REQUIRED)
+    );
+    assert!(store.value.lock().unwrap().is_none());
+    // Other denials keep the session.
+    store.save(&saved);
+    let (d3, f3) = container("x.blackbox", "MODE:deny:ACCESS_DENIED");
+    assert_eq!(open_pipeline(Some(&c), &f3), helper::deny("ACCESS_DENIED"));
+    assert!(store.value.lock().unwrap().is_some());
+    for d in [d, d2, d3] {
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[test]
+fn malformed_session_from_helper_is_not_stored() {
+    let out = br#"{"decision":"allow","mime":"application/pdf","content_b64":"JVBERi0=","session":{"access_token":"t"}}"#;
+    let (o, s) = helper::parse_full(out, 1 << 20);
+    assert!(allowed(&o));
+    assert!(s.is_none());
+}

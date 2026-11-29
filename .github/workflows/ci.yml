@@ -119,6 +119,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: services/bbhelper/go.mod
+          cache-dependency-path: services/bbhelper/go.sum
       - name: rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustc -vV
       - name: npm ci
@@ -127,16 +131,34 @@ jobs:
         run: npm test
       - name: frontend build
         run: npm run build
-      - name: stage placeholder bbhelper sidecar (always deny)
+      - name: stage real bbhelper sidecar (services/bbhelper)
         run: bash scripts/stage-helper.sh
+      - name: bbhelper unit tests (Windows)
+        working-directory: services/bbhelper
+        run: go vet ./... && go test -count=1 ./...
       - name: cargo test
         working-directory: apps/desktop/src-tauri
         run: cargo test --locked
       - name: capture-exclusion observation on this runner
         working-directory: apps/desktop/src-tauri
         run: cargo test --locked --lib capture -- --nocapture
-      - name: tauri build (unsigned NSIS + MSI)
+      - name: tauri build (NSIS + MSI)
         run: npx tauri build --ci
+      - name: Authenticode sign (gated on secrets; skips loudly when absent)
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
+          mapfile -t files < <(find "$t/bundle" -type f \( -name '*.msi' -o -name '*-setup.exe' \))
+          bash scripts/sign-windows.sh "$RUNNER_TEMP/signing-status.txt" "$t/blackbox-viewer.exe" "$t/bbhelper.exe" "${files[@]}"
+          echo "signing status: $(cat "$RUNNER_TEMP/signing-status.txt")"
       - name: list artifacts
         run: |
           t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
@@ -167,6 +189,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: services/bbhelper/go.mod
+          cache-dependency-path: services/bbhelper/go.sum
       - name: webkit/gtk build deps
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev
       - name: rust toolchain (rust-toolchain.toml)
@@ -176,6 +202,9 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: bash scripts/stage-helper.sh
+      - name: bbhelper gofmt/vet/unit tests (incl. ent-tagged tools build)
+        working-directory: services/bbhelper
+        run: test -z "$(gofmt -l .)" && go vet ./... && go vet -tags ent ./... && go test -count=1 -race ./...
       - name: rustfmt
         working-directory: apps/desktop/src-tauri
         run: cargo fmt --check
@@ -188,6 +217,66 @@ jobs:
       - name: cargo audit (RustSec)
         working-directory: apps/desktop/src-tauri
         run: cargo install cargo-audit --locked --version 0.22.2 && cargo audit
+
+  # macOS desktop target: same unit/contract tests, real helper, unsigned .app bundle.
+  # Not part of ci-ok (like desktop-windows/desktop-linux): it cannot block merges.
+  desktop-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: services/bbhelper/go.mod
+          cache-dependency-path: services/bbhelper/go.sum
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -vV
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: stage real bbhelper sidecar (services/bbhelper)
+        run: bash scripts/stage-helper.sh
+      - name: bbhelper unit tests (macOS)
+        working-directory: services/bbhelper
+        run: go vet ./... && go test -count=1 ./...
+      - name: cargo test
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+      - name: tauri build (.app bundle)
+        run: npx tauri build --ci --bundles app
+      - name: codesign + notarize (gated on secrets; skips loudly when absent)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_B64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8_B64: ${{ secrets.APPLE_API_KEY_P8_B64 }}
+        run: |
+          app="$(find "${CARGO_TARGET_DIR:-src-tauri/target}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -1)"
+          bash scripts/sign-macos.sh "$app" "$RUNNER_TEMP/signing-status.txt"
+          echo "signing status: $(cat "$RUNNER_TEMP/signing-status.txt")"
+      - name: ad-hoc codesign dry run (hardened runtime, entitlements; not distributable)
+        run: |
+          app="$(find "${CARGO_TARGET_DIR:-src-tauri/target}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -1)"
+          cp -R "$app" "$RUNNER_TEMP/adhoc.app"
+          APPLE_SIGNING_IDENTITY=- bash scripts/sign-macos.sh "$RUNNER_TEMP/adhoc.app" "$RUNNER_TEMP/adhoc-status.txt"
+          codesign -dv --verbose=2 "$RUNNER_TEMP/adhoc.app" 2>&1 | grep -E 'flags|Signature'
+      - name: list artifacts
+        run: |
+          app="$(find "${CARGO_TARGET_DIR:-src-tauri/target}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -1)"
+          ls -la "$app/Contents/MacOS"
+          shasum -a 256 "$app/Contents/MacOS/"*
+          plutil -p "$app/Contents/Info.plist" | grep -iE 'blackbox|CFBundleIdentifier'
 
   # Single stable context for branch protection; matrix job names vary.
   ci-ok:

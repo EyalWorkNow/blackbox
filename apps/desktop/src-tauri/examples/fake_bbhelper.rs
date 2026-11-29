@@ -8,6 +8,11 @@
 //!   MODE:malformed   -> non-JSON
 //!   MODE:oversized   -> 4 MiB of output
 //!   MODE:sleep       -> sleeps 30 s
+//!   MODE:login       -> prints a foreign and then a valid `BB_LOGIN_URL` line on
+//!                       stderr (endpoint from BBFAKE_AUTH_EP), then allow
+//!   MODE:session     -> needs --session-stdin: if stdin holds the session it handed
+//!                       out before, allow without a new one; else allow + new session
+//!   MODE:authreq     -> deny AUTH_REQUIRED
 //!
 //! If `BBFAKE_RECEIPT` names a file, one line `invoked <mode>` is appended to
 //! it, so end-to-end runs (scripts/forensic-session.sh) can prove the viewer
@@ -22,8 +27,14 @@ const PDF: &[u8] = b"%PDF-1.4\n%BBPLAINTEXTMARKER-6c1f0e2a9d\n1 0 obj<</Type/Cat
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 4 || args[1] != "open" || args[2] != "--file" {
+    let session_stdin = args.len() == 5 && args[4] == "--session-stdin";
+    if !(args.len() == 4 || session_stdin) || args[1] != "open" || args[2] != "--file" {
         std::process::exit(2);
+    }
+    let mut stdin = String::new();
+    if session_stdin {
+        use std::io::Read;
+        let _ = std::io::stdin().read_to_string(&mut stdin);
     }
     let content = std::fs::read(&args[3]).unwrap_or_default();
     let first = String::from_utf8_lossy(&content)
@@ -42,14 +53,7 @@ fn main() {
     debug_assert!(String::from_utf8_lossy(PDF).contains(MARKER));
     let mut out = std::io::stdout().lock();
     match first.as_str() {
-        "MODE:allow" => {
-            use base64::Engine as _;
-            let b = base64::engine::general_purpose::STANDARD.encode(PDF);
-            let _ = write!(
-                out,
-                r#"{{"decision":"allow","mime":"application/pdf","content_b64":"{b}"}}"#
-            );
-        }
+        "MODE:allow" => allow(&mut out, ""),
         m if m.starts_with("MODE:deny:") => {
             let code = &m["MODE:deny:".len()..];
             let _ = write!(
@@ -70,6 +74,34 @@ fn main() {
             }
         }
         "MODE:sleep" => std::thread::sleep(std::time::Duration::from_secs(30)),
+        "MODE:login" => {
+            let ep = std::env::var("BBFAKE_AUTH_EP").unwrap_or_default();
+            let q = format!(
+                "?client_id=c&code_challenge={}&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A50999%2Fcallback&response_type=code&state=s1",
+                "y".repeat(43)
+            );
+            eprintln!("noise line with a SECRET-LOOKING value");
+            eprintln!("BB_LOGIN_URL https://evil.invalid/phish{q}");
+            eprintln!("BB_LOGIN_URL {ep}{q}");
+            eprintln!("BB_LOGIN_URL {ep}{q}&second=1");
+            allow(&mut out, "");
+        }
+        "MODE:session" if session_stdin => {
+            if stdin.contains(r#""access_token":"fresh-token""#) {
+                allow(&mut out, "");
+            } else {
+                allow(
+                    &mut out,
+                    r#","session":{"dpop_jwk":{"kty":"EC","d":"k"},"access_token":"fresh-token","expires_at":4102444800}"#,
+                );
+            }
+        }
+        "MODE:authreq" => {
+            let _ = write!(
+                out,
+                r#"{{"decision":"deny","reason_code":"AUTH_REQUIRED","message":"fixed text"}}"#
+            );
+        }
         _ => {
             let _ = write!(
                 out,
@@ -77,4 +109,13 @@ fn main() {
             );
         }
     }
+}
+
+fn allow(out: &mut impl Write, extra: &str) {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::STANDARD.encode(PDF);
+    let _ = write!(
+        out,
+        r#"{{"decision":"allow","mime":"application/pdf","content_b64":"{b}"{extra}}}"#
+    );
 }

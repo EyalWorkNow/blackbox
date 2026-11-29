@@ -10,6 +10,7 @@ pub mod helper;
 pub mod ipc;
 pub mod path;
 pub mod persistence;
+pub mod session;
 pub mod state;
 
 use helper::{HelperConfig, Outcome};
@@ -162,10 +163,34 @@ pub fn is_local_url(u: &tauri::Url) -> bool {
     }
 }
 
+/// Helper configuration for the real app. The helper reads its IdP/KAS settings from the
+/// environment it inherits (BB_AUTH_ENDPOINT, BB_CLIENT_ID, ...); the viewer uses the same
+/// two values to scope the login-URL policy and the keystore entry.
+pub fn helper_config_from_env(path: PathBuf) -> HelperConfig {
+    let mut cfg = HelperConfig::new(path);
+    let ep = std::env::var("BB_AUTH_ENDPOINT").unwrap_or_default();
+    let client = std::env::var("BB_CLIENT_ID").unwrap_or_default();
+    if !ep.is_empty() && !client.is_empty() {
+        cfg.login = Some(session::LoginPolicy {
+            auth_endpoint: ep.clone(),
+            opener: session::system_browser(),
+        });
+        if session::KeyringStore::available() {
+            cfg.session = Some(Arc::new(session::KeyringStore::new(
+                session::KeyringStore::SERVICE,
+                &ep,
+                &client,
+            )));
+        }
+    }
+    cfg
+}
+
 pub fn run() {
+    persistence::disable_core_dumps();
     let helper_cfg = helper::sidecar_path()
         .filter(|p| helper::check_helper_path(p).is_ok())
-        .map(HelperConfig::new);
+        .map(helper_config_from_env);
     let ctx = Ctx::new(helper_cfg, native_picker);
     let session_dir = persistence::session_data_dir();
 

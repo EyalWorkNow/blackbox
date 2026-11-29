@@ -65,6 +65,10 @@ Direct dependencies only; versions are the exact resolved pins in `apps/desktop/
 | serde / serde_json | 1.0.229 / 1.0.154 | MIT OR Apache-2.0 | github.com/serde-rs | IPC + helper JSON | none | |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | github.com/marshallpierce/rust-base64 | helper `content_b64` | none | |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | github.com/rust-random/getrandom | tokens, session ids | none | OS CSPRNG |
+| keyring | =4.2.0 (default `v1`: apple-native keychain, windows-native, zbus secret-service) | MIT OR Apache-2.0 | github.com/open-source-cooperative/keyring-rs | login-session cache in the OS keystore (no file fallback) | none | macOS item ACL trusts the creating binary; Linux needs a running Secret Service |
+| webbrowser | =1.2.8 | MIT OR Apache-2.0 | github.com/amodm/webbrowser-rs | open the OAuth authorization URL in the system browser | none | only URLs passing `session::valid_login_url` |
+| zeroize | =1.9.2 | MIT OR Apache-2.0 | github.com/RustCrypto/utils | zero session strings / helper stdout buffers | none | best effort (see desktop-plaintext-leakage.md) |
+| libc | 0.2.191 | MIT OR Apache-2.0 | github.com/rust-lang/libc | RLIMIT_CORE / PR_SET_DUMPABLE (unix) | none | |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | github.com/RustCrypto/hashes | tests only (file hash) | none | dev-dependency |
 | pdfjs-dist | 6.5.438 | Apache-2.0 | github.com/mozilla/pdf.js | PDF → canvas (VIEW-01 candidate) | none | no wasm, no XFA, no text/annotation layer; worker bundled |
 | vite / vitest / jsdom / typescript | 8.3.8 / 5.1.0 / 31.0.1 / 6.0.3 | MIT / MIT / MIT / Apache-2.0 | vitejs, vitest-dev, jsdom, microsoft | build + frontend tests | none | dev tools |
