@@ -8,13 +8,20 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 GW=services/bbhelper/internal/gateway/gateway.go
 DEC=services/bbhelper/internal/decision/decision.go
 CTL=services/control/cmd/bbkasdecide/main.go
+CAP=services/control/internal/kascap/kascap.go
 # id ^ file ^ exact original ^ replacement ^ step that must fail ^ meaning  ('^' separates: patterns contain '|')
 MUTANTS_TABLE=$(cat <<'T'
-M1^DEC^		return false, ErrPending^		return true, nil^U^gateway fails OPEN when the DB is not reconciled
-M2^GW^	case !ok:^	case !ok && false:^E1^gateway ignores a control-plane deny
+M1^DEC^		return false, ErrPending^		return true, nil^U^gateway execution-time re-check fails OPEN when the DB is not reconciled
+M2^GW^	case !ok:^	case !ok && false:^9^gateway execution-time re-check ignores a control-plane deny (revoked within capability lifetime)
 M3^GW^		if tenant != "" && (d.Tenant != tenant || d.Asset != asset) {^		if tenant != "" && asset != "" && false {^I4^gateway accepts several tenants/assets in one rewrap
 M4^CTL^		if clientID(r) != GatewayClient {^		if clientID(r) == "" {^T5^control plane accepts any dev-CA client cert for decisions
 M5^CTL^		res, err := d.Revoke(r.Context(), in.Tenant, in.Grant)^		res, err := "change", error(nil)^7^revoke endpoint reports success without the ledgered revocation
+M6^CAP^		jwt.WithKeySet(set, jws.WithInferAlgorithmFromKey(true)),^		jwt.WithKeySet(set, jws.WithInferAlgorithmFromKey(true)), jwt.WithVerify(false),^G5^control does not verify the end-user token signature (compromised gateway forges identity)
+M7^CAP^	if tok.JwtID() == "" || !a.replay.Use(tok.JwtID(), iat.Add(a.cfg.ProofMaxAge+a.cfg.Skew), now) {^	if tok.JwtID() == "" {^G2^control has no DPoP jti replay check
+M8^CAP^	if err1 != nil || err2 != nil || got != want {^	if err1 != nil || err2 != nil {^G4^control does not bind the proof to the requested asset (htu)
+M9^CAP^		return errors.New("DPoP proof iat outside window (expired or future)")^		_ = 0^G6^control accepts expired DPoP proofs
+M10^CTL^		if clientID(r) != GatewayClient || ca == nil {^		if clientID(r) == "" || ca == nil {^G0^capability endpoint accepts any dev-CA client cert
+M11^GW^	if tenant != user.Tenant || asset != user.Asset {^	if false {^I6^gateway does not match the policy asset to the capability
 T
 )
 only=${MUTANTS:-}
@@ -23,7 +30,7 @@ while IFS='^' read -r id f orig repl want what; do
   [ -z "$id" ] && continue
   if [ -n "$only" ] && [[ ",$only," != *",$id,"* ]]; then continue; fi
   total=$((total+1))
-  case $f in GW) file=$GW;; DEC) file=$DEC;; CTL) file=$CTL;; esac
+  case $f in GW) file=$GW;; DEC) file=$DEC;; CTL) file=$CTL;; CAP) file=$CAP;; esac
   src="$ROOT/$file"; bak="$HERE/.state-mut.orig"; log="$HERE/.state-mutation-$id.log"
   cp "$src" "$bak"
   trap 'cp "$bak" "$src"' EXIT

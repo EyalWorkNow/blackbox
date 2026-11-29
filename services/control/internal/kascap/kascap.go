@@ -1,0 +1,372 @@
+// Package kascap is the control-plane key-release capability authority (ADR-0011).
+//
+// Upstream OpenTDF KAS trusts exactly one token issuer: this authority, not the KAS
+// gateway. A KAS token ("capability") is minted only after the authority has verified,
+// itself and independently of the gateway's assertions:
+//
+//   - the end user's IdP access token (signature against the IdP JWKS, iss, aud, exp,
+//     sub) and that it is DPoP-bound (cnf.jkt, RFC 9449 §6);
+//   - the user's DPoP proof for the exact request the user made to the gateway
+//     (htm, htu naming the tenant and asset, ath = hash of that IdP token, iat window,
+//     jti unseen by THIS authority, proof key thumbprint = cnf.jkt);
+//   - the control-plane grant decision (bb.access_allowed) for that subject and asset.
+//
+// The capability is bound to the user's DPoP key (cnf.jkt = the user's key, never the
+// gateway's), the subject, the tenant and the asset (claims KAS ABAC uses), a fresh jti
+// and a short expiry. KAS then requires a DPoP proof and a Signed Request Token from that
+// same key, so a party that holds the capability but not the user's private key (a
+// compromised gateway) cannot use it, and cannot redirect the wrapped key to its own
+// ephemeral key. Only standard mechanisms are used (JWS/JWT ES256 via lestrrat-go/jwx,
+// RFC 9449 DPoP, RFC 7638 thumbprints); no custom cryptography.
+package kascap
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v2/jws"
+	"github.com/lestrrat-go/jwx/v2/jwt"
+)
+
+// Paths on the PUBLIC (no client certificate) listener: only what KAS needs to verify capabilities.
+const (
+	DiscoveryPath = "/.well-known/openid-configuration"
+	JWKSPath      = "/v1/kas/jwks"
+	// CapabilityPath is the gateway path the user's DPoP proof must name: CapabilityPath/{tenant}/{asset}.
+	CapabilityPath = "/bb/v1/kas-capability"
+	// AdminTokenPath is the gateway path the admin's DPoP proof must name.
+	AdminTokenPath = "/bb/v1/admin-token"
+	// AdminClient and AdminRole identify the policy-admin service account.
+	AdminClient = "bb-ent-admin"
+	AdminRole   = "bb-grant-admin"
+)
+
+var (
+	// ErrAuth: the end-user proof (token or DPoP proof) did not verify. Always a deny.
+	ErrAuth  = errors.New("kascap: end-user proof rejected")
+	userAlgs = map[jwa.SignatureAlgorithm]bool{jwa.RS256: true, jwa.ES256: true, jwa.PS256: true}
+	// proof algorithms: asymmetric only, never "none" or HMAC.
+	proofAlgs = map[jwa.SignatureAlgorithm]bool{jwa.ES256: true, jwa.ES384: true, jwa.RS256: true, jwa.PS256: true}
+)
+
+// KeySet returns the IdP's current verification keys (jwk.Cache in production).
+type KeySet func(ctx context.Context) (jwk.Set, error)
+
+// Config configures an Authority.
+type Config struct {
+	IdPIssuer   string        // iss of user tokens
+	IdPAudience string        // aud user tokens must carry (bb-gateway)
+	IdPKeys     KeySet        // IdP JWKS
+	GatewayURL  string        // client-visible gateway base URL: the htu origin of user proofs
+	Issuer      string        // iss of capabilities = the issuer KAS is configured to trust
+	Audience    string        // aud of capabilities (bb-kas)
+	TTL         time.Duration // capability lifetime
+	ProofMaxAge time.Duration // DPoP proof iat window
+	Skew        time.Duration
+}
+
+// User is a verified end user (token + proof).
+type User struct {
+	Subject  string
+	Username string
+	ClientID string
+	JKT      string // thumbprint of the user's DPoP key (cnf.jkt == proof key)
+	Roles    []string
+}
+
+// Authority verifies end-user proofs and mints capabilities. Its signing key exists only in
+// this process (regenerated at start); KAS fetches the public half from JWKSHandler.
+type Authority struct {
+	cfg    Config
+	key    jwk.Key
+	pub    jwk.Set
+	replay *Replay
+	now    func() time.Time
+}
+
+// New validates cfg and creates a fresh ES256 signing key.
+func New(cfg Config) (*Authority, error) {
+	if cfg.IdPIssuer == "" || cfg.IdPAudience == "" || cfg.IdPKeys == nil || cfg.GatewayURL == "" || cfg.Issuer == "" || cfg.Audience == "" ||
+		cfg.TTL <= 0 || cfg.TTL > 5*time.Minute || cfg.ProofMaxAge <= 0 || strings.HasSuffix(cfg.Issuer, "/") || strings.HasSuffix(cfg.GatewayURL, "/") {
+		return nil, errors.New("kascap: incomplete or invalid configuration")
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	k, err := jwk.FromRaw(priv)
+	if err != nil {
+		return nil, err
+	}
+	pubk, err := jwk.PublicKeyOf(k)
+	if err != nil {
+		return nil, err
+	}
+	tp, err := pubk.Thumbprint(crypto.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	kid := base64.RawURLEncoding.EncodeToString(tp)[:16]
+	for _, x := range []jwk.Key{k, pubk} {
+		_ = x.Set(jwk.KeyIDKey, kid)
+		_ = x.Set(jwk.AlgorithmKey, jwa.ES256)
+		_ = x.Set(jwk.KeyUsageKey, "sig")
+	}
+	set := jwk.NewSet()
+	_ = set.AddKey(pubk)
+	return &Authority{cfg: cfg, key: k, pub: set, replay: NewReplay(), now: time.Now}, nil
+}
+
+// VerifyUser verifies the user's IdP access token and the user's DPoP proof for
+// POST {GatewayURL}{path}. Every failure is ErrAuth (wrapped with a reason for logs).
+func (a *Authority) VerifyUser(ctx context.Context, token, proof, path string) (*User, error) {
+	u, err := a.verifyToken(ctx, token)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
+	}
+	if err := a.verifyProof(proof, http.MethodPost, a.cfg.GatewayURL+path, token, u.JKT); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
+	}
+	return u, nil
+}
+
+func (a *Authority) verifyToken(ctx context.Context, raw string) (*User, error) {
+	msg, err := jws.Parse([]byte(raw))
+	if err != nil || len(msg.Signatures()) != 1 {
+		return nil, errors.New("token not a single-signature JWS")
+	}
+	if alg := msg.Signatures()[0].ProtectedHeaders().Algorithm(); !userAlgs[alg] {
+		return nil, fmt.Errorf("token alg %q not allowed", alg)
+	}
+	set, err := a.cfg.IdPKeys(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("IdP JWKS unavailable: %w", err)
+	}
+	tok, err := jwt.Parse([]byte(raw),
+		jwt.WithKeySet(set, jws.WithInferAlgorithmFromKey(true)),
+		jwt.WithValidate(true),
+		jwt.WithClock(jwt.ClockFunc(a.now)),
+		jwt.WithIssuer(a.cfg.IdPIssuer),
+		jwt.WithAudience(a.cfg.IdPAudience),
+		jwt.WithAcceptableSkew(a.cfg.Skew),
+		jwt.WithRequiredClaim(jwt.ExpirationKey),
+		jwt.WithRequiredClaim(jwt.SubjectKey),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("token rejected: %w", err)
+	}
+	u := &User{Subject: tok.Subject()}
+	str := func(k string) string {
+		v, _ := tok.Get(k)
+		s, _ := v.(string)
+		return s
+	}
+	u.Username, u.ClientID = str("preferred_username"), str("azp")
+	if c, ok := tok.Get("cnf"); ok {
+		if m, ok := c.(map[string]any); ok {
+			u.JKT, _ = m["jkt"].(string)
+		}
+	}
+	if ra, ok := tok.Get("realm_access"); ok {
+		if m, ok := ra.(map[string]any); ok {
+			if rs, ok := m["roles"].([]any); ok {
+				for _, r := range rs {
+					if s, ok := r.(string); ok {
+						u.Roles = append(u.Roles, s)
+					}
+				}
+			}
+		}
+	}
+	if u.JKT == "" {
+		return nil, errors.New("token is not DPoP-bound (no cnf.jkt)")
+	}
+	return u, nil
+}
+
+// verifyProof checks an RFC 9449 proof: typ, asymmetric alg, embedded public JWK,
+// signature, htm, htu (normalized, no query/fragment), iat window, ath, jwk thumbprint
+// == wantJKT, and a jti this authority has not seen (replay).
+func (a *Authority) verifyProof(proof, method, target, accessToken, wantJKT string) error {
+	if proof == "" {
+		return errors.New("missing DPoP proof")
+	}
+	msg, err := jws.Parse([]byte(proof))
+	if err != nil || len(msg.Signatures()) != 1 {
+		return errors.New("DPoP proof not a single-signature JWS")
+	}
+	h := msg.Signatures()[0].ProtectedHeaders()
+	if h.Type() != "dpop+jwt" {
+		return errors.New("DPoP proof typ must be dpop+jwt")
+	}
+	alg := h.Algorithm()
+	if !proofAlgs[alg] {
+		return fmt.Errorf("DPoP proof alg %q not allowed", alg)
+	}
+	pub := h.JWK()
+	if pub == nil {
+		return errors.New("DPoP proof has no jwk header")
+	}
+	if ak, ok := pub.(jwk.AsymmetricKey); !ok || ak.IsPrivate() {
+		return errors.New("DPoP proof jwk must be an asymmetric public key")
+	}
+	tok, err := jwt.Parse([]byte(proof), jwt.WithKey(alg, pub), jwt.WithValidate(false))
+	if err != nil {
+		return errors.New("DPoP proof signature invalid")
+	}
+	if v, _ := tok.Get("htm"); v != method {
+		return errors.New("DPoP proof htm mismatch")
+	}
+	hv, _ := tok.Get("htu")
+	hs, _ := hv.(string)
+	got, err1 := normalizeURL(hs)
+	want, err2 := normalizeURL(target)
+	if err1 != nil || err2 != nil || got != want {
+		return errors.New("DPoP proof htu mismatch (proof is for another request or asset)")
+	}
+	iat, now := tok.IssuedAt(), a.now()
+	if iat.IsZero() || now.Sub(iat) > a.cfg.ProofMaxAge || iat.Sub(now) > a.cfg.Skew {
+		return errors.New("DPoP proof iat outside window (expired or future)")
+	}
+	if v, _ := tok.Get("ath"); v != ath(accessToken) {
+		return errors.New("DPoP proof ath mismatch")
+	}
+	tp, err := pub.Thumbprint(crypto.SHA256)
+	if err != nil || wantJKT == "" || base64.RawURLEncoding.EncodeToString(tp) != wantJKT {
+		return errors.New("DPoP key does not match token cnf.jkt")
+	}
+	if tok.JwtID() == "" || !a.replay.Use(tok.JwtID(), iat.Add(a.cfg.ProofMaxAge+a.cfg.Skew), now) {
+		return errors.New("DPoP proof jti missing or replayed")
+	}
+	return nil
+}
+
+// MintKAS returns a capability for u on (tenant, asset), bound to u's DPoP key, and its jti.
+func (a *Authority) MintKAS(u *User, tenant, asset string) (string, string, error) {
+	return a.mint(u, a.cfg.TTL, map[string]any{
+		"bb_tenant":          tenant,
+		"bb_asset":           asset,
+		"bb_clearance":       "restricted",
+		"preferred_username": u.Username,
+		"realm_access":       map[string]any{"roles": []string{"opentdf-standard"}},
+	})
+}
+
+// MintAdmin returns a policy-API token for the admin service account (role opentdf-admin),
+// bound to the admin's DPoP key. It requires the admin client and role in the user token.
+func (a *Authority) MintAdmin(u *User) (string, string, error) {
+	if u.ClientID != AdminClient || !slices.Contains(u.Roles, AdminRole) {
+		return "", "", fmt.Errorf("%w: not the admin service account", ErrAuth)
+	}
+	return a.mint(u, a.cfg.TTL, map[string]any{
+		"preferred_username": "service-account-" + AdminClient,
+		"realm_access":       map[string]any{"roles": []string{"opentdf-admin"}},
+	})
+}
+
+func (a *Authority) mint(u *User, ttl time.Duration, extra map[string]any) (string, string, error) {
+	now := a.now()
+	jti := newID()
+	b := jwt.NewBuilder().Issuer(a.cfg.Issuer).Audience([]string{a.cfg.Audience}).Subject(u.Subject).
+		IssuedAt(now).NotBefore(now).Expiration(now.Add(ttl)).JwtID(jti).
+		Claim("azp", "bbkasdecide").Claim("cnf", map[string]any{"jkt": u.JKT})
+	for k, v := range extra {
+		b = b.Claim(k, v)
+	}
+	tok, err := b.Build()
+	if err != nil {
+		return "", "", err
+	}
+	hdr := jws.NewHeaders()
+	_ = hdr.Set(jws.TypeKey, "at+jwt")
+	out, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256, a.key, jws.WithProtectedHeaders(hdr)))
+	return string(out), jti, err
+}
+
+// DiscoveryHandler serves the minimal OIDC discovery document KAS needs (issuer, jwks_uri).
+func (a *Authority) DiscoveryHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"issuer":                                a.cfg.Issuer,
+		"jwks_uri":                              a.cfg.Issuer + JWKSPath,
+		"id_token_signing_alg_values_supported": []string{"ES256"},
+		"response_types_supported":              []string{},
+		"subject_types_supported":               []string{"public"},
+	})
+}
+
+// JWKSHandler serves the capability verification key.
+func (a *Authority) JWKSHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/jwk-set+json")
+	_ = json.NewEncoder(w).Encode(a.pub)
+}
+
+// Replay is an in-memory jti cache (single control-plane instance; a multi-instance
+// deployment needs a shared store, see ADR-0011 limitations).
+type Replay struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+func NewReplay() *Replay { return &Replay{seen: map[string]time.Time{}} }
+
+// Use records jti until exp and reports false if it was already seen.
+func (r *Replay) Use(jti string, exp, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, t := range r.seen {
+		if now.After(t) {
+			delete(r.seen, k)
+		}
+	}
+	if _, ok := r.seen[jti]; ok {
+		return false
+	}
+	r.seen[jti] = exp
+	return true
+}
+
+func ath(accessToken string) string {
+	h := sha256.Sum256([]byte(accessToken))
+	return base64.RawURLEncoding.EncodeToString(h[:])
+}
+
+func newID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+// normalizeURL lowercases scheme and host, strips default ports, query and fragment (RFC 9449 §4.3).
+func normalizeURL(s string) (string, error) {
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", errors.New("invalid URL")
+	}
+	scheme, host, port := strings.ToLower(u.Scheme), strings.ToLower(u.Hostname()), u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host + u.EscapedPath(), nil
+}

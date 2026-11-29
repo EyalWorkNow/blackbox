@@ -1,0 +1,125 @@
+# ADR-0011: Key release needs an end-user-bound capability verified outside the gateway
+
+- Status: **proposed: requires human SEC approval** (F-B-1, SEC-Q11). Must not be marked accepted by an agent.
+- Date: 2026-11-29
+- Deciders: SEC (approver), ARCH, BE. Drafted by a Claude agent (workstream B, track TDF-GW).
+- Tasks: F-B-1 (High), F-B-4 (Medium); amends ADR-0006 rev 2 (§Decision 2, 3, 5).
+- Evidence: `docs/work/evidence/TDF-GW.md`; code: `services/control/internal/kascap`, `services/control/cmd/bbkasdecide`, `services/bbhelper/internal/gateway`, `services/bbhelper/enttest/capability_test.go`.
+
+## Context
+- ADR-0006 rev 2 made the gateway KAS's only trusted token issuer. The gateway minted the KAS token
+  (`cnf.jkt` = the gateway's own DPoP key) and re-signed the client's Signed Request Token (SRT).
+- **F-B-1:** a compromised gateway (process, signing key, or host) could therefore mint a KAS token for
+  any subject, tenant and asset and substitute its own ephemeral key in the SRT: a key-release oracle
+  for every container it is shown, bypassing the control-plane decision and revocation.
+- **F-B-4:** the control-plane decision took the gateway's word for `(issuer, subject)`.
+- Constraints: upstream OpenTDF platform v0.31.0 / SDK v0.36.0 stay unmodified; standard mechanisms only;
+  no change to OpenTDF crypto. Upstream KAS trusts exactly one OIDC issuer (`server.auth.issuer`) and
+  verifies, per rewrap: token signature/iss/aud/exp, DPoP proof (RFC 9449: `htm`, `htu` against the
+  request `Host`, `ath`, `jti` replay cache) with the key in `cnf.jkt`, the SRT signature with that same
+  DPoP key, the policy binding, and ABAC on the token's claims
+  (`service@v0.31.0/internal/auth/authn.go` 1366-1480, `kas/access/rewrap.go`).
+
+### Research (sources)
+- **RFC 9449 (DPoP)**: proof binds method, target URI (`htu`, without query/fragment), access token hash
+  (`ath`), freshness (`iat`) and a unique `jti`; servers SHOULD keep a `jti` cache (§11.1). A
+  DPoP-bound token (`cnf.jkt`, §6) is useless without the private key.
+- **RFC 7638** (JWK thumbprint), **RFC 7515/7519** (JWS/JWT), **RFC 9068** (JWT access-token profile,
+  `typ: at+jwt`), **RFC 8725** (JWT BCP: explicit algorithm allow-list, issuer/audience checks).
+- **RFC 9700** (OAuth 2.0 Security BCP): sender-constrained tokens (DPoP or mTLS) against replay by an
+  intermediary; audience-restricted tokens.
+- **RFC 8705** (mTLS client authentication / certificate-bound tokens): alternative to DPoP for binding;
+  needs end-user client certificates end to end, which the SDK path does not provide.
+- **RFC 7662** (introspection) and **RFC 8693** (token exchange): introspection only tells the
+  resource server that a token is active; it does not prevent an intermediary that holds a bearer
+  token from using it. Token exchange in the IdP would make KAS trust the IdP (rejected in ADR-0006).
+- **NIST SP 800-207** (zero trust): every access decision by a policy decision point on an
+  authenticated subject, not on network position or an intermediary's assertion.
+- OpenTDF source at the pinned versions (module cache): `sdk@v0.36.0` accepts any `oauth2.TokenSource`
+  plus a DPoP key (`options.go:135`), signs the SRT and each DPoP proof with that key; the platform's
+  ERS `claims` mode resolves the entity from the presented token's claims.
+
+## Options
+| | Option | Gateway-compromise effect | Cost / fit |
+|---|---|---|---|
+| (a) | Control plane verifies the end user's own IdP token + DPoP proof (bound to tenant+asset by `htu`) and mints the KAS token itself, **bound to the user's DPoP key** | gateway cannot mint, cannot use relayed capabilities, cannot redirect the wrapped key | needs a capability round trip by the client; no upstream change |
+| (b) | Per-request signed capability from the control plane bound to (subject, asset, action, device key, nonce, expiry), verified at the key-release boundary | same as (a) if the boundary is KAS and the device key is the DPoP key | (a) *is* this, with the DPoP key as the device key and KAS as the verifier |
+| (c) | Replay prevention (jti store, expiry) | needed in every option | in-memory per verifier in the slice |
+| (d) | Resource-specific authorization (capability asset must match the rewrap policy) | enforced by KAS ABAC on `bb_tenant`/`bb_asset` + policy binding; pre-checked by the gateway | config only |
+| (e) | Separate trust domains | gateway: no signing key; control plane: capability key + mTLS server; KAS: KAS key | process/identity separation exists; keys are still dev keys in memory/images |
+| — | Keep gateway minting, add a KAS-side PDP (`authorization.v2`) that re-verifies the user | possible, but KAS's PDP sees only the entity token the gateway minted unless the user token is forwarded and re-verified | more upstream surface; deferred |
+| — | Gateway forwards decision, control plane signs the KAS token bound to the *gateway's* DPoP key | gateway can still re-sign the SRT and swap the ephemeral key for any request a user sends | weaker than (a) |
+
+## Decision (proposed)
+Implement (a)+(b)+(c)+(d)+(e) together:
+1. **KAS trusts only the control-plane capability authority** (`bbkasdecide`), `server.auth.issuer =
+   https://control:<port>`; discovery and JWKS are served by `bbkasdecide` on a separate public TLS
+   listener (no client certificate). The gateway holds **no token-signing key** (the issuer code was
+   removed from the gateway binary).
+2. `POST /v1/kas/capability` on the control plane requires **both** the gateway's mTLS identity
+   (`bb-ent-gateway`, CN = DNS SAN, dev CA) **and** an end-user proof the control plane verifies itself:
+   IdP token (Keycloak JWKS fetched by the control plane over TLS pinned to the dev CA; iss, aud
+   `bb-gateway`, exp, sub; RS256/ES256/PS256 only; `cnf.jkt` required) and a DPoP proof for
+   `POST {gateway}/bb/v1/kas-capability/{tenant}/{asset}` (typ, asymmetric alg, embedded public JWK,
+   `htu` naming the tenant and asset, `ath`, `iat` within 60 s / 5 s future skew, thumbprint = `cnf.jkt`,
+   `jti` unseen by the control plane). Then `bb.access_allowed(issuer-from-control-config, sub, tenant,
+   asset, view)`; `AUTHZ_PENDING` fails closed (503).
+3. The capability is an ES256 `at+jwt`: `iss` = control issuer, `aud bb-kas`, `sub`, `bb_tenant`,
+   `bb_asset`, `bb_clearance`, `jti`, `exp = iat + 60 s`, **`cnf.jkt` = the user's DPoP key**.
+4. The client (bbhelper) requests the capability via the gateway, then calls Rewrap with it, its own
+   DPoP proof and its own SRT. The gateway pre-checks (capability against the control JWKS, DPoP,
+   SRT signature, `profile.CheckPolicy`, policy tenant/asset == capability claims, execution-time
+   re-check `bb.access_allowed`) and forwards the request **unchanged**, preserving `Host`.
+5. The admin policy-API token is minted by the control plane the same way (admin service account's
+   own token + DPoP proof; client `bb-ent-admin` + role `bb-grant-admin`).
+
+## Guarantees (exact) and residual risk
+With the gateway fully compromised (it holds the gateway mTLS key, sees all user traffic, reaches
+KAS directly) but **without** any user's DPoP private key, the control-plane capability key, the KAS
+key or IdP keys, it **cannot**: obtain a capability for a user who did not send a fresh proof for that
+tenant and asset; forge a user (IdP signature); reuse a proof for another asset (`htu`); replay a proof
+(control-plane `jti` cache) or a captured rewrap (KAS `jti` cache); use an expired proof or token; get a
+capability for a revoked grant; use any capability it obtains (KAS requires a DPoP proof and SRT by the
+user's key); or redirect a wrapped key (the SRT carrying the ephemeral public key is user-signed).
+Demo step G, G0-G8. It **can**:
+- **R1** deny, delay or drop any user's requests (availability);
+- **R2** query `/v1/kas/decision` as a grant/membership oracle for chosen subjects (demo G7). A later
+  change should bind that endpoint to the capability too, or remove it;
+- **R3** see request metadata (who opens which asset when), the user's DPoP-bound IdP tokens (unusable
+  without the user key), ciphertext containers, and wrapped key responses (encrypted to the client's
+  ephemeral key);
+- **R4** relay a user's genuine in-flight request to the control plane early or twice within the `jti`
+  window it controls; the result is a capability only the user can use;
+- **R5** skip the execution-time re-check, so a capability obtained before a revocation stays usable
+  **by its user** at KAS until it expires (≤ 60 s). An honest gateway denies it (demo step 9).
+Outside this ADR: a compromised **client device** (user DPoP key) acts as that user within their
+grants; a compromised **control plane** mints any capability (it is now the key-release trust anchor
+together with KAS); a compromised **IdP** issues tokens for any user; the KAS private key decrypts
+offline. Property change vs ADR-0006: a user's own valid capability works **directly at KAS** (demo
+10d), so the gateway is a pre-filter and audit point, not the enforcement point; the control plane
+logs every issued capability (`capability issued` with subject, tenant, asset, jti, cnf).
+
+## Alternatives considered
+See the table. ADR-0006 rejected "client presents a lease token to KAS" because the client would hold a
+KAS-valid credential. That trade-off is re-decided here: the credential is DPoP-bound to the user's own
+key, covers one tenant+asset the control plane approved, lives 60 s, and is exactly what the user may
+do anyway; in exchange the gateway stops being a key-release oracle.
+
+## Consequences
+- + F-B-1: a compromised gateway no longer obtains keys (proved by G1-G6 and mutation M6).
+- + F-B-4: the capability decision no longer accepts a gateway-asserted subject.
+- − One extra round trip per open. Capability key is in control-plane memory (regenerated per start):
+  KAS must re-fetch JWKS after a control restart; HA needs a managed key + JWKS rotation (CRYPTO-03).
+- − Replay caches are in-memory per process; multi-instance needs a shared `jti` store.
+- − The control plane is now the crypto-relevant trust anchor for key release (with KAS); it must not
+  share a host or identity with the gateway, and its key belongs in an HSM/KMS in product.
+- Revisit if upstream KAS gains a supported external-PDP seam that verifies end-user proofs, or if
+  device-bound keys (DEVICE-01) replace in-memory DPoP keys.
+
+## Verification
+- Unit: `go test ./services/control/internal/kascap/` (forged identity, replay, other asset, expired /
+  future proof, expired token, wrong audience, not DPoP-bound, wrong ath, other host, no proof; capability
+  claims and binding).
+- Integration + adversarial: `make ent-demo` steps G0-G8, I6, U, 9, 10a-10d.
+- Mutation: `MUTANTS=M6,M7,M8,M9,M10,M11 make ent-mutation`; M6 (skip IdP signature verification) lets the
+  compromised gateway release a key, and the demo fails at G5.

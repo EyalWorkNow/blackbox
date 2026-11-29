@@ -49,6 +49,33 @@ func New(baseURL string, tc *tls.Config) *Client {
 	return &Client{BaseURL: baseURL, HTTP: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tc, ForceAttemptHTTP2: true}}}
 }
 
+// Forward relays an end-user proof to a control-plane capability endpoint (ADR-0011) and
+// returns the control plane's status and body unchanged. The gateway adds nothing the
+// control plane trusts except its mTLS identity.
+func (c *Client) Forward(ctx context.Context, path string, v any) (int, []byte, error) {
+	b, _ := json.Marshal(v)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(b))
+	if err != nil {
+		return 0, nil, ErrUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return resp.StatusCode, body, nil
+}
+
+// Forwarder relays end-user proofs to the control plane.
+type Forwarder interface {
+	Forward(ctx context.Context, path string, v any) (int, []byte, error)
+}
+
 // Allowed returns true only for an explicit {"allow":true} with HTTP 200.
 func (c *Client) Allowed(ctx context.Context, r Request) (bool, error) {
 	b, _ := json.Marshal(r)

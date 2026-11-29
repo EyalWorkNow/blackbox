@@ -1,31 +1,33 @@
-// Package gateway is the BLACKBOX KAS gateway (ADR-0006, proposed): the BLACKBOX
-// authorization layer in front of an unmodified upstream OpenTDF KAS.
+// Package gateway is the BLACKBOX KAS gateway (ADR-0006, ADR-0011): the BLACKBOX
+// authorization pre-filter in front of an unmodified upstream OpenTDF KAS.
 //
-// Trust design. Upstream KAS is configured to trust exactly one token issuer: this
-// gateway. It does not trust the user IdP. The gateway's signing key and its DPoP key
-// exist only in gateway memory. Therefore nothing a client holds (an IdP token, its own
-// DPoP key, a captured request) is accepted by KAS directly; a key release requires a
-// gateway-minted token bound to the gateway's DPoP key, and the gateway mints one only
-// after its own checks pass. Network isolation is defence in depth, not the control.
+// Trust design (ADR-0011). Upstream KAS trusts exactly one token issuer: the control-plane
+// capability authority (bbkasdecide), NOT this gateway. The gateway holds no token-signing
+// key. A key release needs a capability that the control plane mints only after verifying
+// the END USER's IdP token and DPoP proof itself; the capability is bound to the user's
+// DPoP key, so KAS also requires a DPoP proof and a Signed Request Token (SRT) from the
+// user's key. A compromised gateway can therefore not mint KAS tokens, not use a
+// capability it relays, and not redirect a wrapped key to its own ephemeral key.
 //
-// For POST /kas.AccessService/Rewrap the gateway:
-//  1. authenticates the user: IdP access token (issuer, audience, signature, expiry) that is
-//     DPoP-bound, plus a valid DPoP proof for this URL from the bound key (jti replay cache);
-//  2. verifies the Signed Request Token (SRT) signature with the same DPoP key and applies
-//     profile.CheckPolicy to every embedded policy (tenant attribute required, no
-//     attribute-less policy, no dissem, no foreign attributes, one tenant per request);
-//  3. asks the control plane (bb.access_allowed over mTLS, revocation-ledger aware, fails
-//     closed when not reconciled) whether (issuer, subject) may "view" the policy's asset in
-//     the policy's tenant; any error or non-answer is a deny;
-//  4. mints a 60 s KAS token (sub, tenant, asset, cnf.jkt = gateway DPoP key), re-signs the SRT
-//     with the gateway DPoP key (v2 request content unchanged, so the client's ephemeral public
-//     key still receives the wrapped key: the gateway never sees the DEK; deprecated v1
-//     duplicate fields are checked and dropped), creates a fresh
-//     DPoP proof, and forwards;
+// POST /bb/v1/kas-capability/{tenant}/{asset}: the gateway authenticates the user (IdP
+// token, DPoP proof for this URL) as a pre-check and relays token + proof over mTLS to the
+// control plane, which re-verifies both and decides (bb.access_allowed). The gateway never
+// asserts the identity.
+//
+// POST /kas.AccessService/Rewrap (Authorization: DPoP <capability>) the gateway:
+//  1. verifies the capability (control-plane JWKS, iss, aud, exp, cnf.jkt) and the user's
+//     DPoP proof for this URL (jti replay cache);
+//  2. verifies the SRT signature with the same user key and applies profile.CheckPolicy to
+//     every embedded policy; the policy's tenant and asset must equal the capability's;
+//  3. re-checks the control-plane decision at execution time (revocation inside the
+//     capability lifetime is honoured by an honest gateway);
+//  4. forwards the request UNCHANGED (same body, same SRT, same capability, same DPoP
+//     proof; Host preserved so the proof's htu matches at KAS);
 //  5. audits every decision; a release that cannot be audited is not delivered.
 //
-// Upstream KAS then independently verifies the KAS token, the DPoP proof, the SRT
-// signature, the policy binding (HMAC with the DEK share) and the ABAC decision.
+// Upstream KAS then independently verifies the capability, the DPoP proof, the SRT
+// signature, the policy binding (HMAC with the DEK share) and the ABAC decision (the
+// capability's bb_tenant/bb_asset claims against the policy attributes).
 package gateway
 
 import (
@@ -59,12 +61,11 @@ import (
 )
 
 const (
-	rewrapPath    = "/kas.AccessService/Rewrap"
-	tokenPath     = "/bb/v1/admin-token"
-	maxBodyBytes  = 1 << 20
-	kasTokenTTL   = 60 * time.Second
-	adminTokenTTL = 300 * time.Second
-	proofMaxAge   = 60 * time.Second
+	rewrapPath   = "/kas.AccessService/Rewrap"
+	tokenPath    = "/bb/v1/admin-token"
+	capPrefix    = "/bb/v1/kas-capability/"
+	maxBodyBytes = 1 << 20
+	proofMaxAge  = 60 * time.Second
 	// AdminRole is the IdP realm role required for the admin endpoints.
 	AdminRole = "bb-grant-admin"
 	// AdminClient is the only IdP client allowed to use the admin endpoints.
@@ -90,9 +91,10 @@ const adminPrefix = "/policy."
 type Config struct {
 	PublicURL string // client-visible base URL (DPoP htu of client proofs), e.g. https://localhost:18100
 	Upstream  *url.URL
-	Users     *tokens.Validator
-	Issuer    *tokens.Issuer
-	Decider   decision.Decider // control-plane key-release decision (bb.access_allowed)
+	Users     *tokens.Validator  // IdP access tokens (pre-check only; the control plane re-verifies)
+	Caps      *tokens.Validator  // control-plane capabilities (the tokens KAS accepts)
+	Decider   decision.Decider   // execution-time re-check (bb.access_allowed)
+	Control   decision.Forwarder // relays end-user proofs to the capability authority
 	Sink      audit.Sink
 	Log       *slog.Logger
 }
@@ -118,33 +120,21 @@ type policyRef struct {
 type Gateway struct {
 	cfg    Config
 	proxy  *httputil.ReverseProxy
-	dpopK  jwk.Key // gateway's own DPoP key for the upstream hop (memory only)
-	dpopTP string
 	replay *dpop.Replay
 }
 
 // New builds a gateway.
 func New(cfg Config) (*Gateway, error) {
-	if cfg.PublicURL == "" || cfg.Upstream == nil || cfg.Users == nil || cfg.Issuer == nil || cfg.Decider == nil || cfg.Sink == nil || cfg.Log == nil {
+	if cfg.PublicURL == "" || cfg.Upstream == nil || cfg.Users == nil || cfg.Caps == nil || cfg.Decider == nil || cfg.Control == nil || cfg.Sink == nil || cfg.Log == nil {
 		return nil, errors.New("gateway: incomplete configuration")
 	}
-	k, err := dpop.NewKey()
-	if err != nil {
-		return nil, err
-	}
-	tp, err := dpop.Thumbprint(k)
-	if err != nil {
-		return nil, err
-	}
-	g := &Gateway{cfg: cfg, dpopK: k, dpopTP: tp, replay: dpop.NewReplay()}
+	g := &Gateway{cfg: cfg, replay: dpop.NewReplay()}
 	g.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(cfg.Upstream)
-			if pr.In.URL.Path != rewrapPath {
-				// pass-through and admin calls carry the caller's own DPoP proof,
-				// whose htu names the client-visible host.
-				pr.Out.Host = pr.In.Host
-			}
+			// Every forwarded call carries the caller's own DPoP proof, whose htu names
+			// the client-visible host.
+			pr.Out.Host = pr.In.Host
 		},
 		ModifyResponse: g.modifyResponse,
 		ErrorHandler:   g.errorHandler,
@@ -155,10 +145,8 @@ func New(cfg Config) (*Gateway, error) {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
-	case path == tokens.DiscoveryPath && r.Method == http.MethodGet:
-		g.cfg.Issuer.DiscoveryHandler(w, r)
-	case path == tokens.JWKSPath && r.Method == http.MethodGet:
-		g.cfg.Issuer.JWKSHandler(w, r)
+	case strings.HasPrefix(path, capPrefix) && r.Method == http.MethodPost:
+		g.capability(w, r)
 	case path == rewrapPath && r.Method == http.MethodPost:
 		g.rewrap(w, r)
 	case path == tokenPath && r.Method == http.MethodPost:
@@ -185,8 +173,8 @@ func connectError(w http.ResponseWriter, status int, code, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "message": msg})
 }
 
-// authenticate validates the DPoP-bound IdP token and the DPoP proof for this request.
-func (g *Gateway) authenticate(r *http.Request) (*tokens.User, *dpop.Verified, error) {
+// authenticate validates the DPoP-bound token (IdP token or capability, per v) and the DPoP proof for this request.
+func (g *Gateway) authenticate(r *http.Request, v *tokens.Validator) (*tokens.User, *dpop.Verified, error) {
 	scheme, raw, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "DPoP") || raw == "" {
 		return nil, nil, errors.New("DPoP authorization required")
@@ -194,15 +182,15 @@ func (g *Gateway) authenticate(r *http.Request) (*tokens.User, *dpop.Verified, e
 	if len(r.Header.Values("DPoP")) != 1 {
 		return nil, nil, errors.New("exactly one DPoP proof required")
 	}
-	u, err := g.cfg.Users.Validate(r.Context(), raw)
+	u, err := v.Validate(r.Context(), raw)
 	if err != nil {
 		return nil, nil, err
 	}
-	v, err := dpop.Verify(r.Header.Get("DPoP"), r.Method, g.cfg.PublicURL+r.URL.Path, raw, u.JKT, proofMaxAge, g.replay)
+	pv, err := dpop.Verify(r.Header.Get("DPoP"), r.Method, g.cfg.PublicURL+r.URL.Path, raw, u.JKT, proofMaxAge, g.replay)
 	if err != nil {
 		return nil, nil, err
 	}
-	return u, v, nil
+	return u, pv, nil
 }
 
 func (g *Gateway) emit(ev audit.Event) error {
@@ -236,9 +224,9 @@ func (g *Gateway) rewrap(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	user, proof, err := g.authenticate(r)
+	user, proof, err := g.authenticate(r, g.cfg.Caps)
 	if err != nil {
-		deny(http.StatusUnauthorized, "unauthenticated", "authentication: "+err.Error(), "", errs.AuthRequired)
+		deny(http.StatusUnauthorized, "unauthenticated", "capability: "+err.Error(), "", errs.AuthRequired)
 		return
 	}
 	actor = user.Subject
@@ -258,12 +246,16 @@ func (g *Gateway) rewrap(w http.ResponseWriter, r *http.Request) {
 		forbid("request not decodable", "")
 		return
 	}
-	rb, refs, err := inspectSRT(req.GetSignedRequestToken(), proof.Key)
+	refs, err := inspectSRT(req.GetSignedRequestToken(), proof.Key)
 	if err != nil {
 		forbid(err.Error(), "")
 		return
 	}
 	tenant, asset := refs[0].tenant, refs[0].asset
+	if tenant != user.Tenant || asset != user.Asset {
+		forbid("policy tenant/asset differ from the capability", tenant)
+		return
+	}
 	// The BLACKBOX authorization decision: control plane, revocation-ledger aware, fail closed.
 	ok, err := g.cfg.Decider.Allowed(r.Context(), decision.Request{Issuer: g.cfg.Users.Issuer, Subject: user.Subject, Tenant: tenant, Asset: asset, Action: "view"})
 	switch {
@@ -278,46 +270,8 @@ func (g *Gateway) rewrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	kasTok, err := g.cfg.Issuer.Mint(user.Subject, g.dpopTP, kasTokenTTL, map[string]any{
-		"bb_tenant":          tenant,
-		"bb_asset":           asset,
-		"bb_clearance":       "restricted",
-		"preferred_username": user.Username,
-		"realm_access":       map[string]any{"roles": []string{"opentdf-standard"}},
-	})
-	if err != nil {
-		deny(http.StatusInternalServerError, "internal", "mint failed", tenant, errs.Internal)
-		return
-	}
-	now := time.Now()
-	srtTok, err := jwt.NewBuilder().Claim("requestBody", rb).IssuedAt(now).Expiration(now.Add(60 * time.Second)).Build()
-	if err == nil {
-		var signed []byte
-		signed, err = jwt.Sign(srtTok, jwt.WithKey(jwa.ES256, g.dpopK))
-		req.SignedRequestToken = string(signed)
-	}
-	if err != nil {
-		deny(http.StatusInternalServerError, "internal", "SRT re-sign failed", tenant, errs.Internal)
-		return
-	}
-	if ct == "application/json" {
-		body, err = protojson.Marshal(&req)
-	} else {
-		body, err = proto.Marshal(&req)
-	}
-	if err != nil {
-		deny(http.StatusInternalServerError, "internal", "re-encode failed", tenant, errs.Internal)
-		return
-	}
-	upstreamURL := g.cfg.Upstream.Scheme + "://" + g.cfg.Upstream.Host + rewrapPath
-	p, err := dpop.Proof(g.dpopK, http.MethodPost, upstreamURL, kasTok)
-	if err != nil {
-		deny(http.StatusInternalServerError, "internal", "proof failed", tenant, errs.Internal)
-		return
-	}
+	// Forwarded unchanged: the capability, the user's DPoP proof and the user-signed SRT.
 	out := r.Clone(r.Context())
-	out.Header.Set("Authorization", "DPoP "+kasTok)
-	out.Header.Set("DPoP", p)
 	out.Header.Del("Cookie")
 	out.Body = io.NopCloser(bytes.NewReader(body))
 	out.ContentLength = int64(len(body))
@@ -328,8 +282,7 @@ func (g *Gateway) rewrap(w http.ResponseWriter, r *http.Request) {
 
 // inspectSRT verifies the SRT signature with the client's DPoP key, decodes requestBody
 // exactly as upstream KAS does, and applies the BLACKBOX policy check to every policy.
-// It returns the unchanged requestBody string.
-func inspectSRT(srt string, key jwk.Key) (string, []policyRef, error) {
+func inspectSRT(srt string, key jwk.Key) ([]policyRef, error) {
 	var alg jwa.SignatureAlgorithm
 	switch key.KeyType() {
 	case "EC":
@@ -337,66 +290,60 @@ func inspectSRT(srt string, key jwk.Key) (string, []policyRef, error) {
 	case "RSA":
 		alg = jwa.RS256
 	default:
-		return "", nil, errors.New("unsupported SRT key type")
+		return nil, errors.New("unsupported SRT key type")
 	}
 	if a, ok := key.Algorithm().(jwa.SignatureAlgorithm); ok && a != "" {
 		alg = a
 	}
 	tok, err := jwt.Parse([]byte(srt), jwt.WithKey(alg, key), jwt.WithValidate(true), jwt.WithAcceptableSkew(5*time.Second))
 	if err != nil {
-		return "", nil, errors.New("SRT signature or validity invalid")
+		return nil, errors.New("SRT signature or validity invalid")
 	}
 	v, ok := tok.Get("requestBody")
 	if !ok {
-		return "", nil, errors.New("SRT has no requestBody")
+		return nil, errors.New("SRT has no requestBody")
 	}
 	rb, ok := v.(string)
 	if !ok {
-		return "", nil, errors.New("SRT requestBody not a string")
+		return nil, errors.New("SRT requestBody not a string")
 	}
 	var u kaspb.UnsignedRewrapRequest
 	if err := protojson.Unmarshal([]byte(rb), &u); err != nil {
 		// Strict here (unknown fields refused): anything upstream would silently drop is refused.
-		return "", nil, errors.New("SRT requestBody not decodable")
+		return nil, errors.New("SRT requestBody not decodable")
 	}
 	if len(u.GetRequests()) == 0 {
-		return "", nil, errors.New("legacy v1 or empty rewrap request")
+		return nil, errors.New("legacy v1 or empty rewrap request")
 	}
 	// SDK v0.36 duplicates a single KAO into the deprecated v1 fields. Upstream ignores them
-	// when v2 requests are present; we require them to match exactly and then drop them, so
-	// KAS receives a v2-only body (re-signed below).
+	// when v2 requests are present; we require them to match exactly. The body is forwarded
+	// unchanged (it is signed by the user's key, which the gateway does not hold).
 	if u.GetKeyAccess() != nil || u.GetPolicy() != "" || u.GetAlgorithm() != "" { //nolint:staticcheck // inspecting deprecated fields on purpose
 		r0 := u.GetRequests()
 		if len(r0) != 1 || len(r0[0].GetKeyAccessObjects()) != 1 ||
 			u.GetPolicy() != r0[0].GetPolicy().GetBody() || u.GetAlgorithm() != r0[0].GetAlgorithm() || //nolint:staticcheck
 			!proto.Equal(u.GetKeyAccess(), r0[0].GetKeyAccessObjects()[0].GetKeyAccessObject()) { //nolint:staticcheck
-			return "", nil, errors.New("legacy fields disagree with v2 request")
+			return nil, errors.New("legacy fields disagree with v2 request")
 		}
-		u.KeyAccess, u.Policy, u.Algorithm = nil, "", "" //nolint:staticcheck
-		nb, err := protojson.Marshal(&u)
-		if err != nil {
-			return "", nil, errors.New("request body re-encode failed")
-		}
-		rb = string(nb)
 	}
 	var refs []policyRef
 	tenant, asset := "", ""
 	for _, pr := range u.GetRequests() {
 		p := pr.GetPolicy()
 		if p == nil {
-			return "", nil, errors.New("request without policy")
+			return nil, errors.New("request without policy")
 		}
 		d, err := profile.CheckPolicyB64(p.GetBody())
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 		if tenant != "" && (d.Tenant != tenant || d.Asset != asset) {
-			return "", nil, errors.New("mixed tenants or assets in one request")
+			return nil, errors.New("mixed tenants or assets in one request")
 		}
 		tenant, asset = d.Tenant, d.Asset
 		refs = append(refs, policyRef{reqID: p.GetId(), uuid: policyUUID(p.GetBody()), tenant: d.Tenant, asset: d.Asset})
 	}
-	return rb, refs, nil
+	return refs, nil
 }
 
 func policyUUID(b64 string) string {
@@ -409,37 +356,58 @@ func policyUUID(b64 string) string {
 	return p.UUID
 }
 
-// adminUser authenticates an admin endpoint caller: the admin service account with the admin role.
-func (g *Gateway) adminUser(r *http.Request) (*tokens.User, error) {
-	u, _, err := g.authenticate(r)
+// relay forwards the caller's IdP token and DPoP proof to a control-plane capability
+// endpoint after the gateway's own pre-check, and returns the control plane's answer.
+func (g *Gateway) relay(w http.ResponseWriter, r *http.Request, ctlPath, tenant, asset string) (int, bool, string) {
+	u, _, err := g.authenticate(r, g.cfg.Users)
 	if err != nil {
-		return nil, err
+		g.cfg.Log.Warn("capability request refused by gateway pre-check", "error", err)
+		connectError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return http.StatusUnauthorized, false, ""
 	}
-	if u.ClientID != AdminClient || !u.HasRole(AdminRole) {
-		return nil, errors.New("not the admin service account")
+	_, raw, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	in := map[string]string{"access_token": raw, "dpop": r.Header.Get("DPoP")}
+	if tenant != "" {
+		in["tenant"], in["asset"] = tenant, asset
 	}
-	return u, nil
-}
-
-// adminToken exchanges the admin service account's IdP token for a gateway token that
-// upstream accepts for the policy API (role opentdf-admin), bound to the caller's DPoP key.
-func (g *Gateway) adminToken(w http.ResponseWriter, r *http.Request) {
-	u, err := g.adminUser(r)
+	code, body, err := g.cfg.Control.Forward(r.Context(), ctlPath, in)
 	if err != nil {
-		g.cfg.Log.Warn("admin token refused", "error", err)
-		http.Error(w, "unauthenticated", http.StatusUnauthorized)
-		return
-	}
-	tok, err := g.cfg.Issuer.Mint(u.Subject, u.JKT, adminTokenTTL, map[string]any{
-		"preferred_username": "service-account-" + AdminClient,
-		"realm_access":       map[string]any{"roles": []string{"opentdf-admin"}},
-	})
-	if err != nil {
-		http.Error(w, "internal", http.StatusInternalServerError)
-		return
+		connectError(w, http.StatusServiceUnavailable, "unavailable", "control plane unavailable")
+		return http.StatusServiceUnavailable, false, u.Subject
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": tok, "token_type": "DPoP", "expires_in": int(adminTokenTTL.Seconds())})
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+	return code, code == http.StatusOK, u.Subject
+}
+
+// capability relays POST /bb/v1/kas-capability/{tenant}/{asset} to the control plane.
+func (g *Gateway) capability(w http.ResponseWriter, r *http.Request) {
+	tenant, asset, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, capPrefix), "/")
+	if !ok || !profile.ValidTenant(tenant) || !profile.ValidTenant(asset) {
+		connectError(w, http.StatusBadRequest, "invalid_argument", "tenant and asset must be lowercase UUIDs")
+		return
+	}
+	corr := audit.NewCorrelationID()
+	code, ok, actor := g.relay(w, r, "/v1/kas/capability", tenant, asset)
+	decision, rc := "allow", ""
+	if !ok {
+		decision, rc = "deny", errs.AccessDenied
+		switch code {
+		case http.StatusUnauthorized:
+			rc = errs.AuthRequired
+		case http.StatusServiceUnavailable:
+			rc = errs.DependencyUnavailable
+		}
+	}
+	_ = g.emit(audit.New(tenant, audit.Actor{Type: "user", ID: actor}, "key.capability", audit.Target{Type: "asset", ID: asset}, decision, rc, corr))
+}
+
+// adminToken relays the admin service account's proof; the control plane mints the
+// policy-API token (role opentdf-admin) bound to the admin's DPoP key.
+func (g *Gateway) adminToken(w http.ResponseWriter, r *http.Request) {
+	g.relay(w, r, "/v1/kas/admin-token", "", "")
 }
 
 func (g *Gateway) modifyResponse(resp *http.Response) error {

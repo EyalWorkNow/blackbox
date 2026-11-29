@@ -108,7 +108,9 @@ func tlsChecks(d *demo, caFile string) {
 	}
 	d.step("T", "TLS on every hop: plain HTTP/plain PostgreSQL refused, wrong CA / wrong name / missing or foreign client cert fail")
 	plain := &http.Client{Timeout: 5 * time.Second}
-	for _, hp := range []string{"localhost:18100", "localhost:18101", "localhost:18102"} {
+	host := func(u string) string { p, _ := url.Parse(u); return p.Host }
+	gwHost, kcAddr := host(d.must("BB_PLATFORM_URL")), d.must("BB_KC_ADDR")
+	for _, hp := range []string{gwHost, host(d.must("BB_DIRECT_KAS_URL")), host(d.must("BB_CONTROL_URL"))} {
 		resp, err := plain.Get("http://" + hp + "/healthz")
 		body := ""
 		code := -1
@@ -119,12 +121,12 @@ func tlsChecks(d *demo, caFile string) {
 		}
 		d.check("T1", code == 400 && strings.Contains(body, "HTTPS server"), "plain http://%s -> HTTP %d %q err=%s", hp, code, strings.TrimSpace(body), errStr(err))
 	}
-	resp, err := plain.Get("http://localhost:18180/auth/realms/blackbox")
+	resp, err := plain.Get("http://" + kcAddr + "/auth/realms/blackbox")
 	kcOK := err == nil && resp.StatusCode == 200
 	if err == nil {
 		resp.Body.Close()
 	}
-	d.check("T1", !kcOK, "plain http://localhost:18180 (Keycloak, HTTP disabled) -> no realm served (err=%s)", errStr(err))
+	d.check("T1", !kcOK, "plain http://%s (Keycloak, HTTP disabled) -> no realm served (err=%s)", kcAddr, errStr(err))
 	dbAddr := d.must("BB_DB_ADDR")
 	c, err := net.DialTimeout("tcp", dbAddr, 5*time.Second)
 	if err != nil {
@@ -136,11 +138,11 @@ func tlsChecks(d *demo, caFile string) {
 
 	rp, rcert := rogue(t)
 	rc := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: rp}}}
-	for _, u := range []string{"https://localhost:18100/healthz", "https://localhost:18180/auth/realms/blackbox", "https://localhost:18102/v1/healthz"} {
+	for _, u := range []string{d.must("BB_PLATFORM_URL") + "/healthz", d.must("BB_KC_URL") + "/realms/blackbox", d.must("BB_CONTROL_URL") + "/v1/healthz"} {
 		_, err := rc.Get(u)
 		d.check("T3", err != nil && strings.Contains(err.Error(), "unknown authority"), "client trusting a different CA -> %s: %s", u, errStr(err))
 	}
-	conn, err := tls.Dial("tcp", "localhost:18100", &tls.Config{RootCAs: roots, ServerName: "keycloak"})
+	conn, err := tls.Dial("tcp", gwHost, &tls.Config{RootCAs: roots, ServerName: "keycloak"})
 	if err == nil {
 		conn.Close()
 	}

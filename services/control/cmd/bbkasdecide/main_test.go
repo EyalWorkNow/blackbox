@@ -78,13 +78,13 @@ func TestHandler(t *testing.T) {
 		{"unknown field", "/v1/kas/decision", GatewayClient, gw, strings.Replace(good, `{`, `{"x":1,`, 1), &fake{allow: true}, 400, "INVALID_REQUEST", 0},
 	}
 	for _, c := range cases {
-		code, body := run(Handler(c.f, log), req(c.path, c.cn, c.dns, c.body))
+		code, body := run(Handler(c.f, nil, "https://idp", log), req(c.path, c.cn, c.dns, c.body))
 		if code != c.code || !strings.Contains(body, c.want) || c.f.calls != c.calls {
 			t.Errorf("%s: got %d %s calls=%d; want %d %s calls=%d", c.name, code, body, c.f.calls, c.code, c.want, c.calls)
 		}
 	}
 	f := &fake{}
-	code, body := run(Handler(f, log), req("/v1/admin/grants/revoke", AdminClient, []string{AdminClient}, `{"tenant":"`+tA+`","grant":"`+aA+`"}`))
+	code, body := run(Handler(f, nil, "https://idp", log), req("/v1/admin/grants/revoke", AdminClient, []string{AdminClient}, `{"tenant":"`+tA+`","grant":"`+aA+`"}`))
 	if code != 200 || !strings.Contains(body, "change") || f.revoked != 1 {
 		t.Errorf("admin revoke: %d %s revoked=%d", code, body, f.revoked)
 	}

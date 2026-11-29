@@ -6,25 +6,28 @@
 #  - Keycloak (user IdP)            https://localhost:18180   HTTP disabled
 #  - BLACKBOX gateway (bbkasgw)     https://localhost:18100   <- the only supported client endpoint
 #  - OpenTDF platform/KAS           https://localhost:18101   <- DELIBERATELY published as a bypass probe:
-#    KAS trusts only gateway-issued, gateway-DPoP-bound tokens, so reaching it gives a client nothing.
-#    Product deployments must not route this port; isolation is defence in depth, not the control.
+#    KAS trusts only control-plane capabilities bound to the requesting user's DPoP key (ADR-0011),
+#    so reaching it with any other credential gives a client nothing. Product deployments must not
+#    route this port; isolation is defence in depth, not the control.
 #  - control plane (bbkasdecide)    https://localhost:18102   mTLS: client certs bb-ent-gateway / bb-ent-admin only
+#    + capability issuer discovery/JWKS https://control:18104 (compose network only, no client cert)
+#  Ports and names are overridable for parallel stacks: BB_ENT_NAME (default bb-ent) and
+#  BB_ENT_PORT_BASE (default 181 -> 181xx); see up.sh.
 #  - PostgreSQL                     localhost:18103           hostssl only (pg_hba rejects non-TLS), scram-sha-256
 #  - gateway -> KAS https://127.0.0.1:8080 (shared netns), gateway -> Keycloak JWKS https://keycloak:18180,
 #    gateway -> control https://control:18102 (mTLS), KAS/control/reconciler -> db sslmode=verify-full.
-# The platform shares the gateway's network namespace, so the issuer URL https://localhost:18100 is
-# identical for host clients and for the platform.
+# The platform shares the gateway's network namespace (KAS listens on 127.0.0.1:8080 behind the gateway).
 # Upstream images are pinned by digest (resolved 2026-11-29); bb-ent-*:dev images are local-only
 # wrappers that add the runtime-generated certificates (see up.sh).
-name: bb-ent
+name: ${BB_ENT_NAME:-bb-ent}
 networks:
   default:
-    name: bb-ent-net
+    name: ${BB_ENT_NAME:-bb-ent}-net
 services:
   db:
-    container_name: bb-ent-db
+    container_name: ${BB_ENT_NAME:-bb-ent}-db
     # postgres:15-alpine@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875 + dev TLS
-    image: bb-ent-db:dev
+    image: ${BB_ENT_NAME:-bb-ent}-db:dev
     user: postgres
     environment:
       POSTGRES_USER: postgres
@@ -40,39 +43,39 @@ services:
       timeout: 2s
       retries: 30
     ports:
-      - "127.0.0.1:18103:5432"
+      - "127.0.0.1:${BB_ENT_DB_PORT:-18103}:5432"
     mem_limit: 256m
 
   keycloak:
-    container_name: bb-ent-keycloak
+    container_name: ${BB_ENT_NAME:-bb-ent}-keycloak
     # ghcr.io/opentdf/keycloak-standard:26.4.0@sha256:5f3fb534cde6bf006d79f5912473e5d2c828c707cdfc52e16972803aca9d43dd + dev TLS
-    image: bb-ent-keycloak:dev
+    image: ${BB_ENT_NAME:-bb-ent}-keycloak:dev
     command: ["start-dev"]
     environment:
       KC_HTTP_RELATIVE_PATH: /auth
       KC_HTTP_ENABLED: "false"
-      KC_HTTPS_PORT: "18180"
+      KC_HTTPS_PORT: "${BB_ENT_KC_PORT:-18180}"
       KC_HTTPS_CERTIFICATE_FILE: /opt/bb/tls/keycloak.pem
       KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/bb/tls/keycloak-key.pem
-      KC_HOSTNAME: https://localhost:18180/auth
+      KC_HOSTNAME: https://localhost:${BB_ENT_KC_PORT:-18180}/auth
       KC_HOSTNAME_STRICT: "false"
-      KC_HTTP_MANAGEMENT_PORT: "18181"
+      KC_HTTP_MANAGEMENT_PORT: "${BB_ENT_KCM_PORT:-18181}"
       KC_HEALTH_ENABLED: "true"
       KC_FEATURES: dpop
       KC_BOOTSTRAP_ADMIN_USERNAME: bb-dev-admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${BB_ENT_KC_ADMIN_PASSWORD:?run make ent-up}
       JAVA_OPTS_APPEND: "-Xms128m -Xmx512m"
     ports:
-      - "127.0.0.1:18180:18180"
+      - "127.0.0.1:${BB_ENT_KC_PORT:-18180}:${BB_ENT_KC_PORT:-18180}"
     mem_limit: 900m
 
   control:
-    container_name: bb-ent-control
+    container_name: ${BB_ENT_NAME:-bb-ent}-control
     # distroless static nonroot + bbkasdecide + dev TLS (see up.sh)
-    image: bb-ent-control:dev
+    image: ${BB_ENT_NAME:-bb-ent}-control:dev
     command: ["serve"]
     environment:
-      BBKD_LISTEN: 0.0.0.0:18102
+      BBKD_LISTEN: 0.0.0.0:${BB_ENT_CTL_PORT:-18102}
       BBKD_TLS_CERT: /bb/tls/control.pem
       BBKD_TLS_KEY: /bb/tls/control-key.pem
       BBKD_CA: /bb/tls/ca.pem
@@ -80,16 +83,25 @@ services:
       BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
       BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?} # verifies the online revocation authority (DATA-04)
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
+      # ADR-0011 capability authority: verifies the END USER's IdP token + DPoP proof itself and
+      # is the only token issuer KAS trusts (discovery/JWKS on the public listener below).
+      BBKD_PUBLIC_LISTEN: 0.0.0.0:${BB_ENT_CAP_PORT:-18104}
+      BBKD_IDP_ISSUER: https://localhost:${BB_ENT_KC_PORT:-18180}/auth/realms/blackbox
+      BBKD_IDP_JWKS: https://keycloak:${BB_ENT_KC_PORT:-18180}/auth/realms/blackbox/protocol/openid-connect/certs
+      BBKD_IDP_AUDIENCE: bb-gateway
+      BBKD_GATEWAY_URL: https://localhost:${BB_ENT_GW_PORT:-18100}
+      BBKD_CAP_ISSUER: https://control:${BB_ENT_CAP_PORT:-18104}
+      BBKD_KAS_AUDIENCE: bb-kas
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "127.0.0.1:18102:18102"
+      - "127.0.0.1:${BB_ENT_CTL_PORT:-18102}:${BB_ENT_CTL_PORT:-18102}"
     mem_limit: 64m
 
   reconciler:
-    container_name: bb-ent-reconciler
-    image: bb-ent-control:dev
+    container_name: ${BB_ENT_NAME:-bb-ent}-reconciler
+    image: ${BB_ENT_NAME:-bb-ent}-control:dev
     command: ["reconcile"]
     environment:
       BBKD_OWNER_DSN: postgres://bb_owner:${BB_OWNER_DB_PASSWORD:?}@db:5432/blackbox?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
@@ -104,36 +116,38 @@ services:
     mem_limit: 64m
 
   gateway:
-    container_name: bb-ent-gateway
+    container_name: ${BB_ENT_NAME:-bb-ent}-gateway
     # distroless static nonroot + bbkasgw + dev TLS (see up.sh)
-    image: bb-ent-gateway:dev
+    image: ${BB_ENT_NAME:-bb-ent}-gateway:dev
     environment:
-      BBKASGW_LISTEN: 0.0.0.0:18100
-      BBKASGW_PUBLIC_URL: https://localhost:18100
+      BBKASGW_LISTEN: 0.0.0.0:${BB_ENT_GW_PORT:-18100}
+      BBKASGW_PUBLIC_URL: https://localhost:${BB_ENT_GW_PORT:-18100}
       BBKASGW_UPSTREAM: https://127.0.0.1:8080
       BBKASGW_TLS_CERT: /bb/tls/gateway.pem
       BBKASGW_TLS_KEY: /bb/tls/gateway-key.pem
       BBKASGW_CA: /bb/tls/ca.pem
-      BBKASGW_CONTROL_URL: https://control:18102
+      BBKASGW_CONTROL_URL: https://control:${BB_ENT_CTL_PORT:-18102}
       BBKASGW_CONTROL_CERT: /bb/tls/gateway-client.pem
       BBKASGW_CONTROL_KEY: /bb/tls/gateway-client-key.pem
-      BBKASGW_IDP_ISSUER: https://localhost:18180/auth/realms/blackbox
-      BBKASGW_IDP_JWKS: https://keycloak:18180/auth/realms/blackbox/protocol/openid-connect/certs
+      BBKASGW_IDP_ISSUER: https://localhost:${BB_ENT_KC_PORT:-18180}/auth/realms/blackbox
+      BBKASGW_IDP_JWKS: https://keycloak:${BB_ENT_KC_PORT:-18180}/auth/realms/blackbox/protocol/openid-connect/certs
       BBKASGW_IDP_AUDIENCE: bb-gateway
       BBKASGW_KAS_AUDIENCE: bb-kas
+      BBKASGW_CAP_ISSUER: https://control:${BB_ENT_CAP_PORT:-18104}
+      BBKASGW_CAP_JWKS: https://control:${BB_ENT_CAP_PORT:-18104}/v1/kas/jwks
       BBKASGW_AUDIT_LOG: /state/gateway-audit.jsonl
     volumes:
       - gw-state:/state
     ports:
-      - "127.0.0.1:18100:18100"
-      - "127.0.0.1:18101:8080" # platform (bypass probe, see header)
+      - "127.0.0.1:${BB_ENT_GW_PORT:-18100}:${BB_ENT_GW_PORT:-18100}"
+      - "127.0.0.1:${BB_ENT_KAS_PORT:-18101}:8080" # platform (bypass probe, see header)
     mem_limit: 64m
 
   platform:
-    container_name: bb-ent-platform
+    container_name: ${BB_ENT_NAME:-bb-ent}-platform
     # Local image = pinned upstream registry.opentdf.io/platform:v0.31.0@sha256:02e5356a... plus this
     # directory's opentdf.yaml, the dev-only KAS key and dev TLS generated by up.sh (never pushed).
-    image: bb-ent-platform:dev
+    image: ${BB_ENT_NAME:-bb-ent}-platform:dev
     network_mode: service:gateway
     command: ["start", "--config-file", "/app/opentdf.yaml"]
     environment:
@@ -148,4 +162,4 @@ services:
     mem_limit: 384m
 volumes:
   gw-state:
-    name: bb-ent-gw-state
+    name: ${BB_ENT_NAME:-bb-ent}-gw-state

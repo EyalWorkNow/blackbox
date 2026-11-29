@@ -1,23 +1,20 @@
-// Package tokens validates user access tokens from the IdP (Keycloak) and issues the
-// short-lived KAS tokens that are the only credential upstream KAS accepts (ADR-0006).
+// Package tokens validates DPoP-bound access tokens: user tokens from the IdP (Keycloak)
+// and the control-plane capabilities that upstream KAS accepts (ADR-0011). The gateway
+// validates only; it holds no token-signing key.
 package tokens
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/lestrrat-go/jwx/v2/jws"
 	"github.com/lestrrat-go/jwx/v2/jwt"
-
-	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/dpop"
 )
 
 var userAlgs = map[jwa.SignatureAlgorithm]bool{jwa.RS256: true, jwa.ES256: true, jwa.PS256: true}
@@ -30,6 +27,8 @@ type User struct {
 	ClientID string // azp
 	JKT      string // cnf.jkt (DPoP binding)
 	Roles    []string
+	Tenant   string // bb_tenant (control-plane capabilities only)
+	Asset    string // bb_asset (control-plane capabilities only)
 }
 
 // Validator validates IdP access tokens against one issuer, one audience and a JWKS.
@@ -86,6 +85,12 @@ func (v *Validator) Validate(ctx context.Context, raw string) (*User, error) {
 	if s, ok := tok.Get("azp"); ok {
 		u.ClientID, _ = s.(string)
 	}
+	if s, ok := tok.Get("bb_tenant"); ok {
+		u.Tenant, _ = s.(string)
+	}
+	if s, ok := tok.Get("bb_asset"); ok {
+		u.Asset, _ = s.(string)
+	}
 	if c, ok := tok.Get("cnf"); ok {
 		if m, ok := c.(map[string]any); ok {
 			u.JKT, _ = m["jkt"].(string)
@@ -110,78 +115,3 @@ func (v *Validator) Validate(ctx context.Context, raw string) (*User, error) {
 
 // HasRole reports whether the user has realm role r.
 func (u *User) HasRole(r string) bool { return slices.Contains(u.Roles, r) }
-
-// Issuer mints gateway tokens. Its signing key exists only in gateway memory and is
-// regenerated at every start; KAS fetches the public half from JWKSHandler.
-type Issuer struct {
-	URL      string // iss; also the base of discovery and JWKS URLs
-	Audience string
-	key      jwk.Key
-	pubSet   jwk.Set
-}
-
-func NewIssuer(issuerURL, audience string) (*Issuer, error) {
-	if issuerURL == "" || audience == "" || strings.HasSuffix(issuerURL, "/") {
-		return nil, errors.New("issuer URL (no trailing slash) and audience are required")
-	}
-	k, err := dpop.NewKey()
-	if err != nil {
-		return nil, err
-	}
-	tp, err := dpop.Thumbprint(k)
-	if err != nil {
-		return nil, err
-	}
-	_ = k.Set(jwk.KeyIDKey, tp[:16])
-	_ = k.Set(jwk.KeyUsageKey, "sig")
-	pub, err := jwk.PublicKeyOf(k)
-	if err != nil {
-		return nil, err
-	}
-	set := jwk.NewSet()
-	_ = set.AddKey(pub)
-	return &Issuer{URL: issuerURL, Audience: audience, key: k, pubSet: set}, nil
-}
-
-// JWKSPath and DiscoveryPath are served by the gateway.
-const (
-	JWKSPath      = "/bb/v1/jwks"
-	DiscoveryPath = "/.well-known/openid-configuration"
-)
-
-// Mint returns a signed token for sub, bound to jkt (DPoP), valid for ttl, with extra claims.
-func (i *Issuer) Mint(sub, jkt string, ttl time.Duration, extra map[string]any) (string, error) {
-	now := time.Now()
-	b := jwt.NewBuilder().Issuer(i.URL).Audience([]string{i.Audience}).Subject(sub).
-		IssuedAt(now).NotBefore(now).Expiration(now.Add(ttl)).JwtID(dpop.NewID()).
-		Claim("azp", "bbkasgw").Claim("cnf", map[string]any{"jkt": jkt})
-	for k, v := range extra {
-		b = b.Claim(k, v)
-	}
-	tok, err := b.Build()
-	if err != nil {
-		return "", err
-	}
-	hdr := jws.NewHeaders()
-	_ = hdr.Set(jws.TypeKey, "at+jwt")
-	out, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256, i.key, jws.WithProtectedHeaders(hdr)))
-	return string(out), err
-}
-
-// DiscoveryHandler serves the minimal OIDC discovery document KAS needs (issuer, jwks_uri).
-func (i *Issuer) DiscoveryHandler(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"issuer":                                i.URL,
-		"jwks_uri":                              i.URL + JWKSPath,
-		"token_endpoint":                        i.URL + "/bb/v1/admin-token", // admin service account only
-		"id_token_signing_alg_values_supported": []string{"ES256"},
-		"response_types_supported":              []string{},
-		"subject_types_supported":               []string{"public"},
-	})
-}
-
-func (i *Issuer) JWKSHandler(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/jwk-set+json")
-	_ = json.NewEncoder(w).Encode(i.pubSet)
-}
