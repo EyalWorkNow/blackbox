@@ -890,3 +890,33 @@ func TestLifecycleReviewRound1(t *testing.T) {
 		}
 	})
 }
+
+func TestOpTxIsAtomicWithCallerWork(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	asset, _, _ := l.newAsset(t, a, 0)
+	boom := errors.New("authorization check failed after the change")
+	err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+		if _, err := l.app.OpTx(ctx, tx, a.id, ledger.AssetTombstone, asset, ""); err != nil {
+			return err
+		}
+		return boom // caller aborts: the change must roll back with its transaction
+	})
+	if !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if st, _ := l.state(t, a.id, asset); st != "active" {
+		t.Fatalf("change survived the caller's rollback: %s", st)
+	}
+	// The entry is in the ledger (append happened): replay applies it, deny-biased and documented.
+	if !strings.Contains(strings.Join(l.ledgerKinds(t, asset), ","), "asset.tombstone") {
+		t.Fatal("expected the appended entry in the ledger")
+	}
+	if ok, err := l.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); ok || err != nil {
+		t.Fatalf("ledger-recorded tombstone must already deny: %v %v", ok, err)
+	}
+}

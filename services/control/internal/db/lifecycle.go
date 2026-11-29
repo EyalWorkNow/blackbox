@@ -56,35 +56,57 @@ type Lifecycle struct {
 	afterAppend func() error // test hook: simulate a failure between ledger append and commit
 }
 
-// Op applies one tracked change. Returns "change" or "noop" as decided under the lock.
+// Op applies one tracked change in its own tenant transaction.
+// Returns "change" or "noop" as decided under the lock.
 func (l Lifecycle) Op(ctx context.Context, tenant, kind, target, detail string) (string, error) {
 	var res string
 	appended := false
-	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, kind, target, detail).Scan(&res); err != nil {
-			return err
-		}
-		e, err := l.Ledger.Append(ctx, tenant, kind, target, detail)
-		if err != nil {
-			return fmt.Errorf("ledger append: %w", err)
-		}
-		appended = true
-		if l.afterAppend != nil {
-			if err := l.afterAppend(); err != nil {
-				return err
-			}
-		}
-		var applied string
-		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`,
-			e.Seq, kind, target, detail, e.At, e.MAC).Scan(&applied); err != nil {
-			return err
-		}
-		return nil
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) (err error) {
+		res, appended, err = l.opTx(ctx, tx, tenant, kind, target, detail)
+		return err
 	})
 	if err != nil && appended {
 		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
 	}
 	return res, mapLifecycleErr(err)
+}
+
+// OpTx applies one tracked change inside the caller's transaction, which must
+// already be scoped to tenant (Scoper.InTenant). Use it so an authorization
+// check and the change see the same snapshot and locks.
+//
+// Rule: do every check BEFORE calling OpTx and nothing fallible after it. Once
+// OpTx has appended, the entry is in the ledger: if the caller's transaction
+// then rolls back, the change still takes effect through reconciliation (and
+// denies immediately via AccessAllowed) — the same "unknown outcome" as
+// ErrOutcomeUnknown. TestOpTxIsAtomicWithCallerWork pins this behaviour.
+func (l Lifecycle) OpTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, detail string) (string, error) {
+	res, appended, err := l.opTx(ctx, tx, tenant, kind, target, detail)
+	if err != nil && appended {
+		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
+	}
+	return res, mapLifecycleErr(err)
+}
+
+func (l Lifecycle) opTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, detail string) (res string, appended bool, err error) {
+	if err = tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, kind, target, detail).Scan(&res); err != nil {
+		return "", false, err
+	}
+	e, err := l.Ledger.Append(ctx, tenant, kind, target, detail)
+	if err != nil {
+		return "", false, fmt.Errorf("ledger append: %w", err)
+	}
+	if l.afterAppend != nil {
+		if err := l.afterAppend(); err != nil {
+			return "", true, err
+		}
+	}
+	var applied string
+	if err := tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`,
+		e.Seq, kind, target, detail, e.At, e.MAC).Scan(&applied); err != nil {
+		return "", true, err
+	}
+	return res, true, nil
 }
 
 func micros(t time.Time) string { return strconv.FormatInt(t.UnixMicro(), 10) }
