@@ -44,11 +44,13 @@ const (
 	AssetHold       = "asset.hold"      // (on|off) — off is privileged
 	AssetRetention  = "asset.retention" // (unix µs) — shortening is privileged
 	GrantCreate     = "grant.create"    // (grant material digest, db.grantDigest) — DATA-05: a grant is effective only with this entry
+	GrantAdopt      = "grant.adopt"     // (same digest) — a pre-0006 grant, only while the tenant's adoption window is open
 	GrantRevoke     = "grant.revoke"
-	GrantExpiry     = "grant.expiry"      // (unix µs) — extending is privileged
-	MembershipState = "membership.status" // (active|suspended|removed)
-	DeviceState     = "device.state"      // (pending|approved|suspended|revoked)
-	TenantOffboard  = "tenant.offboard"   // privileged
+	GrantExpiry     = "grant.expiry"          // (unix µs) — extending is privileged
+	MembershipState = "membership.status"     // (active|suspended|removed)
+	DeviceState     = "device.state"          // (pending|approved|suspended|revoked)
+	TenantOffboard  = "tenant.offboard"       // privileged
+	AdoptionClose   = "tenant.adoption_close" // privileged, permanent: later grant.adopt entries never authorize
 )
 
 var (
@@ -218,6 +220,21 @@ func (s Store) Append(ctx context.Context, tenantID, kind, targetID, detail stri
 		tenantID, kind, targetID, detail).Scan(&e.Seq, &e.At, &e.MAC, &e.TenantID, &e.TargetID)
 	e.Kind, e.Detail = kind, detail
 	return e, err
+}
+
+// Find returns the entries of kind about target for tenant, with their
+// receipts (seq, at, mac), in seq order. Not verified here: bb.apply_entry
+// verifies the MAC of any receipt it is given.
+func (s Store) Find(ctx context.Context, tenantID, kind, targetID string) ([]Entry, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT seq, tenant_id::text, kind, target_id::text, detail, at, mac FROM entries
+		WHERE tenant_id = $1 AND kind = $2 AND target_id = $3 ORDER BY seq`, tenantID, kind, targetID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (e Entry, err error) {
+		err = r.Scan(&e.Seq, &e.TenantID, &e.Kind, &e.TargetID, &e.Detail, &e.At, &e.MAC)
+		return
+	})
 }
 
 // Since returns, verified, every entry after seq. afterHash is the hash the

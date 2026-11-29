@@ -285,12 +285,17 @@ func (l Lifecycle) abandon(ctx context.Context, tenant, id string, cause error) 
 	return fmt.Errorf("%w: %v; grant %s abandoned (revocation recorded in the ledger)", ErrOutcomeUnknown, cause, id)
 }
 
-// AdoptGrant ledgers the creation of a LEGACY row: one that existed when
-// migration 0006 ran (flag set only by that migration). The database refuses
-// any other pending row, and a legacy row whose tenant, membership or asset is
-// not active or whose expiry passed. Owner-side SQL must create grants with
-// bb.stage_grant + CreateGrantTx in the same transaction instead. It trusts
-// the legacy row as it is now: run it once, at upgrade.
+// AdoptGrant ledgers (grant.adopt) a LEGACY row: one listed in
+// bb.grant_legacy_ids, which migration 0006 filled once with the rows that
+// existed then. The database refuses any other row, a closed adoption window
+// (CloseAdoption), and a legacy row whose tenant, membership or asset is not
+// active or whose expiry passed. Owner-side SQL must create grants with
+// bb.stage_grant + CreateGrantTx in one transaction instead. It trusts the
+// legacy row as it is now: run it at upgrade, then CloseAdoption.
+//
+// Idempotent across an ambiguous failure: if the ledger already holds an
+// adoption of this row with the same digest (an earlier attempt whose commit
+// was lost), that entry is applied instead of appending a second one.
 func (l Lifecycle) AdoptGrant(ctx context.Context, tenant, grant string) (string, error) {
 	var res string
 	appended := false
@@ -302,13 +307,46 @@ func (l Lifecycle) AdoptGrant(ctx context.Context, tenant, grant string) (string
 		if err != nil {
 			return err
 		}
-		res, appended, err = l.opTx(ctx, tx, tenant, ledger.GrantCreate, grant, grantDigest(tenant, g))
-		return err
+		d := grantDigest(tenant, g)
+		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, ledger.GrantAdopt, grant, d).Scan(&res); err != nil {
+			return err // locks the row: concurrent adoptions serialize here
+		}
+		prior, err := l.Ledger.Find(ctx, tenant, ledger.GrantAdopt, grant)
+		if err != nil {
+			return fmt.Errorf("ledger: %w", err)
+		}
+		var e ledger.Entry
+		switch {
+		case len(prior) > 1:
+			return errors.New("db: several adoption entries for this grant; it can never be effective")
+		case len(prior) == 1 && prior[0].Detail != d:
+			return errors.New("db: the recorded adoption has other material; the row changed")
+		case len(prior) == 1:
+			e = prior[0] // an earlier attempt's entry: apply it, never append a second one
+		default:
+			if e, err = l.Ledger.Append(ctx, tenant, ledger.GrantAdopt, grant, d); err != nil {
+				return fmt.Errorf("ledger append: %w", err)
+			}
+			appended = true
+			if l.afterAppend != nil {
+				if err := l.afterAppend(); err != nil {
+					return err
+				}
+			}
+		}
+		return tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`, e.Seq, ledger.GrantAdopt, grant, d, e.At, e.MAC).Scan(new(string))
 	})
 	if err != nil && appended {
 		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
 	}
 	return res, mapLifecycleErr(err)
+}
+
+// CloseAdoption permanently ends grant.adopt for tenant (owner pool only). It
+// is a ledger entry: adoptions recorded after it never authorize, whatever the
+// main database says.
+func (l Lifecycle) CloseAdoption(ctx context.Context, tenant string) (string, error) {
+	return l.Op(ctx, tenant, ledger.AdoptionClose, tenant, "")
 }
 
 type grantRow struct {
@@ -346,8 +384,8 @@ func grantDigest(tenant string, g grantRow) string {
 	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h[:20]))
 }
 
-// AccessAllowed is the decision for the KAS path (POLICY-02 extends it). It
-// allows only if BOTH hold:
+// AccessAllowed is the decision (POLICY-02 extends it), with the grantee
+// identity as the main database reports it. It allows only if BOTH hold:
 //  1. the main database allows (bb.access_allowed: reconciled, same database,
 //     fresh; active tenant, asset, membership, created unrevoked unexpired grant), and
 //  2. the revocation ledger — queried online, nonce-bound and MACed — records
@@ -359,6 +397,10 @@ func grantDigest(tenant string, g grantRow) string {
 // judged by the later of the database and host clocks. Ledger unreachable or answer not authentic
 // → ErrAuthzPending (deny). Not covered: a rollback of the main database AND
 // the ledger together (docs/security/revocation-recovery.md).
+//
+// NOT FOR KEY RELEASE: AccessAllowed binds the grantee identity the main
+// database reports for the membership. A key-release path that holds the
+// verified token must call AccessAllowedAs.
 func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (bool, error) {
 	return l.accessAllowed(ctx, tenant, asset, membership, action, nil)
 }
@@ -447,7 +489,9 @@ type grantCandidate struct {
 func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants []grantCandidate, now time.Time) bool {
 	revoked := map[string]bool{}
 	expiry := map[string]int64{}
-	created := map[string][]string{} // grant → details (digests) of its create entries
+	created := map[string][]string{} // grant → details (digests) of its create/adopt entries
+	lateAdopt := map[string]bool{}   // adopted after the tenant closed adoption
+	adoptionClosed := false
 	assetGone, purged, offboarded, removed := false, false, false, false
 	member := ""
 	for _, f := range facts {
@@ -474,6 +518,11 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 			}
 		case ledger.GrantCreate:
 			created[f.TargetID] = append(created[f.TargetID], f.Detail)
+		case ledger.GrantAdopt:
+			created[f.TargetID] = append(created[f.TargetID], f.Detail)
+			lateAdopt[f.TargetID] = lateAdopt[f.TargetID] || adoptionClosed
+		case ledger.AdoptionClose:
+			adoptionClosed = adoptionClosed || f.TargetID == tenant
 		case ledger.GrantRevoke:
 			revoked[f.TargetID] = true
 		case ledger.GrantExpiry:
@@ -496,7 +545,7 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 	for _, g := range grants {
 		// Exactly one create entry, for exactly this material: a row inserted or
 		// edited outside the ledger, or a duplicated creation, never authorizes.
-		if c := created[g.ID]; len(c) != 1 || c[0] != g.Digest || revoked[g.ID] {
+		if c := created[g.ID]; len(c) != 1 || c[0] != g.Digest || revoked[g.ID] || lateAdopt[g.ID] {
 			continue
 		}
 		e, ok := expiry[g.ID]

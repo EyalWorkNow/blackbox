@@ -9,23 +9,51 @@
 --      verifies the digest against the row and sets created_seq
 -- A pending row is never effective, in the database (bb.access_allowed) or in
 -- the decision (db.Lifecycle.AccessAllowed requires a matching create fact).
--- Step 2 accepts only a row inserted in the SAME transaction (staged_xact), or
--- a row that already existed when this migration ran (legacy: adoption).
+-- Step 2 accepts only a row inserted in the SAME transaction (staged_xact).
+-- Rows that already existed when this migration ran are listed once in
+-- bb.grant_legacy_ids and can be ledgered with grant.adopt until the tenant's
+-- adoption window is closed (tenant.adoption_close, itself a ledger entry).
 
 ALTER TABLE bb.grants
   ADD COLUMN expires_at_initial timestamptz, -- expiry at creation, covered by the digest; expires_at may only shrink
   ADD COLUMN created_seq bigint CHECK (created_seq > 0), -- ledger seq of grant.create; NULL = pending, never effective
-  ADD COLUMN legacy boolean NOT NULL DEFAULT false,       -- existed before this migration; set only here, immutable
   ADD COLUMN staged_xact xid8;                            -- transaction that inserted the row (trigger), immutable
 
 -- Existing rows: their initial expiry is their current one. They stay pending
 -- until adopted (db.Lifecycle.AdoptGrant). The owner is bound by FORCE RLS, so
 -- lift it for this one statement, inside the migration transaction.
 ALTER TABLE bb.grants NO FORCE ROW LEVEL SECURITY;
-UPDATE bb.grants SET expires_at_initial = expires_at, legacy = true;
+UPDATE bb.grants SET expires_at_initial = expires_at;
+-- The legacy set, recorded once: rows that exist now. Nobody writes it afterwards
+-- (trigger, all roles; only a role that disables triggers can, see the docs).
+CREATE TABLE bb.grant_legacy_ids (grant_id uuid PRIMARY KEY, tenant_id uuid NOT NULL);
+INSERT INTO bb.grant_legacy_ids SELECT id, tenant_id FROM bb.grants;
 ALTER TABLE bb.grants FORCE ROW LEVEL SECURITY;
+CREATE FUNCTION bb.deny_write() RETURNS trigger
+  LANGUAGE plpgsql
+  SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  RAISE EXCEPTION '% is written only by migration 0006', TG_TABLE_NAME USING ERRCODE = '42501';
+END $$;
+CREATE TRIGGER deny_write BEFORE INSERT OR UPDATE OR DELETE ON bb.grant_legacy_ids FOR EACH ROW EXECUTE FUNCTION bb.deny_write();
+CREATE TRIGGER deny_truncate BEFORE TRUNCATE ON bb.grant_legacy_ids FOR EACH STATEMENT EXECUTE FUNCTION bb.deny_truncate();
 
--- Every inserted row starts pending and non-legacy, for every role, and
+-- One-shot per tenant: once closed (ledger seq), never reopened (all roles).
+ALTER TABLE bb.tenants ADD COLUMN adoption_closed_seq bigint CHECK (adoption_closed_seq > 0);
+CREATE FUNCTION bb.guard_adoption_closed() RETURNS trigger
+  LANGUAGE plpgsql
+  SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF OLD.adoption_closed_seq IS NOT NULL AND NEW.adoption_closed_seq IS DISTINCT FROM OLD.adoption_closed_seq THEN
+    RAISE EXCEPTION 'the adoption window cannot be reopened' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER adoption_closed_guard BEFORE UPDATE ON bb.tenants FOR EACH ROW EXECUTE FUNCTION bb.guard_adoption_closed();
+
+-- Every inserted row starts pending, for every role, and
 -- records its initial expiry and the inserting transaction.
 CREATE FUNCTION bb.guard_grant_insert() RETURNS trigger
   LANGUAGE plpgsql
@@ -34,7 +62,6 @@ AS $$
 BEGIN
   NEW.expires_at_initial := NEW.expires_at;
   NEW.created_seq := NULL;
-  NEW.legacy := false;
   NEW.staged_xact := pg_catalog.pg_current_xact_id();
   RETURN NEW;
 END $$;
@@ -49,9 +76,9 @@ AS $$
 BEGIN
   IF TG_TABLE_NAME = 'grants' THEN
     IF (NEW.tenant_id, NEW.id, NEW.asset_id, NEW.room_id, NEW.membership_id, NEW.actions, NEW.policy_id, NEW.expires_at_initial,
-        NEW.legacy, NEW.staged_xact)
+        NEW.staged_xact)
        IS DISTINCT FROM (OLD.tenant_id, OLD.id, OLD.asset_id, OLD.room_id, OLD.membership_id, OLD.actions, OLD.policy_id, OLD.expires_at_initial,
-        OLD.legacy, OLD.staged_xact)
+        OLD.staged_xact)
        OR (NEW.expires_at IS DISTINCT FROM OLD.expires_at
            AND (NEW.expires_at IS NULL OR (OLD.expires_at IS NOT NULL AND NEW.expires_at > OLD.expires_at))) THEN
       RAISE EXCEPTION 'grants are immutable except revocation and shortening expiry' USING ERRCODE = '42501';
@@ -178,7 +205,8 @@ BEGIN
   RETURN NEXT;
 END $$;
 
--- grant.create joins the state machine of 0004; every other kind is unchanged.
+-- grant.create, grant.adopt and tenant.adoption_close join the state machine
+-- of 0004; every other kind is unchanged.
 ALTER FUNCTION bb.apply_kind(text, uuid, text, timestamptz, boolean, boolean, bigint) RENAME TO apply_kind_0004;
 CREATE FUNCTION bb.apply_kind(p_kind text, p_target uuid, p_detail text, p_at timestamptz,
                               p_dry boolean, p_priv boolean, p_seq bigint) RETURNS text
@@ -187,15 +215,30 @@ CREATE FUNCTION bb.apply_kind(p_kind text, p_target uuid, p_detail text, p_at ti
 AS $$
 DECLARE g record;
 BEGIN
-  IF p_kind <> 'grant.create' THEN
+  IF p_kind = 'tenant.adoption_close' THEN
+    IF p_target <> bb.current_tenant() THEN RAISE EXCEPTION 'tenant mismatch' USING ERRCODE = '42501'; END IF;
+    IF NOT p_priv THEN RAISE EXCEPTION 'closing adoption is privileged' USING ERRCODE = '42501'; END IF;
+    IF (SELECT t.adoption_closed_seq FROM bb.tenants t WHERE t.id = p_target) IS NOT NULL THEN RETURN 'noop'; END IF;
+    IF p_dry THEN RETURN 'change'; END IF;
+    UPDATE bb.tenants SET adoption_closed_seq = p_seq WHERE id = p_target;
+    RETURN 'change';
+  END IF;
+  IF p_kind NOT IN ('grant.create', 'grant.adopt') THEN
     RETURN bb.apply_kind_0004(p_kind, p_target, p_detail, p_at, p_dry, p_priv, p_seq);
   END IF;
   SELECT * INTO g FROM bb.grants x WHERE x.id = p_target;
   IF NOT FOUND THEN RAISE EXCEPTION 'grant not found' USING ERRCODE = 'BB404'; END IF;
   IF g.created_seq IS NOT NULL THEN RAISE EXCEPTION 'grant already created' USING ERRCODE = 'BB409'; END IF;
   IF g.revoked_at IS NOT NULL THEN RAISE EXCEPTION 'grant is revoked' USING ERRCODE = 'BB422'; END IF;
-  IF g.legacy THEN
-    -- adoption of a pre-0006 row: the preconditions of bb.stage_grant, at entry time
+  IF p_kind = 'grant.adopt' THEN
+    -- a row recorded by migration 0006, while the tenant's adoption window is
+    -- open, with the preconditions of bb.stage_grant at entry time
+    IF NOT EXISTS (SELECT 1 FROM bb.grant_legacy_ids l WHERE l.grant_id = g.id AND l.tenant_id = g.tenant_id) THEN
+      RAISE EXCEPTION 'only grants that existed when migration 0006 ran can be adopted' USING ERRCODE = '42501';
+    END IF;
+    IF (SELECT t.adoption_closed_seq FROM bb.tenants t WHERE t.id = g.tenant_id) IS NOT NULL THEN
+      RAISE EXCEPTION 'the adoption window of this tenant is closed' USING ERRCODE = 'BB422';
+    END IF;
     IF (SELECT t.state FROM bb.tenants t WHERE t.id = g.tenant_id) IS DISTINCT FROM 'active'
        OR (SELECT m.status FROM bb.memberships m WHERE m.id = g.membership_id) IS DISTINCT FROM 'active'
        OR (g.asset_id IS NOT NULL AND (SELECT a.lifecycle FROM bb.assets a WHERE a.id = g.asset_id) IS DISTINCT FROM 'active')
@@ -203,7 +246,7 @@ BEGIN
       RAISE EXCEPTION 'legacy grant cannot be adopted: tenant, membership or asset not active, or expired' USING ERRCODE = 'BB422';
     END IF;
   ELSIF g.staged_xact IS DISTINCT FROM pg_catalog.pg_current_xact_id() THEN
-    RAISE EXCEPTION 'grant was not staged in this transaction (only pre-0006 rows can be adopted)' USING ERRCODE = '42501';
+    RAISE EXCEPTION 'grant was not staged in this transaction (pre-0006 rows: grant.adopt)' USING ERRCODE = '42501';
   END IF;
   IF p_detail IS DISTINCT FROM bb.grant_row_digest(g.id) THEN
     RAISE EXCEPTION 'grant material does not match the recorded digest' USING ERRCODE = '42501';
@@ -233,7 +276,7 @@ BEGIN
        AND p_action = ANY (g.actions));
 END $$;
 
-REVOKE ALL ON FUNCTION bb.guard_grant_insert(), bb.grant_digest(uuid, uuid, uuid, uuid, uuid, text, text, text[], timestamptz, uuid),
+REVOKE ALL ON FUNCTION bb.guard_grant_insert(), bb.deny_write(), bb.guard_adoption_closed(), bb.grant_digest(uuid, uuid, uuid, uuid, uuid, text, text, text[], timestamptz, uuid),
   bb.grantee(uuid), bb.grant_row_digest(uuid),
   bb.stage_grant(uuid, uuid, uuid, text[], timestamptz, uuid),
   bb.apply_kind(text, uuid, text, timestamptz, boolean, boolean, bigint) FROM PUBLIC;

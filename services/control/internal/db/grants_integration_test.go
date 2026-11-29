@@ -90,9 +90,9 @@ func (l *lc) asSuper(t *testing.T, stmts ...string) {
 // (TestGrantLegacyMigration covers the real migration path).
 func (l *lc) markLegacy(t *testing.T, grant string) {
 	t.Helper()
-	l.asSuper(t, `ALTER TABLE bb.grants DISABLE TRIGGER USER`,
-		fmt.Sprintf(`UPDATE bb.grants SET legacy = true, staged_xact = NULL WHERE id = '%s' AND created_seq IS NULL`, grant),
-		`ALTER TABLE bb.grants ENABLE TRIGGER USER`)
+	l.asSuper(t, `ALTER TABLE bb.grant_legacy_ids DISABLE TRIGGER USER`,
+		fmt.Sprintf(`INSERT INTO bb.grant_legacy_ids SELECT id, tenant_id FROM bb.grants WHERE id = '%s' AND created_seq IS NULL`, grant),
+		`ALTER TABLE bb.grant_legacy_ids ENABLE TRIGGER USER`)
 }
 
 // legacyGrant inserts a pending view grant as the owner and marks it legacy.
@@ -666,7 +666,7 @@ func TestGrantClockSkew(t *testing.T) {
 		// a creation recorded by a ledger clock a year ahead, replayed into a pending row
 		asset3 := l.bareAsset(t, a)
 		id := l.legacyGrant(t, a.id, asset3, a.mem)
-		l.appendAt(t, a.id, ledger.GrantCreate, id, grantDigest(a.id, l.grantRowOf(t, a.id, id)), time.Now().Add(yr))
+		l.appendAt(t, a.id, ledger.GrantAdopt, id, grantDigest(a.id, l.grantRowOf(t, a.id, id)), time.Now().Add(yr))
 		rep, err := l.rec.Run(ctx)
 		if err != nil || len(rep.Conflicts) != 0 {
 			t.Fatalf("reconcile: %+v %v", rep, err)
@@ -1103,6 +1103,62 @@ func TestGrantReviewR1(t *testing.T) {
 		}
 	})
 
+	t.Run("N1 adoption is idempotent across a lost commit", func(t *testing.T) {
+		asset := l.bareAsset(t, a)
+		g := l.legacyGrant(t, a.id, asset, a.mem)
+		ph := l.owner
+		ph.afterAppend = failing
+		if _, err := ph.AdoptGrant(ctx, a.id, g); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("setup: %v", err)
+		}
+		if res, err := l.owner.AdoptGrant(ctx, a.id, g); err != nil || res != "change" {
+			t.Fatalf("retry: %q %v", res, err)
+		}
+		if f := l.facts(t, g); len(f) != 1 || !l.decide(t, a.id, asset, a.mem, "view") {
+			t.Fatalf("retry must reuse the first entry: %d adoption entries", len(f))
+		}
+	})
+
+	t.Run("F4 closing adoption is permanent and ledger-enforced", func(t *testing.T) {
+		// a separate tenant, so closing does not affect the other subtests
+		c := l.seed(t, "tenant-c-"+randHex(3))
+		var seedG string
+		l.query(t, c.id, []any{&seedG}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, c.asset)
+		l.markLegacy(t, seedG)
+		if _, err := l.owner.AdoptGrant(ctx, c.id, seedG); err != nil {
+			t.Fatal(err)
+		}
+		late := l.legacyGrant(t, c.id, l.bareAsset(t, c), c.mem)
+		if _, err := l.app.CloseAdoption(ctx, c.id); err == nil {
+			t.Fatal("closing adoption is privileged")
+		}
+		if res, err := l.owner.CloseAdoption(ctx, c.id); err != nil || res != "change" {
+			t.Fatalf("close: %q %v", res, err)
+		}
+		before := len(l.facts(t, late))
+		if _, err := l.owner.AdoptGrant(ctx, c.id, late); !errors.Is(err, ErrWrongState) || len(l.facts(t, late)) != before {
+			t.Fatalf("adoption after close must be refused before the ledger: %v", err)
+		}
+		if ok, err := l.app.AccessAllowed(ctx, c.id, c.asset, c.mem, "view"); err != nil || !ok {
+			t.Fatalf("control: a grant adopted before closing still works (%v %v)", ok, err)
+		}
+		// The superuser (triggers off) reopens the window in the main DB and adopts.
+		asset := l.bareAsset(t, c)
+		g := l.legacyGrant(t, c.id, asset, c.mem)
+		l.asSuper(t, `ALTER TABLE bb.tenants DISABLE TRIGGER adoption_closed_guard`,
+			fmt.Sprintf(`UPDATE bb.tenants SET adoption_closed_seq = NULL WHERE id = '%s'`, c.id), `ALTER TABLE bb.tenants ENABLE TRIGGER adoption_closed_guard`)
+		if _, err := l.owner.AdoptGrant(ctx, c.id, g); err != nil {
+			t.Fatalf("setup: the reopened DB accepts the adoption: %v", err)
+		}
+		if !l.dbOnly(t, c.id, asset, c.mem, "view") {
+			t.Fatal("setup: the DB must allow on its own")
+		}
+		if ok, err := l.app.AccessAllowed(ctx, c.id, asset, c.mem, "view"); err != nil || ok {
+			t.Fatalf("adoption after the ledgered close authorized a key release: %v %v", ok, err)
+		}
+		t.Log("adoption window reopened in the DB by the superuser + adopt: DB alone ALLOW → with the ledger DENY (close is a ledger fact)")
+	})
+
 	t.Run("F5 a create whose ledger append errored is abandoned", func(t *testing.T) {
 		down, err := pgxpool.New(ctx, onDB(t, l.ledgerDSN, "no_such_ledger"))
 		if err != nil {
@@ -1199,17 +1255,21 @@ func TestGrantLegacyMigration(t *testing.T) {
 	}
 	post := insertGrant() // superuser, triggers on
 	var preLegacy, postLegacy, preInit bool
-	if err := sc.QueryRow(ctx, `SELECT (SELECT legacy FROM bb.grants WHERE id=$1), (SELECT legacy FROM bb.grants WHERE id=$2),
+	if err := sc.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bb.grant_legacy_ids WHERE grant_id=$1), EXISTS (SELECT 1 FROM bb.grant_legacy_ids WHERE grant_id=$2),
 		(SELECT expires_at_initial = expires_at AND created_seq IS NULL FROM bb.grants WHERE id=$1)`, pre, post).Scan(&preLegacy, &postLegacy, &preInit); err != nil {
 		t.Fatal(err)
 	}
 	if !preLegacy || postLegacy || !preInit {
 		t.Fatalf("pre-0006 row legacy=%v (initial expiry kept, pending=%v); post-0006 row legacy=%v", preLegacy, preInit, postLegacy)
 	}
-	for _, s := range []string{fmt.Sprintf(`UPDATE bb.grants SET legacy = true WHERE id = '%s'`, post), fmt.Sprintf(`UPDATE bb.grants SET legacy = false WHERE id = '%s'`, pre)} {
+	for _, s := range []string{
+		fmt.Sprintf(`INSERT INTO bb.grant_legacy_ids SELECT id, tenant_id FROM bb.grants WHERE id = '%s'`, post),
+		fmt.Sprintf(`DELETE FROM bb.grant_legacy_ids WHERE grant_id = '%s'`, pre),
+		`UPDATE bb.grant_legacy_ids SET tenant_id = tenant_id`, `TRUNCATE bb.grant_legacy_ids`,
+	} {
 		if _, err := sc.Exec(ctx, s); pgCode(err) != "42501" {
-			t.Fatalf("%s: legacy flag must be immutable for every role (triggers on), got %v", s, err)
+			t.Fatalf("%s: the legacy set must be unwritable for every role (triggers on), got %v", s, err)
 		}
 	}
-	t.Log("0006 on a populated DB: existing row legacy=true, later inserts legacy=false, flag immutable even for the superuser (triggers on)")
+	t.Log("0006 on a populated DB: existing row recorded in bb.grant_legacy_ids, later insert not; set unwritable even for the superuser (triggers on)")
 }
