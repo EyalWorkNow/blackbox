@@ -54,6 +54,11 @@ func TestLedgerPermits(t *testing.T) {
 		{"hold does not deny access", []ledger.Fact{c1, f(ledger.AssetHold, as, "on")}, one, true},
 		{"device state does not create or deny", []ledger.Fact{c1, f(ledger.DeviceState, "dev", "revoked")}, one, true},
 		{"removed is permanent", []ledger.Fact{c1, f(ledger.MembershipState, m, "removed"), f(ledger.MembershipState, m, "active")}, one, false},
+		{"adopted (pre-0006 row)", []ledger.Fact{f(ledger.GrantAdopt, g1, d1)}, one, true},
+		{"adopted after the adoption window closed", []ledger.Fact{f(ledger.AdoptionClose, tn, ""), f(ledger.GrantAdopt, g1, d1)}, one, false},
+		{"adopted before the window closed", []ledger.Fact{f(ledger.GrantAdopt, g1, d1), f(ledger.AdoptionClose, tn, "")}, one, true},
+		{"created after the window closed", []ledger.Fact{f(ledger.AdoptionClose, tn, ""), c1}, one, true},
+		{"created and adopted", []ledger.Fact{c1, f(ledger.GrantAdopt, g1, d1)}, one, false},
 		{"shortest expiry wins", []ledger.Fact{c1, past, {TenantID: tn, Kind: ledger.GrantExpiry, TargetID: g1, Detail: "99999999999999999"}}, one, false},
 	} {
 		if got := ledgerPermits(c.facts, tn, as, m, c.grants, now); got != c.want {

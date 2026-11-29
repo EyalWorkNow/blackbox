@@ -35,7 +35,15 @@ For **every role including the owner** (until it disables the trigger):
 ## 3a. Grant creation is ledgered (DATA-05)
 - `bb_app` cannot INSERT into `bb.grants`. The only path is `bb.stage_grant` (a pending row) followed by a `grant.create` ledger entry applied by `bb.apply_entry`. Every inserted row starts pending, for every role (trigger). `expires_at_initial` is immutable and `created_seq` is write-once (`TestGrantLifecycle`).
 - **A grant row written or edited directly in the database (schema owner, DBA, tampered backup) does not authorize a key release.** The decision requires exactly one `grant.create` whose digest matches the row's tenant, id, target, member, actions, initial expiry and policy (`TestGrantTampering`). This narrows the schema-owner row in §0 for grants: it no longer needs the owner credential alone, it needs the owner credential **plus** the ledger writer credential.
-- Grant expiry is judged by the database clock only. A skewed app host or a skewed ledger clock cannot extend a grant (`TestGrantClockSkew`).
+- The digest binds the grantee's resolved identity (issuer, subject). Re-pointing a membership or editing a subject denies (`TestGrantReviewR1/F2`).
+- `grant.create` is accepted only for a row inserted in the same transaction. `grant.adopt` is accepted only for ids that migration 0006 recorded once in `bb.grant_legacy_ids`, while the tenant's adoption window is open, and with active targets. Closing the window is a ledger fact: later adoptions never authorize (`TestGrantReviewR1/F4`, `TestGrantLegacyMigration`).
+- **Limits:**
+  - A role that disables triggers can extend the legacy set while a window is open.
+  - The membership→person binding is not ledgered: a membership re-pointed **before** a grant is created binds the grant to the wrong person (revocation-recovery.md §7.3 item 10).
+  - Plain `AccessAllowed` trusts the DB-reported identity and is not for key release; use `AccessAllowedAs`.
+- The ledger's decision answers are signed with a state key the main database does not hold (`TestGrantReviewR1/F1`).
+- A grant expired by **either** the database clock or the host clock is denied. The search path is pinned in the decision transaction (`TestGrantClockSkew`).
+- `bb_app` can read the issuer and subject of its own tenant's members through `bb.grantee`. It still has no direct access to `bb.subjects`.
 - Limits: `docs/security/revocation-recovery.md` §7.3.
 
 ## 4. Ingestion classification and quarantine (DATA-03 final review)

@@ -110,7 +110,7 @@ func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 		"GRANT USAGE ON SCHEMA bb TO " + r,
 		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid), " +
 			"bb.apply_entry(bigint, text, uuid, text, timestamptz, bytea, text), bb.purge_target(uuid), bb.access_allowed(uuid, uuid, text), " +
-			"bb.stage_grant(uuid, uuid, uuid, text[], timestamptz, uuid) TO " + r,
+			"bb.stage_grant(uuid, uuid, uuid, text[], timestamptz, uuid), bb.grantee(uuid) TO " + r,
 	}
 	for tbl, priv := range appPrivileges {
 		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))
@@ -172,9 +172,10 @@ func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 
-// hostClock is this process's clock. It bounds scope tokens only; it must
-// never decide grant expiry (the database clock does, see AccessAllowed).
-// Tests skew it to prove that (TestGrantClockSkew).
+// hostClock is this process's clock. It bounds scope tokens, and grant expiry
+// is judged against the LATER of it and the database clock (AccessAllowed), so
+// neither a skewed host nor a DBA-controlled database clock can keep an expired
+// grant alive. Tests skew it (TestGrantClockSkew).
 var hostClock = time.Now
 
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

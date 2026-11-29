@@ -64,7 +64,7 @@ jobs:
           POSTGRES_DB: blackbox
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U bb_owner -d blackbox"
+          --health-cmd "pg_isready -h 127.0.0.1 -U bb_owner -d blackbox"
           --health-interval 2s --health-timeout 2s --health-retries 30
     env:
       BLACKBOX_TEST_PG_OWNER_DSN: postgres://bb_owner:ci-only-not-a-secret@127.0.0.1:5432/blackbox?sslmode=disable

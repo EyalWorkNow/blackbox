@@ -2,7 +2,7 @@
 
 - Date: 2026-11-29 · Author: Claude (BE, workstream A) · Branch `data/grant-lifecycle` (based on main 3ae5533 = DATA-04 squash)
 - Evidence level: **ADVERSARIAL_TESTED** (local: PostgreSQL 18.7 + RustFS 1.0.6). Not AI-reviewed by a second agent. Not HUMAN_REVIEWED (OPEN-003).
-- Acceptance: *A grant inserted or edited directly in the main database does not authorize a key release; expiry uses the DB clock; restore replays creation in seq order.*
+- Acceptance: *A grant inserted or edited directly in the main database does not authorize a key release; a grant expired by either the DB or the host clock is denied (revised in review R1; originally DB clock only); restore replays creation in seq order.*
 - Design and limits: `docs/security/revocation-recovery.md` §7. Guarantees: `docs/security/data-guarantees.md` §3a.
 
 ## What changed
@@ -79,3 +79,55 @@ personal-data pre-commit check: clean (run before each commit, blocking).
 - RR-1 lives in `docs/security/residual-risks.md` on the unmerged plan branch; proposed text in `revocation-recovery.md` §7.7.
 - The ledger writer credential is now a trust root for grant creation: it must not be held by a DBA (INFRA/OPS).
 - POOL (`pool/vertical-slice`) inserts asset grants directly as `bb_app` (`internal/pool/catalog.go`). After this merges that path gets 42501 and must use `CreateGrantTx`. Its room grants inserted by owner SQL functions become pending rows and need `AdoptGrant` if they ever enter a decision.
+
+## Independent review round 1 (PR #21 at baceb15) → fixes
+Branch merged with `origin/main` first (e8e88c2, no rebase). Every fix has a test that fails without it.
+
+| Finding | Fix | Test | Mutation (applied, run, reverted) |
+|---|---|---|---|
+| F1 HIGH (pre-existing since DATA-04): the main DB held the key that authenticates the ledger's decision answers | Split keys: **receipt** key (entries; main DB and reconciler) and **state** key (`ledger_target_state`; ledger DB and decision process only; `ledger.SetStateKey`, `Store.StateKey`, `BBKD_LEDGER_STATE_KEY`). Equal keys are refused by the ledger and by `TargetState` | `TestGrantReviewR1/F1`: an answer forged with the main DB's key is accepted by a verifier keyed like before the fix (control), and rejected now (`target-state answer not authentic`) | R1: verify answers with `Key` → F1 fails |
+| F2 MED-HIGH: a grant bound the membership id, not the person | Digest v2 includes the grantee's (issuer, subject), length-framed, in SQL and Go. `bb.grantee`; `AccessAllowedAs` binds the token identity (bbkasdecide) | F2: `memberships.subject_id` re-pointed and `bb.subjects.subject` edited → DB alone ALLOW → AccessAllowed DENY, AccessAllowedAs(attacker) DENY | R2: identity removed from both digests → F2 fails. R2b: `AccessAllowedAs` ignores the token identity → F2 fails |
+| F3 MED: expiry judged by a DB clock the DBA controls; unqualified `now()` | Expired by **either** clock denies (max of DB and host clock). `pg_catalog.now()`; `search_path` pinned in the decision transaction | `TestGrantClockSkew`: 4 host/expiry cases + role `search_path` with a shadowing `evil.now()` | R3a: DB clock only → `host 2h AHEAD, expiry in 1h…: allowed=true, want false`. R3b: host clock only → `host 2h BEHIND…: allowed=true` and the `shadowed now()` case. R3c: pin + qualification removed → `shadowed now(): allowed=true` |
+| F4 MED: `AdoptGrant` could bless forged rows | `legacy` flag set only by 0006, immutable; non-legacy rows can be created only in the transaction that inserted them (`staged_xact` from the trigger); legacy adoption requires active targets and an unexpired grant | F4 (forged pending row: owner and app adoption refused, 0 ledger entries); `TestGrantLegacyMigration` (real 0001-0005 → rows → 0006: existing row legacy, later insert not, flag immutable even for the superuser with triggers on) | R4a: staged-xact check removed → F4 fails. R4b: legacy preconditions removed → `legacy row of a removed member: want ErrWrongState, got <nil>` |
+| F5 LOW-MED: an append error with a server-side commit was not abandoned | An append error on a creation is an unknown outcome → abandon | F5 | R5 → `append error on create must be an unknown outcome…` |
+| F6 LOW: the Go digest was not compared at creation | `createGrantTx` recomputes in Go and refuses a mismatch before the ledger | F6 (owner replaces `bb.grant_row_digest`: refused, 0 new ledger entries) | R6 → F6 fails |
+| F7 info | Documented: room state not checked, room grants not decided, policy content not in the digest (POLICY-02) | — | — |
+
+Migration 0006 was **edited in place** (not 0007): it is not on main yet, and every test builds a fresh database. Any database that already applied the earlier 0006 (POOL's local runs) must be recreated. `Migrate` refuses a changed checksum, so this fails loudly, not silently.
+
+Also changed:
+- `bbkasdecide bootstrap` creates its seed grants through `CreateGrantTx`; the earlier direct INSERT left them pending, which would have broken `make ent-demo`.
+- `serve` needs `BBKD_LEDGER_STATE_KEY`, no longer the receipt key.
+- `up.sh` generates `BB_LEDGER_STATE_KEY`; `compose.yaml` and `down.sh` were updated.
+
+**`make ent-demo` was NOT run.** On main its ports (18100-18199) and container names (`bb-ent-*`) are hard-coded, with no `BB_ENT_NAME`/`BB_ENT_PORT_BASE` overrides, so a run could collide with other agents. Its Go side is covered by `go test ./services/control/cmd/bbkasdecide` and `make lint`.
+
+Run after the fixes:
+```
+make integration IT=bb-a-it IT_PG_PORT=56032 IT_S3_PORT=56034 IT_ARGS='-race'
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/db 75.698s   (all packages ok, no DATA RACE)
+make lint → clean · make test → all ok
+```
+personal-data pre-commit check: clean
+
+## Independent re-review (PR #21 at a21e3bf) → round 2
+F1, F3, F5 and F6 were confirmed fixed.
+
+| Finding | Fix | Test | Mutation |
+|---|---|---|---|
+| F4 PARTIAL: `AdoptGrant` was callable forever; a trigger-disabling role could flag rows legacy | The `legacy` column is replaced by `bb.grant_legacy_ids`, filled once by 0006 and unwritable for every role while triggers are on. New kind `grant.adopt`, valid only for those ids. One-shot `tenant.adoption_close` (`CloseAdoption`, privileged): the DB refuses later adoptions, and `ledgerPermits` denies any adoption recorded after the close | `TestGrantReviewR1/F4…` (forged pending row refused; removed and expired legacy rows refused; close refused for the app; adoption after close refused before the ledger; superuser reopens the window in the DB and adopts → DB alone ALLOW → decision DENY); `TestGrantLegacyMigration` (INSERT/DELETE/UPDATE/TRUNCATE of the legacy set → 42501 even for the superuser with triggers on); `TestLedgerPermits` (4 new cases) | R7 close ignored by `ledgerPermits` → F4 fails + `adopted after the adoption window closed: got true want false`. R8 DB close check removed → `adoption after close must be refused before the ledger: <nil>`. R9 legacy-set check removed → F4 forged-row subtest fails |
+| N1 LOW: an adoption retry after a lost commit appended a second create → permanent deny | `AdoptGrant` reuses an existing `grant.adopt` entry with the same digest (`Store.Find`; the DB verifies the receipt MAC) | `TestGrantReviewR1/N1` | R10 always append → `retry must reuse the first entry: 2 adoption entries` |
+| F2(a) MED: a membership re-pointed **before** creation is bound into the ledger | **Documented as a residual, not fixed** (revocation-recovery.md §7.3 item 10; data-guarantees §3a). A `membership.create` kind would require ledgering every membership insert across IAM, fixtures, bootstrap and POOL: IAM-03 scope. The design is written down | — | — |
+| `AccessAllowed` misuse | Documented in code and docs as NOT for key release; key release must use `AccessAllowedAs` (bbkasdecide does). API kept, not renamed, for POOL | — | — |
+
+Test updates in this round:
+- The catalog tripwire now counts `bb.grant_legacy_ids` (no app access).
+- The ledger-clock subtest replays a `grant.adopt`, not a `grant.create`, into a legacy row.
+
+Migration 0006 was edited in place again (still not on main).
+
+Full run after round 2: `make integration … IT_ARGS='-race'` → `ok …/internal/db 73.373s`, all packages ok, no data race.
+
+**Flaky observation, not reproduced:** in one earlier full `-race` run (that run also had the catalog failure fixed above), `TestDeletionLifecycle/concurrent_legal_hold_and_purge` failed once. I did not capture its message. It passed in the next 2 full runs and in 90 isolated iterations (`-count=6`, 15 races each). It is recorded as open; I cannot attribute it.
+
+personal-data pre-commit check: clean
