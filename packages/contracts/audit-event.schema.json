@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blackbox.invalid/schemas/audit-event.json",
+  "title": "AuditEvent",
+  "description": "Master plan AUDIT-01 fields. Must never carry secrets, keys, tokens or plaintext; free-form strings are length-bounded and additionalProperties is false so new fields require a contract change.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["event_id", "schema_version", "occurred_at", "tenant_id", "actor", "action", "target", "decision", "correlation_id"],
+  "properties": {
+    "event_id": { "type": "string", "format": "uuid" },
+    "schema_version": { "const": 1 },
+    "occurred_at": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "tenant_id": { "type": "string", "format": "uuid" },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "enum": ["user", "service_account", "guest", "system", "support"] },
+        "id": { "type": "string", "format": "uuid" },
+        "device_id": { "type": "string", "format": "uuid" }
+      }
+    },
+    "action": { "type": "string", "pattern": "^[a-z_]+\\.[a-z_]+$", "maxLength": 64 },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "enum": ["asset", "asset_version", "grant", "device", "room", "invitation", "policy", "membership", "tenant", "job", "service_account"] },
+        "id": { "type": "string", "format": "uuid" }
+      }
+    },
+    "decision": { "enum": ["allow", "deny", "n/a"] },
+    "reason_code": { "type": "string", "pattern": "^[A-Z_]+$", "maxLength": 64 },
+    "policy_version": { "type": "integer", "minimum": 0 },
+    "correlation_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+  }
+}

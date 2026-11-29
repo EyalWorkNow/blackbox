@@ -1,0 +1,9 @@
+# Single human owner today (product owner holds all human roles; see docs/work/roles.md).
+# Security-sensitive paths are listed separately so a second reviewer can be added
+# without restructuring when SEC/QA humans join.
+*                          @hh3466-byte
+/packages/contracts/       @hh3466-byte
+/services/control/         @hh3466-byte
+/.github/                  @hh3466-byte
+/docs/security/            @hh3466-byte
+/docs/adr/                 @hh3466-byte

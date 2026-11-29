@@ -1,0 +1,4 @@
+# FOUND-02 pin, used by apps/desktop (Tauri) from DESKTOP-01.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

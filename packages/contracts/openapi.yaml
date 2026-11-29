@@ -1,0 +1,78 @@
+openapi: 3.0.3
+info:
+  title: BLACKBOX Control API
+  version: 0.1.0
+  description: |
+    Skeleton contract (FOUND-04). Only /healthz is implemented. Resource routes from
+    master-plan "Cross-cutting API contract" are added by their owning work packages
+    (API-01 completes this document). Tenant is never taken from headers; it is derived
+    from verified membership. Inaccessible resources return NOT_FOUND where
+    enumeration is a risk.
+servers:
+  - url: /v1
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      security: []
+      responses:
+        "200":
+          description: Process is up (not a dependency readiness signal).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                additionalProperties: false
+                properties:
+                  status: { type: string, enum: [ok] }
+        default:
+          $ref: "#/components/responses/Error"
+components:
+  responses:
+    Error:
+      description: Standard error. Message is fixed per code; internal reasons are never returned.
+      headers:
+        X-Correlation-ID:
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    ErrorCode:
+      type: string
+      enum:
+        - AUTH_REQUIRED
+        - ACCESS_DENIED
+        - DEVICE_UNAPPROVED
+        - POLICY_EXPIRED
+        - UNSUPPORTED_FORMAT
+        - QUARANTINED
+        - CONFLICT
+        - QUOTA_EXCEEDED
+        - DEPENDENCY_UNAVAILABLE
+        - NOT_FOUND
+        - INVALID_REQUEST
+        - INTERNAL
+    Error:
+      type: object
+      required: [code, message, correlation_id]
+      additionalProperties: false
+      properties:
+        code: { $ref: "#/components/schemas/ErrorCode" }
+        message: { type: string }
+        correlation_id: { type: string }
+    Cursor:
+      description: Opaque, tenant-bound pagination cursor. Clients must not parse it.
+      type: string
+    IdempotencyKey:
+      description: Scoped to tenant, actor and operation. Same key with a different payload is CONFLICT.
+      type: string
+      minLength: 16
+      maxLength: 128
+  securitySchemes:
+    oidc:
+      type: openIdConnect
+      openIdConnectUrl: https://idp.invalid/.well-known/openid-configuration
+security:
+  - oidc: []

@@ -1,0 +1,64 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Required check. Linux runs the full gate; Windows proves the first-class
+  # desktop target compiles and passes the same unit/contract tests.
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: verify module graph
+        run: go mod verify
+      - name: lint
+        if: runner.os == 'Linux'
+        run: make lint
+      - name: test
+        shell: bash
+        run: go test -count=1 ./...
+      - name: race test
+        if: runner.os == 'Linux'
+        run: go test -count=1 -race ./...
+      - name: vulnerabilities
+        if: runner.os == 'Linux'
+        run: make vuln
+      - name: smoke (real binary)
+        if: runner.os == 'Linux'
+        run: make smoke
+      - name: build windows binary
+        if: runner.os == 'Windows'
+        shell: bash
+        run: go build -trimpath -o bin/control.exe ./services/control/cmd/control
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      # Built from source with checksum-db verification; no third-party action.
+      - name: gitleaks (full history)
+        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --exit-code 1 .

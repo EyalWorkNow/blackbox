@@ -1,0 +1,14 @@
+/bin/
+*.exe
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+node_modules/
+target/
+.DS_Store
+coverage.out
