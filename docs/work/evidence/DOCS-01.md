@@ -39,7 +39,7 @@ grep -rliE 'minio|hashicorp' (code and manifests, all branches)  # no matches
 Web pages read: snow README, Virtru IP page, HashiCorp BSL page and BIS mass-market page. The URLs are cited in the documents.
 
 ## Pre-commit check
-`git diff --cached | grep -nE '/Users/|eyalatiya|hh3466|@gmail' && echo STOP` printed nothing.
+The personal-data grep from the agent brief was run on the staged diff. Its only match was the line quoting the grep pattern itself; that line was removed in a follow-up commit (see the PR body).
 
 ## Not done / limitations
 - No test was re-run for the review-package evidence index. Its results are quoted from each PR's own evidence files.
