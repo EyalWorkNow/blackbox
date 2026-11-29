@@ -56,35 +56,57 @@ type Lifecycle struct {
 	afterAppend func() error // test hook: simulate a failure between ledger append and commit
 }
 
-// Op applies one tracked change. Returns "change" or "noop" as decided under the lock.
+// Op applies one tracked change in its own tenant transaction.
+// Returns "change" or "noop" as decided under the lock.
 func (l Lifecycle) Op(ctx context.Context, tenant, kind, target, detail string) (string, error) {
 	var res string
 	appended := false
-	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, kind, target, detail).Scan(&res); err != nil {
-			return err
-		}
-		e, err := l.Ledger.Append(ctx, tenant, kind, target, detail)
-		if err != nil {
-			return fmt.Errorf("ledger append: %w", err)
-		}
-		appended = true
-		if l.afterAppend != nil {
-			if err := l.afterAppend(); err != nil {
-				return err
-			}
-		}
-		var applied string
-		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`,
-			e.Seq, kind, target, detail, e.At, e.MAC).Scan(&applied); err != nil {
-			return err
-		}
-		return nil
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) (err error) {
+		res, appended, err = l.opTx(ctx, tx, tenant, kind, target, detail)
+		return err
 	})
 	if err != nil && appended {
 		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
 	}
 	return res, mapLifecycleErr(err)
+}
+
+// OpTx applies one tracked change inside the caller's transaction, which must
+// already be scoped to tenant (Scoper.InTenant). Use it so an authorization
+// check and the change see the same snapshot and locks.
+//
+// Rule: do every check BEFORE calling OpTx and nothing fallible after it. Once
+// OpTx has appended, the entry is in the ledger: if the caller's transaction
+// then rolls back, the change still takes effect through reconciliation (and
+// denies immediately via AccessAllowed) — the same "unknown outcome" as
+// ErrOutcomeUnknown. TestOpTxIsAtomicWithCallerWork pins this behaviour.
+func (l Lifecycle) OpTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, detail string) (string, error) {
+	res, appended, err := l.opTx(ctx, tx, tenant, kind, target, detail)
+	if err != nil && appended {
+		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
+	}
+	return res, mapLifecycleErr(err)
+}
+
+func (l Lifecycle) opTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, detail string) (res string, appended bool, err error) {
+	if err = tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, kind, target, detail).Scan(&res); err != nil {
+		return "", false, err
+	}
+	e, err := l.Ledger.Append(ctx, tenant, kind, target, detail)
+	if err != nil {
+		return "", false, fmt.Errorf("ledger append: %w", err)
+	}
+	if l.afterAppend != nil {
+		if err := l.afterAppend(); err != nil {
+			return "", true, err
+		}
+	}
+	var applied string
+	if err := tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`,
+		e.Seq, kind, target, detail, e.At, e.MAC).Scan(&applied); err != nil {
+		return "", true, err
+	}
+	return res, true, nil
 }
 
 func micros(t time.Time) string { return strconv.FormatInt(t.UnixMicro(), 10) }
@@ -161,11 +183,103 @@ func (l Lifecycle) DeleteObject(ctx context.Context, tenant, version string, sto
 	return l.Op(ctx, tenant, ledger.ObjectDeleted, version, "")
 }
 
-// AccessAllowed is the minimal decision for the KAS path (POLICY-02 extends it).
-// ErrAuthzPending means: not reconciled, restored, or stale — deny.
-func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (ok bool, err error) {
-	err = l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3)`, asset, membership, action).Scan(&ok)
+// AccessAllowed is the decision for the KAS path (POLICY-02 extends it). It
+// allows only if BOTH hold:
+//  1. the main database allows (bb.access_allowed: reconciled, same database,
+//     fresh; active tenant, asset, membership, unrevoked unexpired grant), and
+//  2. the revocation ledger — queried online, nonce-bound and MACed — records
+//     no revocation of that tenant, asset, membership or of every candidate grant.
+//
+// (2) is what makes a rolled-back main database harmless: a same-disk
+// snapshot, pg_restore into the same database, a partial restore or a clone
+// can resurrect rows, but not the ledger's entries. Ledger unreachable or
+// answer not authentic → ErrAuthzPending (deny). Not covered: a rollback of
+// the main database AND the ledger together (docs/security/revocation-recovery.md).
+func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (bool, error) {
+	// Facts are matched by string: only the canonical lowercase form is accepted
+	// (PostgreSQL would also accept upper-case, braced or hyphen-less ids, which
+	// would silently never match the ledger's canonical ids).
+	for _, id := range []string{tenant, asset, membership} {
+		if !uuidRe.MatchString(id) {
+			return false, errors.New("db: ids must be canonical lowercase UUIDs")
+		}
+	}
+	var dbOK bool
+	var grants []string
+	var dbNow time.Time
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3), now()`, asset, membership, action).Scan(&dbOK, &dbNow); err != nil || !dbOK {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT id::text FROM bb.grants WHERE asset_id = $1 AND membership_id = $2
+			AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND $3 = ANY (actions)`, asset, membership, action)
+		if err == nil {
+			grants, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		}
+		return err
 	})
-	return ok, mapLifecycleErr(err)
+	if err != nil || !dbOK {
+		return false, mapLifecycleErr(err)
+	}
+	_, facts, err := l.Ledger.TargetState(ctx, append([]string{tenant, asset, membership}, grants...))
+	if err != nil {
+		return false, fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
+	}
+	return ledgerPermits(facts, tenant, asset, membership, grants, dbNow), nil // the DB clock, same as its own expiry check
+}
+
+// ledgerPermits evaluates the ledger's facts (in seq order) for one decision.
+// Anything unexpected denies.
+func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants []string, now time.Time) bool {
+	revoked := map[string]bool{}
+	expiry := map[string]int64{}
+	assetGone, purged, offboarded, removed := false, false, false, false
+	member := ""
+	for _, f := range facts {
+		if f.TenantID != tenant {
+			return false
+		}
+		switch f.Kind {
+		case ledger.TenantOffboard:
+			offboarded = true
+		case ledger.AssetTombstone:
+			assetGone = f.TargetID == asset || assetGone
+		case ledger.AssetPurge:
+			if f.TargetID == asset {
+				assetGone, purged = true, true
+			}
+		case ledger.AssetRestore:
+			if f.TargetID == asset && !purged {
+				assetGone = false
+			}
+		case ledger.MembershipState:
+			if f.TargetID == membership {
+				member = f.Detail
+				removed = removed || f.Detail == "removed" // permanent, whatever follows
+			}
+		case ledger.GrantRevoke:
+			revoked[f.TargetID] = true
+		case ledger.GrantExpiry:
+			us, err := strconv.ParseInt(f.Detail, 10, 64)
+			if err != nil {
+				return false
+			}
+			if e, ok := expiry[f.TargetID]; !ok || us < e {
+				expiry[f.TargetID] = us // the shortest expiry ever recorded wins
+			}
+		case ledger.AssetHold, ledger.AssetRetention, ledger.DeviceState, ledger.ObjectDeleted:
+			// no effect on this decision
+		default:
+			return false
+		}
+	}
+	if offboarded || assetGone || removed || (member != "" && member != "active") {
+		return false
+	}
+	for _, g := range grants {
+		if e, ok := expiry[g]; !revoked[g] && (!ok || e > now.UnixMicro()) {
+			return true
+		}
+	}
+	return false
 }

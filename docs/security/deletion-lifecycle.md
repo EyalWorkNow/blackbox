@@ -73,6 +73,7 @@ Nothing in this lifecycle deletes rows: no DELETE privilege for the app, asset r
 | After a correct reconcile | revoked grant, removed membership, revoked device, tombstoned asset, purged asset all stay revoked/deleted; a hold placed after the backup is restored; a never-revoked grant still works (positive control) |
 
 **Limits (stated precisely):**
+- **Superseded for key release by the online revocation authority (`revocation-recovery.md`):** every decision now consults the ledger, so a same-fingerprint restore cannot resurrect access. The bounded-staleness description below still applies to the main DB's own `authz_ready` layer.
 - A restore that keeps the fingerprint (a block-level disk snapshot of the same database, same timeline) is **not** detected instantly. It is closed only when the restored `reconciled_at` is older than `max_staleness`. So the guarantee is: such a restore never serves decisions from pre-restore state for longer than `max_staleness` after the snapshot's last reconcile time. Operators must still run the restore runbook (stop the service, reconcile, start).
 - During normal operation the same `max_staleness` bounds how long a DB-commit failure after a ledger append can go un-applied. Live revocations take effect at commit; they are not delayed by this.
 - The application holds ledger *writer* credentials, so a compromised application can append arbitrary valid requests. They are recorded, MACed and auditable, but a recorded "restore" re-exposes the asset. The ledger makes changes **complete and tamper-evident; it does not authorize them.** Authorization of who may restore or suspend is POLICY/ADMIN work. The ledger owner credentials and the MAC key are privileged secrets (KMS at INFRA).
@@ -91,7 +92,7 @@ Nothing in this lifecycle deletes rows: no DELETE privilege for the app, asset r
 - **Key lifecycle** (rotation, custody, destruction records) is CRYPTO-03/04. This document makes no claim about it.
 
 ## 6. Not built yet (downstream)
-- A cross-tenant scheduler that finds due purges (needs a sanctioned cross-tenant role like the outbox relay; OPS).
+- ~~Cross-tenant purge scheduler~~ **done** (`0005_purge_scheduler.sql`, `scheduler.go`, `TestPurgeScheduler`). A dedicated listing role sees 6 lifecycle columns of all tenants and nothing else. Each purge still goes through the ledger and is re-validated under the lock. It has `Max` and `DryRun` and is idempotent. Still open: running it on a schedule (OPS), and alerting on `Failed`.
 - Storage reconciliation of orphans, e.g. after `confirm_object_deleted` was called without a real delete (STORAGE-04).
 - A dedicated storage-worker role. Today `bb_app` may append `version.object_deleted` without deleting, so a compromised app could leave an orphan. That is not exposure: the decision function denies it.
 - Storage keys are `<tenant_id>/<object_key>`, derived by the DB under RLS. The upload path (STORAGE-01) must write the same layout.

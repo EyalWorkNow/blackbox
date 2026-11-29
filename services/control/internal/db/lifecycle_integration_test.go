@@ -890,3 +890,78 @@ func TestLifecycleReviewRound1(t *testing.T) {
 		}
 	})
 }
+
+func TestOpTxIsAtomicWithCallerWork(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	asset, _, _ := l.newAsset(t, a, 0)
+	boom := errors.New("authorization check failed after the change")
+	err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+		if _, err := l.app.OpTx(ctx, tx, a.id, ledger.AssetTombstone, asset, ""); err != nil {
+			return err
+		}
+		return boom // caller aborts: the change must roll back with its transaction
+	})
+	if !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if st, _ := l.state(t, a.id, asset); st != "active" {
+		t.Fatalf("change survived the caller's rollback: %s", st)
+	}
+	// The entry is in the ledger (append happened): replay applies it, deny-biased and documented.
+	if !strings.Contains(strings.Join(l.ledgerKinds(t, asset), ","), "asset.tombstone") {
+		t.Fatal("expected the appended entry in the ledger")
+	}
+	if ok, err := l.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); ok || err != nil {
+		t.Fatalf("ledger-recorded tombstone must already deny: %v %v", ok, err)
+	}
+}
+
+// Codex P1 on #7: a tombstone REPLAYED onto a backup where the asset is still
+// active must keep the tenant's grace period (purge_after = tombstone time +
+// tombstone_retention), so reconciliation can never make a purge due early.
+func TestReplayedTombstoneKeepsGracePeriod(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	l.asOwner(t, a.id, `UPDATE bb.tenants SET tombstone_retention='30 days' WHERE id=$1`, a.id)
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	asset, _, _ := l.newAsset(t, a, 0)
+	backup := l.dbName + "_gbk"
+	t.Cleanup(func() {
+		for _, d := range []string{backup, l.dbName + "_gold"} {
+			_, _ = l.super.Exec(ctx, "DROP DATABASE IF EXISTS "+d+" WITH (FORCE)")
+		}
+	})
+	mustExec(t, l.super, fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='%s' AND pid<>pg_backend_pid()`, l.dbName))
+	mustExec(t, l.super, fmt.Sprintf(`CREATE DATABASE %s TEMPLATE %s`, backup, l.dbName))
+	l.resetPools()
+	if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, l.super, fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('%s','%s') AND pid<>pg_backend_pid()`, l.dbName, backup))
+	mustExec(t, l.super, fmt.Sprintf(`ALTER DATABASE %s RENAME TO %s_gold`, l.dbName, l.dbName))
+	mustExec(t, l.super, fmt.Sprintf(`ALTER DATABASE %s RENAME TO %s`, backup, l.dbName))
+	l.resetPools()
+	if life, _ := l.state(t, a.id, asset); life != "active" {
+		t.Fatalf("test setup: backup should hold the asset as active, got %s", life)
+	}
+	if _, err := l.rec.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var life string
+	var grace bool
+	l.query(t, a.id, []any{&life, &grace}, `SELECT lifecycle, purge_after = tombstoned_at + interval '30 days' AND purge_after > now() + interval '29 days' FROM bb.assets WHERE id=$1`, asset)
+	if life != "tombstoned" || !grace {
+		t.Fatalf("replayed tombstone: lifecycle=%s, grace period kept=%v", life, grace)
+	}
+	if _, err := l.app.BeginPurge(ctx, a.id, asset); err == nil {
+		t.Fatal("purge must not be due right after a replayed tombstone")
+	}
+}

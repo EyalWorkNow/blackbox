@@ -74,3 +74,42 @@ See `deletion-lifecycle.md` §4 limits and §6. Main items:
 | Hold race test accepted any error | Low | requires `ErrWrongState` | race test | — |
 
 Post-redesign run: `make integration` → `ok github.com/EyalWorkNow/blackbox/services/control/internal/db 11.573s` (all packages ok).
+
+## Freshness requirement (master directive §9) → online revocation authority
+Design and matrix: `docs/security/revocation-recovery.md`.
+```
+$ make integration IT_ARGS="-v -run 'TestRevocationAuthority'"
+restored DB alone: ALLOW (fingerprint unchanged, reconciled recently) — the pre-authority 60 s gap
+with the online revocation authority: DENY
+306 decisions started after revocation returned: 0 released a key
+KNOWN LIMITATION reproduced: joint rollback of DB+ledger resurrects the revoked grant (needs an external anchor)
+--- PASS: TestRevocationAuthority (1.74s)   (6 subtests)
+```
+Mutations:
+- **R8** (authority not consulted) → `RESURRECTED: key release allowed after same-database restore`, plus the partial-restore and phantom cases.
+- **R9** (grant.revoke fact ignored) → `TestLedgerPermits: grant revoked: got true want false`.
+
+Full suite after the change: `ok …/internal/db 25.166s`, and `make ci` green.
+
+## Multi-tenant purge scheduler
+`make integration IT_ARGS="-run TestPurgeScheduler"` → ok. The test covers:
+- 2 due assets across 2 tenants are started.
+- Held, not-due and live assets are untouched.
+- Dry run changes nothing.
+- `Max=1` caps a run.
+- A second run is a no-op.
+- A hold placed after listing is honoured by the database.
+
+The listing role is refused (42501) on: other columns, other tables, UPDATE, the ledger key, and `apply_entry`.
+
+Mutations:
+- **R10** (full SELECT for the role) → `SELECT owner_id … want 42501, got ""`.
+- **R11** (guard not widened) → `due=[]`.
+
+## AI review round 2 (revocation authority + scheduler)
+See `docs/security/revocation-recovery.md` §6:
+- 2 High, 2 Med and 2 Low reported.
+- H1 verified as a DoS, not a forgery. H2 was a real fail-open. Both are fixed, with tests and mutations.
+- M1 is out of model (RR-1) and documented.
+
+Suite: `ok …/internal/db 26.785s`. `make ci` green.
