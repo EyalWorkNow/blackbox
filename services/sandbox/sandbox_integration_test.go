@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -54,6 +55,8 @@ type itEnv struct {
 	victimPID, abstrct string
 	mech               string
 	landlockReport     string
+	listenHost         string
+	sources            []netip.Prefix
 }
 
 func dockerArch(t *testing.T) string {
@@ -98,6 +101,9 @@ func newITEnv(t *testing.T) *itEnv {
 	} else {
 		e.base = t.TempDir()
 	}
+	// The launcher's binary directory and its parents must not be group/world-writable
+	// (validateBinary); t.TempDir follows the umask, which is 002 on some hosts.
+	must(t, os.Chmod(e.base, 0o755))
 	// Allowlisted roots: workspaces under wsroot, read-only mounts under bin.
 	wsRoot := filepath.Join(e.base, "wsroot")
 	e.ws, e.outside = filepath.Join(wsRoot, "ws"), filepath.Join(e.base, "outside")
@@ -107,6 +113,8 @@ func newITEnv(t *testing.T) *itEnv {
 			t.Fatal(err)
 		}
 	}
+	must(t, os.Chmod(bin, 0o755))
+	must(t, os.Chmod(wsRoot, 0o755))
 	// The agent runs as uid 65534; the workspace is the only directory it may write.
 	if err := os.Chmod(e.ws, 0o777); err != nil {
 		t.Fatal(err)
@@ -132,16 +140,23 @@ func newITEnv(t *testing.T) *itEnv {
 	listenHost := "127.0.0.1"
 	e.docker = &Docker{Prefix: itPrefix, InitBinary: filepath.Join(bin, "bbinit"), RelayBinary: filepath.Join(bin, "bbfwd"),
 		Roots: Roots{Workspace: []string{wsRoot}, ReadOnly: []string{bin}}}
+	// Broker.Sources: the addresses the relay's connections arrive from. On macOS, Lima
+	// forwards the VM's connections to the host's loopback; on Linux they come from the
+	// bridge subnet.
 	if runtime.GOOS == "darwin" {
 		e.hostAddr = "192.168.5.2" // Lima's address for the macOS host (host.lima.internal)
+		e.sources = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
 	} else {
-		out, err := exec.Command("docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}").Output()
+		out, err := exec.Command("docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}} {{(index .IPAM.Config 0).Subnet}}").Output()
 		if err != nil {
 			t.Fatal(err)
 		}
-		listenHost = strings.TrimSpace(string(out))
+		f := strings.Fields(string(out))
+		listenHost = f[0]
 		e.hostAddr = listenHost
+		e.sources = []netip.Prefix{netip.MustParsePrefix(f[1])}
 	}
+	e.listenHost = listenHost
 	// The relay dials an IP: engines map "host-gateway" differently (Colima maps it to the
 	// macOS host even when the test runs inside the VM).
 	e.docker.BrokerTarget = net.JoinHostPort(e.hostAddr, brokerPort)
@@ -213,11 +228,12 @@ func newITEnv(t *testing.T) *itEnv {
 	if e.token, err = NewSessionToken(); err != nil {
 		t.Fatal(err)
 	}
+	e.broker.Sources = e.sources
 	must(t, e.broker.Serve(bln, e.token))
 	t.Cleanup(func() { e.broker.Close() })
 
 	ctx := context.Background()
-	if err := e.docker.ensureEmptyImage(ctx); err != nil {
+	if _, err := e.docker.ensureEmptyImage(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if e.mech, err = e.docker.Mechanism(ctx); err != nil {
@@ -502,13 +518,12 @@ func addFlags(extra ...string) func([]string) []string {
 // noInit removes bbinit: no --entrypoint override and no bbinit arguments, so the image
 // (which has no entrypoint) runs the agent argv directly.
 func (e *itEnv) noInit(a []string) []string {
-	a = removeFlag("--entrypoint", initPath)(a)
-	img := e.docker.emptyImage()
-	for i, v := range a {
-		if v == img {
-			for j := i + 1; j < len(a); j++ {
+	for i := 0; i+2 < len(a); i++ {
+		if a[i] == "--entrypoint" && a[i+1] == initPath {
+			img := a[i+2] // the checked image ID follows the entrypoint override
+			for j := i + 3; j < len(a); j++ {
 				if a[j] == "--" {
-					return append(append([]string{}, a[:i+1]...), a[j+1:]...)
+					return append(append(append([]string{}, a[:i]...), img), a[j+1:]...)
 				}
 			}
 		}
@@ -666,5 +681,44 @@ func TestHostileImages(t *testing.T) {
 		t.Errorf("tampered empty image accepted: %v", err)
 	} else {
 		t.Logf("tampered empty image refused: %v", err)
+	}
+}
+
+// TestBrokerFloodWhileRelayWorks holds more silent connections to the broker than it has
+// pending-handshake slots, from the launcher host (a client that is not the relay), and
+// checks the sandbox's relay still gets through.
+func TestBrokerFloodWhileRelayWorks(t *testing.T) {
+	e := newITEnv(t)
+	var stalled []net.Conn
+	defer func() {
+		for _, c := range stalled {
+			c.Close()
+		}
+	}()
+	for i := 0; i < 3*maxPendingHandshakes; i++ {
+		c, err := net.Dial("tcp", net.JoinHostPort(e.listenHost, brokerPort))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stalled = append(stalled, c)
+	}
+	time.Sleep(300 * time.Millisecond) // let the accept loop register them
+	t.Logf("broker sources %v; holding %d silent connections from %s; evicted so far=%d", e.sources, len(stalled), stalled[0].LocalAddr(), countEvents(e.broker, "connection_evicted"))
+	o := e.run(e.docker, itCase{name: "broker.allowed-under-flood", args: []string{"broker", "http://upstream/v1/whoami"}})
+	if o.got != allowed || !strings.Contains(o.out, `authorized\":true`) {
+		t.Fatalf("relay locked out by the flood: %v %s", o.got, o.out)
+	}
+	ev := countEvents(e.broker, "connection_evicted")
+	den := 0
+	for _, l := range e.broker.Audit() {
+		if strings.Contains(l, "source not allowed") {
+			den++
+		}
+	}
+	t.Logf("relay under flood: %s; flood connections evicted=%d, refused by Broker.Sources=%d", o.out, ev, den)
+	// Every silent connection beyond the pending table must have been dealt with by one of
+	// the two mechanisms (which one depends on the source address the platform presents).
+	if ev+den < len(stalled)-maxPendingHandshakes {
+		t.Errorf("flood not contained: evicted=%d + refused=%d < %d", ev, den, len(stalled)-maxPendingHandshakes)
 	}
 }

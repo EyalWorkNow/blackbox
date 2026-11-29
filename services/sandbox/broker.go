@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
@@ -55,7 +56,11 @@ func (a AllowList) Verify(capability, operation, resource string) error {
 }
 
 // Secret is held only in broker memory. String() never reveals it.
-type Secret struct{ b []byte }
+type Secret struct {
+	b       []byte
+	once    sync.Once
+	needles [][]byte
+}
 
 // NewSecret wraps a credential value. The caller should drop its own copy.
 func NewSecret(v string) *Secret { return &Secret{b: []byte(v)} }
@@ -80,6 +85,11 @@ func (s *Secret) Reveal() string { return string(s.b) }
 // so the secret is found inside a longer base64 blob). This is best-effort detection, not
 // a guarantee: a split, hashed, encrypted or otherwise transformed secret passes.
 func (s *Secret) Encodings() [][]byte {
+	s.once.Do(func() { s.needles = s.encodings() })
+	return s.needles
+}
+
+func (s *Secret) encodings() [][]byte {
 	var out [][]byte
 	add := func(b string) { out = append(out, []byte(strings.ToLower(b))) }
 	for _, v := range [][]byte{s.b, append([]byte("Bearer "), s.b...)} {
@@ -107,15 +117,15 @@ func (s *Secret) Encodings() [][]byte {
 var jsonUnicode = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
 
 // reflects reports whether body or header contain any encoding of the secret, also after
-// undoing JSON \u escapes, HTML entities and URL escaping.
+// undoing JSON \u and \/ escapes, HTML entities and URL escaping.
 func (s *Secret) reflects(parts ...[]byte) bool {
 	var hay [][]byte
 	for _, p := range parts {
 		hay = append(hay, p)
-		hay = append(hay, jsonUnicode.ReplaceAllFunc(p, func(m []byte) []byte {
+		hay = append(hay, bytes.ReplaceAll(jsonUnicode.ReplaceAllFunc(p, func(m []byte) []byte {
 			n, _ := strconv.ParseUint(string(m[2:]), 16, 32)
 			return []byte(string(rune(n)))
-		}))
+		}), []byte(`\/`), []byte("/")))
 		hay = append(hay, []byte(html.UnescapeString(string(p))))
 		if u, err := url.QueryUnescape(string(p)); err == nil {
 			hay = append(hay, []byte(u))
@@ -147,6 +157,10 @@ const (
 
 // Broker is the Network broker: an HTTP proxy that is the sandbox's only way out.
 type Broker struct {
+	// Sources, if set before Serve, is the only set of client addresses admitted (e.g. the
+	// relay's bridge subnet). Others are closed before any handshake.
+	Sources []netip.Prefix
+
 	routes  map[string]Route
 	auth    Authorizer
 	client  *http.Client
@@ -266,9 +280,27 @@ type sessionListener struct {
 	done  chan struct{}
 	once  sync.Once
 	err   error
+
+	mu      sync.Mutex
+	pending []*pendingConn // oldest first
 }
 
-const maxPendingHandshakes = 64
+type pendingConn struct {
+	c   net.Conn
+	src netip.Addr
+}
+
+// Handshake admission. A silent client cannot lock the relay out: a connection that has not
+// sent its preamble is evicted (closed) when its source exceeds maxPendingPerSource or when
+// the table is full (the oldest goes first). The relay writes its preamble immediately, so
+// an attacker would have to open more than maxPendingHandshakes connections in the
+// microseconds between the relay's connect and its first read to evict it, and retries
+// then succeed. Broker.Sources, when set, closes connections from other addresses before
+// any handshake.
+const (
+	maxPendingHandshakes = 64
+	maxPendingPerSource  = 16
+)
 
 func newSessionListener(ln net.Listener, token string, b *Broker) *sessionListener {
 	l := &sessionListener{Listener: ln, token: []byte(token), b: b, conns: make(chan net.Conn), done: make(chan struct{})}
@@ -276,8 +308,65 @@ func newSessionListener(ln net.Listener, token string, b *Broker) *sessionListen
 	return l
 }
 
+func sourceOf(c net.Conn) netip.Addr {
+	if ap, err := netip.ParseAddrPort(c.RemoteAddr().String()); err == nil {
+		return ap.Addr().Unmap()
+	}
+	return netip.Addr{}
+}
+
+func (l *sessionListener) allowedSource(a netip.Addr) bool {
+	if len(l.b.Sources) == 0 {
+		return true
+	}
+	for _, p := range l.b.Sources {
+		if a.IsValid() && p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// admit registers c as pending, evicting per the rules above. It returns the evicted conns.
+func (l *sessionListener) admit(pc *pendingConn) []net.Conn {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var evicted []net.Conn
+	n := 0
+	for _, p := range l.pending {
+		if p.src == pc.src {
+			n++
+		}
+	}
+	if n >= maxPendingPerSource {
+		for i, p := range l.pending {
+			if p.src == pc.src {
+				evicted = append(evicted, p.c)
+				l.pending = append(l.pending[:i], l.pending[i+1:]...)
+				break
+			}
+		}
+	}
+	if len(l.pending) >= maxPendingHandshakes {
+		evicted = append(evicted, l.pending[0].c)
+		l.pending = l.pending[1:]
+	}
+	l.pending = append(l.pending, pc)
+	return evicted
+}
+
+func (l *sessionListener) done1(pc *pendingConn) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, p := range l.pending {
+		if p == pc {
+			l.pending = append(l.pending[:i], l.pending[i+1:]...)
+			return
+		}
+	}
+}
+
 func (l *sessionListener) loop() {
-	sem := make(chan struct{}, maxPendingHandshakes)
 	for {
 		c, err := l.Listener.Accept()
 		if err != nil {
@@ -285,25 +374,29 @@ func (l *sessionListener) loop() {
 			l.once.Do(func() { close(l.done) })
 			return
 		}
-		select {
-		case sem <- struct{}{}:
-		default:
-			l.b.record(auditRecord{Event: "connection_denied", Detail: "too many pending handshakes"})
+		src := sourceOf(c)
+		if !l.allowedSource(src) {
+			l.b.record(auditRecord{Event: "connection_denied", Detail: "source not allowed: " + src.String()})
 			c.Close()
 			continue
 		}
+		pc := &pendingConn{c: c, src: src}
+		for _, e := range l.admit(pc) {
+			l.b.record(auditRecord{Event: "connection_evicted", Detail: "pending handshake evicted"})
+			e.Close()
+		}
 		go func() {
-			defer func() { <-sem }()
-			pc, err := l.check(c)
+			defer l.done1(pc)
+			ok, err := l.check(c)
 			if err != nil {
 				l.b.record(auditRecord{Event: "connection_denied", Detail: err.Error()})
 				c.Close()
 				return
 			}
 			select {
-			case l.conns <- pc:
+			case l.conns <- ok:
 			case <-l.done:
-				pc.Close()
+				ok.Close()
 			}
 		}()
 	}
@@ -377,7 +470,9 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Backslashes are path separators to some upstreams; refuse rather than normalise.
-	if strings.ContainsRune(r.URL.Path, '\\') || strings.Contains(strings.ToLower(r.RequestURI), "%5c") {
+	// A decoded "?" or "#" (from %3F/%23) would make the authorized path differ from what an
+	// upstream parses.
+	if strings.ContainsAny(r.URL.Path, "\\?#") || strings.Contains(strings.ToLower(r.RequestURI), "%5c") {
 		b.record(auditRecord{Event: "bad_path", Route: route.Name, Target: r.RequestURI})
 		deny(w, http.StatusBadRequest, "bad_path")
 		return

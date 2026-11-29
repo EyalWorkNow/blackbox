@@ -90,6 +90,27 @@ func TestValidateBinary(t *testing.T) {
 	if err := validateBinary(good, f.roots); err != nil {
 		t.Fatalf("good binary refused: %v", err)
 	}
+	// Parent directories: writable by group/others only with the sticky bit (like /tmp).
+	for _, c := range []struct {
+		name string
+		mode os.FileMode
+		ok   bool
+	}{{"world-writable", 0o777, false}, {"group-writable", 0o775, false}, {"sticky", 0o777 | os.ModeSticky, true}, {"plain", 0o755, true}} {
+		d := filepath.Join(base, "parent-"+c.name)
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		b := filepath.Join(d, "bbinit")
+		if err := os.WriteFile(b, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, c.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateBinary(b, f.roots); (err == nil) != c.ok {
+			t.Errorf("parent %s: err=%v, want ok=%t", c.name, err, c.ok)
+		}
+	}
 	gw := filepath.Join(base, "gw")
 	if err := os.WriteFile(gw, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)

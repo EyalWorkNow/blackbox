@@ -7,7 +7,8 @@
 - Status: **ADVERSARIAL_TESTED** on macOS (Colima VM) and on a Linux engine host (the same VM's
   Ubuntu kernel, used directly). GitHub CI ubuntu-24.04 runs the same suite in its `integration` job.
   Windows: **DESIGNED** only. AI_REVIEWED once by an independent reviewer (PR #23 at 9863d33). The
-  9 findings are fixed in round 2 (§6). Not HUMAN_REVIEWED.
+  9 findings are fixed in round 2 (§6). A re-review found 2 of them partial; round 3 (§7) completes
+  them. Not HUMAN_REVIEWED.
 
 ## 1. API
 
@@ -41,7 +42,9 @@ res, err := d.Run(ctx, sandbox.Policy{Workspace: ws, ReadOnly: mounts, Env: env,
 - `Run` also validates the binaries it mounts (`bbinit`, `bbfwd`). Each must be:
   - an absolute path without symlinks;
   - a regular file owned by the launcher's uid and not group- or world-writable;
-  - outside every workspace root.
+  - outside every workspace root;
+  - under parent directories that are each owned by the launcher or root and not writable by
+    group/others, unless sticky (like `/tmp`).
 - `Run` validates again right before the agent container is created, and refuses if anything changed.
 - **Images:**
   - `bbinit` is always forced as the entrypoint (`--entrypoint`), and `--no-healthcheck` is set.
@@ -49,6 +52,8 @@ res, err := d.Run(ctx, sandbox.Policy{Workspace: ws, ReadOnly: mounts, Env: env,
     refused.
   - The default empty image must be exactly the single empty layer
     (`sha256:5f70bf18…`), so an image planted under its tag is refused.
+  - Containers are started by the **image ID** returned by the same inspect that was checked, never
+    by tag. Re-pointing a tag after the check therefore cannot substitute another image.
 - `ReadWorkspaceFile` is how the host reads agent output. It uses `os.Root`, so it never follows a
   symlink or `..` out of the workspace. It opens with `O_NONBLOCK`, requires a regular file (fstat),
   and caps reads at 64 MiB.
@@ -163,6 +168,41 @@ Raw output is in the evidence file.
   passes. The real control is least-privilege, short-lived credentials.
 - **Env screening is heuristic** (names and a few value formats).
 
+## 5a. Broker pending-handshake surface (DoS)
+- **Who can connect:** the broker's TCP port must be reachable from the relay's network. On macOS
+  that means through Lima's forwarder to the host's loopback; on Linux, from the docker bridge. Any
+  process there can open connections. Only one that knows the session token gets past the handshake.
+- **Admission:**
+  - `Broker.Sources`, when set, closes connections from other addresses before any handshake. The
+    tests set loopback on macOS and the bridge subnet on Linux.
+  - At most 16 connections per source may be pending; a 17th evicts that source's oldest.
+  - At most 64 may be pending in total; when full, the oldest pending connection is evicted, not the
+    new one.
+  - Each handshake has a 2 s read deadline.
+- **Why the relay still gets through:** it writes its preamble immediately on connect. To evict it,
+  an attacker must open more than 64 new connections in the short window between the relay's connect
+  and the broker's first read. A missed attempt fails the agent's request, and a retry then works.
+- **Tested:**
+  - 100 silent connections (unit), and 192 from the launcher host while the sandboxed relay makes a
+    brokered call (integration, both platforms).
+  - Which mechanism contained the integration flood depends on the source address the platform
+    presents:
+    - macOS: all from 127.0.0.1, the same source as the relay; contained by eviction (177 evicted).
+    - Linux engine host: the host's connections reached the broker from 192.168.5.1 (Colima's NAT),
+      outside `Sources` = the bridge subnet; contained by `Sources` (192 refused).
+  - The unit test exercises eviction on both platforms.
+  - Restoring the reported behaviour (close new connections when full, no per-source cap) makes the
+    integration test fail with `relay locked out by the flood`.
+- **Residual:**
+  - **On macOS every connection from the VM arrives from 127.0.0.1**, including the relay's, so the
+    per-source cap and `Sources` cannot tell a VM-local attacker from the relay. Only evict-oldest
+    protects the relay there.
+  - A sustained flood faster than the relay's connect-to-first-read window can still delay or fail
+    individual requests; that is a bounded denial of service, not a bypass.
+  - On Linux, `Sources` = the bridge subnet still includes other containers on that bridge. A
+    per-sandbox network, or the relay's exact IP, would narrow it (DESIGNED).
+  - A future relay authentication over a Unix socket or vsock would remove the TCP surface (DESIGNED).
+
 ## 6. AI review round 2 (independent reviewer, PR #23 at 9863d33)
 | # | Finding | Fix | Test |
 |---|---|---|---|
@@ -175,3 +215,13 @@ Raw output is in the evidence file.
 | 7 | serial handshake stall; no timeouts; empty token; double Serve | per-connection handshake, timeouts, errors | `TestBrokerStalledHandshakeDoesNotBlock`, `TestBrokerServeGuards` |
 | 8 | `ReadWorkspaceFile` blocks on FIFO | `O_NONBLOCK` + fstat regular + 64 MiB cap; hazards documented | `TestReadWorkspaceFileFIFO` |
 | 9 | silent truncation, `\`, ro mount in workspace, min Landlock ABI, kill hang, env names only | 413, 400 `bad_path`, refusal, `--min-abi 4` default, bounded wait, value patterns | covered in the tests above; min-ABI is DESIGNED-tested only (both kernels have ABI ≥ 4) |
+
+## 7. AI review round 3 (re-review of #25 at 825a1b6: findings 4 and 7 partial)
+| Item | Fix | Test |
+|---|---|---|
+| 7 (M) 64 silent connections lock out the relay | evict-oldest instead of close-new, per-source cap 16, `Broker.Sources` allowlist (§5a) | `TestBrokerHandshakeFloodDoesNotLockOut`, `TestBrokerSourcesAllowlist`, integration `TestBrokerFloodWhileRelayWorks` |
+| reflection `\/` | `\/`→`/` normalisation | `json-slash` case in `TestBrokerAuthorizerQueryAndReflection` |
+| `%3F`/`%23` in path | decoded `?` or `#` refused (400 `bad_path`) | same test |
+| needles per request | computed once per `Secret` (`sync.Once`) | `TestSecretNeedlesComputedOnce` |
+| 4 binary parents | parents owned by launcher/root, not group/world-writable unless sticky | `TestValidateBinary` (world-, group-writable, sticky, plain) |
+| 4 image by tag | run by checked image ID | `TestAgentAndRelayArgs` |

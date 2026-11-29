@@ -295,6 +295,58 @@ Each was applied, checked with `git diff --shortstat` (1 file changed), run, and
 - `--min-abi 4`. Both kernels used have ABI ≥ 4. The refusal path was not exercised on a real
   ABI < 4 kernel.
 
+## AI review round 3 (re-review of #25 at 825a1b6: findings 4 and 7 partial)
+Fixes are listed in `docs/security/sandbox.md` §5a and §7.
+
+### Raw results
+macOS VM path, `go test -tags integration -count=1 -v .`:
+```
+--- PASS: TestSandboxAdversarial (44.54s)
+--- PASS: TestHostSideSymlinkConfusedDeputy (3.62s)
+--- PASS: TestSandboxMutations (16.18s)
+--- PASS: TestHostileImages (5.17s)
+broker sources [127.0.0.0/8]; holding 192 silent connections from 127.0.0.1:49863; evicted so far=176
+relay under flood: OK status 200 body="{\"authorized\":true}"; flood connections evicted=177, refused by Broker.Sources=0
+--- PASS: TestBrokerFloodWhileRelayWorks (2.56s)
+ok  github.com/EyalWorkNow/blackbox/services/sandbox  72.343s        (28 PASS, 0 FAIL)
+```
+Linux engine host (test binary inside the Colima VM):
+```
+--- PASS: TestSandboxAdversarial (86.54s)
+--- PASS: TestHostSideSymlinkConfusedDeputy (3.54s)
+landlock: bbinit: landlock abi=4 fs=true tcp=true scoped=false
+--- PASS: TestSandboxMutations (25.90s)
+--- PASS: TestHostileImages (7.45s)
+broker sources [172.17.0.0/16]; holding 192 silent connections from 172.17.0.1:36084; evicted so far=0
+relay under flood: OK status 200 body="{\"authorized\":true}"; flood connections evicted=0, refused by Broker.Sources=192
+--- PASS: TestBrokerFloodWhileRelayWorks (2.47s)
+PASS                                                                (28 PASS, 0 FAIL)
+```
+**Findings during the round:**
+- **The new parent-directory check refused the test environment itself on the Linux VM.**
+  - Cause: the VM's umask is 002, so `t.TempDir()` is group-writable.
+  - That refusal is correct. The fix was in the test environment (chmod 0755 on the base and binary
+    directories), not in the check.
+- **Linux shows `evicted=0` under the flood.** The host's flood connections reach the broker from
+  192.168.5.1 (Colima's NAT), not 172.17.0.1, so `Broker.Sources` refused all 192 before any handshake.
+  - The test now asserts that evicted + refused ≥ the number of silent connections minus 64.
+  - On macOS the same test is contained by eviction instead.
+
+### Round-3 source mutations
+Each was applied, checked with `git diff --shortstat`, run, and reverted with `git checkout`.
+
+| # | Mutation | Result |
+|---|---|---|
+| F1 | per-source cap closes the new connection (old behaviour) | `valid client locked out by 100 stalled connections: 0` |
+| F2 | per-source cap removed | `only 37 pending handshakes evicted; one source may hold at most 16` |
+| F3 (macOS, integration) | reported behaviour restored: no per-source cap, close-new when full | `relay locked out by the flood: denied … EOF`, `--- FAIL: TestBrokerFloodWhileRelayWorks` |
+| F4 | `Sources` check off | `Sources=10.0.0.0/8: got 200, want 0` |
+| F5 | `\/` normalisation off | `reflection via json-slash not blocked: 200` |
+| F6 | decoded `?`/`#` allowed | `…a%3Fadmin=1: 200`, `…a%23frag: 200` |
+| F7 | needles recomputed per call | `needles are recomputed on every call` |
+| F8 | parent-directory permission check off | `parent world-writable: err=<nil>`, `parent group-writable: err=<nil>` |
+| F9 / F9b | agent / relay started by tag | `bbinit is not forced as the entrypoint of the checked image ID`, `images must be run by checked ID, never by tag` |
+
 ## Open findings and limits
 - **Shared Colima VM.** It mounts the user's home read-write and runs other containers. A kernel escape
   reaches them. A dedicated VM profile is needed (human decision: it creates a second VM).

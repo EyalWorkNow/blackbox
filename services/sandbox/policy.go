@@ -306,8 +306,25 @@ func validateBinary(p string, roots Roots) error {
 	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("binary %q: must be a regular file not writable by group/others", p)
 	}
-	if err := ownedByMe(fi); err != nil {
+	if err := ownedByMe(fi, false); err != nil {
 		return fmt.Errorf("binary %q: %w", p, err)
+	}
+	// Every parent directory must be owned by the launcher or root and not writable by
+	// group/others unless sticky (like /tmp), or someone else could swap the binary.
+	for d := filepath.Dir(p); ; d = filepath.Dir(d) {
+		di, err := os.Lstat(d)
+		if err != nil {
+			return err
+		}
+		if err := ownedByMe(di, true); err != nil {
+			return fmt.Errorf("binary %q: parent %q: %w", p, d, err)
+		}
+		if di.Mode().Perm()&0o022 != 0 && di.Mode()&fs.ModeSticky == 0 {
+			return fmt.Errorf("binary %q: parent %q is writable by group/others without the sticky bit", p, d)
+		}
+		if d == filepath.Dir(d) {
+			break
+		}
 	}
 	wr, _ := resolveRoots(roots.Workspace)
 	for _, r := range wr {

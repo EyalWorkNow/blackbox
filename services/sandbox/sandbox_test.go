@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,6 +30,10 @@ type fixture struct {
 func newFixture(t *testing.T) fixture {
 	t.Helper()
 	f := fixture{base: t.TempDir()}
+	// validateBinary refuses group/world-writable parents; t.TempDir follows the umask.
+	if err := os.Chmod(f.base, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	f.wsRoot, f.roRoot = filepath.Join(f.base, "wsroot"), filepath.Join(f.base, "roroot")
 	f.ws = filepath.Join(f.wsRoot, "ws")
 	for _, d := range []string{f.wsRoot, f.roRoot, f.ws} {
@@ -210,10 +215,11 @@ type upstream struct {
 
 func startBroker(t *testing.T, auth Authorizer) (*Broker, string, string, *upstream) {
 	t.Helper()
-	sec, err := NewDummySecret()
+	dummy, err := NewDummySecret()
 	if err != nil {
 		t.Fatal(err)
 	}
+	sec := NewSecret(dummy.Reveal() + "/a/b") // contains "/" so JSON "\/" escaping applies
 	u := &upstream{sec: sec, seen: make(chan string, 64)}
 	bearer := "Bearer " + sec.Reveal()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,6 +237,8 @@ func startBroker(t *testing.T, auth Authorizer) (*Broker, string, string, *upstr
 			io.WriteString(w, base64.RawURLEncoding.EncodeToString([]byte(`{"xy":"`+s+`"}`)))
 		case "/v1/b64-blob2": // offset 8 (mod 3 = 2)
 			io.WriteString(w, base64.StdEncoding.EncodeToString([]byte(`{"xyz":"`+s+`"}`)))
+		case "/v1/json-slash":
+			io.WriteString(w, `{"t":"`+strings.ReplaceAll(s, "/", `\/`)+`"}`)
 		case "/v1/hex-upper":
 			io.WriteString(w, strings.ToUpper(hex.EncodeToString([]byte(s))))
 		case "/v1/json-u":
@@ -360,7 +368,7 @@ func TestBrokerAuthorizerQueryAndReflection(t *testing.T) {
 	if code, _ := send(t, addr, pre, "GET", "http://elsewhere/v1/x", ""); code != http.StatusForbidden {
 		t.Errorf("unlisted host: %d", code)
 	}
-	for _, p := range []string{"reflect", "b64-bearer", "b64-blob1", "b64-blob2", "hex-upper", "json-u", "html"} {
+	for _, p := range []string{"reflect", "b64-bearer", "b64-blob1", "b64-blob2", "hex-upper", "json-u", "json-slash", "html"} {
 		code, body := send(t, addr, pre, "GET", "http://up/v1/"+p, "")
 		if code != http.StatusBadGateway || strings.Contains(body, up.sec.Reveal()) {
 			t.Errorf("reflection via %s not blocked: %d %q", p, code, body)
@@ -369,7 +377,7 @@ func TestBrokerAuthorizerQueryAndReflection(t *testing.T) {
 	if code, _ := send(t, addr, pre, "GET", "http://up/v1/gzip", ""); code != http.StatusBadGateway {
 		t.Errorf("compressed response passed through: %d", code)
 	}
-	for _, p := range []string{`http://up/v1/a\b`, "http://up/v1/a%5Cb"} {
+	for _, p := range []string{`http://up/v1/a\b`, "http://up/v1/a%5Cb", "http://up/v1/a%3Fadmin=1", "http://up/v1/a%23frag"} {
 		if code, _ := send(t, addr, pre, "GET", p, ""); code != http.StatusBadRequest {
 			t.Errorf("backslash path %s: %d", p, code)
 		}
@@ -393,6 +401,73 @@ func TestBrokerAuthorizerQueryAndReflection(t *testing.T) {
 	}
 	if code, _ := send(t, addr2, SessionPreamble(tok2), "GET", "http://up/v1/x?a=1&admin=1", ""); code != http.StatusForbidden {
 		t.Errorf("extra query parameter not covered by the grant: %d", code)
+	}
+}
+
+func TestSecretNeedlesComputedOnce(t *testing.T) {
+	s, _ := NewDummySecret()
+	a, b := s.Encodings(), s.Encodings()
+	if len(a) == 0 || &a[0] != &b[0] {
+		t.Fatal("needles are recomputed on every call")
+	}
+}
+
+func countEvents(b *Broker, ev string) int {
+	n := 0
+	for _, l := range b.Audit() {
+		if strings.Contains(l, `"event":"`+ev+`"`) {
+			n++
+		}
+	}
+	return n
+}
+
+// 100 silent connections (more than every pending slot) must not lock out a client that
+// sends its preamble, and one source is limited to maxPendingPerSource pending handshakes.
+func TestBrokerHandshakeFloodDoesNotLockOut(t *testing.T) {
+	b, addr, tok, _ := startBroker(t, AllowList{"c GET up/*"})
+	var stalled []net.Conn
+	defer func() {
+		for _, c := range stalled {
+			c.Close()
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stalled = append(stalled, c)
+	}
+	time.Sleep(200 * time.Millisecond) // let the accept loop register them
+	if code, _ := send(t, addr, SessionPreamble(tok), "GET", "http://up/v1/x", ""); code != 200 {
+		t.Fatalf("valid client locked out by %d stalled connections: %d", len(stalled), code)
+	}
+	if n := countEvents(b, "connection_evicted"); n < 100-maxPendingPerSource {
+		t.Errorf("only %d pending handshakes evicted; one source may hold at most %d", n, maxPendingPerSource)
+	}
+}
+
+func TestBrokerSourcesAllowlist(t *testing.T) {
+	for _, c := range []struct {
+		prefix string
+		want   int
+	}{{"10.0.0.0/8", 0}, {"127.0.0.0/8", 200}} {
+		sec, _ := NewDummySecret()
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+		base, _ := url.Parse(up.URL)
+		b := NewBroker(AllowList{"c GET up/*"}, Route{Name: "up", Base: base, Secret: sec, Capability: "c"})
+		b.Sources = []netip.Prefix{netip.MustParsePrefix(c.prefix)}
+		ln, _ := net.Listen("tcp", "127.0.0.1:0")
+		tok, _ := NewSessionToken()
+		if err := b.Serve(ln, tok); err != nil {
+			t.Fatal(err)
+		}
+		if code, _ := send(t, ln.Addr().String(), SessionPreamble(tok), "GET", "http://up/v1/x", ""); code != c.want {
+			t.Errorf("Sources=%s: got %d, want %d", c.prefix, code, c.want)
+		}
+		b.Close()
+		up.Close()
 	}
 }
 
@@ -428,11 +503,15 @@ func TestBrokerAuditBoundedAndEscaped(t *testing.T) {
 func TestAgentAndRelayArgs(t *testing.T) {
 	d := &Docker{Prefix: "bb-g-unit", InitBinary: "/opt/x/bbinit", RelayBinary: "/opt/x/bbfwd", BrokerTarget: "10.0.0.1:1"}
 	p := Policy{Workspace: "/w", Limits: DefaultLimits()}
-	a := strings.Join(d.agentArgs(p, Workload{Argv: []string{"/opt/bb/agent"}}, "n", "v"), " ")
-	if !strings.Contains(a, "--no-healthcheck --entrypoint "+initPath+" "+d.emptyImage()+" ") {
-		t.Errorf("bbinit is not forced as the entrypoint: %s", a)
+	img := images{agent: "sha256:" + strings.Repeat("a", 64), empty: "sha256:" + strings.Repeat("b", 64)}
+	a := strings.Join(d.agentArgs(p, Workload{Argv: []string{"/opt/bb/agent"}}, "n", "v", img), " ")
+	if !strings.Contains(a, "--no-healthcheck --entrypoint "+initPath+" "+img.agent+" ") {
+		t.Errorf("bbinit is not forced as the entrypoint of the checked image ID: %s", a)
 	}
-	r := d.relayArgs("n", "v")
+	r := d.relayArgs("n", "v", img)
+	if rs := strings.Join(r, " "); !strings.Contains(rs, " "+img.empty+" ") || strings.Contains(rs+a, d.emptyImage()) {
+		t.Errorf("images must be run by checked ID, never by tag: %s", rs)
+	}
 	for _, s := range r {
 		if strings.HasPrefix(s, "BB_SESSION=") {
 			t.Errorf("session token value in docker argv: %q", s)
