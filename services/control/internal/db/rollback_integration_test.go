@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/jackc/pgx/v5"
 )
 
 // ROLLBACK: a joint rollback of the main DB AND the ledger (the DATA-04 known
@@ -50,10 +53,13 @@ func TestRollbackAnchor(t *testing.T) {
 		rec Reconciler
 	}
 	mk := func(prefix string, store checkpoint.WORM, pub any) anchored {
-		w := &checkpoint.Writer{WORM: store, Signer: dev, Pub: dev.Public(), Ledger: l.ledger, LedgerID: l.ledgerID, Prefix: prefix, Retain: time.Hour}
-		an := &checkpoint.Anchor{WORM: store, Pub: pub, LedgerID: l.ledgerID, Prefix: prefix, MaxAge: time.Minute, MaxSkew: 5 * time.Second}
+		w := &checkpoint.Writer{WORM: store, Signer: dev, Pub: dev.Public(), Ledger: l.ledger, LedgerID: l.ledgerID, Prefix: prefix,
+			Retain: time.Hour, ReaderMaxAge: time.Minute, Bootstrap: true}
+		an := &checkpoint.Anchor{WORM: store, Pub: pub, LedgerID: l.ledgerID, Prefix: prefix, Ledger: l.ledger,
+			MaxAge: time.Minute, MaxSkew: 5 * time.Second, Refresh: time.Nanosecond, Timeout: 3 * time.Second}
 		app, rec := l.app, l.rec
 		app.Anchor, rec.Anchor = an, an
+		app.DisableAnchor, rec.DisableAnchor = false, false
 		return anchored{w, an, app, rec}
 	}
 	grantOf := func(asset string) (g string) {
@@ -241,4 +247,251 @@ func TestRollbackAnchor(t *testing.T) {
 		}
 		t.Log("RESIDUAL reproduced: revocation inside the checkpoint window resurrected by a joint rollback")
 	})
+
+	// Review M1: decisions and reconciles running while appends and
+	// checkpoints happen must never report a rollback.
+	t.Run("M1 concurrent appends + checkpoints: no false rollback alarm", func(t *testing.T) {
+		x := mk("m1/", worm, dev.Public())
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		target, _, _ := l.newAsset(t, a, 0)
+		busy, _, _ := l.newAsset(t, a, 0)
+		if _, err := x.w.Write(ctx); err != nil {
+			t.Fatal(err)
+		}
+		x.app.Notify = x.w.Notify
+		rctx, stop := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		var alarms, decisions, reconciles, appends atomic.Int64
+		var first atomic.Value
+		alarm := func(err error) {
+			if errors.Is(err, checkpoint.ErrRolledBack) || errors.Is(err, ErrAnchor) {
+				if alarms.Add(1) == 1 {
+					first.Store(err.Error())
+				}
+			}
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); x.w.Run(rctx, 5*time.Millisecond, nil) }()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for on := true; rctx.Err() == nil; on = !on {
+				if _, err := x.app.SetLegalHold(ctx, a.id, busy, on); err == nil {
+					appends.Add(1)
+				}
+			}
+		}()
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for rctx.Err() == nil {
+					ok, err := x.app.AccessAllowed(ctx, a.id, target, a.mem, "view")
+					alarm(err)
+					if err == nil && ok {
+						decisions.Add(1)
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for rctx.Err() == nil {
+				_, err := x.rec.Run(ctx)
+				alarm(err)
+				if err == nil {
+					reconciles.Add(1)
+				}
+			}
+		}()
+		time.Sleep(3 * time.Second)
+		stop()
+		wg.Wait()
+		c, _ := x.an.Latest(ctx)
+		t.Logf("%d appends, %d checkpoints, %d allowed decisions, %d reconciles, %d false alarms", appends.Load(), c.Counter, decisions.Load(), reconciles.Load(), alarms.Load())
+		if alarms.Load() != 0 {
+			t.Fatalf("%d false rollback alarms, first: %v", alarms.Load(), first.Load())
+		}
+		if appends.Load() < 10 || decisions.Load() < 10 || c.Counter < 5 {
+			t.Fatal("not enough concurrent activity to mean anything")
+		}
+	})
+
+	// Review M1, deterministic: a checkpoint covering a NEW entry lands between
+	// reading the ledger head and the anchor check (what concurrent
+	// appends + Notify do). The snapshot was taken before the head read, so
+	// this is not a rollback.
+	t.Run("M1 deterministic: checkpoint newer than the head just read is not a rollback", func(t *testing.T) {
+		x := mk("m1d/", worm, dev.Public())
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		asset, _, _ := l.newAsset(t, a, 0)
+		if _, err := x.w.Write(ctx); err != nil {
+			t.Fatal(err)
+		}
+		race := func() {
+			if _, err := l.ledger.Append(ctx, a.id, ledger.AssetHold, asset, "on"); err != nil {
+				t.Error(err)
+			}
+			if _, err := x.w.Write(ctx); err != nil {
+				t.Error(err)
+			}
+		}
+		lc := x.app
+		lc.afterHeadRead = race
+		if ok, err := lc.AccessAllowed(ctx, a.id, asset, a.mem, "view"); !ok || err != nil {
+			t.Fatalf("decision: false rollback alarm: allowed=%v err=%v", ok, err)
+		}
+		rc := x.rec
+		rc.afterHeadRead = race
+		if _, err := rc.Run(ctx); err != nil {
+			t.Fatalf("reconcile: false rollback alarm: %v", err)
+		}
+	})
+
+	t.Run("M2/L1/L2 configuration fails closed", func(t *testing.T) {
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		asset, _, _ := l.newAsset(t, a, 0)
+		nilAnchor := l.app
+		nilAnchor.DisableAnchor = false
+		if ok, err := nilAnchor.AccessAllowed(ctx, a.id, asset, a.mem, "view"); ok || !errors.Is(err, ErrAuthzPending) || !errors.Is(err, ErrAnchor) {
+			t.Fatalf("nil anchor: allowed=%v err=%v", ok, err)
+		}
+		nilRec := l.rec
+		nilRec.DisableAnchor = false
+		if _, err := nilRec.Run(ctx); !errors.Is(err, ErrAnchor) {
+			t.Fatalf("nil anchor reconcile: %v", err)
+		}
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w := mk("l1/", worm, dev.Public()).w
+		w.Bootstrap = false
+		if _, err := w.Write(ctx); !errors.Is(err, checkpoint.ErrNotFound) {
+			t.Fatalf("empty prefix without Bootstrap: %v", err)
+		}
+		w = mk("l1b/", worm, dev.Public()).w
+		w.Retain = w.ReaderMaxAge
+		if _, err := w.Write(ctx); err == nil {
+			t.Fatal("Retain <= ReaderMaxAge accepted")
+		}
+		w = mk("l1c/", worm, dev.Public()).w
+		w.WORM = failPut{worm}
+		if c, err := w.Write(ctx); err == nil || c.Counter != 0 || c.Sig != nil {
+			t.Fatalf("failed put returned a checkpoint: %+v %v", c, err)
+		}
+	})
+
+	// Review H1, the reviewer's exact exploit: a DB+backup operator copies the
+	// checkpointed row from the live ledger, restores BOTH databases to before
+	// revocation r, pastes the row verbatim (no MAC key needed) and points
+	// bb.authz_state at the checkpoint. Head, row hash and MAC all match.
+	t.Run("H1 row paste onto an old backup is DETECTED (decision, cold reader, reconcile, writer)", func(t *testing.T) {
+		x := mk("h1/", worm, dev.Public())
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		asset, _, _ := l.newAsset(t, a, 0)
+		g := grantOf(asset)
+		if _, err := x.w.Write(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rollback := jointSnapshot("_h1") // the backup, taken BEFORE revocation r
+		if _, err := x.app.RevokeGrant(ctx, a.id, g); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.app.SetLegalHold(ctx, a.id, asset, true); err != nil { // r+1: the row to paste
+			t.Fatal(err)
+		}
+		c, err := x.w.Write(ctx)
+		if err != nil || c.Seq != head() {
+			t.Fatalf("checkpoint after r+1: %+v %v", c, err)
+		}
+		if ok, _ := x.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); ok {
+			t.Fatal("revocation not effective")
+		}
+		if got, err := x.an.Latest(ctx); err != nil || got.Seq != c.Seq { // warm: memory holds r
+			t.Fatalf("warm anchor: %+v %v", got, err)
+		}
+		var row []any
+		{
+			var tenant, kind, target, detail string
+			var at time.Time
+			var prev, hash, mac []byte
+			if err := l.ledger.Pool.QueryRow(ctx, `SELECT tenant_id::text, kind, target_id::text, detail, at, prev_hash, hash, mac FROM entries WHERE seq = $1`, c.Seq).
+				Scan(&tenant, &kind, &target, &detail, &at, &prev, &hash, &mac); err != nil {
+				t.Fatal(err)
+			}
+			row = []any{c.Seq, tenant, kind, target, detail, at, prev, hash, mac}
+		}
+		rollback()
+
+		lsu, err := pgx.Connect(ctx, onDB(t, l.dsn, l.ledgerDB)) // superuser on the ledger DB
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lsu.Close(ctx)
+		ins := `INSERT INTO entries (seq, tenant_id, kind, target_id, detail, at, prev_hash, hash, mac) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`
+		if _, err := lsu.Exec(ctx, ins, row...); err == nil {
+			t.Fatal("layer 2: the chain_insert trigger accepted a pasted row")
+		} else {
+			t.Logf("plain paste refused by the ledger trigger: %v", err)
+		}
+		for _, q := range []string{`ALTER TABLE entries DISABLE TRIGGER chain_insert`, ins, `ALTER TABLE entries ENABLE TRIGGER chain_insert`} {
+			args := []any{}
+			if q == ins {
+				args = row
+			}
+			if _, err := lsu.Exec(ctx, q, args...); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		msu, err := pgx.Connect(ctx, onDB(t, l.dsn, l.dbName)) // superuser on the main DB
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer msu.Close(ctx)
+		if _, err := msu.Exec(ctx, `UPDATE bb.authz_state SET reconciled_seq = $1, reconciled_hash = $2, reconciled_at = now(), fingerprint = bb.db_fingerprint() WHERE id = 1`,
+			c.Seq, c.Hash); err != nil {
+			t.Fatal(err)
+		}
+		if h := head(); h != c.Seq {
+			t.Fatalf("setup: head %d, checkpoint %d", h, c.Seq)
+		}
+		if ok, err := l.app.AccessAllowed(ctx, a.id, asset, a.mem, "view"); !ok || err != nil {
+			t.Fatalf("setup: without the anchor the pasted ledger must (wrongly) allow: %v %v", ok, err)
+		}
+		t.Log("without anchor: ALLOW (revocation r gone; head, row hash and MAC at the checkpoint all match)")
+		ok, err := x.app.AccessAllowed(ctx, a.id, asset, a.mem, "view")
+		if ok || !errors.Is(err, checkpoint.ErrRolledBack) {
+			t.Fatalf("RESURRECTED by row paste (warm anchor): allowed=%v err=%v", ok, err)
+		}
+		t.Logf("warm anchor: DENY (%v)", err)
+		cold := mk("h1/", worm, dev.Public())
+		ok, err = cold.app.AccessAllowed(ctx, a.id, asset, a.mem, "view")
+		if ok || !errors.Is(err, checkpoint.ErrRolledBack) {
+			t.Fatalf("RESURRECTED by row paste (cold anchor): allowed=%v err=%v", ok, err)
+		}
+		t.Logf("cold anchor: DENY (%v)", err)
+		if _, err := x.w.Write(ctx); !errors.Is(err, checkpoint.ErrRolledBack) {
+			t.Fatalf("writer signed the pasted fork: %v", err)
+		}
+		if _, err := x.rec.Run(ctx); !errors.Is(err, ErrAnchor) || !errors.Is(err, checkpoint.ErrRolledBack) {
+			t.Fatalf("anchored reconcile accepted the pasted ledger: %v", err)
+		} else {
+			t.Logf("reconcile: refused (%v)", err)
+		}
+	})
+}
+
+type failPut struct{ checkpoint.WORM }
+
+func (failPut) PutOnce(context.Context, string, []byte, time.Time) error {
+	return errors.New("worm write refused")
 }

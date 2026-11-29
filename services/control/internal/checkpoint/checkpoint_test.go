@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -21,9 +23,10 @@ import (
 
 // memWORM is an in-memory put-once store; down simulates an outage.
 type memWORM struct {
-	mu   sync.Mutex
-	objs map[string][]byte
-	down bool
+	mu    sync.Mutex
+	objs  map[string][]byte
+	down  bool
+	block chan struct{} // First waits on it (or ctx) when set
 }
 
 func (m *memWORM) PutOnce(_ context.Context, name string, body []byte, _ time.Time) error {
@@ -42,7 +45,14 @@ func (m *memWORM) PutOnce(_ context.Context, name string, body []byte, _ time.Ti
 	return nil
 }
 
-func (m *memWORM) First(_ context.Context, prefix string) (string, []byte, error) {
+func (m *memWORM) First(ctx context.Context, prefix string) (string, []byte, error) {
+	if m.block != nil {
+		select {
+		case <-m.block:
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.down {
@@ -65,8 +75,61 @@ func (m *memWORM) drop(name string) { m.mu.Lock(); delete(m.objs, name); m.mu.Un
 
 const lid = "0b5f4c8e-0000-4000-8000-000000000001"
 
+// fakeLedger is a correct hash chain (MACs are not modelled: ChainSource
+// implementations verify them). Since mirrors ledger.Store.Since.
+type fakeLedger struct {
+	mu      sync.Mutex
+	entries []ledger.Entry
+}
+
+func (f *fakeLedger) add(target string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prev := make([]byte, 32)
+	if n := len(f.entries); n > 0 {
+		prev = f.entries[n-1].Hash
+	}
+	e := ledger.Entry{Seq: int64(len(f.entries) + 1), TenantID: lid, Kind: "grant.revoke", TargetID: target, At: time.UnixMicro(int64(len(f.entries)) + 1), PrevHash: prev}
+	h := sha256.Sum256(append(append([]byte{}, prev...), e.Canonical()...))
+	e.Hash = h[:]
+	f.entries = append(f.entries, e)
+}
+
+func (f *fakeLedger) hash(seq int64) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if seq == 0 {
+		return make([]byte, 32)
+	}
+	return f.entries[seq-1].Hash
+}
+
+func (f *fakeLedger) Since(_ context.Context, seq int64, after []byte) ([]ledger.Entry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if seq > int64(len(f.entries)) {
+		return nil, ledger.ErrGap
+	}
+	if seq > 0 && !bytes.Equal(f.entries[seq-1].Hash, after) {
+		return nil, ledger.ErrTampered
+	}
+	return append([]ledger.Entry{}, f.entries[seq:]...), nil
+}
+
+func (f *fakeLedger) facts(targets ...string) (out []ledger.Fact) {
+	for _, e := range f.entries {
+		for _, t := range targets {
+			if e.TargetID == t {
+				out = append(out, ledger.Fact{Seq: e.Seq, TenantID: e.TenantID, Kind: e.Kind, TargetID: e.TargetID, Detail: e.Detail})
+			}
+		}
+	}
+	return
+}
+
 type env struct {
 	w   *memWORM
+	l   *fakeLedger
 	dev DevEd25519
 	now time.Time
 	a   *Anchor
@@ -81,9 +144,12 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{w: &memWORM{}, dev: dev, now: time.Unix(1_800_000_000, 0)}
-	e.a = &Anchor{WORM: e.w, Pub: dev.Public(), LedgerID: lid, Prefix: "cp/", MaxAge: time.Minute, MaxSkew: 5 * time.Second,
-		Refresh: time.Second, Now: func() time.Time { return e.now }}
+	e := &env{w: &memWORM{}, l: &fakeLedger{}, dev: dev, now: time.Unix(1_800_000_000, 0)}
+	for i := range 10 {
+		e.l.add(fmt.Sprintf("target-%d", i%3))
+	}
+	e.a = &Anchor{WORM: e.w, Pub: dev.Public(), LedgerID: lid, Prefix: "cp/", Ledger: e.l, MaxAge: time.Minute, MaxSkew: 5 * time.Second,
+		Refresh: time.Second, Timeout: 200 * time.Millisecond, Now: func() time.Time { return e.now }}
 	return e
 }
 
@@ -94,8 +160,7 @@ func (e *env) put(t *testing.T, s Signer, c Checkpoint) string {
 		c.LedgerID = lid
 	}
 	if c.Hash == nil {
-		c.Hash = make([]byte, 32)
-		c.Hash[0] = byte(c.Seq)
+		c.Hash = e.l.hash(c.Seq)
 	}
 	if c.At == 0 {
 		c.At = e.now.UnixMicro()
@@ -112,7 +177,13 @@ func (e *env) put(t *testing.T, s Signer, c Checkpoint) string {
 	return n
 }
 
-func (e *env) check(head int64) error { return e.a.Check(context.Background(), ledger.Store{}, head) }
+func (e *env) check(head int64) error {
+	s, err := e.a.Snapshot(context.Background())
+	if err != nil {
+		return err
+	}
+	return s.Verify(head, nil, nil)
+}
 
 func TestAnchor(t *testing.T) {
 	ctx := context.Background()
@@ -250,6 +321,91 @@ func TestAnchor(t *testing.T) {
 		e.put(t, e.dev, Checkpoint{Counter: 1, At: e.now.Add(-2 * time.Minute).UnixMicro()}) // writer clock behind / stopped
 		if _, err := e.a.Latest(ctx); !errors.Is(err, ErrStale) {
 			t.Fatalf("old checkpoint: %v", err)
+		}
+	})
+
+	t.Run("facts must equal the verified chain (H1: pasted row / dropped revocation)", func(t *testing.T) {
+		e := newEnv(t)
+		e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 9})
+		s, err := e.a.Snapshot(ctx)
+		if err != nil || s.Seq != 9 {
+			t.Fatalf("%+v %v", s, err)
+		}
+		all := e.l.facts("target-1", "target-2")
+		if err := s.Verify(10, []string{"target-1", "target-2", "target-1"}, all); err != nil {
+			t.Fatalf("honest answer: %v", err)
+		}
+		missing := append(append([]ledger.Fact{}, all[:1]...), all[2:]...) // the ledger "forgot" one revocation
+		if err := s.Verify(10, []string{"target-1", "target-2"}, missing); !errors.Is(err, ErrRolledBack) {
+			t.Fatalf("missing fact: %v", err)
+		}
+		changed := append([]ledger.Fact{}, all...)
+		changed[0].Kind = "asset.hold"
+		if err := s.Verify(10, []string{"target-1", "target-2"}, changed); !errors.Is(err, ErrRolledBack) {
+			t.Fatalf("changed fact: %v", err)
+		}
+		extra := append(append([]ledger.Fact{}, all...), ledger.Fact{Seq: 10, TenantID: lid, Kind: "grant.revoke", TargetID: "target-1"})
+		if err := s.Verify(10, []string{"target-1", "target-2"}, extra); err != nil {
+			t.Fatalf("facts after the checkpoint are the ledger's: %v", err)
+		}
+	})
+
+	t.Run("checkpoint not on the ledger chain: fork or ledger behind", func(t *testing.T) {
+		e := newEnv(t)
+		e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 5, Hash: bytes.Repeat([]byte{7}, 32)})
+		if _, err := e.a.Snapshot(ctx); !errors.Is(err, ErrRolledBack) {
+			t.Fatalf("fork: %v", err)
+		}
+		e = newEnv(t)
+		e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 3})
+		if _, err := e.a.Snapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+		e.l.entries = e.l.entries[:2] // ledger rolled back under a warm anchor
+		e.l.add("x")
+		e.put(t, e.dev, Checkpoint{Counter: 2, Seq: 3, Hash: bytes.Repeat([]byte{9}, 32)})
+		e.now = e.now.Add(2 * time.Second)
+		if _, err := e.a.Snapshot(ctx); !errors.Is(err, ErrInvalid) && !errors.Is(err, ErrRolledBack) {
+			t.Fatalf("diverging checkpoint at the same seq: %v", err)
+		}
+	})
+
+	t.Run("configuration is validated", func(t *testing.T) {
+		for name, mod := range map[string]func(*Anchor){
+			"no skew":       func(a *Anchor) { a.MaxSkew = 0 },
+			"no refresh":    func(a *Anchor) { a.Refresh = 0 },
+			"refresh > 1/4": func(a *Anchor) { a.Refresh = 30 * time.Second },
+			"prefix no '/'": func(a *Anchor) { a.Prefix = "cp" },
+			"no ledger":     func(a *Anchor) { a.Ledger = nil },
+			"no max age":    func(a *Anchor) { a.MaxAge = 0 },
+		} {
+			e := newEnv(t)
+			e.put(t, e.dev, Checkpoint{Counter: 1})
+			mod(e.a)
+			if _, err := e.a.Snapshot(ctx); err == nil {
+				t.Errorf("%s: accepted", name)
+			}
+		}
+	})
+
+	t.Run("a slow WORM does not block decisions: one refresher, bounded by Timeout", func(t *testing.T) {
+		e := newEnv(t)
+		e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 2})
+		if _, err := e.a.Snapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+		e.w.block = make(chan struct{}) // never released: WORM hangs
+		e.now = e.now.Add(2 * time.Second)
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { _, err := e.a.Snapshot(ctx); done <- err }()
+		time.Sleep(20 * time.Millisecond)
+		t0 := time.Now()
+		if _, err := e.a.Snapshot(ctx); err != nil || time.Since(t0) > 50*time.Millisecond {
+			t.Fatalf("second caller blocked or failed: %v after %s", err, time.Since(t0))
+		}
+		if err := <-done; err != nil || time.Since(start) > time.Second {
+			t.Fatalf("refresher not bounded by Timeout: %v after %s", err, time.Since(start))
 		}
 	})
 

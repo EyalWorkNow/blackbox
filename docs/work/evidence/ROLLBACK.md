@@ -1,8 +1,9 @@
 # ROLLBACK evidence: external WORM/KMS checkpoints against joint DB+ledger rollback
 
 - **Date / author / branch:** 2026-11-29 · Claude (workstream C) · branch `rollback/worm-checkpoint`, based on DATA-04 head `7851fb8`.
-- **Evidence level:** **INTEGRATION_TESTED (local simulation: PostgreSQL 18.7, RustFS 1.0.6 Object Lock COMPLIANCE, OpenBao 2.7.3 dev-mode transit) · ADVERSARIAL_TESTED (mutations M1–M13)**.
-  - Not HUMAN_REVIEWED and not AI_REVIEWED by a separate reviewer.
+- **Evidence level:** **INTEGRATION_TESTED (local simulation: PostgreSQL 18.7, RustFS 1.0.6 Object Lock COMPLIANCE, OpenBao 2.7.3 dev-mode transit) · ADVERSARIAL_TESTED (mutations M1–M13 and R-*) · AI_REVIEWED (one independent reviewer, round 1; all findings fixed below)**.
+  - Not HUMAN_REVIEWED.
+  - Rebased onto main by merge (2026-11-30); the PR now targets `main`.
   - **Not** evidence of production rollback resistance (§Limits).
 - **Acceptance:** the DATA-04 KNOWN LIMITATION (joint rollback resurrects a revoked grant) is now **detected (deny)** when a newer checkpoint exists. The remaining window is asserted by a test.
 - **Design:** `docs/security/rollback-resistance.md`, ADR-0010, runbook `docs/ops/rollback-anchor.md`.
@@ -106,10 +107,46 @@ Each mutation was applied with an exact-once string replacement, confirmed with 
 - `go.mod`: `aws-sdk-go-v2/service/kms v1.63.2` was added. `go mod tidy` moved the already-used aws modules to direct requirements.
 - No migration (`0007_checkpoint.sql` unused). The checkpoint state must not be in the rollback domain.
 
+## AI review round 1 (independent reviewer, 2026-11-30) → fixes
+
+| Finding | Fix | Test | Mutation (applied, `git diff --stat` = 1 file, reverted) |
+|---|---|---|---|
+| **H1 HIGH**: the anchor checked one row in isolation. Exploit: copy the checkpointed row, jointly restore before revocation r, paste the row (no MAC key needed), point `bb.authz_state` at the checkpoint → ALLOW | The reader verifies the chain **from genesis** in its own memory. Decisions require the ledger's facts (seq ≤ checkpoint) for the targets to **equal** that chain. Reconcile and writer run `VerifyPrefix` (from-genesis chain check in the ledger DB) against the signed or in-memory hash. Ledger INSERT trigger `entries_chain_insert` as a second layer | `TestRollbackAnchor/H1_row_paste…`: the reviewer's exact exploit, including the trigger disabled by a superuser | R-H1a: facts comparison skipped → `RESURRECTED by row paste (warm anchor): allowed=true err=<nil>`. R-H1c: `VerifyPrefix` disabled → `writer signed the pasted fork: <nil>`. R-H1d: trigger removed → `layer 2: the chain_insert trigger accepted a pasted row`. R-H1b (a cold reader seeds memory from the checkpoint without reading history) **survives**, but only because it denies everything with an older fact: fail closed for the wrong reason, not a resurrection |
+| **M1 MED**: the checkpoint was read after the ledger head → false `ErrRolledBack` under concurrent appends | `Anchor.Snapshot` taken **before** the head read, in both decision and reconcile. The snapshot captures its own hash (the first concurrency run found that `VerifyLedger` read a newer hash: 18 false alarms; fixed) | `M1_deterministic` (a test hook appends + checkpoints between head read and check); `M1_concurrent…` (3 s: appends, Notify-driven writer, 4 deciders, reconciler) | R-M1: decision snapshot after head → `decision: false rollback alarm`. R-M1r: reconcile snapshot after read → `reconcile: false rollback alarm … ledger head 1 < checkpoint seq 2` |
+| **M2 MED**: a nil Anchor failed open | Anchor required; explicit `DisableAnchor` opt-out. `bbkasdecide` requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only` (set in the dev compose) | `M2/L1/L2_configuration_fails_closed` | R-M2: nil treated as disabled → `nil anchor: allowed=true err=<nil>` |
+| **L1**: empty WORM → the writer restarted from genesis; Retain not tied to MaxAge | `Bootstrap` flag required for an empty prefix; `Retain > ReaderMaxAge` | same | R-L1: `empty prefix without Bootstrap: <nil>`; R-L1b: `Retain <= ReaderMaxAge accepted` |
+| **L2**: `Write` returned a filled checkpoint alongside a put error | Returns the zero value | same (`failPut`) | R-L2: `failed put returned a checkpoint: {… Counter:1 …}` |
+| **L3**: mutex held across WORM I/O | One refresher (CAS) bounded by `Timeout`; other callers use the cache | `TestAnchor/a_slow_WORM_does_not_block_decisions…` | R-L3: `second caller blocked or failed: <nil> after 202.057708ms` |
+| **L4**: config not validated | `MaxSkew>0`, `0<Refresh≤MaxAge/4`, Prefix ends in `/`, ledger set (writer: Prefix `/`) | `TestAnchor/configuration_is_validated` | R-L4: `no refresh: accepted` |
+| **L5**: clock rollback / blocked reads extend the cache | Cache age uses the monotonic clock; refresh bounded by `Timeout`; the wall-clock residual is documented (rollback-resistance.md §4) | — (documented) | — |
+| **L6**: GCS adapter | Refuses several generations of a name; checks `retainUntilTime` | compile-tested only (UNTESTED label kept) | — |
+| Info: Prefix `/` | enforced | `configuration_is_validated` | in R-L4 |
+
+Re-run of earlier mutations after the redesign:
+- M1′ (`Verify` skipped) → `RESURRECTED: joint rollback … released a key despite a newer checkpoint`.
+- M4 (no signature check) → `forged: allowed=true err=<nil>`.
+- M9 (sticky failure dropped) → `call 0: older checkpoint accepted: <nil>`.
+- M10′ (reconcile `VerifyLedger` skipped) → `anchored reconcile must refuse: <nil>`.
+- **M5 now survives.** Without the counter-monotonic check, the chain extension refuses a lower seq (second layer).
+- **M13 now survives.** Without `Since` continuity, `VerifyPrefix` refuses first (second layer).
+- The old M2/M3 rows (head vs. single-row `contains`) are superseded: `contains` was removed by the H1 fix.
+
+Observed (verbatim excerpts, 2026-11-30):
+```
+rollback_integration_test.go:411: plain paste refused by the ledger trigger: ERROR: ledger entries must extend the hash chain (SQLSTATE 42501)
+rollback_integration_test.go:437: without anchor: ALLOW (revocation r gone; head, row hash and MAC at the checkpoint all match)
+rollback_integration_test.go:442: warm anchor: DENY (… rollback detected): ledger reports 1 facts up to seq 70 for these targets, the verified c…
+rollback_integration_test.go:448: cold anchor: DENY (… ledger: entry missing (pruned, rolled back, or wrong ledger): expecte…
+rollback_integration_test.go:455: reconcile: refused (… ledger entries 1..70 are not the checkpointed chain (rows 69, linked false))
+rollback_integration_test.go:314: 41 appends, 49 checkpoints, 317 allowed decisions, 75 reconciles, 0 false alarms
+```
+
 ## Limits
 - **Local simulation.** The operator of the containers can delete RustFS data, read the DEV seed and use the OpenBao root token. Production needs a separate account/admin, COMPLIANCE retention and a KMS key policy (`rollback-resistance.md` §6). None of it was provisioned.
 - **Window.** Revocations after the newest checkpoint: normally ms, worst case the writer interval, or `MaxAge` during an outage. A cold reader can accept a recent-but-not-newest checkpoint (≤ `MaxAge`).
 - **Untested adapters.** AWS S3 (same API as tested), AWS KMS, GCS and Cloud KMS are compile-tested only.
-- **No wiring.** `cmd/control` does not construct the Lifecycle yet. Whoever wires it must set both anchors (open finding).
+- **No wiring.** `cmd/control` does not construct the Lifecycle yet. `bbkasdecide` runs with `DisableAnchor` (explicit env `BBKD_ROLLBACK_ANCHOR=disabled-dev-only`): joint rollback is NOT detected there until it is wired (open finding).
+- **Ledger SQL operator out of scope.** An operator who can rewrite the ledger's functions or catalog and holds the MAC key.
+- **Scale.** The cold start reads the whole ledger; memory holds one fact per entry; `VerifyPrefix` is O(entries) per reconcile and per checkpoint write.
 - **Key rotation.** The Anchor accepts a single pinned key, so rotation needs a planned window.
 - **DoS by WORM writers.** Anyone who can write to the WORM prefix can force denials. This is fail closed, by choice.

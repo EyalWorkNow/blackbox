@@ -12,10 +12,17 @@ Status: the procedures below are **DESIGNED**. Only the local setup (§2) has be
 | Retention | ≥ the longest DB/ledger backup retention (≥ 30 d) | COMPLIANCE mode. It cannot be shortened, even by the account root |
 | Anchor `MaxAge` | 60 s | Decisions close if no fresh checkpoint arrives for this long |
 | Anchor `MaxSkew` | 5 s | NTP is required on all hosts |
-| Anchor `Refresh` | 1 s | A WORM list+get at most once per second per process |
+| Anchor `Refresh` | 1 s | A WORM list+get at most once per second per process. Must be > 0 and ≤ `MaxAge`/4. It adds to the window |
+| Anchor `Timeout` | 2 s | Bound on one refresh (WORM read + chain extension). The other callers use the cache meanwhile |
+| Anchor `Ledger` | ledger store with the MAC key | The chain is verified from genesis at process start. This costs one O(entries) read and memory |
+| Writer `ReaderMaxAge` | = Anchor `MaxAge` | `Retain` must exceed it |
+| Writer `Bootstrap` | `true` only for the very first run of a new ledger | With an empty prefix and no `Bootstrap`, the writer refuses (wrong bucket or deleted objects must not restart the chain) |
+| Prefix | must end in `/` | |
 | Public key | pinned PEM in config | Never fetched from the KMS at runtime |
 
-Wiring rule: set **both** `Lifecycle.Anchor` and `Reconciler.Anchor`. A nil anchor means a joint rollback is not detected.
+Wiring rule: set **both** `Lifecycle.Anchor` and `Reconciler.Anchor`, preferably the same instance. Without one, decisions and reconciles **fail** unless `DisableAnchor` is set. That flag is for tests and dev tools only, and it means a joint rollback is not detected.
+- `bbkasdecide` currently requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only` (set in `infra/dev/opentdf/compose.yaml`).
+- Wiring a real anchor there is open.
 
 ## 2. Local / integration (simulation only)
 ```

@@ -20,7 +20,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
@@ -28,11 +27,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
-	"github.com/jackc/pgx/v5"
 )
 
 var (
@@ -145,17 +146,52 @@ func newest(ctx context.Context, w WORM, prefix string, pub crypto.PublicKey, le
 // writerSkew is the clock lead the writer tolerates on the previous checkpoint (another writer host).
 const writerSkew = 5 * time.Second
 
+// VerifyPrefix checks, inside the ledger database, that entries 1..seq form an
+// unbroken hash chain from genesis: contiguous seqs, each prev_hash equal to
+// the previous row's hash, each hash recomputed from the row's content, and
+// the hash at seq equal to want (from a signed checkpoint). A row pasted on
+// top of an older ledger, a missing or edited row below seq, or a forked
+// chain fails. Cost: one O(seq) scan in the ledger database, constant
+// transfer. It trusts the ledger's SQL engine to evaluate the query (an
+// operator who can rewrite ledger functions/catalog is out of scope).
+func VerifyPrefix(ctx context.Context, st ledger.Store, seq int64, want []byte) error {
+	if seq == 0 {
+		return nil
+	}
+	var n int64
+	var ok bool
+	var at []byte
+	err := st.Pool.QueryRow(ctx, `SELECT count(*), coalesce(bool_and(ok), false), (SELECT hash FROM entries WHERE seq = $1)
+		FROM (SELECT e.seq = row_number() OVER w
+		         AND e.prev_hash = coalesce(lag(e.hash) OVER w, pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex'))
+		         AND e.hash = pg_catalog.sha256(e.prev_hash || pg_catalog.convert_to(e.seq::text || '|' || e.tenant_id::text || '|' || e.kind
+		             || '|' || e.target_id::text || '|' || e.detail || '|' || (EXTRACT(epoch FROM e.at) * 1000000)::int8::text, 'UTF8')) AS ok
+		      FROM entries e WHERE e.seq <= $1 WINDOW w AS (ORDER BY e.seq)) x`, seq).Scan(&n, &ok, &at)
+	if err != nil {
+		return fmt.Errorf("ledger unavailable: %w", err)
+	}
+	if n != seq || !ok || !bytes.Equal(at, want) {
+		return fmt.Errorf("%w: ledger entries 1..%d are not the checkpointed chain (rows %d, linked %v)", ErrRolledBack, seq, n, ok)
+	}
+	return nil
+}
+
 // Writer is the only component that writes checkpoints. Run one per ledger;
 // concurrent writers are safe (put-once on the counter) but waste work.
 type Writer struct {
-	WORM     WORM
-	Signer   Signer
-	Pub      crypto.PublicKey // the signer's public key: checks the previous checkpoint and our own signature
-	Ledger   ledger.Store     // with Key: the chain since the previous checkpoint is verified before signing
-	LedgerID string
-	Prefix   string
-	Retain   time.Duration // WORM retention per checkpoint (must exceed the Anchor's MaxAge)
-	Now      func() time.Time
+	WORM         WORM
+	Signer       Signer
+	Pub          crypto.PublicKey // the signer's public key: checks the previous checkpoint and our own signature
+	Ledger       ledger.Store     // with Key: the chain since the previous checkpoint is verified before signing
+	LedgerID     string
+	Prefix       string        // must end with '/'
+	Retain       time.Duration // WORM retention per checkpoint; must exceed ReaderMaxAge
+	ReaderMaxAge time.Duration // the readers' Anchor.MaxAge
+	// Bootstrap allows the very first checkpoint when the prefix is empty.
+	// Set it only for a first deployment: otherwise an empty prefix (wrong
+	// bucket, deleted objects) would make the writer sign whatever ledger it sees.
+	Bootstrap bool
+	Now       func() time.Time
 
 	once sync.Once
 	kick chan struct{}
@@ -169,11 +205,16 @@ func (w *Writer) now() time.Time {
 }
 
 // Write signs and stores a checkpoint of the current ledger head. It refuses
-// (ErrRolledBack) when the ledger does not extend the previous checkpoint, so
-// it never signs a rolled-back or forked ledger.
+// (ErrRolledBack) unless entries 1..prev.Seq are exactly the chain of the
+// previous signed checkpoint (VerifyPrefix) and the entries after it extend
+// it (MACs and hashes checked), so it does not sign a rolled-back, pasted or
+// forked ledger.
 func (w *Writer) Write(ctx context.Context) (Checkpoint, error) {
-	if w.Retain <= 0 {
-		return Checkpoint{}, errors.New("checkpoint: Retain must be set")
+	switch {
+	case w.ReaderMaxAge <= 0 || w.Retain <= w.ReaderMaxAge:
+		return Checkpoint{}, errors.New("checkpoint: Retain must be set and exceed ReaderMaxAge")
+	case !strings.HasSuffix(w.Prefix, "/"):
+		return Checkpoint{}, errors.New("checkpoint: Prefix must end with '/'")
 	}
 	if id, err := w.Ledger.ID(ctx); err != nil {
 		return Checkpoint{}, fmt.Errorf("ledger unavailable: %w", err)
@@ -182,10 +223,15 @@ func (w *Writer) Write(ctx context.Context) (Checkpoint, error) {
 	}
 	now := w.now()
 	prev, err := newest(ctx, w.WORM, w.Prefix, w.Pub, w.LedgerID, now, writerSkew)
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrNotFound) && w.Bootstrap {
 		prev, err = Checkpoint{Hash: make([]byte, 32)}, nil
+	} else if errors.Is(err, ErrNotFound) {
+		return Checkpoint{}, fmt.Errorf("%w: refusing to start a new chain without Bootstrap", err)
 	}
 	if err != nil {
+		return Checkpoint{}, err
+	}
+	if err := VerifyPrefix(ctx, w.Ledger, prev.Seq, prev.Hash); err != nil {
 		return Checkpoint{}, err
 	}
 	var after []byte
@@ -213,7 +259,10 @@ func (w *Writer) Write(ctx context.Context) (Checkpoint, error) {
 	if err != nil {
 		return Checkpoint{}, err
 	}
-	return c, w.WORM.PutOnce(ctx, nameFor(w.Prefix, c.Counter), body, now.Add(w.Retain))
+	if err := w.WORM.PutOnce(ctx, nameFor(w.Prefix, c.Counter), body, now.Add(w.Retain)); err != nil {
+		return Checkpoint{}, err
+	}
+	return c, nil
 }
 
 // Notify asks Run for a checkpoint now (non-blocking; bursts coalesce into one write).
@@ -245,104 +294,250 @@ func (w *Writer) Run(ctx context.Context, every time.Duration, onErr func(error)
 	}
 }
 
-// Anchor is the reader used on every decision and reconciliation.
+// ChainSource returns verified ledger entries after seq (ledger.Store.Since).
+type ChainSource interface {
+	Since(ctx context.Context, seq int64, afterHash []byte) ([]ledger.Entry, error)
+}
+
+// Anchor is the reader used on every decision and reconciliation. It keeps,
+// in process memory only, every ledger entry up to the newest checkpoint,
+// verified from genesis against the signed checkpoints (never against values
+// from the main DB or the ledger's own stored hashes). Decisions compare the
+// ledger's live answer with that memory, so a ledger rebuilt underneath (old
+// backup plus pasted rows, or a re-appended fork) cannot drop a fact.
+//
+// ponytail: memory and the cold-start scan grow with the ledger (O(entries));
+// add segment snapshots signed alongside checkpoints when that matters.
 type Anchor struct {
 	WORM     WORM
 	Pub      crypto.PublicKey
 	LedgerID string
-	Prefix   string
+	Prefix   string        // must end with '/'
+	Ledger   ChainSource   // ledger.Store with Key: used to extend the verified chain
 	MaxAge   time.Duration // the newest checkpoint must be younger: bounds WORM and writer outages
-	MaxSkew  time.Duration // tolerated writer-clock lead
-	Refresh  time.Duration // WORM is re-read at most this often
+	MaxSkew  time.Duration // tolerated writer-clock lead (> 0)
+	Refresh  time.Duration // WORM is re-read at most this often (> 0, ≤ MaxAge/4)
+	Timeout  time.Duration // bound on one refresh (WORM read + chain extension); default 2 s
 	Now      func() time.Time
 
-	mu   sync.Mutex
-	cur  *Checkpoint
-	read time.Time
+	mu         sync.RWMutex
+	cur        *Checkpoint
+	read       time.Time // when cur was last confirmed (monotonic when Now is nil)
+	bad        error     // sticky verification failure: every call re-reads until a good refresh
+	seq        int64     // verified chain: entries 1..seq, ending in hash
+	hash       []byte
+	facts      map[string][]ledger.Fact // verified entries by target id (append-only)
+	extendMu   sync.Mutex
+	refreshing atomic.Bool
 }
 
-// Latest returns the newest verified checkpoint, failing closed when it
-// cannot be verified, goes backwards (an older checkpoint after a newer one,
-// or none after some), or is older than MaxAge. While WORM is unreachable the
-// last verified checkpoint is used until it is MaxAge old.
-func (a *Anchor) Latest(ctx context.Context) (Checkpoint, error) {
-	if a.MaxAge <= 0 {
-		return Checkpoint{}, errors.New("checkpoint: MaxAge must be set")
-	}
-	now := time.Now()
+func (a *Anchor) now() time.Time {
 	if a.Now != nil {
-		now = a.Now()
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *Anchor) validate() error {
+	switch {
+	case a.MaxAge <= 0 || a.MaxSkew <= 0 || a.Refresh <= 0 || a.Refresh > a.MaxAge/4:
+		return errors.New("checkpoint: Anchor needs MaxAge > 0, MaxSkew > 0 and 0 < Refresh <= MaxAge/4")
+	case !strings.HasSuffix(a.Prefix, "/"):
+		return errors.New("checkpoint: Prefix must end with '/'")
+	case a.Ledger == nil:
+		return errors.New("checkpoint: Anchor needs the ledger")
+	}
+	return nil
+}
+
+// Snapshot is the verified state one decision is checked against. Take it
+// BEFORE reading the ledger head, so a checkpoint written concurrently can
+// never be newer than the head the decision reads (no false rollback alarm).
+type Snapshot struct {
+	a    *Anchor
+	Seq  int64
+	hash []byte // chain hash at Seq, captured with it
+}
+
+// Snapshot returns the newest verified checkpoint state, failing closed when
+// the checkpoint cannot be verified, goes backwards, does not match the
+// ledger chain, or is older than MaxAge. Only one caller refreshes at a time
+// (bounded by Timeout); the others use the cached state, still bounded by
+// MaxAge. A cold anchor or one with a sticky failure refreshes in-line.
+func (a *Anchor) Snapshot(ctx context.Context) (Snapshot, error) {
+	if err := a.validate(); err != nil {
+		return Snapshot{}, err
+	}
+	now := a.now()
+	a.mu.RLock()
+	cold := a.cur == nil || a.bad != nil
+	due := cold || now.Sub(a.read) >= a.Refresh || now.Before(a.read)
+	a.mu.RUnlock()
+	if due && (a.refreshing.CompareAndSwap(false, true) || cold) {
+		a.refresh(ctx, now)
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.bad != nil {
+		return Snapshot{}, a.bad
+	}
+	if a.cur == nil {
+		return Snapshot{}, fmt.Errorf("%w: no checkpoint verified yet", ErrNotFound)
+	}
+	if age := now.Sub(time.UnixMicro(a.cur.At)); age > a.MaxAge {
+		return Snapshot{}, fmt.Errorf("%w: %s old (max %s)", ErrStale, age.Round(time.Millisecond), a.MaxAge)
+	}
+	return Snapshot{a: a, Seq: a.seq, hash: a.hash}, nil
+}
+
+// Latest returns the newest verified checkpoint (Snapshot plus its contents).
+func (a *Anchor) Latest(ctx context.Context) (Checkpoint, error) {
+	if _, err := a.Snapshot(ctx); err != nil {
+		return Checkpoint{}, err
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return *a.cur, nil
+}
+
+func (a *Anchor) refresh(ctx context.Context, now time.Time) {
+	defer a.refreshing.Store(false)
+	t := a.Timeout
+	if t <= 0 {
+		t = 2 * time.Second
+	}
+	rctx, cancel := context.WithTimeout(ctx, t)
+	defer cancel()
+	c, err := newest(rctx, a.WORM, a.Prefix, a.Pub, a.LedgerID, now, a.MaxSkew)
+	a.mu.RLock()
+	cur := a.cur
+	a.mu.RUnlock()
+	switch {
+	case err == nil && cur != nil && (c.Counter < cur.Counter || c.Seq < cur.Seq):
+		err = fmt.Errorf("%w: WORM returned counter %d seq %d after counter %d seq %d", ErrInvalid, c.Counter, c.Seq, cur.Counter, cur.Seq)
+	case err == nil && cur != nil && c.Counter == cur.Counter && (c.Seq != cur.Seq || !bytes.Equal(c.Hash, cur.Hash)):
+		err = fmt.Errorf("%w: two different checkpoints with counter %d", ErrInvalid, c.Counter)
+	case errors.Is(err, ErrNotFound) && cur != nil:
+		err = fmt.Errorf("%w: checkpoints disappeared from WORM", ErrInvalid)
+	}
+	if err == nil {
+		err = a.extend(rctx, c)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.cur == nil || now.Sub(a.read) >= a.Refresh || now.Before(a.read) {
-		// a.read advances only on success or a transport error, so after a
-		// verification failure every call re-reads (and fails) instead of
-		// falling back to the cache.
-		c, err := newest(ctx, a.WORM, a.Prefix, a.Pub, a.LedgerID, now, a.MaxSkew)
-		switch {
-		case err == nil && a.cur != nil && (c.Counter < a.cur.Counter || c.Seq < a.cur.Seq):
-			return Checkpoint{}, fmt.Errorf("%w: WORM returned counter %d seq %d after counter %d seq %d", ErrInvalid, c.Counter, c.Seq, a.cur.Counter, a.cur.Seq)
-		case err == nil && a.cur != nil && c.Counter == a.cur.Counter && (c.Seq != a.cur.Seq || !bytes.Equal(c.Hash, a.cur.Hash)):
-			return Checkpoint{}, fmt.Errorf("%w: two different checkpoints with counter %d", ErrInvalid, c.Counter)
-		case err == nil:
-			a.cur, a.read = &c, now
-		case errors.Is(err, ErrNotFound) && a.cur != nil:
-			return Checkpoint{}, fmt.Errorf("%w: checkpoints disappeared from WORM", ErrInvalid)
-		case errors.Is(err, ErrInvalid) || a.cur == nil:
-			return Checkpoint{}, err
-		default:
-			// WORM unreachable: use the cached checkpoint, bounded by MaxAge.
-			a.read = now
-		}
+	switch {
+	case err == nil:
+		a.cur, a.read, a.bad = &c, now, nil
+	case errors.Is(err, ErrInvalid) || errors.Is(err, ErrRolledBack) || errors.Is(err, ErrNotFound) || a.cur == nil:
+		a.bad = err
+	default:
+		a.read = now // WORM or ledger unreachable: keep the cache, bounded by MaxAge
 	}
-	c := *a.cur
-	if age := now.Sub(time.UnixMicro(c.At)); age > a.MaxAge {
-		return Checkpoint{}, fmt.Errorf("%w: %s old (max %s)", ErrStale, age.Round(time.Millisecond), a.MaxAge)
-	}
-	return c, nil
 }
 
-// Check fails closed unless the ledger, whose current head the caller just
-// read from an authenticated answer, contains the newest checkpoint: head ≥
-// its seq AND the entry at that seq has the checkpointed hash and a valid MAC.
-func (a *Anchor) Check(ctx context.Context, st ledger.Store, head int64) error {
-	c, err := a.Latest(ctx)
-	if err != nil {
-		return err
+// extend verifies the ledger entries after the in-memory chain up to c.Seq,
+// linked from the in-memory hash (not from any stored value), ending in c.Hash.
+func (a *Anchor) extend(ctx context.Context, c Checkpoint) error {
+	a.extendMu.Lock()
+	defer a.extendMu.Unlock()
+	a.mu.RLock()
+	seq, hash := a.seq, a.hash
+	a.mu.RUnlock()
+	if hash == nil {
+		hash = make([]byte, 32)
 	}
-	if head < c.Seq {
-		return fmt.Errorf("%w: ledger head %d < checkpoint seq %d (counter %d)", ErrRolledBack, head, c.Seq, c.Counter)
+	if c.Seq < seq {
+		return fmt.Errorf("%w: checkpoint seq %d below verified %d", ErrInvalid, c.Seq, seq)
 	}
-	if c.Seq == 0 {
+	if c.Seq == seq {
+		if !bytes.Equal(c.Hash, hash) {
+			return fmt.Errorf("%w: checkpoint at seq %d differs from the verified chain", ErrRolledBack, seq)
+		}
 		return nil
 	}
-	return contains(ctx, st, c)
-}
-
-// contains verifies the ledger entry at c.Seq (hash recomputed, MAC checked) and that its hash is c.Hash.
-func contains(ctx context.Context, st ledger.Store, c Checkpoint) error {
-	if len(st.Key) < 32 {
-		return errors.New("checkpoint: ledger verification key not configured")
+	var after []byte
+	if seq > 0 {
+		after = hash
 	}
-	var e ledger.Entry
-	err := st.Pool.QueryRow(ctx, `SELECT seq, tenant_id::text, kind, target_id::text, detail, at, prev_hash, hash, mac
-		FROM entries WHERE seq = $1`, c.Seq).Scan(&e.Seq, &e.TenantID, &e.Kind, &e.TargetID, &e.Detail, &e.At, &e.PrevHash, &e.Hash, &e.MAC)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w: entry %d missing", ErrRolledBack, c.Seq)
+	entries, err := a.Ledger.Since(ctx, seq, after)
+	if errors.Is(err, ledger.ErrGap) || errors.Is(err, ledger.ErrTampered) {
+		return fmt.Errorf("%w: %v", ErrRolledBack, err)
 	}
 	if err != nil {
 		return fmt.Errorf("ledger unavailable: %w", err)
 	}
-	txt := e.Canonical()
-	h := sha256.Sum256(append(append([]byte{}, e.PrevHash...), txt...))
-	m := hmac.New(sha256.New, st.Key)
-	m.Write([]byte(txt))
-	if !bytes.Equal(h[:], e.Hash) || !hmac.Equal(m.Sum(nil), e.MAC) {
-		return fmt.Errorf("%w: entry %d not authentic", ledger.ErrTampered, c.Seq)
+	n := int(c.Seq - seq)
+	if len(entries) < n {
+		return fmt.Errorf("%w: ledger head %d < checkpoint seq %d (counter %d)", ErrRolledBack, seq+int64(len(entries)), c.Seq, c.Counter)
 	}
-	if !bytes.Equal(e.Hash, c.Hash) {
+	if !bytes.Equal(entries[n-1].Hash, c.Hash) {
 		return fmt.Errorf("%w: entry %d differs from the checkpoint (forked ledger)", ErrRolledBack, c.Seq)
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.facts == nil {
+		a.facts = map[string][]ledger.Fact{}
+	}
+	for _, e := range entries[:n] {
+		a.facts[e.TargetID] = append(a.facts[e.TargetID], ledger.Fact{Seq: e.Seq, TenantID: e.TenantID, Kind: e.Kind, TargetID: e.TargetID, Detail: e.Detail})
+	}
+	a.seq, a.hash = c.Seq, c.Hash
 	return nil
+}
+
+// Verify fails closed unless the ledger's authenticated answer for targets
+// (head and facts, read AFTER the snapshot was taken) contains the verified
+// chain: head ≥ the snapshot seq, and the facts with seq ≤ it are exactly
+// the verified entries about those targets (none missing, none extra, none changed).
+func (s Snapshot) Verify(head int64, targets []string, facts []ledger.Fact) error {
+	if s.a == nil {
+		return errors.New("checkpoint: empty snapshot")
+	}
+	if head < s.Seq {
+		return fmt.Errorf("%w: ledger head %d < checkpoint seq %d", ErrRolledBack, head, s.Seq)
+	}
+	var want []ledger.Fact
+	seen := map[string]bool{}
+	s.a.mu.RLock()
+	for _, t := range targets {
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		for _, f := range s.a.facts[t] {
+			if f.Seq <= s.Seq {
+				want = append(want, f)
+			}
+		}
+	}
+	s.a.mu.RUnlock()
+	sort.Slice(want, func(i, j int) bool { return want[i].Seq < want[j].Seq })
+	var got []ledger.Fact
+	for _, f := range facts {
+		if f.Seq <= s.Seq {
+			got = append(got, f)
+		}
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("%w: ledger reports %d facts up to seq %d for these targets, the verified chain has %d", ErrRolledBack, len(got), s.Seq, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return fmt.Errorf("%w: ledger fact at seq %d differs from the verified chain", ErrRolledBack, want[i].Seq)
+		}
+	}
+	return nil
+}
+
+// VerifyLedger checks, for reconciliation, that the ledger's entries 1..Seq
+// are the verified chain (VerifyPrefix against the in-memory hash) and that
+// its head is not behind.
+func (s Snapshot) VerifyLedger(ctx context.Context, st ledger.Store, head int64) error {
+	if s.a == nil {
+		return errors.New("checkpoint: empty snapshot")
+	}
+	if head < s.Seq {
+		return fmt.Errorf("%w: ledger head %d < checkpoint seq %d", ErrRolledBack, head, s.Seq)
+	}
+	return VerifyPrefix(ctx, st, s.Seq, s.hash)
 }

@@ -97,7 +97,8 @@ func (g GCS) PutOnce(ctx context.Context, name string, body []byte, retainUntil 
 	}
 	var out struct {
 		Retention struct {
-			Mode string `json:"mode"`
+			Mode  string    `json:"mode"`
+			Until time.Time `json:"retainUntilTime"`
 		} `json:"retention"`
 	}
 	err := doJSON(ctx, g.HTTP, http.MethodPost, g.ep()+"/upload/storage/v1/b/"+url.PathEscape(g.Bucket)+"/o?uploadType=multipart&ifGenerationMatch=0",
@@ -109,8 +110,8 @@ func (g GCS) PutOnce(ctx context.Context, name string, body []byte, retainUntil 
 	if err != nil {
 		return err
 	}
-	if out.Retention.Mode != "Locked" {
-		return fmt.Errorf("worm: %s stored without Locked retention", name)
+	if out.Retention.Mode != "Locked" || out.Retention.Until.Before(retainUntil.Add(-time.Second)) {
+		return fmt.Errorf("worm: %s stored without Locked retention until %s", name, retainUntil.UTC())
 	}
 	return nil
 }
@@ -122,7 +123,7 @@ func (g GCS) First(ctx context.Context, prefix string) (string, []byte, error) {
 			Generation string `json:"generation"`
 		} `json:"items"`
 	}
-	q := url.Values{"prefix": {prefix}, "maxResults": {"1"}, "versions": {"true"}}
+	q := url.Values{"prefix": {prefix}, "maxResults": {"2"}, "versions": {"true"}}
 	if err := doJSON(ctx, g.HTTP, http.MethodGet, g.ep()+"/storage/v1/b/"+url.PathEscape(g.Bucket)+"/o?"+q.Encode(), "", nil, &list); err != nil {
 		return "", nil, err
 	}
@@ -130,6 +131,9 @@ func (g GCS) First(ctx context.Context, prefix string) (string, []byte, error) {
 		return "", nil, ErrNotFound
 	}
 	it := list.Items[0]
+	if len(list.Items) > 1 && list.Items[1].Name == it.Name {
+		return "", nil, fmt.Errorf("%w: several generations of %s", ErrInvalid, it.Name)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.ep()+"/storage/v1/b/"+url.PathEscape(g.Bucket)+"/o/"+url.PathEscape(it.Name)+
 		"?alt=media&generation="+url.QueryEscape(it.Generation), nil)
 	if err != nil {

@@ -80,6 +80,7 @@ services:
       BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
       BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?} # verifies the online revocation authority (DATA-04)
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
+      BBKD_ROLLBACK_ANCHOR: disabled-dev-only # ROLLBACK anchor not wired here: joint DB+ledger rollback NOT detected (dev only)
     depends_on:
       db:
         condition: service_healthy
@@ -97,6 +98,7 @@ services:
       BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?}
       BBKD_LEDGER_ID: ${BB_LEDGER_ID:-} # empty until bootstrap; the reconciler refuses to start without it
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
+      BBKD_ROLLBACK_ANCHOR: disabled-dev-only # ROLLBACK anchor not wired here: joint DB+ledger rollback NOT detected (dev only)
       BBKD_RECONCILE_EVERY: "2"
     depends_on:
       db:

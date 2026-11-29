@@ -52,8 +52,11 @@ It does **not** recall keys or plaintext already released (directive §9). Revoc
 - The ledger is the most sensitive secret holder after the KAS keys. The writer role cannot read the key or alter entries; owner credentials and the key belong in KMS/HSM (INFRA, not done).
 
 ## 5. Anchor against joint rollback (ROLLBACK: INTEGRATION_TESTED locally, see rollback-resistance.md)
-Periodically checkpoint `(seq, hash)` of the ledger head to **WORM storage**: S3 Object Lock in COMPLIANCE mode, in an account the tenant operator cannot administer, signed with a KMS key whose audit log is external. The reader then refuses a ledger whose chain does not contain the newest checkpoint, and fails closed if the checkpoint store is unreachable for longer than a bound.
-- **Residual:** a rollback within the checkpoint interval, and an attacker who controls the WORM account or the KMS key.
+Periodically checkpoint `(seq, hash)` of the ledger head to **WORM storage**: S3 Object Lock in COMPLIANCE mode, in an account the tenant operator cannot administer, signed with a KMS key whose audit log is external. The reader verifies the chain from genesis up to the newest checkpoint, in its own memory. It refuses any ledger whose answer differs from that chain: a rollback, a row paste or a fork. It fails closed if the checkpoint store is unreachable for longer than a bound.
+- **Residual:**
+  - a rollback within the checkpoint interval plus `Refresh`;
+  - an attacker who controls the WORM account or the KMS key;
+  - a ledger-SQL operator who can rewrite the ledger's functions or catalog and holds the MAC key.
 - **What we will never claim:** protection against a rollback of *every* anchor together.
 - **Status:** IMPLEMENTED and INTEGRATION_TESTED against local stand-ins (RustFS Object Lock, OpenBao transit, DEV signer): `docs/security/rollback-resistance.md`, ADR-0010. Production rollback resistance still needs the infra decision (separate account, KMS key, retention): human-decision list.
 

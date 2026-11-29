@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -51,11 +52,15 @@ func mapLifecycleErr(err error) error {
 type Lifecycle struct {
 	Sc     Scoper
 	Pool   *pgxpool.Pool
-	Ledger ledger.Store   // writer credentials; Key not needed (AccessAllowed needs it)
-	Anchor RollbackAnchor // checked on every decision (nil: joint DB+ledger rollback undetected)
-	Notify func()         // called after every successful ledger append (checkpoint.Writer.Notify)
+	Ledger ledger.Store       // writer credentials; Key not needed (AccessAllowed needs it)
+	Anchor *checkpoint.Anchor // checked on every decision; required unless DisableAnchor
+	Notify func()             // called after every successful ledger append (checkpoint.Writer.Notify)
+	// DisableAnchor runs decisions WITHOUT joint DB+ledger rollback detection
+	// (DATA-04 behaviour). Tests and dev tools only.
+	DisableAnchor bool
 
-	afterAppend func() error // test hook: simulate a failure between ledger append and commit
+	afterAppend   func() error // test hook: simulate a failure between ledger append and commit
+	afterHeadRead func()       // test hook: runs between reading the ledger head and the anchor check
 }
 
 // Op applies one tracked change in its own tenant transaction.
@@ -227,12 +232,27 @@ func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership,
 	if err != nil || !dbOK {
 		return false, mapLifecycleErr(err)
 	}
-	head, facts, err := l.Ledger.TargetState(ctx, append([]string{tenant, asset, membership}, grants...))
+	// The anchor snapshot is taken BEFORE the ledger head is read: a checkpoint
+	// written in between can then never be newer than that head.
+	var snap checkpoint.Snapshot
+	if !l.DisableAnchor {
+		if l.Anchor == nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, errNoAnchor)
+		}
+		if snap, err = l.Anchor.Snapshot(ctx); err != nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
+	}
+	targets := append([]string{tenant, asset, membership}, grants...)
+	head, facts, err := l.Ledger.TargetState(ctx, targets)
 	if err != nil {
 		return false, fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
 	}
-	if l.Anchor != nil {
-		if err := l.Anchor.Check(ctx, l.Ledger, head); err != nil {
+	if l.afterHeadRead != nil {
+		l.afterHeadRead()
+	}
+	if !l.DisableAnchor {
+		if err := snap.Verify(head, targets, facts); err != nil {
 			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
 		}
 	}

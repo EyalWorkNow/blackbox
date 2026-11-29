@@ -1,115 +1,146 @@
 # Rollback resistance: external checkpoints of the revocation ledger (ROLLBACK)
 
-Status: **INTEGRATION_TESTED (local simulation only)** · ADVERSARIAL_TESTED (mutations, see evidence) · AI-authored, **not human-reviewed**.
-Code: `services/control/internal/checkpoint/`, hooks in `db/lifecycle.go` (`Lifecycle.Anchor`, `Lifecycle.Notify`) and `db/reconcile.go` (`Reconciler.Anchor`).
-Tests: `TestAnchor` (unit), `TestS3ObjectLockWORM`, `TestBaoTransitSigner`, `TestRollbackAnchor` (integration).
-Decision: ADR-0010. Operations: `docs/ops/rollback-anchor.md`. Evidence: `docs/work/evidence/ROLLBACK.md`.
+Status: **INTEGRATION_TESTED (local simulation only) · ADVERSARIAL_TESTED** (mutations, including the round-1 review fixes; see evidence) · AI_REVIEWED by one independent reviewer (round 1: H1, M1, M2, L1–L6 fixed). AI-authored, **not human-reviewed**.
+
+- Code: `services/control/internal/checkpoint/`; hooks in `db/lifecycle.go` (`Lifecycle.Anchor`, `Notify`, `DisableAnchor`) and `db/reconcile.go` (`Reconciler.Anchor`, `DisableAnchor`); ledger INSERT trigger in `ledger/ledger.go`.
+- Tests: `TestAnchor` (unit), `TestS3ObjectLockWORM`, `TestBaoTransitSigner`, `TestRollbackAnchor` (integration).
+- Decision: ADR-0010. Operations: `docs/ops/rollback-anchor.md`. Evidence: `docs/work/evidence/ROLLBACK.md`.
 
 ## 1. Problem
-DATA-04 made the revocation ledger an online authority. A restore of the main database alone cannot resurrect access (`revocation-recovery.md`). If the main database **and** the ledger are both restored to the same older backup, the result is consistent. Nothing inside either database can tell, so a revoked grant comes back. `TestRevocationAuthority` asserted this as a KNOWN LIMITATION.
+The DATA-04 revocation ledger is an online authority, so a restore of the main database alone cannot resurrect access (`revocation-recovery.md`). If the main database **and** the ledger are both restored to an older backup, the result is consistent. Nothing inside either database can tell, so a revoked grant comes back.
 
 ## 2. Mechanism
-Checkpoints live outside that rollback domain.
 
-- **Checkpoint.** It holds `{ledger_id, counter, seq, head_hash, at_us}` and is signed by a KMS key (Ed25519 or ECDSA P-256/SHA-256). The signed text is `blackbox.ledger.checkpoint.v1|ledger|counter|seq|hash|at`.
-- **Storage.** Checkpoints are stored **put-once** in WORM under retention. The object name is `prefix + (2^64-1-counter)` in 20 digits, so the newest checkpoint sorts first.
-- **Writer** (`checkpoint.Writer`).
-  - When it runs: every `interval`, and after every ledger append through `Lifecycle.Notify`. Bursts coalesce into one write.
-  - Before signing, it verifies the ledger chain from the previous checkpoint `(seq, hash)` to the current head with `ledger.Since`, which checks hash links and MACs. A ledger that does not extend the previous checkpoint (rolled back or forked) is **refused** (`ErrRolledBack`). Without this check the writer would sign the old head and launder the rollback. Mutation M13 shows that.
-  - It verifies its own signature with the pinned public key before writing.
-- **Anchor** (`checkpoint.Anchor`) is consulted on **every key-release decision** (`AccessAllowed`) and on **every reconciliation**. It denies (fails closed) when any of these holds:
+**Checkpoint.** Each checkpoint `{ledger_id, counter, seq, head_hash, at_us}` is signed by a KMS key (Ed25519 or ECDSA P-256/SHA-256). It is stored **put-once** in WORM under retention. Names sort newest first.
 
-| Condition | Error |
-|---|---|
-| Ledger head (from the nonce-bound, MACed `ledger_target_state` answer) < checkpoint seq | `ErrRolledBack` |
-| The entry at checkpoint seq is missing, has a bad hash or MAC, or has a hash ≠ the checkpointed hash (forked ledger re-extended past the seq) | `ErrRolledBack` / `ErrTampered` |
-| Signature invalid under the **pinned** public key, wrong ledger id, object name not matching its counter (a valid body copied under a newer name), malformed | `ErrInvalid` |
-| Newest checkpoint goes backwards in this process (lower counter or lower seq than one already seen; checkpoints vanished) | `ErrInvalid` |
-| Checkpoint time later than now + `MaxSkew` | `ErrInvalid` |
-| Newest verified checkpoint older than `MaxAge` | `ErrStale` |
-| No checkpoint stored; WORM unreachable and nothing cached | `ErrNotFound` / transport error |
+**Writer** (`checkpoint.Writer`):
+- **When it writes:** every `interval`, and after every ledger append (`Lifecycle.Notify`). Bursts coalesce.
+- **Before signing, both checks must pass:**
+  - **`VerifyPrefix`**, run inside the ledger DB. It checks that entries `1..prev.Seq` form an unbroken chain from genesis: seqs contiguous, each `prev_hash` linked to the previous row, each hash recomputed from the row content, and the hash at `prev.Seq` equal to the previous **signed** checkpoint.
+  - **`Since`**: the entries after `prev.Seq` link from that hash, and their MACs verify.
+- **On failure** it refuses (`ErrRolledBack`). This covers a rolled-back ledger, a row-pasted ledger and a re-appended fork alike.
+- **Empty prefix:** refused unless `Bootstrap` is set. Otherwise a wrong bucket or deleted objects would make it sign whatever ledger it sees.
+- **Retention:** `Retain` must exceed the readers' `MaxAge`.
+- **Failed write:** a failed WORM put returns no checkpoint.
 
-  - A verification failure is sticky: every call re-reads WORM and fails again. Falling back to the cache is not allowed (mutation M9).
-  - A refused reconciliation also clears `reconciled_at`, so the main database denies on its own too.
-- **Defence in depth.** The head comparison and the entry comparison overlap. Removing only the head comparison (M2) still denies, because the entry at that seq is missing. Removing both (M1) resurrects the grant.
+**Anchor** (`checkpoint.Anchor`, the reader on every decision and every reconciliation):
+- **In-memory chain.** It keeps every ledger entry up to the newest checkpoint, in process memory only.
+  - The chain is verified from **genesis** against the signed checkpoints: hash links, MACs, and the final hash equal to the checkpoint.
+  - It never trusts `bb.authz_state` (which the main DB controls) or a hash stored in the ledger.
+  - Each new checkpoint extends the chain from the in-memory hash.
+- **Decisions** (`AccessAllowed`):
+  1. Take `Anchor.Snapshot` **before** reading the ledger head. A checkpoint written concurrently can then never be newer than the head that is read (review M1).
+  2. Read the nonce-bound, MACed `ledger_target_state` answer.
+  3. `Snapshot.Verify`: head ≥ checkpoint seq, **and** the answer's facts with seq ≤ checkpoint seq must be exactly the verified in-memory entries about those targets: none missing, none extra, none changed.
+  - A ledger rebuilt underneath can therefore not drop a revocation: an old backup plus a verbatim copy of the checkpointed row (review H1), or a re-appended fork.
+- **Reconciliation:**
+  1. Snapshot first, then replay.
+  2. `Snapshot.VerifyLedger`: head ≥ checkpoint seq, and `VerifyPrefix(1..seq)` against the **in-memory** hash.
+  - A refused reconcile clears `reconciled_at`.
+- **The Anchor also fails closed when:**
+  - the checkpoint signature is invalid under the **pinned** key;
+  - the ledger id is wrong;
+  - the object name does not match the counter;
+  - the checkpoint goes backwards (lower counter or seq, or checkpoints vanished);
+  - its time is later than now + `MaxSkew`;
+  - it is older than `MaxAge`;
+  - nothing is stored;
+  - WORM is unreachable with nothing cached.
+  - Verification failures are **sticky**: they deny until a later refresh verifies.
+- **Configuration is validated:**
+  - `MaxAge`, `MaxSkew` and `Refresh` must all be > 0, with `Refresh` ≤ `MaxAge`/4;
+  - `Prefix` ends in `/`;
+  - the ledger is set.
+- **Refresh concurrency.** One caller refreshes at a time, bounded by `Timeout` (default 2 s). The other callers use the cached state, still bounded by `MaxAge`. A slow WORM therefore does not stall decisions (review L3).
+
+**Required, not optional (review M2).** `Lifecycle` and `Reconciler` refuse to decide or reconcile without an `Anchor` unless `DisableAnchor` is set explicitly. That flag is for tests and dev tools only. `cmd/bbkasdecide` requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only`: its anchor wiring is not implemented, so it runs without joint-rollback detection and says so.
+
+**Defence in depth in the ledger** (`entries_chain_insert` trigger). Every INSERT, by any role, must have `seq = max+1`, `prev_hash = hash(max)`, and `hash` equal to the recomputed hash. A plain row paste is refused. The table owner or a superuser can disable the trigger. The anchor does not rely on it: the H1 test disables it and the anchor still denies.
 
 ## 3. Guarantee, stated precisely
-> When an Anchor is configured, a key release is refused unless the revocation ledger, as reached at decision time, contains the entry recorded in the newest checkpoint that verifies under the pinned key. That checkpoint must also be no older than `MaxAge`.
->
-> Therefore a joint rollback of the main database and the ledger to any point **before the newest checkpoint** is detected, and decisions close. This is shown by `TestRollbackAnchor/joint_rollback…` (the same rollback ALLOWs without the anchor).
+> With an Anchor configured, a key release is refused unless both hold:
+> - the newest checkpoint that verifies under the pinned key is no older than `MaxAge`;
+> - the revocation ledger, as reached at decision time, reports for the decision's targets exactly the facts of the chain that this process verified from genesis up to that checkpoint.
 
-It does **not** hold, by design, in these cases:
-1. **The window.** The rollback target is at or after the newest checkpoint. Revocations recorded after the last successful checkpoint can be undone by a joint rollback. `TestRollbackAnchor/RESIDUAL_WINDOW` asserts this so it stays visible.
-   - **Normal case:** the window is "append → `Notify` → one WORM write". In tests it is milliseconds. It is never zero: `RevokeGrant` returns before the checkpoint lands.
-   - **Worst case with a healthy writer:** the writer `interval`. That covers appends from another process, whose `Notify` is in-process only.
-   - **During a writer or WORM outage:** the window grows until decisions close at `MaxAge` after the last checkpoint.
-   - A caller that needs zero window for one revocation calls `Writer.Write` after `RevokeGrant` and waits for success (not wired in the API yet).
-2. **Recent-but-not-newest checkpoints.** A fresh process (empty cache) shown an older but still valid checkpoint younger than `MaxAge` accepts it. An example is a WORM listing manipulated by someone who can rewrite WORM responses on the network path. The effective window is then up to `MaxAge`. Use TLS to the WORM endpoint, and keep `MaxAge` small.
-3. **Anchor infrastructure compromise.** An attacker who controls the WORM account (can delete or replace locked objects, or the whole bucket or account) **and** can rollback the databases defeats this. So does an attacker who can use the signing key. An attacker who can only write to WORM, without the key, can cause denials (fail closed), not resurrection.
-4. **Control-plane compromise.** The writer holds a credential that can *use* the KMS key. Whoever controls the control-plane process can sign any checkpoint, including one that launders a rollback. The anchor protects against **database and backup operators**, not against the control plane itself.
-5. **A nil anchor.** `Lifecycle.Anchor` / `Reconciler.Anchor` = nil is the DATA-04 behaviour. Production wiring does not exist yet (`cmd/control` has no DB). Whoever wires it **must** set both. This is tracked as an open finding.
-6. **Rollback of every anchor together.** DB, ledger, WORM and KMS all rolled back together. Never claimed.
-7. **Keys and plaintext already released.** As with DATA-04, revocation stops future releases only.
+**This detects:**
+- a joint restore of the main DB and the ledger to **unmodified historical snapshots** from before the newest checkpoint;
+- a restored ledger **modified at row level**: verbatim rows pasted on top of an older backup (triggers disabled or not), rows edited or removed below the checkpoint, a fork re-appended through `ledger_append` with the real MAC key, and `bb.authz_state` pointed at the checkpoint.
 
-## 4. Availability: what WORM or KMS unavailability does
+All of these are shown in `TestRollbackAnchor`.
+
+**It does not hold, by design, in these cases:**
+1. **The window.** The rollback target is at or after the newest checkpoint the reader has seen. Revocations after it can be undone.
+   - **Normal case:** append → `Notify` → one WORM write, and then up to `Refresh` until a reader picks the checkpoint up. Never zero: `RevokeGrant` returns before the checkpoint lands.
+   - **Worst case with a healthy writer:** writer `interval` + `Refresh`. Appends from another process are not `Notify`-ed.
+   - **During a writer, WORM or KMS outage:** up to `MaxAge`, then decisions close.
+   - `TestRollbackAnchor/RESIDUAL_WINDOW` asserts the window.
+2. **Recent-but-not-newest checkpoint.** A cold reader shown an older but valid checkpoint younger than `MaxAge` (e.g. a WORM listing rewritten on the network path) accepts it. The window then grows to ≤ `MaxAge`. Use TLS to the WORM endpoint.
+3. **Ledger SQL operator.** An operator who can change the ledger's SQL functions or catalog (e.g. make `ledger_target_state` or the `VerifyPrefix` query lie), together with the ledger MAC key, is **out of scope**. Such an operator already breaks DATA-04's authority.
+   - Row-level DML, restores and pastes are in scope.
+   - Without the MAC key, a forged `ledger_target_state` answer fails its MAC.
+4. **Anchor infrastructure.** An attacker who controls the WORM account (can delete locked objects or the whole account) or can use the signing key, **and** can roll back the databases.
+5. **Control-plane compromise.** The writer's credential can use the KMS key, and the control plane makes the decisions. Protection is against **DB and backup operators**, not against the control plane.
+6. **Dev tools** that set `DisableAnchor`.
+7. **Every anchor at once.** A rollback of DB, ledger, WORM and KMS together. Never claimed.
+8. **Already released.** Keys or plaintext already released stay released.
+
+## 4. Availability and clocks
 
 | Failure | Effect |
 |---|---|
-| WORM unreachable for reads | The cached checkpoint is used until it is `MaxAge` old, then **deny**. A cold process with no cache denies immediately. |
-| WORM unreachable for writes, writer down, or KMS down | No new checkpoints. Decisions continue until the newest checkpoint is `MaxAge` old, then **deny**. |
-| Writer clock ahead by more than `MaxSkew` | Its checkpoints are refused → deny. |
-| Writer clock behind | Its checkpoints look stale → deny. |
-| Reader clock wrong | Same as the two rows above, mirrored. |
+| WORM unreachable for reads | Cached state until the newest checkpoint is `MaxAge` old, then **deny**. A cold reader denies immediately. A hung WORM costs at most `Timeout` for one refresher; the other callers use the cache. |
+| Writer, WORM writes or KMS down | No new checkpoints → **deny** at `MaxAge` |
+| Ledger unreachable | Decisions deny (DATA-04). The chain cannot extend: cached state until `MaxAge`. |
+| Writer clock ahead by more than `MaxSkew` | Its checkpoints are refused → deny |
+| Writer clock behind | Its checkpoints look stale → deny |
 
-NTP on every writer and reader host is required. The skew tests are in `TestAnchor/skewed…`.
+**Clock rollback on a reader (review L5).**
+- The refresh cache age uses Go's monotonic clock (when `Now` is not injected), so setting the wall clock back does not extend the cache.
+- Checkpoint age uses the wall clock against the writer's timestamp. A reader whose wall clock is set **back** by Δ treats checkpoints as Δ younger, which extends the outage window by Δ.
+- Only a forward skew is caught (`MaxSkew`). NTP on all hosts is required.
 
-Defaults suggested in the runbook: `interval` 10 s, `Refresh` 1 s, `MaxAge` 60 s, `MaxSkew` 5 s. `MaxAge` is the availability/rollback trade-off: lower means less exposure in case 2, but a WORM blip closes decisions sooner.
+**Costs.**
+- The cold-start chain verification reads the whole ledger once per process.
+- Memory holds one fact per entry.
+- `VerifyPrefix` is one O(entries) scan inside the ledger DB per reconcile and per checkpoint write.
+- A decision adds no ledger round-trip, only an in-memory comparison.
+- Segment snapshots are the planned remedy when ledgers grow large (ponytail note in code).
+
+**Suggested defaults:** `interval` 10 s, `Refresh` 1 s, `Timeout` 2 s, `MaxAge` 60 s, `MaxSkew` 5 s.
 
 ## 5. Local simulation is NOT production proof
 The tests use these local stand-ins:
+- **RustFS 1.0.6** Object Lock COMPLIANCE. It refuses version delete, bypass-governance delete, retention shortening and versioning suspension. A delete marker does not hide a checkpoint, because the reader lists versions.
+- A **DEV Ed25519** signer.
+- **OpenBao 2.7.3 dev-mode** transit.
 
-- **RustFS 1.0.6** Object Lock in COMPLIANCE mode. It refuses version delete, bypass-governance delete, retention shortening and versioning suspension. A delete marker does not hide a checkpoint from the reader, because the reader lists versions.
-- A **DEV Ed25519** signer for the DB tests.
-- **OpenBao 2.7.3 transit in dev mode** for the signer test.
-
-The person who runs these containers can do all of the following, and none of it is detectable by the tests:
-- `docker rm` the RustFS container or delete its volume;
-- read the DEV seed;
-- use the OpenBao dev root token, which can mark a key exportable.
-
-These tests show that **our code** behaves correctly against a store and a signer that behave as specified. They do **not** show that a production deployment resists rollback.
+The person who runs these containers can delete them and their data, read the DEV seed, and use the dev root token. The tests show that **our code** behaves correctly against stores and signers that behave as specified. They do not show that a deployment resists rollback.
 
 ## 6. What production infrastructure must guarantee
-These are human/INFRA decisions. Nothing was provisioned and no cloud accounts were used.
+These are human/INFRA decisions. Nothing was provisioned.
 
-1. **Separate administrative domain** for WORM and KMS:
-   - a different cloud account, project or org;
-   - a different set of human administrators from those who can restore the main DB or ledger backups;
-   - MFA-protected root;
-   - no shared CI/CD credentials.
-2. **WORM**:
-   - S3 Object Lock in **COMPLIANCE** mode, or a **locked** GCS retention policy / Locked object retention;
-   - retention ≥ the longest DB or ledger backup retention. The newest checkpoint must outlive any backup an attacker could restore. 30 days minimum is suggested;
-   - a lifecycle rule that expires objects only after retention ends;
-   - the writer identity may only `PutObject` (plus Get/List). No `Delete*`, `PutObjectRetention`, `PutObjectLegalHold`, `BypassGovernanceRetention` or `PutBucket*`;
-   - the reader identity may only Get/List;
-   - TLS to the endpoint.
-3. **KMS**:
-   - an asymmetric signing key (AWS KMS `ECC_NIST_P256` / Cloud KMS `EC_SIGN_P256_SHA256`), non-exportable;
-   - a key policy that lets only the writer identity `Sign`;
-   - deletion protected by the longest waiting period, and key disable/schedule-deletion alarmed;
-   - KMS audit logs (CloudTrail / Cloud Audit Logs) shipped to the same separate account.
-4. **Pinning.** The public key is pinned in configuration out of band. It is never fetched from the KMS at decision time.
-5. **Monitoring.** Alarm on any `ErrRolledBack`, `ErrInvalid` or `ErrStale`, and on writer errors. A rollback detection is a security incident, not an outage (see the runbook).
+1. **A separate administrative domain** for WORM and KMS: a different account, project or org, and different humans from those who can restore DB or ledger backups. MFA root, no shared CI/CD credentials.
+2. **WORM:**
+   - COMPLIANCE-mode Object Lock, or a locked GCS retention policy / Locked object retention;
+   - retention ≥ the longest DB/ledger backup retention (≥ 30 d suggested);
+   - the writer identity has only Put/Get/List; the reader identity only Get/List;
+   - TLS.
+3. **KMS:**
+   - a non-exportable asymmetric key (`ECC_NIST_P256` / `EC_SIGN_P256_SHA256`);
+   - a key policy that allows `Sign` for the writer identity only;
+   - deletion protection, and alarms on disable/schedule-deletion;
+   - audit logs shipped to the separate account.
+4. **Pinning:** the public key is pinned in config out of band.
+5. **Alarms:** alarm on `ErrRolledBack`, `ErrInvalid`, `ErrStale` and writer errors. A rollback detection is a **security incident**.
 
 ## 7. Adapters
 
 | Adapter | Status |
 |---|---|
-| `checkpoint.S3` (S3 Object Lock COMPLIANCE, If-None-Match put-once, lock read-back, version listing) | INTEGRATION_TESTED on RustFS 1.0.6. **AWS S3: UNTESTED** (same API, no account) |
-| `checkpoint.BaoTransit` (ecdsa-p256 / ed25519 transit sign) | INTEGRATION_TESTED on OpenBao 2.7.3 dev mode. The least-privilege token can sign but cannot read, export or reconfigure the key |
-| `checkpoint.DevEd25519` | **DEV/TEST ONLY**. No protection against anyone who can read the seed |
-| `checkpoint.AWSKMS` (aws-sdk-go-v2 `kms.Sign`, ECDSA_SHA_256, RAW) | IMPLEMENTED, compile-tested only, **UNTESTED against AWS** |
-| `checkpoint.GCS`, `checkpoint.GCPKMS` (REST; caller supplies an OAuth-authenticated `http.Client`) | IMPLEMENTED, compile-tested only, **UNTESTED against Google Cloud** |
+| `checkpoint.S3` (COMPLIANCE lock, If-None-Match put-once, lock read-back, version listing) | INTEGRATION_TESTED on RustFS 1.0.6. **AWS S3: UNTESTED** |
+| `checkpoint.BaoTransit` | INTEGRATION_TESTED on OpenBao 2.7.3 dev mode. The least-privilege token can sign only |
+| `checkpoint.DevEd25519` | **DEV/TEST ONLY** |
+| `checkpoint.AWSKMS` | compile-tested only, **UNTESTED against AWS** |
+| `checkpoint.GCS`, `checkpoint.GCPKMS` (REST; refuses several generations of a name and checks retainUntilTime) | compile-tested only, **UNTESTED against Google Cloud** |
 
-MinIO was **not** needed: RustFS 1.0.6 supports COMPLIANCE Object Lock, as verified empirically (evidence §Probe). MinIO's AGPL licence and its archived community edition are therefore moot for this track.
+MinIO was not needed: RustFS 1.0.6 supports COMPLIANCE Object Lock, as verified.

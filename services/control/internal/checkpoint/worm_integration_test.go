@@ -126,7 +126,7 @@ func TestS3ObjectLockWORM(t *testing.T) {
 		if err := w.PutOnce(ctx, nameFor("ok/", 3), b, until); err != nil {
 			t.Fatal(err)
 		}
-		a := &Anchor{WORM: w, Pub: dev.Public(), LedgerID: lid, Prefix: "ok/", MaxAge: time.Minute, MaxSkew: time.Second}
+		a := &Anchor{WORM: w, Pub: dev.Public(), LedgerID: lid, Prefix: "ok/", Ledger: &fakeLedger{}, MaxAge: time.Minute, MaxSkew: time.Second, Refresh: time.Second}
 		if got, err := a.Latest(ctx); err != nil || got.Counter != 3 {
 			t.Fatalf("%+v %v", got, err)
 		}
