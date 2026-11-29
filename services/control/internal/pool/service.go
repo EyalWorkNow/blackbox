@@ -7,6 +7,13 @@
 // which the active membership is re-read and the handler runs, so the
 // authorization decision, the change and its audit event commit together.
 // Inaccessible or foreign resources are NOT_FOUND (no enumeration).
+//
+// Tracked changes (grant revocation, membership removal, asset tombstone/
+// restore, retention) are NOT written in that transaction: the handler only
+// authorizes and queues them (actor.track), and they run afterwards through
+// db.Lifecycle (ledger receipt + bb.apply_entry), which is the only path the
+// database accepts. Every request fails closed with DEPENDENCY_UNAVAILABLE
+// while the authorization state is not reconciled with the revocation ledger.
 package pool
 
 import (
@@ -23,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -43,8 +51,31 @@ type Service struct {
 	DB        *pgxpool.Pool // runtime role (bb_app) pool from db.NewPool
 	Scoper    db.Scoper
 	Verifier  TokenVerifier
-	CursorKey []byte // >= 32 bytes; signs tenant-bound pagination cursors
+	CursorKey []byte       // >= 32 bytes; signs tenant-bound pagination cursors
+	Life      db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
+	StepUp    auth.StepUp  // required for invitation redemption (must be Valid)
 	Log       *slog.Logger
+
+	// Zero values mean the Default* limits.
+	RedeemPerSubject, RedeemPerAddr, AuthFailPerAddr Limit
+
+	once sync.Once
+	lim  *limiter
+}
+
+func (s *Service) limits() *limiter {
+	s.once.Do(func() {
+		s.lim = newLimiter()
+		for _, l := range []struct {
+			dst *Limit
+			def Limit
+		}{{&s.RedeemPerSubject, DefaultRedeemPerSubject}, {&s.RedeemPerAddr, DefaultRedeemPerAddr}, {&s.AuthFailPerAddr, DefaultAuthFailPerAddr}} {
+			if *l.dst == (Limit{}) {
+				*l.dst = l.def
+			}
+		}
+	})
+	return s.lim
 }
 
 // TenantHeader selects one of the caller's memberships. It is never authority.
@@ -52,35 +83,53 @@ const TenantHeader = "X-BB-Tenant"
 
 func (s *Service) resolver() auth.Resolver { return auth.Resolver{Pool: s.DB, Scoper: s.Scoper} }
 
+// route: a read (no audit of denials) or a mutation whose denials
+// (ACCESS_DENIED, NOT_FOUND) are audited as action on target (type, path param;
+// param "" = the tenant).
+type route struct {
+	pattern string
+	fn      tenantHandler
+	action  string
+	target  string
+	param   string
+}
+
 // Register adds every route of this package to mux.
 func (s *Service) Register(mux *http.ServeMux) {
-	h := func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
-	h("GET /v1/me", s.getMe)
-	h("GET /v1/workspaces", s.tenant(s.listWorkspaces))
-	h("GET /v1/members", s.tenant(s.listMembers))
-	h("POST /v1/datasets", s.tenant(s.createDataset))
-	h("GET /v1/datasets", s.tenant(s.listDatasets))
-	h("GET /v1/datasets/{id}", s.tenant(s.getDataset))
-	h("POST /v1/datasets/{id}/folders", s.tenant(s.createFolder))
-	h("GET /v1/datasets/{id}/folders", s.tenant(s.listFolders))
-	h("POST /v1/assets", s.tenant(s.createAsset))
-	h("GET /v1/assets", s.tenant(s.listAssets))
-	h("GET /v1/assets/{id}", s.tenant(s.getAsset))
-	h("POST /v1/assets/{id}/grants", s.tenant(s.createGrant))
-	h("POST /v1/grants/{id}/revoke", s.tenant(s.revokeGrant))
-	h("POST /v1/rooms", s.tenant(s.createRoom))
-	h("GET /v1/rooms", s.tenant(s.listRooms))
-	h("GET /v1/rooms/{id}", s.tenant(s.getRoom))
-	h("GET /v1/rooms/{id}/documents", s.tenant(s.listRoomDocuments))
-	h("POST /v1/rooms/{id}/documents", s.tenant(s.addRoomDocument))
-	h("POST /v1/rooms/{id}/documents/{asset}/remove", s.tenant(s.removeRoomDocument))
-	h("POST /v1/rooms/{id}/publish", s.tenant(s.publishRoom))
-	h("POST /v1/rooms/{id}/invitations", s.tenant(s.createInvitation))
-	h("POST /v1/invitations/redeem", s.redeemInvitation)
-	h("POST /v1/rooms/{id}/questions", s.tenant(s.askQuestion))
-	h("GET /v1/rooms/{id}/questions", s.tenant(s.listQuestions))
-	h("POST /v1/questions/{id}/answers", s.tenant(s.answerQuestion))
-	h("POST /v1/answers/{id}/approve", s.tenant(s.approveAnswer))
+	mux.HandleFunc("GET /v1/me", s.getMe)
+	mux.HandleFunc("POST /v1/invitations/redeem", s.redeemInvitation)
+	for _, rt := range []route{
+		{"GET /v1/workspaces", s.listWorkspaces, "", "", ""},
+		{"GET /v1/members", s.listMembers, "", "", ""},
+		{"POST /v1/members/{id}/remove", s.removeMember, "membership.remove", "membership", "id"},
+		{"POST /v1/datasets", s.createDataset, "dataset.create", "tenant", ""},
+		{"GET /v1/datasets", s.listDatasets, "", "", ""},
+		{"GET /v1/datasets/{id}", s.getDataset, "", "", ""},
+		{"POST /v1/datasets/{id}/folders", s.createFolder, "folder.create", "tenant", ""},
+		{"GET /v1/datasets/{id}/folders", s.listFolders, "", "", ""},
+		{"POST /v1/assets", s.createAsset, "asset.create", "tenant", ""},
+		{"GET /v1/assets", s.listAssets, "", "", ""},
+		{"GET /v1/assets/{id}", s.getAsset, "", "", ""},
+		{"POST /v1/assets/{id}/tombstone", s.tombstoneAsset, "asset.tombstone", "asset", "id"},
+		{"POST /v1/assets/{id}/restore", s.restoreAsset, "asset.restore", "asset", "id"},
+		{"POST /v1/assets/{id}/grants", s.createGrant, "grant.create", "asset", "id"},
+		{"POST /v1/grants/{id}/revoke", s.revokeGrant, "grant.revoke", "grant", "id"},
+		{"POST /v1/rooms", s.createRoom, "room.create", "tenant", ""},
+		{"GET /v1/rooms", s.listRooms, "", "", ""},
+		{"GET /v1/rooms/{id}", s.getRoom, "", "", ""},
+		{"GET /v1/rooms/{id}/documents", s.listRoomDocuments, "", "", ""},
+		{"POST /v1/rooms/{id}/documents", s.addRoomDocument, "room.document_add", "room", "id"},
+		{"POST /v1/rooms/{id}/documents/{asset}/remove", s.removeRoomDocument, "room.document_remove", "room", "id"},
+		{"POST /v1/rooms/{id}/publish", s.publishRoom, "room.publish", "room", "id"},
+		{"POST /v1/rooms/{id}/invitations", s.createInvitation, "invitation.create", "room", "id"},
+		{"POST /v1/rooms/{id}/guests/{membership}/revoke", s.revokeGuest, "room.guest_revoke", "membership", "membership"},
+		{"POST /v1/rooms/{id}/questions", s.askQuestion, "question.create", "room", "id"},
+		{"GET /v1/rooms/{id}/questions", s.listQuestions, "", "", ""},
+		{"POST /v1/questions/{id}/answers", s.answerQuestion, "answer.create", "tenant", ""},
+		{"POST /v1/answers/{id}/approve", s.approveAnswer, "answer.approve", "tenant", ""},
+	} {
+		mux.HandleFunc(rt.pattern, s.tenant(rt))
+	}
 }
 
 // ---- errors ---------------------------------------------------------------
@@ -107,30 +156,39 @@ func corrID(w http.ResponseWriter) string {
 
 // writeErr maps any error to the standard, fixed-message error shape.
 func (s *Service) writeErr(w http.ResponseWriter, r *http.Request, err error) {
-	var ae apiError
-	var pe *pgconn.PgError
-	code := apierr.Internal
-	switch {
-	case errors.As(err, &ae):
-		code = ae.code
-	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, db.ErrNotFound):
-		code = apierr.NotFound
-	case errors.Is(err, db.ErrConflict):
-		code = apierr.Conflict
-	case errors.As(err, &pe):
-		switch pe.Code {
-		case "23503": // reference to a row that is not in this tenant (RLS) or does not exist
-			code = apierr.NotFound
-		case "23505", "BB409", "40001":
-			code = apierr.Conflict
-		case "23514", "22P02", "22001", "22007", "22008":
-			code = apierr.InvalidRequest
-		}
-	}
+	code := errCode(err)
 	if code == apierr.Internal {
 		s.Log.Error("request failed", "correlation_id", corrID(w), "route", r.Pattern, "err", err)
 	}
 	apierr.Write(w, code, corrID(w))
+}
+
+func errCode(err error) apierr.Code {
+	var ae apiError
+	var pe *pgconn.PgError
+	switch {
+	case errors.As(err, &ae):
+		return ae.code
+	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, db.ErrNotFound):
+		return apierr.NotFound
+	case errors.Is(err, db.ErrConflict), errors.Is(err, db.ErrLegalHold), errors.Is(err, db.ErrRetained), errors.Is(err, db.ErrWrongState):
+		return apierr.Conflict
+	case errors.Is(err, db.ErrAuthzPending), errors.Is(err, db.ErrOutcomeUnknown):
+		// fail closed / recorded in the ledger but not confirmed: the client re-reads
+		return apierr.DependencyUnavailable
+	case errors.As(err, &pe):
+		switch pe.Code {
+		case "23503": // reference to a row that is not in this tenant (RLS) or does not exist
+			return apierr.NotFound
+		case "23505", "BB409", "40001":
+			return apierr.Conflict
+		case "23514", "22P02", "22001", "22007", "22008":
+			return apierr.InvalidRequest
+		case "BB503":
+			return apierr.DependencyUnavailable
+		}
+	}
+	return apierr.Internal
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -174,7 +232,24 @@ type actor struct {
 	auth.Membership
 	SubjectID string
 	Corr      string
+	fx        *effects
 }
+
+// effects are what a handler asks to happen AFTER its transaction committed:
+// tracked changes through db.Lifecycle, then (optionally) a second scoped
+// transaction that writes the audit event and the response.
+type effects struct {
+	ops  []trackedOp
+	then tenantHandler
+}
+
+type trackedOp struct{ kind, target, detail string }
+
+// track queues a ledgered change; then runs after all of them succeeded.
+func (a actor) track(kind, target, detail string) {
+	a.fx.ops = append(a.fx.ops, trackedOp{kind, target, detail})
+}
+func (a actor) andThen(fn tenantHandler) { a.fx.then = fn }
 
 func (a actor) catalogUser() bool { return a.IsAdmin() || a.Role == "member" }
 
@@ -185,9 +260,19 @@ func (a actor) auditType() string {
 	return "user"
 }
 
+// authenticate verifies the bearer token. Failures are rate limited per client
+// address: once the bucket is empty the token is not even verified.
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, string, bool) {
+	key := "authfail:" + clientAddr(r)
+	if blocked, wait := s.limits().blocked(key, s.AuthFailPerAddr); blocked {
+		s.Log.Warn("authentication rate limited", "correlation_id", corrID(w), "addr", clientAddr(r))
+		retryAfter(w, wait)
+		apierr.Write(w, apierr.QuotaExceeded, corrID(w))
+		return auth.Principal{}, "", false
+	}
 	p, err := s.Verifier.Verify(r.Context(), auth.BearerToken(r))
 	if err != nil {
+		s.limits().take(key, s.AuthFailPerAddr)
 		apierr.Write(w, apierr.AuthRequired, corrID(w))
 		return p, "", false
 	}
@@ -203,8 +288,13 @@ type tenantHandler func(ctx context.Context, tx pgx.Tx, a actor, w http.Response
 
 // tenant wraps a handler: authenticate, select the tenant among the subject's
 // memberships, then run the handler inside ONE scoped transaction after
-// re-reading the active membership there.
-func (s *Service) tenant(fn tenantHandler) http.HandlerFunc {
+// checking the authorization state and re-reading the active membership there.
+// Queued tracked changes run after COMMIT through db.Lifecycle, followed by
+// the handler's continuation in a fresh scoped transaction. Denials of
+// mutations are audited (decision deny) in their own transaction, because the
+// handler's transaction is rolled back.
+func (s *Service) tenant(rt route) http.HandlerFunc {
+	fn := rt.fn
 	return func(w http.ResponseWriter, r *http.Request) {
 		_, sub, ok := s.authenticate(w, r)
 		if !ok {
@@ -234,22 +324,69 @@ func (s *Service) tenant(fn tenantHandler) http.HandlerFunc {
 			return
 		}
 		var resp *buffered
-		err = s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
-			m, err := auth.Load(ctx, tx, tid, sub)
-			if errors.Is(err, auth.ErrNoMembership) {
-				return errDenied
+		var who *actor
+		fx := &effects{}
+		run := func(fn tenantHandler) error {
+			return s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
+				var ready bool
+				if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
+					return err
+				}
+				if !ready {
+					return db.ErrAuthzPending
+				}
+				m, err := auth.Load(ctx, tx, tid, sub)
+				if errors.Is(err, auth.ErrNoMembership) {
+					return errDenied
+				}
+				if err != nil {
+					return err
+				}
+				resp = &buffered{h: http.Header{}}
+				who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx}
+				return fn(ctx, tx, *who, resp, r)
+			})
+		}
+		err = run(fn)
+		if err == nil {
+			for _, op := range fx.ops {
+				if _, err = s.Life.Op(ctx, tid, op.kind, op.target, op.detail); err != nil {
+					break
+				}
 			}
-			if err != nil {
-				return err
-			}
-			resp = &buffered{h: http.Header{}}
-			return fn(ctx, tx, actor{Membership: m, SubjectID: sub, Corr: corrID(w)}, resp, r)
-		})
+		}
+		if err == nil && fx.then != nil {
+			then := fx.then
+			fx.then = nil
+			err = run(then)
+		}
 		if err != nil {
+			s.auditDenial(ctx, rt, tid, who, r, err)
 			s.writeErr(w, r, err)
 			return
 		}
 		resp.flush(w) // only after COMMIT: a failed commit never leaks a success body
+	}
+}
+
+// auditDenial records a refused mutation (ACCESS_DENIED / NOT_FOUND) of a
+// known actor. Best effort: a failure is logged, never shown to the caller.
+func (s *Service) auditDenial(ctx context.Context, rt route, tid string, who *actor, r *http.Request, cause error) {
+	code := errCode(cause)
+	if rt.action == "" || who == nil || (code != apierr.AccessDenied && code != apierr.NotFound) {
+		return
+	}
+	ttype, target := "tenant", tid
+	if rt.param != "" {
+		if v := r.PathValue(rt.param); validUUID(v) {
+			ttype, target = rt.target, v
+		}
+	}
+	err := s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
+		return auditEvent(ctx, tx, *who, rt.action, ttype, target, string(code))
+	})
+	if err != nil {
+		s.Log.Error("deny audit failed", "correlation_id", who.Corr, "route", rt.pattern, "err", err)
 	}
 }
 
@@ -292,13 +429,19 @@ func (s *Service) getMe(w http.ResponseWriter, r *http.Request) {
 
 // ---- audit ------------------------------------------------------------------
 
-// audit writes an audit.event (contract v1) to bb.outbox in the caller's transaction.
+// audit writes an allow audit.event (contract v1) to bb.outbox in the caller's transaction.
 func audit(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID string) error {
+	return auditEvent(ctx, tx, a, action, targetType, targetID, "")
+}
+
+// auditEvent writes an audit.event; a non-empty reason makes it a denial.
+// Payloads hold identifiers and codes only: never tokens, emails or bodies.
+func auditEvent(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID, reason string) error {
 	var eventID string
 	if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&eventID); err != nil {
 		return err
 	}
-	return db.Enqueue(ctx, tx, "audit.event", eventID, map[string]any{
+	ev := map[string]any{
 		"event_id":       eventID,
 		"schema_version": 1,
 		"occurred_at":    time.Now().UTC().Format("2006-01-02T15:04:05.000000Z"),
@@ -308,7 +451,11 @@ func audit(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID
 		"target":         map[string]string{"type": targetType, "id": targetID},
 		"decision":       "allow",
 		"correlation_id": a.Corr,
-	})
+	}
+	if reason != "" {
+		ev["decision"], ev["reason_code"] = "deny", reason
+	}
+	return db.Enqueue(ctx, tx, "audit.event", eventID, ev)
 }
 
 // ---- cursors -----------------------------------------------------------------

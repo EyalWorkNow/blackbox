@@ -19,12 +19,33 @@ import (
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if len(os.Args) == 2 && os.Args[1] == "migrate" {
-		if err := migrate(context.Background(), os.LookupEnv); err != nil {
-			log.Error("migrate failed", "err", err)
+	if len(os.Args) == 2 {
+		ctx := context.Background()
+		var err error
+		switch os.Args[1] {
+		case "migrate":
+			if err = migrate(ctx, os.LookupEnv); err == nil {
+				log.Info("migrations applied, runtime grants refreshed")
+			}
+		case "ledger-init":
+			var id string
+			if id, err = ledgerInit(ctx, os.LookupEnv); err == nil {
+				log.Info("ledger ready", "ledger_id", id)
+			}
+		case "reconcile":
+			sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			err = reconcileLoop(sctx, os.LookupEnv, log)
+			stop()
+			if errors.Is(err, context.Canceled) {
+				err = nil
+			}
+		default:
+			err = errors.New("unknown command (migrate | ledger-init | reconcile)")
+		}
+		if err != nil {
+			log.Error(os.Args[1]+" failed", "err", err)
 			os.Exit(1)
 		}
-		log.Info("migrations applied, runtime grants refreshed")
 		return
 	}
 	cfg, err := config.Load(os.LookupEnv)

@@ -23,7 +23,8 @@ var poolPrivileges = map[string]string{
 // PoolFunctions are the SECURITY DEFINER entry points of schema pool the runtime may call.
 var PoolFunctions = []string{
 	"pool.subject_tenant_ids(uuid)",
-	"pool.redeem_invitation(bytea, uuid, text, boolean, boolean, text)",
+	"pool.redeem_invitation(bytea, uuid, text, boolean, boolean, boolean, text)",
+	"pool.authz_ready()",
 }
 
 func init() {

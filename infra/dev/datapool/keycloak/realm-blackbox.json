@@ -34,13 +34,22 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
       "frontchannelLogout": true,
-      "redirectUris": ["http://127.0.0.1:18350/*"],
-      "webOrigins": ["http://127.0.0.1:18350"],
+      "redirectUris": [
+        "http://127.0.0.1:18350/*"
+      ],
+      "webOrigins": [
+        "http://127.0.0.1:18350"
+      ],
       "attributes": {
         "pkce.code.challenge.method": "S256",
         "post.logout.redirect.uris": "http://127.0.0.1:18350/*"
       },
-      "defaultClientScopes": ["web-origins", "profile", "email", "basic"],
+      "defaultClientScopes": [
+        "web-origins",
+        "profile",
+        "email",
+        "basic"
+      ],
       "protocolMappers": [
         {
           "name": "aud-bb-control",
@@ -50,6 +59,16 @@
             "included.client.audience": "bb-control",
             "access.token.claim": "true",
             "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "amr",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-amr-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true"
           }
         }
       ]
@@ -62,9 +81,18 @@
       "standardFlowEnabled": true,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
-      "redirectUris": ["http://127.0.0.1/*"],
-      "attributes": { "pkce.code.challenge.method": "S256" },
-      "defaultClientScopes": ["web-origins", "profile", "email", "basic"],
+      "redirectUris": [
+        "http://127.0.0.1/*"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "defaultClientScopes": [
+        "web-origins",
+        "profile",
+        "email",
+        "basic"
+      ],
       "protocolMappers": [
         {
           "name": "aud-bb-control",
@@ -74,6 +102,16 @@
             "included.client.audience": "bb-control",
             "access.token.claim": "true",
             "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "amr",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-amr-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true"
           }
         }
       ]

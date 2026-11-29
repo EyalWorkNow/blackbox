@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func env(m map[string]string) func(string) (string, bool) {
 	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
@@ -51,7 +54,8 @@ func TestLoadDataPool(t *testing.T) {
 		m := map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_LISTEN_ADDR": "127.0.0.1:1", "BLACKBOX_DATAPOOL": "enabled",
 			"BLACKBOX_PG_DSN": "postgres://x@127.0.0.1/db", "BLACKBOX_SCOPE_KEY_FILE": "/k",
 			"BLACKBOX_OIDC_ISSUER": "http://127.0.0.1:1/realms/blackbox", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
-			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal, bb-desktop"}
+			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal, bb-desktop", "BLACKBOX_LEDGER_DSN": "postgres://w@127.0.0.1/ledger",
+			"BLACKBOX_REDEEM_STEPUP_AMR": "otp, hwk", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m"}
 		for k, v := range extra {
 			if v == "-" {
 				delete(m, k)
@@ -62,7 +66,7 @@ func TestLoadDataPool(t *testing.T) {
 		return m
 	}
 	c, err := Load(env(base(nil)))
-	if err != nil || c.DataPool == nil || len(c.DataPool.AllowedAZP) != 2 {
+	if err != nil || c.DataPool == nil || len(c.DataPool.AllowedAZP) != 2 || len(c.DataPool.StepUpAMR) != 2 || c.DataPool.StepUpMaxAge != 15*time.Minute {
 		t.Fatalf("valid config rejected: %v %+v", err, c.DataPool)
 	}
 	if c, err := Load(env(base(map[string]string{"BLACKBOX_DATAPOOL": "-"}))); err != nil || c.DataPool != nil {
@@ -77,6 +81,12 @@ func TestLoadDataPool(t *testing.T) {
 		"empty azp":           {"BLACKBOX_OIDC_ALLOWED_AZP": " , "},
 		"relative issuer":     {"BLACKBOX_OIDC_ISSUER": "/realms/x"},
 		"http issuer in prod": {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
+		"missing ledger":      {"BLACKBOX_LEDGER_DSN": "-"},
+		"no step-up method":   {"BLACKBOX_REDEEM_STEPUP_AMR": " , "},
+		"missing step-up age": {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "-"},
+		"zero step-up age":    {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "0s"},
+		"huge step-up age":    {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "720h"},
+		"no tls ledger prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
 		"no tls dsn in prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b"},
 	} {
 		if _, err := Load(env(base(extra))); err == nil {

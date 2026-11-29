@@ -84,10 +84,26 @@ func (s *Service) createInvitation(ctx context.Context, tx pgx.Tx, a actor, w ht
 
 // POST /v1/invitations/redeem: authenticated, but no tenant yet. The tenant is
 // derived inside pool.redeem_invitation from the server-side token index.
+// Order: rate limits (subject, address) -> body -> redemption with the step-up
+// result -> answer. A caller without step-up always gets the RFC 9470
+// challenge, whatever the token, so the challenge is no oracle; the function
+// still records a deny event (STEP_UP_REQUIRED) when the token is known.
 func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	p, sub, ok := s.authenticate(w, r)
 	if !ok {
 		return
+	}
+	lim := s.limits()
+	for _, k := range []struct {
+		key string
+		l   Limit
+	}{{"redeem:sub:" + sub, s.RedeemPerSubject}, {"redeem:addr:" + clientAddr(r), s.RedeemPerAddr}} {
+		if ok, wait := lim.take(k.key, k.l); !ok {
+			s.Log.Warn("redemption rate limited", "correlation_id", corrID(w), "subject", sub, "addr", clientAddr(r))
+			retryAfter(w, wait)
+			apierr.Write(w, apierr.QuotaExceeded, corrID(w))
+			return
+		}
 	}
 	var in struct {
 		Token     string `json:"token"`
@@ -97,19 +113,32 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, apierr.InvalidRequest, corrID(w))
 		return
 	}
+	strong := s.StepUp.Satisfied(p, time.Now())
 	h := sha256.Sum256([]byte(in.Token))
 	var status, tenant, room, mem *string
+	refused := false
+	// A refusal is zero rows, not an error: the transaction must COMMIT so the
+	// deny event the function wrote into the inviting tenant is kept.
 	err := pgx.BeginFunc(r.Context(), s.DB, func(tx pgx.Tx) error {
-		return tx.QueryRow(r.Context(), `SELECT r_status, r_tenant::text, r_room::text, r_membership::text
-			FROM pool.redeem_invitation($1, $2, $3, $4, $5, $6)`,
-			h[:], sub, p.Email, p.EmailVerified, in.AcceptNDA, corrID(w)).Scan(&status, &tenant, &room, &mem)
+		err := tx.QueryRow(r.Context(), `SELECT r_status, r_tenant::text, r_room::text, r_membership::text
+			FROM pool.redeem_invitation($1, $2, $3, $4, $5, $6, $7)`,
+			h[:], sub, p.Email, p.EmailVerified, strong, in.AcceptNDA, corrID(w)).Scan(&status, &tenant, &room, &mem)
+		if errors.Is(err, pgx.ErrNoRows) {
+			refused = true
+			return nil
+		}
+		return err
 	})
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		// unknown, expired, used, revoked membership, or another identity: indistinguishable
-		apierr.Write(w, apierr.NotFound, corrID(w))
 	case err != nil:
 		s.writeErr(w, r, err)
+	case !strong:
+		s.Log.Info("redemption needs step-up", "correlation_id", corrID(w), "subject", sub)
+		w.Header().Set("WWW-Authenticate", s.StepUp.Challenge())
+		apierr.Write(w, apierr.AuthRequired, corrID(w))
+	case refused:
+		// unknown, expired, used, revoked membership, or another identity: indistinguishable
+		apierr.Write(w, apierr.NotFound, corrID(w))
 	case *status == "nda_required":
 		writeJSON(w, http.StatusOK, map[string]any{"status": "nda_required"})
 	default:

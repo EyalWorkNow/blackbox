@@ -237,6 +237,70 @@ paths:
               schema: { $ref: "#/components/schemas/Grant" }
         default:
           $ref: "#/components/responses/Error"
+  /assets/{id}/tombstone:
+    post:
+      operationId: tombstoneAsset
+      summary: "Soft-delete an asset through the DATA-04 lifecycle (ledgered; owner/admin). Hidden at once from members and every room; restorable until purge. CONFLICT while under retention or in a non-restorable state; DEPENDENCY_UNAVAILABLE when the outcome must be re-read."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/restore:
+    post:
+      operationId: restoreAsset
+      summary: "Restore a tombstoned asset (ledgered; owner/admin). CONFLICT once purging/purged."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /members/{id}/remove:
+    post:
+      operationId: removeMember
+      summary: "Permanently remove a membership (ledgered; irreversible). Admins remove members, auditors and guests; only an owner removes an admin; owners and oneself are ACCESS_DENIED."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Member" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/guests/{membership}/revoke:
+    post:
+      operationId: revokeGuest
+      summary: "Revoke every active grant a membership holds on the room (ledgered; owner/admin). Effective for the next request. NOT_FOUND when there is none."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - name: membership
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GuestRevocation" }
+        default:
+          $ref: "#/components/responses/Error"
   /rooms:
     post:
       operationId: createRoom
@@ -373,7 +437,7 @@ paths:
   /invitations/redeem:
     post:
       operationId: redeemInvitation
-      summary: "ROOM-02 redeem as the authenticated subject. Requires the IdP-verified email to equal the invited one; single use; unknown, expired, used or other-identity tokens are all NOT_FOUND."
+      summary: "ROOM-02 redeem as the authenticated subject. Requires step-up MFA (amr/acr + fresh auth_time; otherwise AUTH_REQUIRED with an RFC 9470 WWW-Authenticate insufficient_user_authentication challenge, whatever the token), the IdP-verified email equal to the invited one, single use; unknown, expired, used or other-identity tokens are all NOT_FOUND. Rate limited per subject and per client address (QUOTA_EXCEEDED + Retry-After)."
       requestBody:
         required: true
         content:
@@ -557,15 +621,24 @@ components:
       properties:
         items:
           type: array
-          items:
-            type: object
-            additionalProperties: false
-            required: [membership_id, role, display_name, status]
-            properties:
-              membership_id: { type: string, format: uuid }
-              role: { type: string, enum: [owner, admin, member, auditor, guest] }
-              display_name: { type: string }
-              status: { type: string, enum: [active, suspended, removed] }
+          items: { $ref: "#/components/schemas/Member" }
+    Member:
+      type: object
+      additionalProperties: false
+      required: [membership_id, role, display_name, status]
+      properties:
+        membership_id: { type: string, format: uuid }
+        role: { type: string, enum: [owner, admin, member, auditor, guest] }
+        display_name: { type: string }
+        status: { type: string, enum: [active, suspended, removed] }
+    GuestRevocation:
+      type: object
+      additionalProperties: false
+      required: [room_id, membership_id, revoked_grants]
+      properties:
+        room_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        revoked_grants: { type: array, minItems: 1, items: { type: string, format: uuid } }
     DatasetCreate:
       type: object
       additionalProperties: false
@@ -649,7 +722,7 @@ components:
         name: { type: string }
         content_type: { type: string }
         classification: { $ref: "#/components/schemas/Classification" }
-        lifecycle: { type: string, enum: [active, archived, tombstoned] }
+        lifecycle: { type: string, enum: [active, archived, tombstoned, purging] }
         owner_membership_id: { type: string, format: uuid }
         tags: { type: array, items: { type: string } }
         provenance: { $ref: "#/components/schemas/Provenance" }

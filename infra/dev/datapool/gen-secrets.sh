@@ -13,7 +13,16 @@ INVESTOR_ONE_PASSWORD=%s
 INVESTOR_TWO_PASSWORD=%s
 OUTSIDER_PASSWORD=%s
 ' "$(r 20)" "$(r 20)" "$(r 20)" "$(r 20)" "$(r 20)" "$(r 20)" >secrets/users.env
+# TOTP secrets of the users enrolled in OTP by kc-setup.sh (redemption requires MFA).
+for u in INVESTOR_ONE INVESTOR_TWO; do
+  grep -q "^${u}_OTP_SECRET=" secrets/users.env || printf '%s_OTP_SECRET=%s\n' "$u" "$(r 32)" >>secrets/users.env
+done
 chmod 600 secrets/*.env
 [ -f secrets/app.env ] || printf 'BB_OWNER_PASSWORD=%s\nBB_APP_PASSWORD=%s\n' "$(r)" "$(r)" >secrets/app.env
+# DATA-04 revocation ledger (separate database): owner, writer (API), reader (reconciler).
+for k in BB_LEDGER_OWNER_PASSWORD BB_LEDGER_WRITER_PASSWORD BB_LEDGER_READER_PASSWORD; do
+  grep -q "^$k=" secrets/app.env || printf '%s=%s\n' "$k" "$(r)" >>secrets/app.env
+done
 [ -f secrets/scope.key ] || openssl rand -hex 32 >secrets/scope.key
+[ -f secrets/ledger.key ] || openssl rand -hex 32 >secrets/ledger.key
 chmod 600 secrets/*

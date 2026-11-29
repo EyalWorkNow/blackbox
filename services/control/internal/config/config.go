@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Env string
@@ -33,6 +34,20 @@ type DataPool struct {
 	OIDCIssuer   string   // exact issuer URL
 	OIDCAudience string   // resource-server client id (bb-control)
 	AllowedAZP   []string // client ids allowed to call the API
+	LedgerDSN    string   // revocation ledger (DATA-04), ledger WRITER role
+	// Step-up for invitation redemption (RFC 9470): an amr value in StepUpAMR
+	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
+	StepUpAMR, StepUpACR []string
+	StepUpMaxAge         time.Duration
+}
+
+func list(v string) (out []string) {
+	for _, z := range strings.Split(v, ",") {
+		if z = strings.TrimSpace(z); z != "" {
+			out = append(out, z)
+		}
+	}
+	return out
 }
 
 // Load reads from lookup (os.LookupEnv in production, a map in tests).
@@ -63,11 +78,21 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			ScopeKeyFile: req("BLACKBOX_SCOPE_KEY_FILE"),
 			OIDCIssuer:   req("BLACKBOX_OIDC_ISSUER"),
 			OIDCAudience: req("BLACKBOX_OIDC_AUDIENCE"),
+			LedgerDSN:    req("BLACKBOX_LEDGER_DSN"),
+			AllowedAZP:   list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
 		}
-		for _, z := range strings.Split(req("BLACKBOX_OIDC_ALLOWED_AZP"), ",") {
-			if z = strings.TrimSpace(z); z != "" {
-				d.AllowedAZP = append(d.AllowedAZP, z)
+		amr, _ := lookup("BLACKBOX_REDEEM_STEPUP_AMR")
+		acr, _ := lookup("BLACKBOX_REDEEM_STEPUP_ACR")
+		d.StepUpAMR, d.StepUpACR = list(amr), list(acr)
+		if len(d.StepUpAMR) == 0 && len(d.StepUpACR) == 0 {
+			errs = append(errs, errors.New("BLACKBOX_REDEEM_STEPUP_AMR or BLACKBOX_REDEEM_STEPUP_ACR is required (redemption requires MFA)"))
+		}
+		if v := req("BLACKBOX_REDEEM_STEPUP_MAX_AGE"); v != "" {
+			age, err := time.ParseDuration(v)
+			if err != nil || age <= 0 || age > 24*time.Hour {
+				errs = append(errs, errors.New("BLACKBOX_REDEEM_STEPUP_MAX_AGE must be a duration in (0, 24h]"))
 			}
+			d.StepUpMaxAge = age
 		}
 		errs = append(errs, checkDataPool(c.Env, d))
 		c.DataPool = d
@@ -119,6 +144,9 @@ func checkDataPool(env Env, d *DataPool) error {
 	}
 	if d.PGDSN != "" && env != EnvDev && !strings.Contains(d.PGDSN, "sslmode=verify-full") {
 		errs = append(errs, errors.New("BLACKBOX_PG_DSN must use sslmode=verify-full outside dev"))
+	}
+	if d.LedgerDSN != "" && env != EnvDev && !strings.Contains(d.LedgerDSN, "sslmode=verify-full") {
+		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
 	}
 	return errors.Join(errs...)
 }

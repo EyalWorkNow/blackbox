@@ -17,19 +17,31 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/config"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func readKey(path string) ([]byte, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("scope key: %w", err)
+		return nil, fmt.Errorf("key file: %w", err)
 	}
 	k, err := hex.DecodeString(strings.TrimSpace(string(b)))
 	if err != nil || len(k) < 32 {
-		return nil, errors.New("scope key must be >= 32 bytes, hex encoded")
+		return nil, errors.New("key must be >= 32 bytes, hex encoded")
 	}
 	return k, nil
+}
+
+func envGetter(lookup func(string) (string, bool)) func(string) (string, error) {
+	return func(k string) (string, error) {
+		v, ok := lookup(k)
+		if !ok || strings.TrimSpace(v) == "" {
+			return "", fmt.Errorf("%s is required", k)
+		}
+		return strings.TrimSpace(v), nil
+	}
 }
 
 // subKey derives a purpose-specific key so one secret never serves two uses.
@@ -59,27 +71,44 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		p.Close()
 		return nil, nil, fmt.Errorf("database: %w", err)
 	}
-	return &pool.Service{DB: p, Scoper: db.Scoper{Key: key, TTL: 30 * time.Second}, Verifier: v,
-		CursorKey: subKey(key, "cursor"), Log: log}, p.Close, nil
+	lp, err := pgxpool.New(ctx, d.LedgerDSN)
+	if err != nil {
+		p.Close()
+		return nil, nil, err
+	}
+	if err := lp.Ping(cctx); err != nil {
+		p.Close()
+		lp.Close()
+		return nil, nil, fmt.Errorf("ledger: %w", err)
+	}
+	sc := db.Scoper{Key: key, TTL: 30 * time.Second}
+	su := auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.StepUpMaxAge}
+	if err := su.Valid(); err != nil {
+		p.Close()
+		lp.Close()
+		return nil, nil, err
+	}
+	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su,
+			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
+		func() { p.Close(); lp.Close() }, nil
 }
 
 // migrate: `control migrate` applies migrations as the owner, refreshes the
-// runtime role's grants and installs the scope key. Operator command, not served.
+// runtime role's grants and installs the scope and ledger keys. Operator command, not served.
 func migrate(ctx context.Context, lookup func(string) (string, bool)) error {
-	get := func(k string) (string, error) {
-		v, ok := lookup(k)
-		if !ok || strings.TrimSpace(v) == "" {
-			return "", fmt.Errorf("%s is required", k)
-		}
-		return strings.TrimSpace(v), nil
-	}
+	get := envGetter(lookup)
 	dsn, err1 := get("BLACKBOX_PG_OWNER_DSN")
 	role, err2 := get("BLACKBOX_APP_ROLE")
 	kf, err3 := get("BLACKBOX_SCOPE_KEY_FILE")
-	if err := errors.Join(err1, err2, err3); err != nil {
+	lkf, err4 := get("BLACKBOX_LEDGER_KEY_FILE")
+	if err := errors.Join(err1, err2, err3, err4); err != nil {
 		return err
 	}
 	key, err := readKey(kf)
+	if err != nil {
+		return err
+	}
+	lkey, err := readKey(lkf)
 	if err != nil {
 		return err
 	}
@@ -94,5 +123,91 @@ func migrate(ctx context.Context, lookup func(string) (string, bool)) error {
 	if err := db.GrantApp(ctx, c, role); err != nil {
 		return err
 	}
+	if err := db.SetLedgerKey(ctx, c, lkey); err != nil {
+		return err
+	}
 	return db.SetScopeKey(ctx, c, key)
+}
+
+// ledgerInit: `control ledger-init` creates the revocation-ledger schema in its
+// SEPARATE database as the ledger owner, installs the MAC key and lets the
+// writer role append. Prints the ledger id (configure it as BLACKBOX_LEDGER_ID).
+func ledgerInit(ctx context.Context, lookup func(string) (string, bool)) (string, error) {
+	get := envGetter(lookup)
+	dsn, err1 := get("BLACKBOX_LEDGER_OWNER_DSN")
+	kf, err2 := get("BLACKBOX_LEDGER_KEY_FILE")
+	writer, err3 := get("BLACKBOX_LEDGER_WRITER_ROLE")
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return "", err
+	}
+	key, err := readKey(kf)
+	if err != nil {
+		return "", err
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close(ctx)
+	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, key), ledger.GrantWriter(ctx, c, writer)); err != nil {
+		return "", err
+	}
+	var id string
+	err = c.QueryRow(ctx, `SELECT ledger_id::text FROM ledger_meta WHERE id = 1`).Scan(&id)
+	return id, err
+}
+
+// reconcileLoop: `control reconcile` is the DATA-04 reconciler worker (schema
+// owner credentials, never the API process). It replays the ledger at startup
+// and every BLACKBOX_RECONCILE_EVERY; while it does not run, every pool request
+// and bb.access_allowed fail closed once max_staleness has passed.
+func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log *slog.Logger) error {
+	get := envGetter(lookup)
+	dsn, err1 := get("BLACKBOX_PG_OWNER_DSN")
+	kf, err2 := get("BLACKBOX_SCOPE_KEY_FILE")
+	ldsn, err3 := get("BLACKBOX_LEDGER_READER_DSN")
+	lkf, err4 := get("BLACKBOX_LEDGER_KEY_FILE")
+	lid, err5 := get("BLACKBOX_LEDGER_ID")
+	every, err6 := get("BLACKBOX_RECONCILE_EVERY")
+	if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
+		return err
+	}
+	d, err := time.ParseDuration(every)
+	if err != nil || d < time.Second || d > 30*time.Minute {
+		return errors.New("BLACKBOX_RECONCILE_EVERY must be a duration in [1s, 30m]")
+	}
+	key, err := readKey(kf)
+	if err != nil {
+		return err
+	}
+	lkey, err := readKey(lkf)
+	if err != nil {
+		return err
+	}
+	op, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer op.Close()
+	lp, err := pgxpool.New(ctx, ldsn)
+	if err != nil {
+		return err
+	}
+	defer lp.Close()
+	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: ledger.Store{Pool: lp, Key: lkey}, LedgerID: lid}
+	t := time.NewTicker(d)
+	defer t.Stop()
+	for {
+		rep, err := rec.Run(ctx)
+		if err != nil {
+			log.Error("reconcile failed (authorization fails closed)", "err", err)
+		} else {
+			log.Info("reconciled", "from_seq", rep.FromSeq, "to_seq", rep.ToSeq, "applied", rep.Applied, "conflicts", len(rep.Conflicts))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
 }

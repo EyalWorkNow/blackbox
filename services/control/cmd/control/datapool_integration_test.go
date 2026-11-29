@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -39,6 +40,7 @@ import (
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
 )
 
@@ -51,10 +53,15 @@ var testUsers = map[string]string{
 	"outsider":     "outsider@example.test",
 }
 
+// mfaUsers are enrolled in TOTP in Keycloak (kc-setup.sh) and get amr
+// ["pwd","otp"] from the local issuer; everyone else authenticates with pwd only.
+var mfaUsers = []string{"investor-one", "investor-two"}
+
 type e2e struct {
 	idp       testIdP
 	local     *localIdP // nil with Keycloak
 	srv       *httptest.Server
+	svc       *pool.Service
 	owner     *pgxpool.Pool
 	app       *pgxpool.Pool
 	sc        db.Scoper
@@ -62,7 +69,18 @@ type e2e struct {
 	errSchema *openapi3.Schema
 	appRole   string
 	tokens    map[string]string
+
+	// DATA-04: separate ledger database, writer store and the reconciler.
+	super    *pgx.Conn
+	dbName   string
+	ledgerDB string
+	ledger   ledger.Store // writer pool + verification key
+	rec      db.Reconciler
 }
+
+// testStepUp is the redemption requirement used by the suite (production
+// values come from BLACKBOX_REDEEM_STEPUP_*).
+var testStepUp = auth.StepUp{AMR: []string{"otp", "hwk"}, MaxAge: 15 * time.Minute}
 
 func pgURL(t *testing.T, dsn, dbName, user, pass string) string {
 	u, err := url.Parse(dsn)
@@ -86,25 +104,48 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &e2e{tokens: map[string]string{}}
+	e := &e2e{tokens: map[string]string{}, super: super}
 	ownerRole, appRole, dbName := "bb_mig_"+mustRand(4), "bb_app_"+mustRand(4), "bb_e2e_"+mustRand(6)
-	ownerPass, appPass := mustRand(16), mustRand(16)
-	e.appRole = appRole
+	lgOwner, lgWriter := "bb_lgown_"+mustRand(4), "bb_lgw_"+mustRand(4)
+	ownerPass, appPass, lgOwnerPass, lgWriterPass := mustRand(16), mustRand(16), mustRand(16), mustRand(16)
+	e.appRole, e.dbName, e.ledgerDB = appRole, dbName, dbName+"_ledger"
 	for _, s := range []string{
 		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", ownerRole, ownerPass),
 		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", appRole, appPass),
+		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", lgOwner, lgOwnerPass),
+		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", lgWriter, lgWriterPass),
 		fmt.Sprintf("CREATE DATABASE %s OWNER %s", dbName, ownerRole),
+		fmt.Sprintf("CREATE DATABASE %s OWNER %s", e.ledgerDB, lgOwner),
 	} {
 		if _, err := super.Exec(ctx, s); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() {
-		_, _ = super.Exec(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
-		_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+appRole)
-		_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+ownerRole)
+		for _, d := range []string{dbName, e.ledgerDB, dbName + "_bk", dbName + "_old"} {
+			_, _ = super.Exec(ctx, "DROP DATABASE IF EXISTS "+d+" WITH (FORCE)")
+		}
+		for _, r := range []string{appRole, ownerRole, lgWriter, lgOwner} {
+			_, _ = super.Exec(ctx, "DROP ROLE IF EXISTS "+r)
+		}
 		super.Close(ctx)
 	})
+	lkey := make([]byte, 32)
+	_, _ = rand.Read(lkey)
+	lc, err := pgx.Connect(ctx, pgURL(t, dsn, e.ledgerDB, lgOwner, lgOwnerPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lkey), ledger.GrantWriter(ctx, lc, lgWriter)); err != nil {
+		t.Fatal(err)
+	}
+	lc.Close(ctx)
+	lp, err := pgxpool.New(ctx, pgURL(t, dsn, e.ledgerDB, lgWriter, lgWriterPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lp.Close)
+	e.ledger = ledger.Store{Pool: lp, Key: lkey}
 	oc, err := pgx.Connect(ctx, pgURL(t, dsn, dbName, ownerRole, ownerPass))
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +159,7 @@ func setupE2E(t *testing.T) *e2e {
 	if err := db.GrantApp(ctx, oc, appRole); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetScopeKey(ctx, oc, key); err != nil {
+	if err := errors.Join(db.SetScopeKey(ctx, oc, key), db.SetLedgerKey(ctx, oc, lkey)); err != nil {
 		t.Fatal(err)
 	}
 	e.sc = db.Scoper{Key: key, TTL: 30 * time.Second}
@@ -130,6 +171,17 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	t.Cleanup(e.app.Close)
+	lid, err := e.ledger.ID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.rec = db.Reconciler{Owner: e.owner, Sc: e.sc, Ledger: e.ledger, LedgerID: lid}
+	// One reconciliation establishes the authorization state; the staleness
+	// bound is raised for the suite (the fail-closed tests age it explicitly).
+	if _, err := e.owner.Exec(ctx, `UPDATE bb.authz_state SET max_staleness = '1 hour' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t)
 
 	if iss := os.Getenv("BLACKBOX_TEST_KEYCLOAK_ISSUER"); iss != "" {
 		e.idp = newKeycloakIdP(t, iss)
@@ -142,8 +194,12 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil))}
-	e.srv = httptest.NewServer(Routes(quiet, svc.Register))
+	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
+		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
+		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
+		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond}}
+	e.srv = httptest.NewServer(Routes(quiet, e.svc.Register))
 	t.Cleanup(e.srv.Close)
 
 	doc := loadSpec(t)
@@ -153,6 +209,48 @@ func setupE2E(t *testing.T) *e2e {
 	}
 	e.errSchema = doc.Components.Schemas["Error"].Value
 	return e
+}
+
+func (e *e2e) reconcile(t *testing.T) db.ReconcileReport {
+	t.Helper()
+	rep, err := e.rec.Run(context.Background())
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	return rep
+}
+
+// ledgerKinds lists the ledger entries recorded for target, in order.
+func (e *e2e) ledgerKinds(t *testing.T, target string) []string {
+	t.Helper()
+	rows, err := e.ledger.Pool.Query(context.Background(), `SELECT kind || coalesce(nullif(':' || detail, ':'), '') FROM entries WHERE target_id = $1 ORDER BY seq`, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// outboxEvents returns the audit events of a tenant (as the owner, scoped).
+func (e *e2e) outboxEvents(t *testing.T, tenant string) []map[string]any {
+	t.Helper()
+	ctx := context.Background()
+	var out []map[string]any
+	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT payload FROM bb.outbox WHERE kind = 'audit.event' ORDER BY created_at, id`)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[map[string]any])
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func (e *e2e) token(t *testing.T, user string) string {
@@ -168,6 +266,7 @@ type resp struct {
 	status int
 	body   map[string]any
 	raw    []byte
+	hdr    http.Header
 }
 
 func (r resp) str(k string) string { s, _ := r.body[k].(string); return s }
@@ -218,7 +317,7 @@ func (e *e2e) do(t *testing.T, user, method, path string, body any, hdr ...strin
 	}
 	raw, _ := io.ReadAll(res.Body)
 	res.Body.Close()
-	out := resp{status: res.StatusCode, raw: raw}
+	out := resp{status: res.StatusCode, raw: raw, hdr: res.Header}
 	_ = json.Unmarshal(raw, &out.body)
 
 	if res.StatusCode >= 400 {
@@ -427,6 +526,16 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatalf("after revoke: %s", r.raw)
 		}
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/grants/"+gID+"/revoke", nil), 404, "NOT_FOUND") // once
+		if k := e.ledgerKinds(t, gID); !slices.Equal(k, []string{"grant.revoke"}) {
+			t.Fatalf("revocation not in the ledger exactly once: %v", k)
+		}
+		// no path around the ledger: the runtime role cannot touch tracked columns
+		for _, q := range []string{`UPDATE bb.grants SET revoked_at = NULL WHERE id = $1`, `UPDATE bb.grants SET revoked_at = now() WHERE id = $1`} {
+			err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, q, gID); return err })
+			if err == nil || !strings.Contains(err.Error(), "42501") {
+				t.Errorf("%s: %v", q, err)
+			}
+		}
 	})
 
 	t.Run("POOL-01 two tenants: foreign catalog is invisible and unreferenceable", func(t *testing.T) {
@@ -471,6 +580,51 @@ func TestDataPoolE2E(t *testing.T) {
 		e.want(t, e.do(t, "globex-admin", "GET", "/v1/assets?limit=3&cursor="+url.QueryEscape(cur), nil), 400, "INVALID_REQUEST")
 		e.want(t, e.do(t, "acme-admin", "GET", "/v1/assets?limit=3&tag=finance&cursor="+url.QueryEscape(cur), nil), 400, "INVALID_REQUEST")
 		e.want(t, e.do(t, "acme-admin", "GET", "/v1/assets?limit=999", nil), 400, "INVALID_REQUEST")
+	})
+
+	t.Run("POOL-01 retention and tombstone/restore through the DATA-04 lifecycle", func(t *testing.T) {
+		// a1..a4 were created with retention_until 2030-12-31: the floor is in bb.assets and ledgered
+		var floor time.Time
+		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT retain_until FROM bb.assets WHERE id = $1`, a1).Scan(&floor)
+		})
+		if !floor.Equal(time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)) {
+			t.Fatalf("retain_until %v", floor)
+		}
+		if k := e.ledgerKinds(t, a1); len(k) != 1 || !strings.HasPrefix(k[0], "asset.retention:") {
+			t.Fatalf("retention not ledgered: %v", k)
+		}
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+a1+"/tombstone", nil), 409, "CONFLICT") // under retention
+		free := e.do(t, "acme-admin", "POST", "/v1/assets", map[string]any{"dataset_id": dsID, "name": "draft.pdf", "content_type": "application/pdf",
+			"provenance": map[string]any{"source": "manual"}})
+		e.want(t, free, 201, "")
+		a5 := free.str("id")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+a5+"/grants", map[string]any{"membership_id": analyst, "actions": []string{"metadata"}}), 201, "")
+		e.want(t, e.do(t, "acme-analyst", "GET", "/v1/assets/"+a5, nil), 200, "")
+		e.want(t, e.do(t, "acme-analyst", "POST", "/v1/assets/"+a5+"/tombstone", nil), 403, "ACCESS_DENIED")
+		e.want(t, e.do(t, "globex-admin", "POST", "/v1/assets/"+a5+"/tombstone", nil), 404, "NOT_FOUND")
+		ts := e.do(t, "acme-admin", "POST", "/v1/assets/"+a5+"/tombstone", nil)
+		e.want(t, ts, 200, "")
+		if ts.str("lifecycle") != "tombstoned" {
+			t.Fatalf("tombstone %s", ts.raw)
+		}
+		e.want(t, e.do(t, "acme-analyst", "GET", "/v1/assets/"+a5, nil), 404, "NOT_FOUND") // gone for members at once
+		rs := e.do(t, "acme-admin", "POST", "/v1/assets/"+a5+"/restore", nil)
+		e.want(t, rs, 200, "")
+		if rs.str("lifecycle") != "active" {
+			t.Fatalf("restore %s", rs.raw)
+		}
+		e.want(t, e.do(t, "acme-analyst", "GET", "/v1/assets/"+a5, nil), 200, "")
+		if k := e.ledgerKinds(t, a5); !slices.Equal(k, []string{"asset.tombstone", "asset.restore"}) {
+			t.Fatalf("lifecycle ledger %v", k)
+		}
+		err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE bb.assets SET lifecycle = 'tombstoned', tombstoned_at = now(), purge_after = now() WHERE id = $1`, a5)
+			return err
+		})
+		if err == nil || !strings.Contains(err.Error(), "42501") {
+			t.Fatalf("app changed lifecycle directly: %v", err)
+		}
 	})
 
 	t.Run("POOL-01 input validation", func(t *testing.T) {
@@ -528,9 +682,15 @@ func TestDataPoolE2E(t *testing.T) {
 
 	t.Run("ROOM-02 a forwarded link alone grants no access", func(t *testing.T) {
 		e.want(t, redeem("", tok1, true), 401, "AUTH_REQUIRED")
-		e.want(t, redeem("investor-two", tok1, true), 404, "NOT_FOUND") // second real user, verified, other email
-		e.want(t, redeem("outsider", tok1, true), 404, "NOT_FOUND")
-		e.want(t, redeem("globex-admin", tok1, true), 404, "NOT_FOUND")
+		e.want(t, redeem("investor-two", tok1, true), 404, "NOT_FOUND") // second real user, verified, MFA, other email
+		// users without MFA get the step-up challenge whatever the token (no oracle)
+		for _, u := range []string{"outsider", "globex-admin"} {
+			r := redeem(u, tok1, true)
+			e.want(t, r, 401, "AUTH_REQUIRED")
+			if !strings.Contains(r.hdr.Get("WWW-Authenticate"), `error="insufficient_user_authentication"`) {
+				t.Fatalf("%s: no RFC 9470 challenge: %v", u, r.hdr)
+			}
+		}
 		for _, u := range []string{"investor-two", "outsider"} {
 			if ms := e.do(t, u, "GET", "/v1/me", nil).body["memberships"].([]any); len(ms) != 0 {
 				t.Fatalf("%s gained a membership from a forwarded link", u)
@@ -543,6 +703,48 @@ func TestDataPoolE2E(t *testing.T) {
 		}
 		e.want(t, redeem("investor-one", strings.Replace(tok1, tok1[10:12], "zz", 1), true), 404, "NOT_FOUND")
 		e.want(t, redeem("investor-one", "bbi1_short", true), 400, "INVALID_REQUEST")
+	})
+
+	t.Run("ROOM-02 step-up MFA is required to redeem, and a refusal consumes nothing", func(t *testing.T) {
+		if e.local == nil { // the real Keycloak must emit what the policy checks
+			if amr := fmt.Sprint(claims(t, e.token(t, "investor-one"))["amr"]); !strings.Contains(amr, "otp") {
+				t.Fatalf("keycloak token of an OTP user has amr %s", amr)
+			}
+			if amr := fmt.Sprint(claims(t, e.token(t, "outsider"))["amr"]); strings.Contains(amr, "otp") {
+				t.Fatalf("keycloak token of a password-only user has amr %s", amr)
+			}
+		}
+		tokO := invite(t, "acme-admin", roomID, "outsider@example.test") // the rightful invitee, but no MFA
+		r := redeem("outsider", tokO, true)
+		e.want(t, r, 401, "AUTH_REQUIRED")
+		if c := r.hdr.Get("WWW-Authenticate"); !strings.Contains(c, "insufficient_user_authentication") || !strings.Contains(c, "max_age=900") {
+			t.Fatalf("challenge %q", c)
+		}
+		if ms := e.do(t, "outsider", "GET", "/v1/me", nil).body["memberships"].([]any); len(ms) != 0 {
+			t.Fatal("step-up refusal created a membership")
+		}
+		var redeemed bool
+		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT redeemed_at IS NOT NULL FROM bb.invitations WHERE token_sha256 = $1`, sha256Of(tokO)).Scan(&redeemed)
+		})
+		if redeemed {
+			t.Fatal("step-up refusal consumed the invitation")
+		}
+		if e.local != nil {
+			now := time.Now()
+			for name, o := range map[string]map[string]any{
+				"password only":    {"amr": []string{"pwd"}},
+				"no amr":           {"amr": nil},
+				"stale auth_time":  {"auth_time": now.Add(-time.Hour).Unix()},
+				"no auth_time":     {"auth_time": nil},
+				"future auth_time": {"auth_time": now.Add(10 * time.Minute).Unix()},
+				"amr as acr only":  {"amr": nil, "acr": "otp"},
+			} {
+				if r := redeem("raw:"+e.local.mint(t, e.local.key, "investor-one", o), tok1, true); r.status != 401 {
+					t.Errorf("%s: got %d %s", name, r.status, r.raw)
+				}
+			}
+		}
 	})
 
 	t.Run("ROOM-02 NDA acknowledgment, single use, invitee only", func(t *testing.T) {
@@ -668,7 +870,29 @@ func TestDataPoolE2E(t *testing.T) {
 
 	// second guest of acme + multi-tenant guest
 	tok2 := invite(t, "acme-admin", roomID, "investor-two@example.test")
-	e.want(t, redeem("investor-two", tok2, true), 200, "")
+	var inv2Mem string
+	t.Run("ROOM-02 single use under concurrency: one of 6 parallel redemptions wins", func(t *testing.T) {
+		e.token(t, "investor-two") // fetch once, before the goroutines
+		res := make(chan resp, 6)
+		for range 6 {
+			go func() { res <- redeem("investor-two", tok2, true) }()
+		}
+		won := 0
+		for range 6 {
+			r := <-res
+			switch {
+			case r.status == 200 && r.str("status") == "redeemed":
+				won++
+				inv2Mem = r.str("membership_id")
+			case r.status == 404:
+			default:
+				t.Errorf("unexpected %d %s", r.status, r.raw)
+			}
+		}
+		if won != 1 {
+			t.Fatalf("%d redemptions succeeded", won)
+		}
+	})
 	groom := e.do(t, "globex-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": globexWS, "name": "Globex seed room", "template": "empty", "nda_required": false})
 	e.want(t, groom, 201, "")
 	e.want(t, e.do(t, "globex-admin", "POST", "/v1/rooms/"+groom.str("id")+"/publish", nil), 200, "")
@@ -735,6 +959,174 @@ func TestDataPoolE2E(t *testing.T) {
 		e.want(t, e.do(t, "outsider", "GET", "/v1/rooms/"+roomID+"/questions", nil, pool.TenantHeader, acme), 404, "NOT_FOUND")
 	})
 
+	// ------------------------------------------------- revocation (DATA-04)
+	t.Run("ROOM-02 guest revocation is ledgered and ends room access at once", func(t *testing.T) {
+		h := []string{pool.TenantHeader, acme}
+		rv := "/v1/rooms/" + roomID + "/guests/" + inv2Mem + "/revoke"
+		e.want(t, e.do(t, "investor-one", "POST", rv, nil, h...), 403, "ACCESS_DENIED")
+		e.want(t, e.do(t, "acme-analyst", "POST", rv, nil), 403, "ACCESS_DENIED")
+		e.want(t, e.do(t, "globex-admin", "POST", rv, nil), 404, "NOT_FOUND")
+		e.want(t, e.do(t, "investor-two", "GET", "/v1/rooms/"+roomID+"/documents", nil), 200, "")
+		r := e.do(t, "acme-admin", "POST", rv, nil)
+		e.want(t, r, 200, "")
+		gs := r.body["revoked_grants"].([]any)
+		if len(gs) != 1 {
+			t.Fatalf("revoked %s", r.raw)
+		}
+		for _, p := range []string{"/v1/rooms/" + roomID, "/v1/rooms/" + roomID + "/documents", "/v1/rooms/" + roomID + "/questions"} {
+			e.want(t, e.do(t, "investor-two", "GET", p, nil), 404, "NOT_FOUND")
+		}
+		if l := e.do(t, "investor-two", "GET", "/v1/rooms", nil); len(l.items()) != 0 {
+			t.Fatalf("revoked guest still lists %s", l.raw)
+		}
+		e.want(t, e.do(t, "investor-two", "POST", "/v1/rooms/"+roomID+"/questions", map[string]any{"body": "still here?"}), 404, "NOT_FOUND")
+		if k := e.ledgerKinds(t, gs[0].(string)); !slices.Equal(k, []string{"grant.revoke"}) {
+			t.Fatalf("guest revocation ledger %v", k)
+		}
+		e.want(t, e.do(t, "acme-admin", "POST", rv, nil), 404, "NOT_FOUND")                             // nothing left to revoke
+		e.want(t, e.do(t, "investor-one", "GET", "/v1/rooms/"+roomID+"/documents", nil, h...), 200, "") // other guest unaffected
+	})
+
+	t.Run("ROOM-01 a tombstoned document disappears from the published room, restore brings it back", func(t *testing.T) {
+		h := []string{pool.TenantHeader, acme}
+		x := e.do(t, "acme-admin", "POST", "/v1/assets", map[string]any{"dataset_id": dsID, "name": "deck.pdf", "content_type": "application/pdf",
+			"provenance": map[string]any{"source": "manual"}})
+		e.want(t, x, 201, "")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/rooms/"+roomID+"/documents", map[string]any{"asset_id": x.str("id"), "folder_id": folders["product"]}), 201, "")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/rooms/"+roomID+"/publish", nil), 200, "")
+		docs := func() []string {
+			r := e.do(t, "investor-one", "GET", "/v1/rooms/"+roomID+"/documents", nil, h...)
+			e.want(t, r, 200, "")
+			return ids(r.items(), "asset_id")
+		}
+		if !slices.Contains(docs(), x.str("id")) {
+			t.Fatal("published document missing")
+		}
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+x.str("id")+"/tombstone", nil), 200, "")
+		if slices.Contains(docs(), x.str("id")) {
+			t.Fatal("tombstoned document still served to a guest")
+		}
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+x.str("id")+"/restore", nil), 200, "")
+		if !slices.Contains(docs(), x.str("id")) {
+			t.Fatal("restored document missing")
+		}
+	})
+
+	t.Run("membership removal is permanent: no access, no re-invitation", func(t *testing.T) {
+		tok := invite(t, "acme-admin", roomID, "investor-two@example.test")
+		e.want(t, redeem("investor-two", tok, true), 200, "") // re-invited after a room revocation: allowed
+		e.want(t, e.do(t, "investor-two", "GET", "/v1/rooms/"+roomID, nil), 200, "")
+		var ownerID string
+		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT id::text FROM bb.memberships WHERE role = 'owner'`).Scan(&ownerID)
+		})
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/members/"+ownerID+"/remove", nil), 403, "ACCESS_DENIED") // oneself / an owner
+		e.want(t, e.do(t, "acme-analyst", "POST", "/v1/members/"+inv2Mem+"/remove", nil), 403, "ACCESS_DENIED")
+		e.want(t, e.do(t, "globex-admin", "POST", "/v1/members/"+inv2Mem+"/remove", nil), 404, "NOT_FOUND")
+		r := e.do(t, "acme-admin", "POST", "/v1/members/"+inv2Mem+"/remove", nil)
+		e.want(t, r, 200, "")
+		if r.str("status") != "removed" {
+			t.Fatalf("remove %s", r.raw)
+		}
+		e.want(t, e.do(t, "investor-two", "GET", "/v1/rooms/"+roomID, nil), 403, "ACCESS_DENIED")
+		if ms := e.do(t, "investor-two", "GET", "/v1/me", nil).body["memberships"].([]any); len(ms) != 0 {
+			t.Fatalf("removed guest still has memberships %v", ms)
+		}
+		if k := e.ledgerKinds(t, inv2Mem); !slices.Equal(k, []string{"membership.status:removed"}) {
+			t.Fatalf("membership ledger %v", k)
+		}
+		tok = invite(t, "acme-admin", roomID, "investor-two@example.test")
+		e.want(t, redeem("investor-two", tok, true), 404, "NOT_FOUND") // permanent
+		for _, q := range []string{`UPDATE bb.memberships SET status = 'active' WHERE id = $1`} {
+			for name, p := range map[string]*pgxpool.Pool{"app": e.app, "owner": e.owner} {
+				err := e.sc.InTenant(ctx, p, acme, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, q, inv2Mem); return err })
+				if err == nil {
+					t.Errorf("%s reinstated a removed membership", name)
+				}
+			}
+		}
+	})
+
+	t.Run("fail closed: stale or missing reconciliation denies every pool request", func(t *testing.T) {
+		h := []string{pool.TenantHeader, acme}
+		for _, q := range []string{`UPDATE bb.authz_state SET reconciled_at = now() - interval '2 hours'`, `UPDATE bb.authz_state SET reconciled_at = NULL`,
+			`UPDATE bb.authz_state SET fingerprint = 'restored-elsewhere'`} {
+			if _, err := e.owner.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+			e.want(t, e.do(t, "investor-one", "GET", "/v1/rooms/"+roomID+"/documents", nil, h...), 503, "DEPENDENCY_UNAVAILABLE")
+			e.want(t, e.do(t, "acme-admin", "GET", "/v1/assets", nil), 503, "DEPENDENCY_UNAVAILABLE")
+			e.want(t, e.do(t, "acme-admin", "POST", "/v1/rooms/"+roomID+"/publish", nil), 503, "DEPENDENCY_UNAVAILABLE")
+			e.want(t, redeem("investor-one", "bbi1_"+strings.Repeat("f", 43), true), 503, "DEPENDENCY_UNAVAILABLE")
+			e.reconcile(t)
+			e.want(t, e.do(t, "investor-one", "GET", "/v1/rooms/"+roomID+"/documents", nil, h...), 200, "")
+		}
+	})
+
+	t.Run("audit: denials are recorded with reason codes and no secrets", func(t *testing.T) {
+		reasons := map[string]int{}
+		for _, ev := range e.outboxEvents(t, acme) {
+			if ev["decision"] == "deny" {
+				reasons[ev["action"].(string)+"/"+ev["reason_code"].(string)]++
+			}
+		}
+		for _, want := range []string{"invitation.redeem/IDENTITY_MISMATCH", "invitation.redeem/STEP_UP_REQUIRED", "invitation.redeem/INVITATION_USED",
+			"invitation.redeem/INVITATION_EXPIRED", "invitation.redeem/MEMBERSHIP_INACTIVE", "room.guest_revoke/ACCESS_DENIED",
+			"asset.tombstone/ACCESS_DENIED", "membership.remove/ACCESS_DENIED", "room.publish/ACCESS_DENIED"} {
+			if reasons[want] == 0 {
+				t.Errorf("no deny event %s (have %v)", want, reasons)
+			}
+		}
+		// globex probing acme ids is recorded in globex (its own tenant), never in acme
+		greasons := map[string]int{}
+		for _, ev := range e.outboxEvents(t, globex) {
+			if ev["decision"] == "deny" {
+				greasons[ev["action"].(string)+"/"+ev["reason_code"].(string)]++
+			}
+		}
+		if greasons["room.guest_revoke/NOT_FOUND"] == 0 || greasons["asset.tombstone/NOT_FOUND"] == 0 {
+			t.Errorf("globex deny events %v", greasons)
+		}
+		var leak bool
+		for _, tid := range []string{acme, globex} {
+			_ = e.sc.InTenant(ctx, e.owner, tid, func(tx pgx.Tx) error {
+				return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bb.outbox o WHERE o.payload::text ~* '(bbi1_|@example\.test|password|otp_secret|bearer )')`).Scan(&leak)
+			})
+			if leak {
+				t.Errorf("tenant %s: an audit payload contains token, email or credential material", tid)
+			}
+		}
+	})
+
+	t.Run("rate limits: redemption per subject, failed authentication per address (defaults)", func(t *testing.T) {
+		v, err := auth.NewVerifier(ctx, auth.Config{Issuer: e.idp.Issuer(), Audience: "bb-control", AllowedAZP: []string{"bb-portal", "bb-desktop"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := &pool.Service{DB: e.svc.DB, Scoper: e.svc.Scoper, Verifier: v, CursorKey: e.svc.CursorKey, Log: e.svc.Log, StepUp: e.svc.StepUp, Life: e.svc.Life}
+		srv := httptest.NewServer(Routes(quiet, svc.Register))
+		defer srv.Close()
+		main := e.srv
+		e.srv = srv
+		defer func() { e.srv = main }()
+		bogus := func(i int) string { return fmt.Sprintf("bbi1_%043d", i) }
+		for i := range pool.DefaultRedeemPerSubject.Burst {
+			e.want(t, redeem("investor-one", bogus(i), true), 404, "NOT_FOUND")
+		}
+		r := redeem("investor-one", bogus(99), true)
+		e.want(t, r, 429, "QUOTA_EXCEEDED")
+		if r.hdr.Get("Retry-After") == "" {
+			t.Fatal("no Retry-After")
+		}
+		e.want(t, redeem("globex-admin", bogus(1), true), 401, "AUTH_REQUIRED") // another subject on the same address is not blocked
+		for range pool.DefaultAuthFailPerAddr.Burst {
+			e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 401, "AUTH_REQUIRED")
+		}
+		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 429, "QUOTA_EXCEEDED")
+		e.want(t, e.do(t, "acme-admin", "GET", "/v1/rooms", nil), 429, "QUOTA_EXCEEDED") // whole address throttled, token not even verified
+		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/me", nil), 429, "QUOTA_EXCEEDED")
+	})
+
 	t.Run("audit: every mutation emitted a contract-valid audit.event in its tenant", func(t *testing.T) {
 		c := jsonschema.NewCompiler()
 		sch, err := c.Compile("../../../../packages/contracts/audit-event.schema.json")
@@ -758,7 +1150,9 @@ func TestDataPoolE2E(t *testing.T) {
 					if m["tenant_id"] != tid {
 						t.Errorf("audit event of another tenant: %s", p)
 					}
-					actions[m["action"].(string)]++
+					if m["decision"] == "allow" {
+						actions[m["action"].(string)]++
+					}
 				}
 				return err
 			})
@@ -766,17 +1160,16 @@ func TestDataPoolE2E(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for _, a := range []string{"asset.create", "grant.create", "grant.revoke", "room.create", "room.publish", "invitation.create", "invitation.redeem", "membership.create", "question.create", "answer.approve"} {
+		for _, a := range []string{"asset.create", "grant.create", "grant.revoke", "room.create", "room.publish", "invitation.create", "invitation.redeem",
+			"membership.create", "question.create", "answer.approve", "asset.tombstone", "asset.restore", "room.guest_revoke", "membership.remove"} {
 			if actions[a] == 0 {
 				t.Errorf("no %s audit event (have %v)", a, actions)
 			}
 		}
-		if actions["invitation.redeem"] != 3 || actions["membership.create"] != 3 {
-			t.Errorf("redeem/membership events %v (want 3 each: two acme guests, one globex)", actions)
+		if actions["invitation.redeem"] != 4 || actions["membership.create"] != 3 {
+			t.Errorf("redeem/membership events %v (want 4 redemptions: investor-one, investor-two twice, globex; 3 memberships)", actions)
 		}
 	})
-
-	t.Run("schema pool catalog: RLS, guards, privileges, pinned search_path", func(t *testing.T) { poolCatalog(t, e) })
 
 	t.Run("schema pool: every table is isolated at the database layer", func(t *testing.T) {
 		rows, err := e.owner.Query(ctx, `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -804,66 +1197,6 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Logf("%-16s acme rows=%d, globex own=%d, foreign-visible-to-globex=%d", tbl, acmeRows, own, foreign)
 		}
 	})
-}
-
-func poolCatalog(t *testing.T, e *e2e) {
-	ctx := context.Background()
-	rows, err := e.owner.Query(ctx, `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
-		EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND NOT p.polpermissive),
-		has_table_privilege($1, c.oid, 'DELETE'), has_table_privilege($1, c.oid, 'TRUNCATE'),
-		has_table_privilege($1, c.oid, 'SELECT') OR has_any_column_privilege($1, c.oid, 'SELECT'),
-		EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND (g.tgtype & 32) <> 0 AND g.tgenabled <> 'D')
-		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'pool' AND c.relkind = 'r' ORDER BY 1`, e.appRole)
-	if err != nil {
-		t.Fatal(err)
-	}
-	type tbl struct {
-		name                                              string
-		rls, force, restrictive, del, tr, sel, truncGuard bool
-	}
-	ts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (tbl, error) {
-		var x tbl
-		return x, r.Scan(&x.name, &x.rls, &x.force, &x.restrictive, &x.del, &x.tr, &x.sel, &x.truncGuard)
-	})
-	if err != nil || len(ts) != 12 {
-		t.Fatalf("pool tables %d (new table needs RLS review): %v", len(ts), err)
-	}
-	for _, x := range ts {
-		if x.del || x.tr || !x.truncGuard {
-			t.Errorf("%s: app DELETE=%v TRUNCATE=%v truncate-guard=%v", x.name, x.del, x.tr, x.truncGuard)
-		}
-		switch x.name {
-		case "invitation_tokens", "subject_tenants":
-			if x.sel || x.rls {
-				t.Errorf("%s: global index must be unreadable by the app (select=%v rls=%v)", x.name, x.sel, x.rls)
-			}
-		default:
-			if !x.rls || !x.force || !x.restrictive {
-				t.Errorf("%s: rls=%v force=%v restrictive=%v", x.name, x.rls, x.force, x.restrictive)
-			}
-		}
-	}
-	frows, err := e.owner.Query(ctx, `SELECT p.oid::regprocedure::text, p.prosecdef, has_function_privilege($1, p.oid, 'EXECUTE'),
-		coalesce((SELECT c FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%'), '')
-		FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'pool'`, e.appRole)
-	if err != nil {
-		t.Fatal(err)
-	}
-	allowed := []string{"pool.subject_tenant_ids(uuid)", "pool.redeem_invitation(bytea,uuid,text,boolean,boolean,text)"}
-	for frows.Next() {
-		var name, sp string
-		var def, exec bool
-		if err := frows.Scan(&name, &def, &exec, &sp); err != nil {
-			t.Fatal(err)
-		}
-		if sp != "search_path=pg_catalog, pg_temp" {
-			t.Errorf("%s: search_path %q", name, sp)
-		}
-		if def && exec && !slices.Contains(allowed, name) {
-			t.Errorf("app may execute SECURITY DEFINER %s", name)
-		}
-	}
-	frows.Close()
 }
 
 func sortedOf(v ...string) []string { slices.Sort(v); return v }

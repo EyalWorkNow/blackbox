@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 )
 
 // POOL-01. Authorization for catalog metadata (the acceptance criterion is
@@ -328,11 +330,27 @@ func (s *Service) createAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if err := audit(ctx, tx, a, "asset.create", "asset", id); err != nil {
 		return err
 	}
-	as, err := loadAsset(ctx, tx, a, id)
-	if err != nil {
-		return err
+	respond := func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+		as, err := loadAsset(ctx, tx, a, id)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusCreated, as)
+		return nil
 	}
-	writeJSON(w, http.StatusCreated, as)
+	if in.RetentionUntil == nil {
+		return respond(ctx, tx, a, w, r)
+	}
+	// The records-retention floor lives in bb.assets.retain_until (DATA-04:
+	// no tombstone or purge before it, only the privileged path can shorten
+	// it) and is a tracked change. If it fails, the asset exists without the
+	// floor and the caller gets an error (see D-pool-rooms.md, known gap).
+	floor, err := retentionFloor(*in.RetentionUntil)
+	if err != nil {
+		return errInvalid
+	}
+	a.track(ledger.AssetRetention, id, micros(floor))
+	a.andThen(respond)
 	return nil
 }
 
@@ -457,27 +475,5 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 		return err
 	}
 	writeJSON(w, http.StatusCreated, g)
-	return nil
-}
-
-func (s *Service) revokeGrant(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-	if err := requireAdmin(a); err != nil {
-		return err
-	}
-	id, err := pathID(r, "id")
-	if err != nil {
-		return err
-	}
-	g := Grant{}
-	err = tx.QueryRow(ctx, `UPDATE bb.grants SET revoked_at = now() WHERE id = $1 AND asset_id IS NOT NULL AND revoked_at IS NULL
-		RETURNING id::text, asset_id::text, membership_id::text, actions, expires_at, revoked_at`, id).
-		Scan(&g.ID, &g.AssetID, &g.MembershipID, &g.Actions, &g.ExpiresAt, &g.RevokedAt)
-	if err != nil {
-		return err
-	}
-	if err := audit(ctx, tx, a, "grant.revoke", "grant", g.ID); err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, g)
 	return nil
 }

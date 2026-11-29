@@ -3,10 +3,13 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -17,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -81,8 +85,13 @@ func (l *localIdP) mint(t *testing.T, key *rsa.PrivateKey, name string, override
 		t.Fatalf("unknown user %s", name)
 	}
 	now := time.Now()
+	amr := []string{"pwd"}
+	if slices.Contains(mfaUsers, name) {
+		amr = append(amr, "otp")
+	}
 	c := map[string]any{"iss": l.srv.URL, "sub": u.sub, "aud": []string{"bb-control", "account"}, "azp": "bb-portal",
-		"typ": "Bearer", "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "email": u.email, "email_verified": true}
+		"typ": "Bearer", "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "email": u.email, "email_verified": true,
+		"amr": amr, "auth_time": now.Unix()}
 	for k, v := range override {
 		if v == nil {
 			delete(c, k)
@@ -108,6 +117,7 @@ func (l *localIdP) Token(t *testing.T, name string) string { return l.mint(t, l.
 type keycloakIdP struct {
 	issuer    string
 	passwords map[string]string
+	otp       map[string]string // TOTP secrets of users enrolled in OTP (kc-setup.sh)
 	cache     map[string]string
 }
 
@@ -125,21 +135,44 @@ func newKeycloakIdP(t *testing.T, issuer string) *keycloakIdP {
 			env[k] = v
 		}
 	}
-	pw := map[string]string{}
+	pw, otp := map[string]string{}, map[string]string{}
 	for _, u := range []string{"acme-admin", "acme-analyst", "globex-admin", "investor-one", "investor-two", "outsider"} {
-		k := strings.ToUpper(strings.ReplaceAll(u, "-", "_")) + "_PASSWORD"
-		if env[k] == "" {
-			t.Fatalf("%s missing in users file (re-run gen-secrets.sh and kc-setup.sh)", k)
+		k := strings.ToUpper(strings.ReplaceAll(u, "-", "_"))
+		if env[k+"_PASSWORD"] == "" {
+			t.Fatalf("%s_PASSWORD missing in users file (re-run gen-secrets.sh and kc-setup.sh)", k)
 		}
-		pw[u] = env[k]
+		pw[u] = env[k+"_PASSWORD"]
+		if s := env[k+"_OTP_SECRET"]; s != "" {
+			otp[u] = s
+		}
 	}
-	return &keycloakIdP{issuer: issuer, passwords: pw, cache: map[string]string{}}
+	for _, u := range mfaUsers {
+		if otp[u] == "" {
+			t.Fatalf("%s has no OTP secret in the users file (re-run gen-secrets.sh and kc-setup.sh)", u)
+		}
+	}
+	return &keycloakIdP{issuer: issuer, passwords: pw, otp: otp, cache: map[string]string{}}
 }
 
 func (k *keycloakIdP) Issuer() string { return k.issuer }
 func (k *keycloakIdP) Name() string   { return "Keycloak " + k.issuer }
 
-var formAction = regexp.MustCompile(`<form[^>]+id="kc-form-login"[^>]+action="([^"]+)"`)
+var (
+	formAction = regexp.MustCompile(`<form[^>]+id="kc-form-login"[^>]+action="([^"]+)"`)
+	otpAction  = regexp.MustCompile(`<form[^>]+id="kc-otp-login-form"[^>]+action="([^"]+)"`)
+)
+
+// totp is RFC 6238 (HMAC-SHA1, 6 digits, 30 s). Keycloak keys the HMAC with the
+// UTF-8 bytes of the stored secret value.
+func totp(secret string, at time.Time) string {
+	var c [8]byte
+	binary.BigEndian.PutUint64(c[:], uint64(at.Unix()/30))
+	m := hmac.New(sha1.New, []byte(secret))
+	m.Write(c[:])
+	d := m.Sum(nil)
+	o := d[len(d)-1] & 0x0f
+	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(d[o:o+4])&0x7fffffff)%1000000)
+}
 
 func (k *keycloakIdP) Token(t *testing.T, name string) string {
 	t.Helper()
@@ -169,7 +202,30 @@ func (k *keycloakIdP) Token(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	page, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if om := otpAction.FindSubmatch(page); om != nil { // second factor: OTP form
+		sec, ok := k.otp[name]
+		if !ok {
+			t.Fatalf("keycloak asks %s for an OTP but no secret is configured", name)
+		}
+		// Keycloak rejects a code already used in this 30 s window (replay
+		// protection): on rejection wait for the next window and retry once.
+		for try := 0; ; try++ {
+			resp, err = hc.PostForm(html.UnescapeString(string(om[1])), url.Values{"otp": {totp(sec, time.Now())}, "login": {"Sign In"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			next := otpAction.FindSubmatch(page)
+			if next == nil || try == 1 {
+				break
+			}
+			om = next
+			time.Sleep(time.Until(time.Unix(time.Now().Unix()/30*30+31, 0)))
+		}
+	}
 	loc, err := url.Parse(resp.Header.Get("Location"))
 	if err != nil || loc.Query().Get("code") == "" {
 		t.Fatalf("login of %s did not return a code (status %d)", name, resp.StatusCode)
