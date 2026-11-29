@@ -13,15 +13,15 @@ import (
 )
 
 // Tracked changes (DATA-04). Each handler authorizes and resolves its targets
-// in the request transaction, queues the change with a.track, and answers in
-// the continuation (a.andThen), which runs only after db.Lifecycle applied the
-// change with a ledger receipt. bb_app has no UPDATE on any tracked column, so
-// there is no other path. The ledger entry is the authoritative record of the
-// change; the audit.event written by the continuation is the product event.
-//
-// Known gap (core change requested): authorization and the Lifecycle
-// transaction are separate, so an admin removed between the two can still
-// complete one already-authorized change. See D-pool-rooms.md.
+// in the request transaction and writes its audit.event, then queues the change
+// with a.track; the wrapper applies it in the SAME transaction through
+// db.Lifecycle.CheckTx + OpTx (ledger receipt), and the continuation
+// (a.andThen) only reads the result for the response. bb_app has no UPDATE on
+// any tracked column, so there is no other path. The ledger entry is the
+// authoritative record of the change; the audit.event is the product event.
+// The actor's membership is share-locked for the whole transaction
+// (auth.Load), so an admin removed concurrently either is denied or has every
+// change ordered before the removal in the ledger.
 
 func micros(t time.Time) string { return strconv.FormatInt(t.UnixMicro(), 10) }
 
@@ -41,14 +41,14 @@ func (s *Service) revokeGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if !ok {
 		return errNotFound // unknown, foreign, room grant, or already revoked
 	}
+	if err := audit(ctx, tx, a, "grant.revoke", "grant", id); err != nil {
+		return err
+	}
 	a.track(ledger.GrantRevoke, id, "")
 	a.andThen(func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 		g := Grant{}
 		if err := tx.QueryRow(ctx, `SELECT id::text, asset_id::text, membership_id::text, actions, expires_at, revoked_at
 			FROM bb.grants WHERE id = $1`, id).Scan(&g.ID, &g.AssetID, &g.MembershipID, &g.Actions, &g.ExpiresAt, &g.RevokedAt); err != nil {
-			return err
-		}
-		if err := audit(ctx, tx, a, "grant.revoke", "grant", g.ID); err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, g)
@@ -87,13 +87,13 @@ func (s *Service) revokeGuest(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if len(grants) == 0 {
 		return errNotFound
 	}
+	if err := audit(ctx, tx, a, "room.guest_revoke", "membership", mem); err != nil {
+		return err
+	}
 	for _, g := range grants {
 		a.track(ledger.GrantRevoke, g, "")
 	}
 	a.andThen(func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-		if err := audit(ctx, tx, a, "room.guest_revoke", "membership", mem); err != nil {
-			return err
-		}
 		writeJSON(w, http.StatusOK, map[string]any{"room_id": room, "membership_id": mem, "revoked_grants": grants})
 		return nil
 	})
@@ -122,14 +122,14 @@ func (s *Service) removeMember(ctx context.Context, tx pgx.Tx, a actor, w http.R
 	if id == a.MembershipID || role == "owner" || (role == "admin" && a.Role != "owner") {
 		return errDenied
 	}
+	if err := audit(ctx, tx, a, "membership.remove", "membership", id); err != nil {
+		return err
+	}
 	a.track(ledger.MembershipState, id, "removed")
 	a.andThen(func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 		m := Member{}
 		if err := tx.QueryRow(ctx, `SELECT id::text, role, coalesce(display_name, ''), status FROM bb.memberships WHERE id = $1`, id).
 			Scan(&m.MembershipID, &m.Role, &m.DisplayName, &m.Status); err != nil {
-			return err
-		}
-		if err := audit(ctx, tx, a, "membership.remove", "membership", id); err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, m)
@@ -161,11 +161,11 @@ func (s *Service) assetLifecycle(ctx context.Context, tx pgx.Tx, a actor, r *htt
 	if _, err := loadAsset(ctx, tx, a, id); err != nil { // pool asset of this tenant, not purged
 		return err
 	}
+	if err := audit(ctx, tx, a, action, "asset", id); err != nil {
+		return err
+	}
 	a.track(kind, id, "")
 	a.andThen(func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-		if err := audit(ctx, tx, a, action, "asset", id); err != nil {
-			return err
-		}
 		as, err := loadAsset(ctx, tx, a, id)
 		if err != nil {
 			return err

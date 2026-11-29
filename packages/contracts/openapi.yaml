@@ -434,6 +434,28 @@ paths:
               schema: { $ref: "#/components/schemas/Invitation" }
         default:
           $ref: "#/components/responses/Error"
+  /invitations/{id}/revoke:
+    post:
+      operationId: revokeInvitation
+      summary: "Revoke an unredeemed invitation (owner/admin of the room). It can no longer be redeemed. CONFLICT if already redeemed (revoke the guest instead) or already revoked."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, room_id, revoked_at]
+                properties:
+                  id: { type: string, format: uuid }
+                  room_id: { type: string, format: uuid }
+                  revoked_at: { type: string, format: date-time }
+        default:
+          $ref: "#/components/responses/Error"
   /invitations/redeem:
     post:
       operationId: redeemInvitation

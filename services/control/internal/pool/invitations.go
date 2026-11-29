@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/apierr"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 )
 
 // ROOM-02. An invitation is a 256-bit random token bound to (tenant, room,
@@ -93,17 +94,8 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	lim := s.limits()
-	for _, k := range []struct {
-		key string
-		l   Limit
-	}{{"redeem:sub:" + sub, s.RedeemPerSubject}, {"redeem:addr:" + clientAddr(r), s.RedeemPerAddr}} {
-		if ok, wait := lim.take(k.key, k.l); !ok {
-			s.Log.Warn("redemption rate limited", "correlation_id", corrID(w), "subject", sub, "addr", clientAddr(r))
-			retryAfter(w, wait)
-			apierr.Write(w, apierr.QuotaExceeded, corrID(w))
-			return
-		}
+	if s.limited(w, r, "redeem|sub|"+sub, s.RedeemPerSubject, true) || s.limited(w, r, "redeem|addr|"+clientAddr(r), s.RedeemPerAddr, true) {
+		return
 	}
 	var in struct {
 		Token     string `json:"token"`
@@ -120,9 +112,14 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	// A refusal is zero rows, not an error: the transaction must COMMIT so the
 	// deny event the function wrote into the inviting tenant is kept.
 	err := pgx.BeginFunc(r.Context(), s.DB, func(tx pgx.Tx) error {
+		// The identity reaches the function only as a signed assertion bound to
+		// this transaction (R1): a caller cannot pass another subject or flags.
+		if err := s.Scoper.BindPrincipal(r.Context(), tx, db.Principal{SubjectID: sub, Email: p.Email,
+			EmailVerified: p.EmailVerified, StepUp: strong}); err != nil {
+			return err
+		}
 		err := tx.QueryRow(r.Context(), `SELECT r_status, r_tenant::text, r_room::text, r_membership::text
-			FROM pool.redeem_invitation($1, $2, $3, $4, $5, $6, $7)`,
-			h[:], sub, p.Email, p.EmailVerified, strong, in.AcceptNDA, corrID(w)).Scan(&status, &tenant, &room, &mem)
+			FROM pool.redeem_invitation($1, $2, $3)`, h[:], in.AcceptNDA, corrID(w)).Scan(&status, &tenant, &room, &mem)
 		if errors.Is(err, pgx.ErrNoRows) {
 			refused = true
 			return nil
@@ -137,11 +134,50 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("WWW-Authenticate", s.StepUp.Challenge())
 		apierr.Write(w, apierr.AuthRequired, corrID(w))
 	case refused:
-		// unknown, expired, used, revoked membership, or another identity: indistinguishable
+		// unknown, expired, used, revoked, closed room, inactive membership, or another identity: indistinguishable
 		apierr.Write(w, apierr.NotFound, corrID(w))
 	case *status == "nda_required":
 		writeJSON(w, http.StatusOK, map[string]any{"status": "nda_required"})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"status": "redeemed", "tenant_id": tenant, "room_id": room, "membership_id": mem})
 	}
+}
+
+// POST /v1/invitations/{id}/revoke (admins of the room's tenant): an unredeemed
+// invitation can no longer be redeemed (pool.redeem_invitation refuses it with
+// INVITATION_REVOKED). A redeemed one is CONFLICT: revoke the guest instead.
+func (s *Service) revokeInvitation(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+	if err := requireAdmin(a); err != nil {
+		return err
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var room string
+	var redeemed bool
+	err = tx.QueryRow(ctx, `SELECT room_id::text, redeemed_at IS NOT NULL FROM bb.invitations WHERE id = $1 FOR UPDATE`, id).Scan(&room, &redeemed)
+	if err != nil {
+		return err // pgx.ErrNoRows: unknown or foreign -> NOT_FOUND
+	}
+	if err := roomAccess(ctx, tx, a, room); err != nil {
+		return err
+	}
+	if redeemed {
+		return errConflict
+	}
+	var at time.Time
+	err = tx.QueryRow(ctx, `INSERT INTO pool.invitation_revocations(tenant_id, invitation_id, revoked_by)
+		VALUES ((SELECT bb.current_tenant()), $1, $2) ON CONFLICT DO NOTHING RETURNING revoked_at`, id, a.MembershipID).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errConflict // already revoked
+	}
+	if err != nil {
+		return err
+	}
+	if err := audit(ctx, tx, a, "invitation.revoke", "invitation", id); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "room_id": room, "revoked_at": at})
+	return nil
 }

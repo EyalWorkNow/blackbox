@@ -463,11 +463,7 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if _, err := loadAsset(ctx, tx, a, asset); err != nil {
 		return err
 	}
-	g := Grant{}
-	err = tx.QueryRow(ctx, `INSERT INTO bb.grants(tenant_id, asset_id, membership_id, actions, expires_at)
-		SELECT (SELECT bb.current_tenant()), $1, m.id, $3, $4 FROM bb.memberships m WHERE m.id = $2 AND m.status = 'active'
-		RETURNING id::text, asset_id::text, membership_id::text, actions, expires_at, revoked_at`,
-		asset, in.MembershipID, in.Actions, in.ExpiresAt).Scan(&g.ID, &g.AssetID, &g.MembershipID, &g.Actions, &g.ExpiresAt, &g.RevokedAt)
+	g, err := insertAssetGrant(ctx, tx, asset, in.MembershipID, in.Actions, in.ExpiresAt)
 	if err != nil {
 		return err
 	}
@@ -476,4 +472,19 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	}
 	writeJSON(w, http.StatusCreated, g)
 	return nil
+}
+
+// insertAssetGrant is the ONLY place in Go that inserts into bb.grants (the
+// other is the room grant inside pool.redeem_invitation). When grant creation
+// becomes a ledgered change (grant.create, Lifecycle.CreateGrant), this
+// function switches to it; callers do not change. The grantee must be an
+// active membership of the current tenant (RLS + status), else NOT_FOUND.
+func insertAssetGrant(ctx context.Context, tx pgx.Tx, asset, membership string, actions []string, expires *time.Time) (Grant, error) {
+	g := Grant{}
+	err := tx.QueryRow(ctx, `INSERT INTO bb.grants(tenant_id, asset_id, membership_id, actions, expires_at)
+		SELECT (SELECT bb.current_tenant()), $1, m.id, $3, $4 FROM bb.memberships m WHERE m.id = $2 AND m.status = 'active'
+		FOR SHARE OF m
+		RETURNING id::text, asset_id::text, membership_id::text, actions, expires_at, revoked_at`,
+		asset, membership, actions, expires).Scan(&g.ID, &g.AssetID, &g.MembershipID, &g.Actions, &g.ExpiresAt, &g.RevokedAt)
+	return g, err
 }

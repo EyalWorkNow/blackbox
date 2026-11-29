@@ -41,21 +41,35 @@ func (r Resolver) SubjectID(ctx context.Context, p Principal) (string, error) {
 }
 
 // CandidateTenants returns tenant ids in which the subject has a membership
-// row (any status). Ids only; status and role must be read in-tenant.
-func (r Resolver) CandidateTenants(ctx context.Context, subjectID string) ([]string, error) {
-	rows, err := r.Pool.Query(ctx, `SELECT t::text FROM pool.subject_tenant_ids($1) AS t`, subjectID)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+// row (any status). Ids only; status and role must be read in-tenant. The
+// subject reaches pool.subject_tenant_ids only as a signed, transaction-bound
+// principal assertion (db.Scoper.BindPrincipal), never as a parameter.
+func (r Resolver) CandidateTenants(ctx context.Context, subjectID string) (out []string, err error) {
+	err = pgx.BeginFunc(ctx, r.Pool, func(tx pgx.Tx) error {
+		if err := r.Scoper.BindPrincipal(ctx, tx, db.Principal{SubjectID: subjectID}); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT t::text FROM pool.subject_tenant_ids() AS t`)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	return out, err
 }
 
-// Load reads the subject's active membership inside an already tenant-scoped transaction.
+// Load reads the subject's active membership inside an already tenant-scoped
+// transaction and holds a share lock on it until that transaction ends. A
+// concurrent suspension or removal of this membership (bb.apply_entry locks it
+// FOR UPDATE) therefore waits for the request to finish, or — if it came first —
+// the request sees the new status and is denied. Every change the request makes
+// is thus ordered before the removal in the ledger, never after it.
 func Load(ctx context.Context, tx pgx.Tx, tenantID, subjectID string) (Membership, error) {
 	m := Membership{TenantID: tenantID}
 	err := tx.QueryRow(ctx, `SELECT m.id::text, m.role, t.slug
 		FROM bb.memberships m JOIN bb.tenants t ON t.id = m.tenant_id
-		WHERE m.subject_id = $1 AND m.status = 'active'`, subjectID).Scan(&m.MembershipID, &m.Role, &m.TenantSlug)
+		WHERE m.subject_id = $1 AND m.status = 'active' FOR SHARE OF m`, subjectID).Scan(&m.MembershipID, &m.Role, &m.TenantSlug)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNoMembership
 	}

@@ -1,104 +1,94 @@
 package pool
 
 import (
+	"context"
+	"crypto/sha256"
+	"errors"
 	"math"
 	"net"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/EyalWorkNow/blackbox/services/control/internal/apierr"
 )
 
 // Limit is a token bucket: Burst requests at once, refilled at one per Every.
+// FailOpen says what happens when the shared limiter cannot be reached:
+// false (the default) refuses the request with DEPENDENCY_UNAVAILABLE.
 type Limit struct {
-	Burst int
-	Every time.Duration
+	Burst    int
+	Every    time.Duration
+	FailOpen bool
 }
 
-// Default limits (per process; see D-pool-rooms.md "Rate limiting").
+// Default limits. They are GLOBAL: every API instance shares the buckets in
+// PostgreSQL (pool.rate_take), so adding instances does not multiply them.
 var (
 	// Redemption per verified subject and per client address. Tokens are 256-bit,
 	// so this is not what makes guessing infeasible; it bounds abuse of the only
 	// endpoint that resolves a tenant without a membership, and the deny audit
-	// events that attempts write into the inviting tenant.
+	// events that attempts write into the inviting tenant. Fail closed.
 	DefaultRedeemPerSubject = Limit{Burst: 10, Every: 6 * time.Second}
 	DefaultRedeemPerAddr    = Limit{Burst: 30, Every: 2 * time.Second}
-	// Requests with a missing/invalid bearer token, per client address.
-	DefaultAuthFailPerAddr = Limit{Burst: 20, Every: 3 * time.Second}
+	// Guest access: per (tenant, guest subject, route). Fail closed.
+	DefaultGuestPerSubject = Limit{Burst: 120, Every: 500 * time.Millisecond}
+	// Requests with a missing/invalid bearer token, per client address. Fails
+	// OPEN when the limiter is down: the bearer token is still verified, and an
+	// outage of the limiter must not lock every client out of authenticating.
+	DefaultAuthFailPerAddr = Limit{Burst: 20, Every: 3 * time.Second, FailOpen: true}
 )
 
-type bucket struct {
-	tokens float64
-	at     time.Time
+// Limiter is a rate limiter shared by all API instances. Take returns 0 when
+// a token was taken (consume) or is available (peek), else the wait until the
+// next token. Any error means "unknown": the caller applies Limit.FailOpen.
+type Limiter interface {
+	Take(ctx context.Context, key string, l Limit, consume bool) (time.Duration, error)
 }
 
-// limiter holds token buckets keyed by string. Idle buckets are dropped once
-// full again, so memory is bounded by the keys active within one refill period.
-type limiter struct {
-	mu      sync.Mutex
-	buckets map[string]*bucket
-	now     func() time.Time
-	sweep   time.Time
+// PGLimiter keeps token buckets in PostgreSQL (migration 0102). One atomic
+// INSERT ... ON CONFLICT DO UPDATE per request; keys are stored as SHA-256.
+type PGLimiter struct{ DB *pgxpool.Pool }
+
+var errBadLimit = errors.New("pool: invalid rate limit")
+
+func (p PGLimiter) Take(ctx context.Context, key string, l Limit, consume bool) (time.Duration, error) {
+	every := l.Every.Milliseconds()
+	if l.Burst < 1 || every < 1 || every > 86400000 || p.DB == nil {
+		return 0, errBadLimit
+	}
+	h := sha256.Sum256([]byte("bb-ratelimit-v1\x00" + key))
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var waitMS int64
+	if err := p.DB.QueryRow(ctx, `SELECT pool.rate_take($1, $2, $3, $4)`, h[:], l.Burst, every, consume).Scan(&waitMS); err != nil {
+		return 0, err
+	}
+	return time.Duration(waitMS) * time.Millisecond, nil
 }
 
-func newLimiter() *limiter { return &limiter{buckets: map[string]*bucket{}, now: time.Now} }
-
-func (l *limiter) refill(key string, lim Limit, now time.Time) *bucket {
-	b, ok := l.buckets[key]
-	if !ok {
-		b = &bucket{tokens: float64(lim.Burst), at: now}
-		l.buckets[key] = b
-		return b
+// limited applies l to key and reports whether the request must stop. It
+// writes the answer itself: 429 + Retry-After, or 503 DEPENDENCY_UNAVAILABLE
+// when the limiter cannot answer and l is fail-closed.
+func (s *Service) limited(w http.ResponseWriter, r *http.Request, key string, l Limit, consume bool) bool {
+	wait, err := s.limiter().Take(r.Context(), key, l, consume)
+	switch {
+	case err != nil && l.FailOpen:
+		s.Log.Warn("rate limiter unavailable, failing open", "correlation_id", corrID(w), "err", err)
+		return false
+	case err != nil:
+		s.Log.Error("rate limiter unavailable, failing closed", "correlation_id", corrID(w), "err", err)
+		apierr.Write(w, apierr.DependencyUnavailable, corrID(w))
+		return true
+	case wait > 0:
+		s.Log.Warn("rate limited", "correlation_id", corrID(w), "route", r.Pattern, "addr", clientAddr(r))
+		retryAfter(w, wait)
+		apierr.Write(w, apierr.QuotaExceeded, corrID(w))
+		return true
 	}
-	if el := now.Sub(b.at); el > 0 {
-		b.tokens = math.Min(float64(lim.Burst), b.tokens+float64(el)/float64(lim.Every))
-		b.at = now
-	}
-	return b
-}
-
-func (l *limiter) gc(now time.Time) {
-	if now.Sub(l.sweep) < time.Minute {
-		return
-	}
-	l.sweep = now
-	for k, b := range l.buckets {
-		if now.Sub(b.at) > 10*time.Minute {
-			delete(l.buckets, k)
-		}
-	}
-}
-
-// take consumes one token; it returns false and the wait until the next token
-// when the bucket is empty. Invalid limits deny (fail closed).
-func (l *limiter) take(key string, lim Limit) (bool, time.Duration) {
-	if lim.Burst < 1 || lim.Every <= 0 {
-		return false, time.Minute
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	l.gc(now)
-	b := l.refill(key, lim, now)
-	if b.tokens < 1 {
-		return false, time.Duration((1 - b.tokens) * float64(lim.Every))
-	}
-	b.tokens--
-	return true, 0
-}
-
-// blocked reports, without consuming, whether key has no token left.
-func (l *limiter) blocked(key string, lim Limit) (bool, time.Duration) {
-	if lim.Burst < 1 || lim.Every <= 0 {
-		return true, time.Minute
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	b := l.refill(key, lim, l.now())
-	if b.tokens < 1 {
-		return true, time.Duration((1 - b.tokens) * float64(lim.Every))
-	}
-	return false, 0
+	return false
 }
 
 // clientAddr is the TCP peer address. X-Forwarded-For is NOT trusted: behind a

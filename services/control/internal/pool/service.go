@@ -9,10 +9,10 @@
 // Inaccessible or foreign resources are NOT_FOUND (no enumeration).
 //
 // Tracked changes (grant revocation, membership removal, asset tombstone/
-// restore, retention) are NOT written in that transaction: the handler only
-// authorizes and queues them (actor.track), and they run afterwards through
-// db.Lifecycle (ledger receipt + bb.apply_entry), which is the only path the
-// database accepts. Every request fails closed with DEPENDENCY_UNAVAILABLE
+// restore, retention) run in that same transaction through db.Lifecycle.OpTx
+// (ledger receipt + bb.apply_entry), the only path the database accepts: the
+// handler authorizes and queues them (actor.track), the wrapper applies them
+// after the handler returned, so check and change see the same locks. Every request fails closed with DEPENDENCY_UNAVAILABLE
 // while the authorization state is not reconciled with the revocation ledger.
 package pool
 
@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -56,26 +57,30 @@ type Service struct {
 	StepUp    auth.StepUp  // required for invitation redemption (must be Valid)
 	Log       *slog.Logger
 
-	// Zero values mean the Default* limits.
-	RedeemPerSubject, RedeemPerAddr, AuthFailPerAddr Limit
+	// Shared rate limiter; nil means PGLimiter on DB (the buckets every
+	// instance sees). Zero limits mean the Default* limits.
+	Limiter                                                           Limiter
+	RedeemPerSubject, RedeemPerAddr, AuthFailPerAddr, GuestPerSubject Limit
 
 	once sync.Once
-	lim  *limiter
 }
 
-func (s *Service) limits() *limiter {
+func (s *Service) limiter() Limiter {
 	s.once.Do(func() {
-		s.lim = newLimiter()
+		if s.Limiter == nil {
+			s.Limiter = PGLimiter{DB: s.DB}
+		}
 		for _, l := range []struct {
 			dst *Limit
 			def Limit
-		}{{&s.RedeemPerSubject, DefaultRedeemPerSubject}, {&s.RedeemPerAddr, DefaultRedeemPerAddr}, {&s.AuthFailPerAddr, DefaultAuthFailPerAddr}} {
+		}{{&s.RedeemPerSubject, DefaultRedeemPerSubject}, {&s.RedeemPerAddr, DefaultRedeemPerAddr},
+			{&s.AuthFailPerAddr, DefaultAuthFailPerAddr}, {&s.GuestPerSubject, DefaultGuestPerSubject}} {
 			if *l.dst == (Limit{}) {
 				*l.dst = l.def
 			}
 		}
 	})
-	return s.lim
+	return s.Limiter
 }
 
 // TenantHeader selects one of the caller's memberships. It is never authority.
@@ -122,6 +127,7 @@ func (s *Service) Register(mux *http.ServeMux) {
 		{"POST /v1/rooms/{id}/documents/{asset}/remove", s.removeRoomDocument, "room.document_remove", "room", "id"},
 		{"POST /v1/rooms/{id}/publish", s.publishRoom, "room.publish", "room", "id"},
 		{"POST /v1/rooms/{id}/invitations", s.createInvitation, "invitation.create", "room", "id"},
+		{"POST /v1/invitations/{id}/revoke", s.revokeInvitation, "invitation.revoke", "invitation", "id"},
 		{"POST /v1/rooms/{id}/guests/{membership}/revoke", s.revokeGuest, "room.guest_revoke", "membership", "membership"},
 		{"POST /v1/rooms/{id}/questions", s.askQuestion, "question.create", "room", "id"},
 		{"GET /v1/rooms/{id}/questions", s.listQuestions, "", "", ""},
@@ -180,7 +186,7 @@ func errCode(err error) apierr.Code {
 		switch pe.Code {
 		case "23503": // reference to a row that is not in this tenant (RLS) or does not exist
 			return apierr.NotFound
-		case "23505", "BB409", "40001":
+		case "23505", "BB409", "40001", "40P01":
 			return apierr.Conflict
 		case "23514", "22P02", "22001", "22007", "22008":
 			return apierr.InvalidRequest
@@ -235,9 +241,10 @@ type actor struct {
 	fx        *effects
 }
 
-// effects are what a handler asks to happen AFTER its transaction committed:
-// tracked changes through db.Lifecycle, then (optionally) a second scoped
-// transaction that writes the audit event and the response.
+// effects are what a handler asks to happen after it returned, in the same
+// transaction: tracked changes through db.Lifecycle.OpTx, then (optionally) a
+// continuation that writes the response. A continuation must not write
+// anything (audit events belong in the handler, before the change).
 type effects struct {
 	ops  []trackedOp
 	then tenantHandler
@@ -263,16 +270,16 @@ func (a actor) auditType() string {
 // authenticate verifies the bearer token. Failures are rate limited per client
 // address: once the bucket is empty the token is not even verified.
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, string, bool) {
-	key := "authfail:" + clientAddr(r)
-	if blocked, wait := s.limits().blocked(key, s.AuthFailPerAddr); blocked {
-		s.Log.Warn("authentication rate limited", "correlation_id", corrID(w), "addr", clientAddr(r))
-		retryAfter(w, wait)
-		apierr.Write(w, apierr.QuotaExceeded, corrID(w))
+	s.limiter() // installs the default limits before they are read below
+	key := "authfail|" + clientAddr(r)
+	if s.limited(w, r, key, s.AuthFailPerAddr, false) {
 		return auth.Principal{}, "", false
 	}
 	p, err := s.Verifier.Verify(r.Context(), auth.BearerToken(r))
 	if err != nil {
-		s.limits().take(key, s.AuthFailPerAddr)
+		if _, lerr := s.limiter().Take(r.Context(), key, s.AuthFailPerAddr, true); lerr != nil {
+			s.Log.Warn("rate limiter unavailable, failing open", "correlation_id", corrID(w), "err", lerr)
+		}
 		apierr.Write(w, apierr.AuthRequired, corrID(w))
 		return p, "", false
 	}
@@ -287,10 +294,9 @@ func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Pri
 type tenantHandler func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error
 
 // tenant wraps a handler: authenticate, select the tenant among the subject's
-// memberships, then run the handler inside ONE scoped transaction after
-// checking the authorization state and re-reading the active membership there.
-// Queued tracked changes run after COMMIT through db.Lifecycle, followed by
-// the handler's continuation in a fresh scoped transaction. Denials of
+// memberships, then run the handler, its tracked changes and its continuation
+// inside ONE scoped transaction after checking the authorization state and
+// re-reading (and share-locking) the active membership there. Denials of
 // mutations are audited (decision deny) in their own transaction, because the
 // handler's transaction is rolled back.
 func (s *Service) tenant(rt route) http.HandlerFunc {
@@ -326,39 +332,63 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		var resp *buffered
 		var who *actor
 		fx := &effects{}
-		run := func(fn tenantHandler) error {
-			return s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
-				var ready bool
-				if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
-					return err
-				}
-				if !ready {
-					return db.ErrAuthzPending
-				}
-				m, err := auth.Load(ctx, tx, tid, sub)
-				if errors.Is(err, auth.ErrNoMembership) {
-					return errDenied
-				}
+		appended := false
+		// ONE transaction: authorization state, membership (share-locked, see
+		// auth.Load), the handler's checks and writes, then the tracked changes
+		// through Lifecycle.CheckTx/OpTx, then the continuation. The handler does
+		// every fallible check and its audit write BEFORE the first OpTx; after
+		// it only the response read and COMMIT remain (an error there is
+		// "outcome unknown": the ledger entry still takes effect).
+		err = s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
+			var ready bool
+			if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
+				return err
+			}
+			if !ready {
+				return db.ErrAuthzPending
+			}
+			m, err := auth.Load(ctx, tx, tid, sub)
+			if errors.Is(err, auth.ErrNoMembership) {
+				return errDenied
+			}
+			if err != nil {
+				return err
+			}
+			if m.Role == "guest" {
+				wait, err := s.limiter().Take(ctx, "guest|"+tid+"|"+sub+"|"+rt.pattern, s.GuestPerSubject, true)
 				if err != nil {
-					return err
+					s.Log.Error("rate limiter unavailable, failing closed", "correlation_id", corrID(w), "err", err)
+					return fail(apierr.DependencyUnavailable)
 				}
-				resp = &buffered{h: http.Header{}}
-				who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx}
-				return fn(ctx, tx, *who, resp, r)
-			})
-		}
-		err = run(fn)
-		if err == nil {
-			for _, op := range fx.ops {
-				if _, err = s.Life.Op(ctx, tid, op.kind, op.target, op.detail); err != nil {
-					break
+				if wait > 0 {
+					retryAfter(w, wait)
+					return fail(apierr.QuotaExceeded)
 				}
 			}
-		}
-		if err == nil && fx.then != nil {
-			then := fx.then
-			fx.then = nil
-			err = run(then)
+			resp = &buffered{h: http.Header{}}
+			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx}
+			if err := fn(ctx, tx, *who, resp, r); err != nil {
+				return err
+			}
+			for _, op := range fx.ops {
+				if _, err := s.Life.CheckTx(ctx, tx, op.kind, op.target, op.detail); err != nil {
+					return err
+				}
+			}
+			for _, op := range fx.ops {
+				if _, err := s.Life.OpTx(ctx, tx, tid, op.kind, op.target, op.detail); err != nil {
+					appended = appended || errors.Is(err, db.ErrOutcomeUnknown)
+					return err
+				}
+				appended = true
+			}
+			if fx.then != nil {
+				return fx.then(ctx, tx, *who, resp, r)
+			}
+			return nil
+		})
+		if err != nil && appended && !errors.Is(err, db.ErrOutcomeUnknown) {
+			err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
 		}
 		if err != nil {
 			s.auditDenial(ctx, rt, tid, who, r, err)
