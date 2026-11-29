@@ -79,6 +79,8 @@ jobs:
         run: |
           docker run -d --name bb-s3-it -p 127.0.0.1:9000:9000 -e RUSTFS_ACCESS_KEY=bb-it-access -e RUSTFS_SECRET_KEY=ci-only-not-a-secret rustfs/rustfs:1.0.6 /data
           for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:9000/ && exit 0; sleep 1; done; docker logs bb-s3-it; exit 1
+      - name: expose PostgreSQL 18 client tools of the service container (pg_dump/pg_restore restore tests)
+        run: echo "BLACKBOX_TEST_PG_EXEC=docker exec -i $(docker ps -qf ancestor=postgres:18.7-bookworm)" >> "$GITHUB_ENV"
       - name: integration tests (real PostgreSQL + real object storage)
         env:
           BLACKBOX_TEST_S3_ENDPOINT: http://127.0.0.1:9000

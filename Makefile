@@ -37,7 +37,7 @@ integration:
 	@for i in $$(seq 60); do docker exec bb-pg-it pg_isready -U bb_owner -d blackbox >/dev/null 2>&1 && break; sleep 1; done
 	@for i in $$(seq 60); do curl -s -o /dev/null http://127.0.0.1:55434/ && break; sleep 1; done
 	BLACKBOX_TEST_PG_OWNER_DSN='postgres://bb_owner:local-test-only@127.0.0.1:55432/blackbox?sslmode=disable' \
-	BLACKBOX_TEST_S3_ENDPOINT=http://127.0.0.1:55434 BLACKBOX_TEST_S3_ACCESS_KEY=bb-it-access BLACKBOX_TEST_S3_SECRET_KEY=local-test-only-secret \
+	BLACKBOX_TEST_PG_EXEC='docker exec -i bb-pg-it' BLACKBOX_TEST_S3_ENDPOINT=http://127.0.0.1:55434 BLACKBOX_TEST_S3_ACCESS_KEY=bb-it-access BLACKBOX_TEST_S3_SECRET_KEY=local-test-only-secret \
 	$(GO) test -count=1 -tags integration $(IT_ARGS) ./... ; rc=$$?; docker rm -f bb-pg-it bb-s3-it >/dev/null; exit $$rc
 
 clean:

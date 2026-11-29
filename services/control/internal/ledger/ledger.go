@@ -14,9 +14,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -107,6 +111,33 @@ BEGIN
   RETURN NEXT;
 END $f$;
 REVOKE ALL ON FUNCTION ledger_append(uuid, text, uuid, text) FROM PUBLIC;
+CREATE INDEX IF NOT EXISTS entries_target ON entries (target_id, seq);
+-- Online revocation authority: every entry about the given targets up to the
+-- current head, MACed together with the caller's nonce (fresh, unforgeable,
+-- complete for those targets as of head).
+CREATE OR REPLACE FUNCTION ledger_target_state(p_targets uuid[], p_nonce text)
+  RETURNS TABLE (head bigint, entries text, mac bytea)
+  LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE k pg_catalog.bytea; h pg_catalog.int8; e pg_catalog.text;
+BEGIN
+  IF p_nonce IS NULL OR p_nonce !~ '^[0-9a-f]{32,128}$' THEN
+    RAISE EXCEPTION 'nonce must be 32-128 hex chars' USING ERRCODE = '22023';
+  END IF;
+  IF pg_catalog.cardinality(p_targets) NOT BETWEEN 1 AND 64 THEN
+    RAISE EXCEPTION '1..64 targets' USING ERRCODE = '22023';
+  END IF;
+  SELECT lk.key INTO k FROM public.ledger_key lk WHERE lk.id = 1;
+  IF k IS NULL THEN RAISE EXCEPTION 'ledger key not provisioned' USING ERRCODE = '55000'; END IF;
+  SELECT coalesce(max(x.seq), 0) INTO h FROM public.entries x;
+  SELECT coalesce(string_agg(x.seq::pg_catalog.text || '|' || x.tenant_id::pg_catalog.text || '|' || x.kind || '|'
+           || x.target_id::pg_catalog.text || '|' || x.detail, ';' ORDER BY x.seq), '')
+    INTO e FROM public.entries x WHERE x.target_id = ANY (p_targets) AND x.seq <= h;
+  head := h;
+  entries := e;
+  mac := public.hmac(pg_catalog.convert_to('state|' || p_nonce || '|' || h::pg_catalog.text || '|' || e, 'UTF8'), k, 'sha256');
+  RETURN NEXT;
+END $f$;
+REVOKE ALL ON FUNCTION ledger_target_state(uuid[], text) FROM PUBLIC;
 REVOKE ALL ON ledger_key FROM PUBLIC;`
 
 // Init creates the ledger schema (idempotent). Run as the ledger OWNER, which
@@ -131,7 +162,7 @@ func SetKey(ctx context.Context, owner *pgx.Conn, key []byte) error {
 // read the key, update, delete, truncate or disable triggers.
 func GrantWriter(ctx context.Context, owner *pgx.Conn, role string) error {
 	r := pgx.Identifier{role}.Sanitize()
-	_, err := owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION ledger_append(uuid, text, uuid, text) TO `+r+
+	_, err := owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION ledger_append(uuid, text, uuid, text), ledger_target_state(uuid[], text) TO `+r+
 		`; GRANT SELECT ON entries, ledger_meta TO `+r)
 	return err
 }
@@ -205,4 +236,52 @@ func (s Store) Since(ctx context.Context, seq int64, afterHash []byte) ([]Entry,
 		prev, want = e.Hash, want+1
 	}
 	return out, nil
+}
+
+// Fact is one ledger entry about a target, as returned by TargetState.
+type Fact struct {
+	Seq                              int64
+	TenantID, Kind, TargetID, Detail string
+}
+
+// TargetState asks the ledger, online, for every entry about targets up to its
+// current head. The answer is bound to a fresh random nonce and MACed inside
+// the ledger database with a key no network peer holds, so it cannot be
+// replayed, forged or truncated in transit. Any failure is an error: callers
+// must then deny (fail closed).
+func (s Store) TargetState(ctx context.Context, targets []string) (head int64, facts []Fact, err error) {
+	if len(s.Key) < 32 {
+		return 0, nil, errors.New("ledger: verification key not configured")
+	}
+	nb := make([]byte, 16)
+	if _, err := rand.Read(nb); err != nil {
+		return 0, nil, err
+	}
+	nonce := hex.EncodeToString(nb)
+	var text string
+	var mac []byte
+	if err := s.Pool.QueryRow(ctx, `SELECT head, entries, mac FROM ledger_target_state($1::uuid[], $2)`, targets, nonce).
+		Scan(&head, &text, &mac); err != nil {
+		return 0, nil, fmt.Errorf("ledger unavailable: %w", err)
+	}
+	m := hmac.New(sha256.New, s.Key)
+	m.Write([]byte("state|" + nonce + "|" + strconv.FormatInt(head, 10) + "|" + text))
+	if !hmac.Equal(m.Sum(nil), mac) {
+		return 0, nil, fmt.Errorf("%w: target-state answer not authentic", ErrTampered)
+	}
+	if text == "" {
+		return head, nil, nil
+	}
+	for _, row := range strings.Split(text, ";") {
+		f := strings.SplitN(row, "|", 5)
+		if len(f) != 5 {
+			return 0, nil, fmt.Errorf("%w: malformed fact", ErrTampered)
+		}
+		seq, err := strconv.ParseInt(f[0], 10, 64)
+		if err != nil {
+			return 0, nil, fmt.Errorf("%w: malformed fact", ErrTampered)
+		}
+		facts = append(facts, Fact{Seq: seq, TenantID: f[1], Kind: f[2], TargetID: f[3], Detail: f[4]})
+	}
+	return head, facts, nil
 }

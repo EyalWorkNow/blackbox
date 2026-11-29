@@ -161,11 +161,91 @@ func (l Lifecycle) DeleteObject(ctx context.Context, tenant, version string, sto
 	return l.Op(ctx, tenant, ledger.ObjectDeleted, version, "")
 }
 
-// AccessAllowed is the minimal decision for the KAS path (POLICY-02 extends it).
-// ErrAuthzPending means: not reconciled, restored, or stale — deny.
-func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (ok bool, err error) {
-	err = l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3)`, asset, membership, action).Scan(&ok)
+// AccessAllowed is the decision for the KAS path (POLICY-02 extends it). It
+// allows only if BOTH hold:
+//  1. the main database allows (bb.access_allowed: reconciled, same database,
+//     fresh; active tenant, asset, membership, unrevoked unexpired grant), and
+//  2. the revocation ledger — queried online, nonce-bound and MACed — records
+//     no revocation of that tenant, asset, membership or of every candidate grant.
+//
+// (2) is what makes a rolled-back main database harmless: a same-disk
+// snapshot, pg_restore into the same database, a partial restore or a clone
+// can resurrect rows, but not the ledger's entries. Ledger unreachable or
+// answer not authentic → ErrAuthzPending (deny). Not covered: a rollback of
+// the main database AND the ledger together (docs/security/revocation-recovery.md).
+func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (bool, error) {
+	var dbOK bool
+	var grants []string
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3)`, asset, membership, action).Scan(&dbOK); err != nil || !dbOK {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT id::text FROM bb.grants WHERE asset_id = $1 AND membership_id = $2
+			AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND $3 = ANY (actions)`, asset, membership, action)
+		if err == nil {
+			grants, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		}
+		return err
 	})
-	return ok, mapLifecycleErr(err)
+	if err != nil || !dbOK {
+		return false, mapLifecycleErr(err)
+	}
+	_, facts, err := l.Ledger.TargetState(ctx, append([]string{tenant, asset, membership}, grants...))
+	if err != nil {
+		return false, fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
+	}
+	return ledgerPermits(facts, tenant, asset, membership, grants, time.Now()), nil
+}
+
+// ledgerPermits evaluates the ledger's facts (in seq order) for one decision.
+// Anything unexpected denies.
+func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants []string, now time.Time) bool {
+	revoked := map[string]bool{}
+	expiry := map[string]int64{}
+	assetGone, purged, offboarded := false, false, false
+	member := ""
+	for _, f := range facts {
+		if f.TenantID != tenant {
+			return false
+		}
+		switch f.Kind {
+		case ledger.TenantOffboard:
+			offboarded = true
+		case ledger.AssetTombstone:
+			assetGone = f.TargetID == asset || assetGone
+		case ledger.AssetPurge:
+			if f.TargetID == asset {
+				assetGone, purged = true, true
+			}
+		case ledger.AssetRestore:
+			if f.TargetID == asset && !purged {
+				assetGone = false
+			}
+		case ledger.MembershipState:
+			if f.TargetID == membership {
+				member = f.Detail
+			}
+		case ledger.GrantRevoke:
+			revoked[f.TargetID] = true
+		case ledger.GrantExpiry:
+			us, err := strconv.ParseInt(f.Detail, 10, 64)
+			if err != nil {
+				return false
+			}
+			expiry[f.TargetID] = us
+		case ledger.AssetHold, ledger.AssetRetention, ledger.DeviceState, ledger.ObjectDeleted:
+			// no effect on this decision
+		default:
+			return false
+		}
+	}
+	if offboarded || assetGone || (member != "" && member != "active") {
+		return false
+	}
+	for _, g := range grants {
+		if e, ok := expiry[g]; !revoked[g] && (!ok || e > now.UnixMicro()) {
+			return true
+		}
+	}
+	return false
 }

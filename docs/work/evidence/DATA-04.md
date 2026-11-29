@@ -74,3 +74,19 @@ See `deletion-lifecycle.md` §4 limits and §6. Main items:
 | Hold race test accepted any error | Low | requires `ErrWrongState` | race test | — |
 
 Post-redesign run: `make integration` → `ok github.com/EyalWorkNow/blackbox/services/control/internal/db 11.573s` (all packages ok).
+
+## Freshness requirement (master directive §9) → online revocation authority
+Design and matrix: `docs/security/revocation-recovery.md`.
+```
+$ make integration IT_ARGS="-v -run 'TestRevocationAuthority'"
+restored DB alone: ALLOW (fingerprint unchanged, reconciled recently) — the pre-authority 60 s gap
+with the online revocation authority: DENY
+306 decisions started after revocation returned: 0 released a key
+KNOWN LIMITATION reproduced: joint rollback of DB+ledger resurrects the revoked grant (needs an external anchor)
+--- PASS: TestRevocationAuthority (1.74s)   (6 subtests)
+```
+Mutations:
+- **R8** (authority not consulted) → `RESURRECTED: key release allowed after same-database restore`, plus the partial-restore and phantom cases.
+- **R9** (grant.revoke fact ignored) → `TestLedgerPermits: grant revoked: got true want false`.
+
+Full suite after the change: `ok …/internal/db 25.166s`, and `make ci` green.
