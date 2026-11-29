@@ -65,7 +65,7 @@ Implement (a)+(b)+(c)+(d)+(e) together:
    `htu` naming the tenant and asset, `ath`, `iat` within 60 s / 5 s future skew, thumbprint = `cnf.jkt`,
    `(jkt, jti)` unseen by the control plane). Then `bb.access_allowed(issuer-from-control-config, sub,
    tenant, asset, view)`; `AUTHZ_PENDING` fails closed (503). The subject is looked up read-only
-   (`bb.lookup_subject`, migration 0006); the decision service never creates `bb.subjects` rows.
+   (`bb.lookup_subject`, migration 0008); the decision service never creates `bb.subjects` rows.
 3. The capability is an ES256 `at+jwt`: `iss` = control issuer, `aud bb-kas`, `sub` (the IdP's opaque
    subject id), `bb_tenant`, `bb_asset`, `bb_clearance` = **the asset's registered classification** from
    the control-plane DB (so KAS's hierarchy ABAC compares it with the container's classification),

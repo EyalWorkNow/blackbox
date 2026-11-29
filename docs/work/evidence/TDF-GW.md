@@ -81,7 +81,7 @@ Sources restored after every mutant (`git status` clean except the new evidence 
 ## Rev 2 (independent review of PR #24, 2026-11-30)
 | Review item | Fix | Killing test |
 |---|---|---|
-| 1 MED decision endpoint trusts gateway identity, `resolve_subject` inserts | `/v1/kas/decision` removed; `/v1/kas/recheck` takes identity from a control-signed capability; read-only `bb.lookup_subject` (migration 0006) everywhere | `TestHandler` (foreign-signed capability 401, IdP token 401, old endpoint 404; U13), demo T5/G7, `TestTenantIsolation/lookup_subject_is_read-only` |
+| 1 MED decision endpoint trusts gateway identity, `resolve_subject` inserts | `/v1/kas/decision` removed; `/v1/kas/recheck` takes identity from a control-signed capability; read-only `bb.lookup_subject` (migration 0008) everywhere | `TestHandler` (foreign-signed capability 401, IdP token 401, old endpoint 404; U13), demo T5/G7, `TestTenantIsolation/lookup_subject_is_read-only` |
 | 2 MED kascap checks without killing tests | tests for typ, htm, empty jti, private JWK header, issuer, missing iat, MintAdmin client/role, azp, classification | unit mutants U1-U14 below |
 | 3 LOW-MED replay cache O(n), jti-only key | `(jkt, jti)` key, 10 s expiry buckets, 100 000 cap (fail closed), 60 proofs/key/10 s; same in gateway `dpop` | `TestReplayCache` (both modules), U10-U12, G-U4/G-U5 |
 | 4 LOW constant `bb_clearance` | clearance = asset classification from `bb.assets`; subject mappings for every level | `TestMintBindsUserKeyAndAsset`, `TestVerifyCapability`, demo G1 claim check |
@@ -140,7 +140,7 @@ mutation M10: KILLED at step G0 (FAIL [G0] ... NON-gateway client cert (bb-ent-a
 ```
 M1, M2, M7, M8, M9 were run before rev 2 (table above); the lines they mutate are unchanged by rev 2.
 `make integration IT=bb-b-it IT_PG_PORT=56236 IT_S3_PORT=56238`: all packages ok (db 54 s, includes the catalog check that
-every SECURITY DEFINER function pins `search_path = pg_catalog, pg_temp`, which caught a first draft of migration 0006).
+every SECURITY DEFINER function pins `search_path = pg_catalog, pg_temp`, which caught a first draft of migration 0008).
 
 ## Limitations / open
 - Replay caches are in-memory per process (gateway, control plane); multi-instance needs a shared `jti` store.
