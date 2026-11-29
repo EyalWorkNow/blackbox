@@ -60,7 +60,7 @@ secrets-broker-it:
 	@tok=$$(openssl rand -hex 24); pgpw=$$(openssl rand -hex 16); \
 	docker run -d --name $(SB_IT)-pg --rm --network $(SB_IT)-net -p 127.0.0.1:$(SB_PG_PORT):5432 -e POSTGRES_USER=bb_owner -e POSTGRES_PASSWORD=$$pgpw -e POSTGRES_DB=blackbox postgres:18.7-bookworm >/dev/null || exit 1; \
 	docker run -d --name $(SB_IT)-bao --rm --network $(SB_IT)-net -p 127.0.0.1:$(SB_BAO_PORT):8200 -e BAO_DEV_ROOT_TOKEN_ID=$$tok $(BAO_IMAGE) server -dev -dev-listen-address=0.0.0.0:8200 >/dev/null || exit 1; \
-	for i in $$(seq 60); do docker exec $(SB_IT)-pg pg_isready -U bb_owner -d blackbox >/dev/null 2>&1 && curl -sf http://127.0.0.1:$(SB_BAO_PORT)/v1/sys/health >/dev/null && break; sleep 1; done; \
+	for i in $$(seq 60); do docker exec $(SB_IT)-pg pg_isready -h 127.0.0.1 -U bb_owner -d blackbox >/dev/null 2>&1 && curl -sf http://127.0.0.1:$(SB_BAO_PORT)/v1/sys/health >/dev/null && break; sleep 1; done; \
 	BLACKBOX_TEST_BAO_ADDR=http://127.0.0.1:$(SB_BAO_PORT) BLACKBOX_TEST_BAO_ROOT_TOKEN=$$tok \
 	BLACKBOX_TEST_PG_OWNER_DSN="postgres://bb_owner:$$pgpw@127.0.0.1:$(SB_PG_PORT)/blackbox?sslmode=disable" BLACKBOX_TEST_PG_NET_ADDR=$(SB_IT)-pg:5432 \
 	$(GO) test -count=1 -race -timeout 300s -tags vault -v -run TestOpenBaoSecretsBroker ./services/secretsbroker/ $(IT_ARGS); rc=$$?; \

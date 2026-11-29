@@ -1,0 +1,83 @@
+# VAULT evidence: Secrets Broker product integration (workload identity, scoped credentials, revocation, rotation)
+
+- Date: 2026-11-29 · Author: Claude (workstream F, VAULT) · Branch `vault/broker-integration` (based on `vault/architecture`, PR #11, with `main` merged in)
+- Evidence level: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local: OpenBao 2.7.3 pinned by digest + PostgreSQL 18.7). **Not AI_REVIEWED, not HUMAN_REVIEWED.** ADR-0007 stays *proposed*.
+- Guarantees and limits: `docs/security/vault.md`. Decision: ADR-0007 addendum.
+
+## Commands
+```
+make test                                   # unit tests incl. services/secretsbroker
+make lint                                   # gofmt + vet + staticcheck
+make secrets-broker-it                      # OpenBao + PG on network bb-f-net, loopback ports 56600/56601
+make secrets-broker-it IT_ARGS='-run TestOpenBaoSecretsBroker/terminate'
+```
+The make target generates the OpenBao root token and the PG owner password per run (`openssl rand`). Both live only in that shell and in the `--rm` containers.
+
+## Observed output (verbatim excerpts, 2026-11-29, clean tree)
+```
+broker_bao_test.go:226: OpenBao 2.7.3
+broker_bao_test.go:404: broker used dynamic PostgreSQL user v-jwt-tena-tenant-a-RFaVSAUOTVNtekhtIfDK-1795989050
+broker_bao_test.go:504: 26 over-scope probes denied; positive controls allowed
+broker_bao_test.go:585: renew requested 3600s, granted 6s (max_ttl 6s)
+broker_bao_test.go:609: OBSERVED: creds with a token whose JWT role was deleted -> HTTP 200
+broker_bao_test.go:647: terminate completed in 41ms
+broker_bao_test.go:720: old root password after rotate-root: SQLSTATE 28P01
+broker_bao_test.go:764: checked 32 secret values against 6845 bytes of broker logs+responses: 11 allow, 11 deny
+--- PASS: TestOpenBaoSecretsBroker (8.98s)
+    db_query_with_dynamic_credentials_revoked_after_use · http_call_injects_bearer_and_never_returns_it ·
+    capability_is_required_and_bound · leaked_agent_token_reaches_only_its_one_scope ·
+    leaked_db_credentials_are_bounded_by_postgres · misconfigured_role_cannot_use_other_tenant_connection ·
+    forged_or_misused_identity_tokens_rejected · lease_ttl_expires_and_renew_is_capped ·
+    observation_role_delete_does_not_revoke_tokens · terminate_revokes_tokens_leases_and_identity ·
+    operator_identities_cannot_use_secrets_or_escalate · rotation_old_credentials_stop_working ·
+    no_secret_in_broker_logs_or_responses                                         (13/13 PASS)
+ok  github.com/EyalWorkNow/blackbox/services/secretsbroker 10.023s
+```
+- `make test`: all packages ok.
+- `make lint`: clean.
+- The prototype's `make vault-it` still passes: `TestOpenBaoBrokeredSecrets` 11/11.
+
+Over-scope probes must return exactly **403**, not just any error code. That way a malformed probe cannot pass as a denial. One probe first returned 400 because of a path-shape problem; its path was fixed, and it now returns 403.
+
+## Adversarial cases covered
+- **Agent tries to read the raw secret.** It asks for `kv.read` or `database.creds`, or sends free SQL, a URL field, or a tenant field: these are refused before any identity is requested. An upstream that reflects the bearer is scrubbed.
+- **Agent uses another tenant's path.** It tries a capability for another tenant, agent, query or argument set. With a leaked broker token it tries the other tenant's KV and DB creds and another agent's DB creds; with leaked DB credentials it tries `tenant_b.orders`. A misconfigured role tries the other tenant's connection.
+- **Agent reuses a revoked token or lease.** Covered cases: a single-use capability replayed; a per-operation token after use (the DB role is dropped); after `Terminate`, an in-flight token, a token unknown to the broker, dynamic credentials and a live session; a stale broker replica; a token from a deleted role after explicit revoke.
+- **Agent uses credentials after rotation.** Old DB root password → 28P01. Old bearer → 401 upstream.
+- **Agent escalates its policy.** A leaked agent token writes the policy, JWT role or JWT config, creates a token, creates an entity alias, revokes prefixes, renews, mounts, or uses `lookup-self`. The operator identities `lease-admin` and `rotator` try to read secrets or set entity policies or metadata. Forged JWTs are tried with an attacker key, wrong aud/iss, expired or not-yet-valid times, a cross-role token, and `alg:none`.
+
+## Mutation checks (each applied with a script that checks exactly one match, confirmed with `git diff --stat`, then reverted with `git checkout`)
+| # | Mutation | Result |
+|---|---|---|
+| M1 | Authorizer check in `Do` replaced by `if false` | unit: `identity requested 6 times before authorization`; integ: `no capability: 200`, `reused single-use capability: 200`, `other tenant's resource: 200`, … |
+| M2 | KV policy path tenant segment → `+` | `OVER-SCOPE not denied by ACL: GET kv/data/tenant-b/billing-token -> 200` (the first attempt hit a PG start-up race, fixed in the Makefile by `pg_isready -h 127.0.0.1`, then re-run) |
+| M3 | DB policy path agent+db → `*` | `GET database/creds/tenant-a.agent-2.reporting -> 200` (+2) |
+| M4 | `Terminate` skips revoke-accessor | `in-flight broker token still valid after terminate: 200` |
+| M5 | `Terminate` skips revoke-prefix | `dynamic credentials of the terminated agent still log in`; `live DB session … survived` |
+| M6 | `Terminate` skips entity disable | `unknown token of the terminated identity still mints credentials: 200`; `stale replica after terminate: <nil>` |
+| M7 | per-operation `revoke-self` skipped | `dynamic user v-jwt-… still exists after the operation (lease not revoked)` |
+| M8 | upstream-body scrub made a no-op | `credential reflected by upstream reached the agent`; `secret value (len 43) leaked into broker logs/responses` (the first variant did not compile because of an unused import, so it was re-run as M8b) |
+| M9 | `pg_terminate_backend` removed from revocation statements | `live DB session of the terminated agent survived` |
+| M10 | `token_no_default_policy: false` | `GET auth/token/lookup-self -> 200`, `POST auth/token/renew-self -> 200` |
+| M11 | `allowed_parameters` removed from the lease-admin entity path | `OPERATOR OVER-SCOPE not denied by ACL: POST identity/entity/id/… -> 204` (×2: policies, metadata) |
+| M12 | `Workload.Validate` returns nil | `accepted {… Tenant:tenant-a/../tenant-b …}`, `accepted {… Tenant:* …}`, `accepted {… DB:{{identity.entity.id}} …}` … (the first variant rejected everything and was not a valid mutation; re-run as M12b) |
+| M13 | Resource argument hash without length framing | `argument boundaries not bound into the resource` |
+
+**Not mutation-tested:**
+- the `withToken` re-check of the kill flag after login (a race between Terminate and an op that is mid-login; no deterministic test);
+- `CheckRedirect` disabling redirects (no redirecting upstream in the test);
+- JWT `bound_issuer`/`bound_audiences` individually. They are covered by the forged-token cases, but the config was not mutated.
+
+## Changes to existing files
+- `Makefile`: new `secrets-broker-it` target. The existing `vault-it` is unchanged.
+- `docs/security/secrets-architecture.md`: O2 and the "not covered" line now point to `vault.md`.
+- Prototype and its tests are untouched.
+
+## Open findings
+- **F1 (Med):** the `IdentitySource` signs any valid workload the broker asks for. A compromised broker can therefore get JWTs for every agent it serves. The issuer must bind each JWT to a capability it has just verified (Supervisor side).
+- **F2 (Low):** redaction is exact-value only (encoded reflections pass).
+- **F3 (Low):** entity disable only covers scopes that have logged in at least once. A terminated agent id must never be reused.
+- **F4 (Info):** OpenBao JWT auth has no `jti` replay protection inside the 60 s JWT lifetime.
+- Still open from secrets-architecture.md §11: O3 audit-device content, O4 ledger kinds, O5 Network broker, O7 shared capability store. TLS everywhere, namespaces combined with JWT templating, and HA are also untested.
+
+personal-data pre-commit check: clean

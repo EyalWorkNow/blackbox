@@ -32,3 +32,16 @@ Agents and humans need API keys, OAuth tokens, DB/SSH credentials, certificates,
 ## Verification
 - `make vault-it` (real OpenBao 2.7.3): brokered sign, replay, parameter swap, policy version, cross-agent, cross-tenant (header, path, traversal, tenant admin), over-scope (15 probes), revocation incl. stale replica, no secrets in logs/responses. 2026-11-29: PASS 11/11.
 - Still required before APPROVED: O1–O7 in `secrets-architecture.md` §11, human SEC review, AI review by an independent agent.
+
+## Addendum 2026-11-29: product integration (`services/secretsbroker`)
+Status of this addendum: **proposed** (same SEC approval gate). Details, guarantees and limits: `docs/security/vault.md`. Evidence: `docs/work/evidence/VAULT.md`.
+
+7. **Workload identity replaces AppRole secret-ids.** Per operation the Supervisor-side `IdentitySource` issues an EdDSA JWT (60 s) for one `(tenant, agent, scope)`. The broker exchanges it at `auth/jwt` (`bound_issuer`, `bound_audiences`, `bound_claims.bb_role`, leeway 1 s). The broker holds no static vault token or signing key. The root token is used for provisioning only.
+8. **Scope by templated ACL.** One `agent-op` policy is templated on entity-alias metadata mapped from signed claims (`tenant`, `agent`, `db` | `kv`). The subject is deterministic per scope, so concurrent logins cannot race on alias metadata. The scope is exactly one DB role `<tenant>.<agent>.<db>` or one KV secret `kv/data/<tenant>/<name>`. PostgreSQL per-tenant reader roles and `allowed_roles = <tenant>.*` are additional layers.
+9. **Brokered operations first.** `db.query` uses dynamic credentials (TTL 60 s / max 120 s) to run allow-listed SQL. `http.call` injects a KV bearer into a fixed destination, does not follow redirects, and scrubs the reflected value. No operation returns a credential.
+10. **Capability hook.** Every operation calls `Authorizer.Verify(capability, operation, resource)` before any identity or vault contact. The Security Supervisor (`supervisor/core`) implements this interface later. It is not imported now.
+11. **Revocation.** Each operation's token is revoked after use, which revokes its leases. `Terminate` = kill flag + revoke-accessor + `revoke-prefix` per agent DB role + entity disable, run as `lease-admin` (it can revoke and disable only; `allowed_parameters` pins entity updates to `disabled`). The DB revocation statements terminate live sessions before `DROP ROLE`. D1 still holds for JWT roles: never rely on role deletion.
+12. **Rotation.** A `rotator` identity runs `database/rotate-root` and KV writes; it cannot read. Tested: old root password fails (28P01); old bearer rejected after rotation.
+13. **Licence.** OpenBao MPL-2.0 is kept over Vault BSL 1.1 for bundling/hosting flexibility. This is not a legal conclusion (OSS-04).
+
+Open: F1 the issuer must bind each JWT to a capability it just verified (today a compromised broker can request any registered workload's JWT); O3, O4, O5, O7 from secrets-architecture.md §11 remain open.
