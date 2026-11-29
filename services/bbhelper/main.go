@@ -270,13 +270,25 @@ func login(ctx context.Context, c cfg) (jwk.Key, *oauth2.Token, error) {
 		return nil, nil, err
 	}
 	tok, err := idp.PKCELogin(ctx, c.authEndpoint, c.tokenEndpoint, c.clientID, key, func(_ context.Context, u string) error {
-		_, err := fmt.Fprintf(os.Stderr, "BB_LOGIN_URL %s\n", u)
+		_, err := fmt.Fprintln(os.Stderr, loginLine(os.Getenv("BB_LOGIN_NONCE"), u))
 		return err
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 	return key, tok, nil
+}
+
+var nonceRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// loginLine frames the authorization URL for the caller. With a valid per-run nonce from
+// the desktop viewer (BB_LOGIN_NONCE) the line is "BB_LOGIN_URL <nonce> <url>"; the viewer
+// opens only a line carrying its own nonce. Without one the legacy form is kept.
+func loginLine(nonce, u string) string {
+	if nonceRe.MatchString(nonce) {
+		return "BB_LOGIN_URL " + nonce + " " + u
+	}
+	return "BB_LOGIN_URL " + u
 }
 
 func newSDK(c cfg, key jwk.Key, tok *oauth2.Token) (*sdk.SDK, error) {
@@ -317,6 +329,9 @@ type openResult struct {
 	ReasonCode string   `json:"reason_code,omitempty"`
 	Message    string   `json:"message,omitempty"`
 	Session    *session `json:"session,omitempty"`
+	// SessionRejected: the caller's session was used and the server rejected it; the
+	// caller must delete it whatever the final outcome.
+	SessionRejected bool `json:"session_rejected,omitempty"`
 }
 
 func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
@@ -352,12 +367,13 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 	var actor audit.Actor
 	var cont profile.Container
 	var out *session // set only after a fresh login with --session-stdin
+	rejected := false
 	deny := func(code string) error {
 		target := audit.Target{Type: "asset_version", ID: cont.VersionID}
 		if err := sink.Emit(audit.New(cont.Tenant, actor, "asset.open", target, "deny", code, corr)); err != nil {
 			return fmt.Errorf("audit unavailable: %w", err)
 		}
-		return json.NewEncoder(stdout).Encode(openResult{Decision: "deny", ReasonCode: code, Message: errs.Message(code), Session: out})
+		return json.NewEncoder(stdout).Encode(openResult{Decision: "deny", ReasonCode: code, Message: errs.Message(code), Session: out, SessionRejected: rejected})
 	}
 
 	// 1. Profile validation BEFORE any network call.
@@ -404,6 +420,7 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 	plain, code := decrypt(ctx, c, key, tok, f)
 	if code == errs.AuthRequired && reused {
 		// The server no longer accepts the cached session: log in once and retry.
+		rejected = true
 		if code = fresh(); code == "" {
 			if _, err := f.Seek(0, io.SeekStart); err != nil {
 				return deny(errs.Internal)
@@ -418,7 +435,7 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		wipe(plain)
 		return fmt.Errorf("audit unavailable: %w", err)
 	}
-	res := openResult{Decision: "allow", Mime: cont.MimeType, ContentB64: base64.StdEncoding.EncodeToString(plain), Session: out}
+	res := openResult{Decision: "allow", Mime: cont.MimeType, ContentB64: base64.StdEncoding.EncodeToString(plain), Session: out, SessionRejected: rejected}
 	wipe(plain)
 	return json.NewEncoder(stdout).Encode(res)
 }

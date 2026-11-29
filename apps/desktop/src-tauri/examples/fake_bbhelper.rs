@@ -8,8 +8,11 @@
 //!   MODE:malformed   -> non-JSON
 //!   MODE:oversized   -> 4 MiB of output
 //!   MODE:sleep       -> sleeps 30 s
-//!   MODE:login       -> prints a foreign and then a valid `BB_LOGIN_URL` line on
-//!                       stderr (endpoint from BBFAKE_AUTH_EP), then allow
+//!   MODE:login       -> prints decoy login lines (no nonce, wrong nonce, foreign URL)
+//!                       and one valid `BB_LOGIN_URL <nonce> <url>` line, then allow
+//!                       (endpoint from BBFAKE_AUTH_EP, nonce from BB_LOGIN_NONCE)
+//!   MODE:loginslow   -> valid login line, then 1.5 s "browser login", then allow
+//!   MODE:rejected    -> deny DEPENDENCY_UNAVAILABLE with session_rejected=true
 //!   MODE:session     -> needs --session-stdin: if stdin holds the session it handed
 //!                       out before, allow without a new one; else allow + new session
 //!   MODE:authreq     -> deny AUTH_REQUIRED
@@ -74,17 +77,35 @@ fn main() {
             }
         }
         "MODE:sleep" => std::thread::sleep(std::time::Duration::from_secs(30)),
-        "MODE:login" => {
+        "MODE:login" | "MODE:loginslow" => {
             let ep = std::env::var("BBFAKE_AUTH_EP").unwrap_or_default();
+            let nonce = std::env::var("BB_LOGIN_NONCE").unwrap_or_default();
             let q = format!(
-                "?client_id=c&code_challenge={}&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A50999%2Fcallback&response_type=code&state=s1",
+                "?client_id=c&code_challenge={}&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A50999%2Fcallback&response_type=code&scope=openid&state=s1",
                 "y".repeat(43)
             );
-            eprintln!("noise line with a SECRET-LOOKING value");
-            eprintln!("BB_LOGIN_URL https://evil.invalid/phish{q}");
-            eprintln!("BB_LOGIN_URL {ep}{q}");
-            eprintln!("BB_LOGIN_URL {ep}{q}&second=1");
+            if first == "MODE:login" {
+                eprintln!("noise line with a SECRET-LOOKING value");
+                // Decoys carry fully valid URLs (different state), so only the nonce check
+                // can reject them.
+                let qd = q.replace("state=s1", "state=decoy");
+                eprintln!("BB_LOGIN_URL {ep}{qd}");
+                eprintln!("BB_LOGIN_URL {} {ep}{qd}", "0".repeat(32));
+                eprintln!("BB_LOGIN_URL {ep}{qd} {ep}{qd}");
+                eprintln!("BB_LOGIN_URL {nonce} https://evil.invalid/phish{q}");
+            }
+            eprintln!("BB_LOGIN_URL {nonce} {ep}{q}");
+            eprintln!("BB_LOGIN_URL {nonce} {ep}{q}&nonce=second");
+            if first == "MODE:loginslow" {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
             allow(&mut out, "");
+        }
+        "MODE:rejected" => {
+            let _ = write!(
+                out,
+                r#"{{"decision":"deny","reason_code":"DEPENDENCY_UNAVAILABLE","message":"fixed text","session_rejected":true}}"#
+            );
         }
         "MODE:session" if session_stdin => {
             if stdin.contains(r#""access_token":"fresh-token""#) {

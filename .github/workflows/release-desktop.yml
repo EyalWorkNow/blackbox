@@ -1,0 +1,127 @@
+name: release-desktop
+# Signed desktop release builds. The ONLY workflow that receives signing secrets.
+#
+# Trigger: a pushed tag `desktop-v*` (never pull_request, never a fork). Secrets live in the
+# GitHub environment `desktop-release`, not in repository secrets. A HUMAN must configure that
+# environment before any secret is added (docs/ops/code-signing.md §Release environment):
+# required reviewers, "deployment branches and tags" limited to `desktop-v*` tags, and tag
+# protection/rulesets for `desktop-v*`. This workflow cannot enforce that on its own.
+#
+# BB_RELEASE=1: every skip (missing secret), ad-hoc signature, missing notarization or an
+# unsigned inner payload fails the job. No artifact is uploaded unless signing succeeded.
+on:
+  push:
+    tags: ["desktop-v*"]
+permissions:
+  contents: read
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    runs-on: macos-15
+    environment: desktop-release
+    timeout-minutes: 60
+    env:
+      BB_RELEASE: "1"
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: services/bbhelper/go.mod
+          cache: false
+      - run: rustup toolchain install && rustc -vV
+      # Build steps run with NO secrets in their environment.
+      - run: npm ci
+      - run: bash scripts/stage-helper.sh
+      - run: npx tauri build --ci --bundles app
+      - name: codesign + notarize (secrets only in this step)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_B64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8_B64: ${{ secrets.APPLE_API_KEY_P8_B64 }}
+        run: |
+          app="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)"
+          bash scripts/sign-macos.sh "$app" "$RUNNER_TEMP/signing-status.txt"
+          grep -q '^SIGNED+NOTARIZED:' "$RUNNER_TEMP/signing-status.txt"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/BLACKBOX-Viewer-macos.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blackbox-viewer-macos-signed
+          path: ${{ runner.temp }}/BLACKBOX-Viewer-macos.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    environment: desktop-release
+    timeout-minutes: 60
+    env:
+      BB_RELEASE: "1"
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: services/bbhelper/go.mod
+          cache: false
+      - run: rustup toolchain install && rustc -vV
+      - run: npm ci
+      - run: bash scripts/stage-helper.sh
+      - name: release overlay config (signCommand signs app + sidecar before packaging)
+        run: |
+          s="$(cygpath -m "$GITHUB_WORKSPACE/apps/desktop/scripts/sign-windows.sh")"
+          printf '{"bundle":{"windows":{"signCommand":{"cmd":"bash","args":["%s","file","%%1"]}}}}\n' "$s" >"$RUNNER_TEMP/tauri.release.json"
+          cat "$RUNNER_TEMP/tauri.release.json"
+      # Secrets are needed here because Tauri calls signCommand during bundling.
+      - name: tauri build with signCommand
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: npx tauri build --ci --config "$RUNNER_TEMP/tauri.release.json"
+      - name: sign installers, verify installers + inner payloads
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          mapfile -t files < <(find src-tauri/target/release/bundle -type f \( -name '*.msi' -o -name '*-setup.exe' \))
+          bash scripts/sign-windows.sh release "$RUNNER_TEMP/signing-status.txt" "${files[@]}"
+          grep -q '^SIGNED:' "$RUNNER_TEMP/signing-status.txt"
+          mkdir -p "$RUNNER_TEMP/out" && cp "${files[@]}" "$RUNNER_TEMP/out/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blackbox-viewer-windows-signed
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error

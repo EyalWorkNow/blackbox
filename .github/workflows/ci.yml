@@ -144,21 +144,26 @@ jobs:
         run: cargo test --locked --lib capture -- --nocapture
       - name: tauri build (NSIS + MSI)
         run: npx tauri build --ci
-      - name: Authenticode sign (gated on secrets; skips loudly when absent)
-        env:
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
-          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
-          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
-          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+      # No signing secrets in pull_request CI (they live only in release-desktop.yml's
+      # protected environment). This exercises the skip path and proves the payload
+      # verifier sees the unsigned inner executables.
+      - name: Authenticode skip path (PR CI never has signing secrets)
         run: |
           t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
           mapfile -t files < <(find "$t/bundle" -type f \( -name '*.msi' -o -name '*-setup.exe' \))
-          bash scripts/sign-windows.sh "$RUNNER_TEMP/signing-status.txt" "$t/blackbox-viewer.exe" "$t/bbhelper.exe" "${files[@]}"
+          bash scripts/sign-windows.sh release "$RUNNER_TEMP/signing-status.txt" "${files[@]}"
           echo "signing status: $(cat "$RUNNER_TEMP/signing-status.txt")"
+          grep -q '^UNSIGNED:' "$RUNNER_TEMP/signing-status.txt"
+      - name: payload verifier detects unsigned inner executables (must fail on this build)
+        run: |
+          t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
+          mapfile -t files < <(find "$t/bundle" -type f \( -name '*.msi' -o -name '*-setup.exe' \))
+          set +e; out="$(bash scripts/verify-windows-payload.sh "${files[@]}")"; rc=$?; set -e
+          echo "$out"; echo "verifier exit $rc"
+          test "$rc" = 1
+          for f in "${files[@]}"; do for p in blackbox-viewer.exe bbhelper.exe; do
+            grep -qx "UNSIGNED payload: $p in $(basename "$f")" <<<"$out"
+          done; done
       - name: list artifacts
         run: |
           t="${CARGO_TARGET_DIR:-src-tauri/target}/release"
@@ -253,14 +258,8 @@ jobs:
         run: cargo test --locked
       - name: tauri build (.app bundle)
         run: npx tauri build --ci --bundles app
-      - name: codesign + notarize (gated on secrets; skips loudly when absent)
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_CERTIFICATE_P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_B64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_P8_B64: ${{ secrets.APPLE_API_KEY_P8_B64 }}
+      # No signing secrets in pull_request CI (release-desktop.yml only): skip path.
+      - name: codesign + notarize skip path (PR CI never has signing secrets)
         run: |
           app="$(find "${CARGO_TARGET_DIR:-src-tauri/target}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -1)"
           bash scripts/sign-macos.sh "$app" "$RUNNER_TEMP/signing-status.txt"

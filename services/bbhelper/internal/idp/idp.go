@@ -91,10 +91,14 @@ func PKCELogin(ctx context.Context, authEndpoint, tokenEndpoint, clientID string
 			return
 		}
 		q := r.URL.Query()
+		// A callback without our state is not the IdP answering our request (a stray or
+		// forged request to the loopback port): ignore it and keep waiting.
+		if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1 {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
 		var res result
 		switch {
-		case subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1:
-			res.err = fmt.Errorf("%w: state mismatch", ErrRejected)
 		case q.Get("error") != "":
 			res.err = fmt.Errorf("%w: %s", ErrRejected, q.Get("error"))
 		case q.Get("code") == "":

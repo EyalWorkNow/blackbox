@@ -7,38 +7,99 @@
 //! keystore is unavailable nothing is cached (the user logs in again); there is no file
 //! fallback. A cached session is not authorization: every open still needs a KAS key
 //! release decided server-side.
+//!
+//! One active session per (IdP authorization endpoint, client): a new login replaces it,
+//! `sign_out` deletes it. Reuse is capped at [`MAX_REUSE`] after it was stored, whatever
+//! the token's own expiry says.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 /// Upper bound on a session blob (JWK + JWT + framing).
 pub const MAX_SESSION_BYTES: usize = 32 * 1024;
+/// Bytes per keystore entry. Windows Credential Manager limits a credential blob to
+/// 2560 bytes (CRED_MAX_CREDENTIAL_BLOB_SIZE); sessions are split across entries.
+pub const CHUNK_BYTES: usize = 2000;
+pub const MAX_CHUNKS: usize = 24;
+/// Client-side cap on how long a stored session may be reused.
+pub const MAX_REUSE: Duration = Duration::from_secs(600);
 
 /// Where sessions live. Implementations must never write the secret to a plain file.
 pub trait SessionStore: Send + Sync {
     fn load(&self) -> Option<Zeroizing<String>>;
-    fn save(&self, session: &str);
+    /// Returns false if the session could not be stored (nothing is kept then).
+    fn save(&self, session: &str) -> bool;
     fn clear(&self);
 }
 
-/// OS keystore entry via `keyring` (one entry per IdP authorization endpoint + client).
-pub struct KeyringStore {
-    service: String,
-    account: String,
+/// A credential-store operation failed (details deliberately dropped: they may name the
+/// account or carry platform text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreError;
+
+/// One named secret slot in a credential store.
+pub trait SecretBackend: Send + Sync {
+    /// `Ok(None)`: no such entry. `Err`: the store failed.
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError>;
+    fn set(&self, account: &str, value: &[u8]) -> Result<(), StoreError>;
+    fn delete(&self, account: &str);
 }
+
+/// The OS keystore through `keyring` (binary secrets, no text re-encoding).
+pub struct KeyringBackend {
+    service: String,
+}
+
+impl SecretBackend for KeyringBackend {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let e = keyring::Entry::new(&self.service, account).map_err(|_| StoreError)?;
+        match e.get_secret() {
+            Ok(v) => Ok(Some(Zeroizing::new(v))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(StoreError),
+        }
+    }
+    fn set(&self, account: &str, value: &[u8]) -> Result<(), StoreError> {
+        let e = keyring::Entry::new(&self.service, account).map_err(|_| StoreError)?;
+        e.set_secret(value).map_err(|_| StoreError)
+    }
+    fn delete(&self, account: &str) {
+        if let Ok(e) = keyring::Entry::new(&self.service, account) {
+            let _ = e.delete_credential();
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Session stored as `{"saved_at":<unix>,"session":{...}}`, split into numbered entries
+/// `<account>#0`, `<account>#1`, ... of at most [`CHUNK_BYTES`].
+pub struct ChunkedStore<B: SecretBackend> {
+    backend: B,
+    account: String,
+    clock: fn() -> u64,
+}
+
+pub type KeyringStore = ChunkedStore<KeyringBackend>;
 
 impl KeyringStore {
     pub const SERVICE: &'static str = "dev.blackbox.viewer.session";
 
     pub fn new(service: &str, auth_endpoint: &str, client_id: &str) -> Self {
-        Self {
-            service: service.to_string(),
-            account: format!("{client_id} {auth_endpoint}"),
-        }
-    }
-
-    fn entry(&self) -> Option<keyring::Entry> {
-        keyring::Entry::new(&self.service, &self.account).ok()
+        ChunkedStore::with_backend(
+            KeyringBackend {
+                service: service.to_string(),
+            },
+            &format!("{client_id} {auth_endpoint}"),
+            unix_now,
+        )
     }
 
     /// Whether the platform keystore could be initialised.
@@ -47,19 +108,96 @@ impl KeyringStore {
     }
 }
 
-impl SessionStore for KeyringStore {
-    fn load(&self) -> Option<Zeroizing<String>> {
-        let s = Zeroizing::new(self.entry()?.get_password().ok()?);
-        (s.len() <= MAX_SESSION_BYTES).then_some(s)
-    }
-    fn save(&self, session: &str) {
-        if let Some(e) = self.entry() {
-            let _ = e.set_password(session);
+impl<B: SecretBackend> ChunkedStore<B> {
+    pub fn with_backend(backend: B, account: &str, clock: fn() -> u64) -> Self {
+        Self {
+            backend,
+            account: account.to_string(),
+            clock,
         }
     }
+
+    fn slot(&self, i: usize) -> String {
+        format!("{}#{i}", self.account)
+    }
+
+    fn read_all(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let mut out = Zeroizing::new(Vec::new());
+        for i in 0..MAX_CHUNKS {
+            match self.backend.get(&self.slot(i)).ok()? {
+                Some(c) => {
+                    if c.len() > CHUNK_BYTES || out.len() + c.len() > MAX_SESSION_BYTES + 64 {
+                        return None;
+                    }
+                    out.extend_from_slice(&c);
+                    if c.len() < CHUNK_BYTES {
+                        return Some(out);
+                    }
+                }
+                None => return (i > 0).then_some(out),
+            }
+        }
+        None
+    }
+}
+
+impl<B: SecretBackend> SessionStore for ChunkedStore<B> {
+    fn load(&self) -> Option<Zeroizing<String>> {
+        let raw = self.read_all()?;
+        let v: serde_json::Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                self.clear();
+                return None;
+            }
+        };
+        let now = (self.clock)();
+        let saved = v.get("saved_at").and_then(|s| s.as_u64()).unwrap_or(0);
+        let fresh = saved <= now + 60 && now.saturating_sub(saved) <= MAX_REUSE.as_secs();
+        let session = v.get("session").and_then(sanitize_session);
+        match (fresh, session) {
+            (true, Some(s)) => Some(s),
+            _ => {
+                self.clear();
+                None
+            }
+        }
+    }
+
+    fn save(&self, session: &str) -> bool {
+        let Ok(inner) = serde_json::from_str::<serde_json::Value>(session) else {
+            return false;
+        };
+        let wrapped = serde_json::json!({"saved_at": (self.clock)(), "session": inner});
+        let Ok(blob) = serde_json::to_vec(&wrapped).map(Zeroizing::new) else {
+            return false;
+        };
+        if blob.len() > MAX_SESSION_BYTES + 64 {
+            return false;
+        }
+        // An exact multiple of CHUNK_BYTES gets an empty terminating chunk.
+        let mut chunks: Vec<&[u8]> = blob.chunks(CHUNK_BYTES).collect();
+        if blob.len() % CHUNK_BYTES == 0 {
+            chunks.push(&[]);
+        }
+        if chunks.len() > MAX_CHUNKS {
+            return false;
+        }
+        for (i, c) in chunks.iter().enumerate() {
+            if self.backend.set(&self.slot(i), c).is_err() {
+                self.clear();
+                return false;
+            }
+        }
+        for i in chunks.len()..MAX_CHUNKS {
+            self.backend.delete(&self.slot(i));
+        }
+        true
+    }
+
     fn clear(&self) {
-        if let Some(e) = self.entry() {
-            let _ = e.delete_credential();
+        for i in 0..MAX_CHUNKS {
+            self.backend.delete(&self.slot(i));
         }
     }
 }
@@ -90,28 +228,64 @@ pub fn system_browser() -> Opener {
 }
 
 /// Which login URLs the viewer will open: only an OAuth authorization request (code +
-/// PKCE S256, loopback redirect) to exactly the configured authorization endpoint.
+/// PKCE S256, loopback redirect) for the configured client to exactly the configured
+/// authorization endpoint.
 #[derive(Clone)]
 pub struct LoginPolicy {
     pub auth_endpoint: String,
+    pub client_id: String,
     pub opener: Opener,
 }
 
 impl std::fmt::Debug for LoginPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LoginPolicy({})", self.auth_endpoint)
+        write!(f, "LoginPolicy({} {})", self.client_id, self.auth_endpoint)
     }
 }
 
-/// Returns whether `candidate` is an authorization request we may open.
-pub fn valid_login_url(candidate: &str, auth_endpoint: &str) -> bool {
+const REQUIRED: [&str; 7] = [
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+];
+const OPTIONAL: [&str; 1] = ["nonce"];
+
+fn token_chars(s: &str, extra: &[u8]) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b) || extra.contains(&b))
+}
+
+/// `http://127.0.0.1:<port>/callback`, compared as a string (no parser normalisation).
+fn loopback_redirect(r: &str) -> bool {
+    let Some(port) = r
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|p| p.strip_suffix("/callback"))
+    else {
+        return false;
+    };
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+}
+
+/// Returns whether `candidate` is an authorization request we may open: https, exactly
+/// the configured endpoint, no userinfo/fragment, each parameter at most once, only the
+/// parameters an authorization-code + PKCE request needs (anything else, e.g. `request`,
+/// `request_uri`, `response_mode`, is refused), the configured `client_id`, and a loopback
+/// `/callback` redirect.
+pub fn valid_login_url(candidate: &str, policy: &LoginPolicy) -> bool {
     let (Ok(u), Ok(ep)) = (
         tauri::Url::parse(candidate),
-        tauri::Url::parse(auth_endpoint),
+        tauri::Url::parse(&policy.auth_endpoint),
     ) else {
         return false;
     };
-    if u.scheme() != "https" || ep.scheme() != "https" {
+    if u.scheme() != "https" || ep.scheme() != "https" || ep.query().is_some() {
         return false;
     }
     if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
@@ -123,29 +297,58 @@ pub fn valid_login_url(candidate: &str, auth_endpoint: &str) -> bool {
     {
         return false;
     }
-    let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
-    let get = |k: &str| q.get(k).map(String::as_str);
-    get("response_type") == Some("code")
-        && get("code_challenge_method") == Some("S256")
-        && get("code_challenge").is_some_and(|c| c.len() >= 43)
-        && get("state").is_some_and(|s| !s.is_empty())
-        && get("redirect_uri").is_some_and(|r| {
-            tauri::Url::parse(r).is_ok_and(|r| {
-                r.scheme() == "http"
-                    && r.host_str() == Some("127.0.0.1")
-                    && r.port().is_some()
-                    && r.path() == "/callback"
-            })
-        })
+    let mut seen = HashSet::new();
+    let mut ok = true;
+    let mut get = std::collections::HashMap::new();
+    for (k, v) in u.query_pairs() {
+        let k = k.into_owned();
+        if !seen.insert(k.clone())
+            || !(REQUIRED.contains(&k.as_str()) || OPTIONAL.contains(&k.as_str()))
+        {
+            ok = false;
+        }
+        get.insert(k, v.into_owned());
+    }
+    if !ok || !REQUIRED.iter().all(|k| get.contains_key(*k)) {
+        return false;
+    }
+    let g = |k: &str| get[k].as_str();
+    let challenge = g("code_challenge");
+    let state = g("state");
+    g("response_type") == "code"
+        && g("client_id") == policy.client_id
+        && g("code_challenge_method") == "S256"
+        && (43..=128).contains(&challenge.len())
+        && token_chars(challenge, b"")
+        && !state.is_empty()
+        && state.len() <= 512
+        && token_chars(state, b"")
+        && g("scope").split(' ').any(|s| s == "openid")
+        && token_chars(g("scope"), b" ")
+        && get
+            .get("nonce")
+            .is_none_or(|n| !n.is_empty() && n.len() <= 512 && token_chars(n, b""))
+        && loopback_redirect(g("redirect_uri"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const EP: &str =
         "https://idp.example.test:8443/auth/realms/blackbox/protocol/openid-connect/auth";
+
+    fn policy() -> LoginPolicy {
+        LoginPolicy {
+            auth_endpoint: EP.into(),
+            client_id: "bb-dev-cli".into(),
+            opener: Arc::new(|_| true),
+        }
+    }
 
     fn good() -> String {
         format!(
@@ -156,7 +359,10 @@ mod tests {
 
     #[test]
     fn only_pkce_requests_to_the_configured_endpoint_are_opened() {
-        assert!(valid_login_url(&good(), EP));
+        let p = policy();
+        assert!(valid_login_url(&good(), &p));
+        assert!(valid_login_url(&format!("{}&nonce=n1", good()), &p));
+        let evil_redirect = "http%3A%2F%2Fevil.test%3A1%2Fcallback";
         let bad = [
             good().replace("https://idp.example.test:8443", "https://evil.test:8443"),
             good().replace(":8443", ":9443"),
@@ -167,20 +373,35 @@ mod tests {
             good().replace("127.0.0.1%3A50123", "evil.test%3A50123"),
             good().replace("%2Fcallback", "%2Fx"),
             good().replace("&state=abc", ""),
+            good().replace("&scope=openid", ""),
             good().replace(&"x".repeat(43), "short"),
             format!("{}#frag", good()),
             good().replace("https://", "https://user:pw@"),
+            // reviewer cases: first occurrence wins at the IdP, so any repeat is refused
+            good().replace("?", &format!("?redirect_uri={evil_redirect}&")),
+            good().replace("?", "?response_type=token&"),
+            format!("{}&request=eyJhbGciOiJub25lIn0.e30.", good()),
+            format!("{}&request_uri=https%3A%2F%2Fevil.test%2Fr", good()),
+            format!("{}&response_mode=form_post", good()),
+            format!("{}&prompt=none", good()),
+            good().replace("client_id=bb-dev-cli", "client_id=other-client"),
+            good().replace("http%3A%2F%2F127.0.0.1", "http%3A%2F%2Fu%3Ap%40127.0.0.1"),
+            good().replace("%2Fcallback", "%2Fcallback%3Fx%3D1"),
+            good().replace("%2Fcallback", "%2Fcallback%23f"),
+            good().replace("127.0.0.1%3A50123", "127.0.0.1%3A70000"),
+            good().replace("127.0.0.1%3A50123", "127.0.0.1"),
+            good().replace("state=abc", "state=a%20b"),
+            format!("{}&nonce=", good()),
             "file:///etc/passwd".to_string(),
             "javascript:alert(1)".to_string(),
             String::new(),
         ];
         for b in bad {
-            assert!(!valid_login_url(&b, EP), "{b}");
+            assert!(!valid_login_url(&b, &p), "{b}");
         }
-        assert!(!valid_login_url(
-            &good(),
-            "http://idp.example.test:8443/auth"
-        ));
+        let mut http = policy();
+        http.auth_endpoint = "http://idp.example.test:8443/auth".into();
+        assert!(!valid_login_url(&good(), &http));
     }
 
     #[test]
@@ -198,5 +419,89 @@ mod tests {
         ] {
             assert!(sanitize_session(&b).is_none(), "{b}");
         }
+    }
+
+    /// In-memory stand-in for Windows Credential Manager: rejects blobs > 2560 bytes.
+    #[derive(Default)]
+    struct CredManLike {
+        m: Mutex<HashMap<String, Vec<u8>>>,
+        fail: bool,
+    }
+    impl SecretBackend for &CredManLike {
+        fn get(&self, a: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            Ok(self.m.lock().unwrap().get(a).cloned().map(Zeroizing::new))
+        }
+        fn set(&self, a: &str, v: &[u8]) -> Result<(), StoreError> {
+            if self.fail || v.len() > 2560 {
+                return Err(StoreError);
+            }
+            self.m.lock().unwrap().insert(a.into(), v.to_vec());
+            Ok(())
+        }
+        fn delete(&self, a: &str) {
+            self.m.lock().unwrap().remove(a);
+        }
+    }
+
+    fn clock() -> u64 {
+        1_000_000
+    }
+    // Only reuse_is_capped_client_side moves this clock.
+    static NOW: AtomicU64 = AtomicU64::new(1_000_000);
+    fn moving_clock() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+
+    fn session(token_len: usize) -> String {
+        json!({"dpop_jwk": {"kty":"EC","crv":"P-256","d":"d".repeat(43),"x":"x".repeat(43),"y":"y".repeat(43)},
+               "access_token": "t".repeat(token_len), "expires_at": 4_102_444_800i64})
+        .to_string()
+    }
+
+    #[test]
+    fn large_sessions_survive_a_credential_manager_sized_store() {
+        let b = CredManLike::default();
+        let s = ChunkedStore::with_backend(&b, "acct", clock);
+        for len in [10, 1990, 2048, 6000, 20_000] {
+            let want = session(len);
+            assert!(s.save(&want), "save {len}");
+            assert_eq!(
+                s.load().as_deref().map(String::as_str),
+                Some(want.as_str()),
+                "load {len}"
+            );
+        }
+        // A shorter session after a longer one leaves no stale tail chunks.
+        assert!(s.save(&session(10)));
+        assert_eq!(b.m.lock().unwrap().len(), 1);
+        s.clear();
+        assert!(b.m.lock().unwrap().is_empty());
+        assert!(s.load().is_none());
+    }
+
+    #[test]
+    fn store_failure_is_reported_and_leaves_nothing() {
+        let b = CredManLike {
+            fail: true,
+            ..Default::default()
+        };
+        let s = ChunkedStore::with_backend(&b, "acct", clock);
+        assert!(!s.save(&session(100)));
+        assert!(b.m.lock().unwrap().is_empty());
+        assert!(!s.save("not json"));
+    }
+
+    #[test]
+    fn reuse_is_capped_client_side() {
+        let b = CredManLike::default();
+        let s = ChunkedStore::with_backend(&b, "cap", moving_clock);
+        let start = moving_clock();
+        assert!(s.save(&session(100)));
+        NOW.store(start + MAX_REUSE.as_secs() - 1, Ordering::SeqCst);
+        assert!(s.load().is_some(), "within the cap");
+        NOW.store(start + MAX_REUSE.as_secs() + 1, Ordering::SeqCst);
+        assert!(s.load().is_none(), "beyond the cap");
+        assert!(b.m.lock().unwrap().is_empty(), "expired session is deleted");
+        NOW.store(start, Ordering::SeqCst);
     }
 }

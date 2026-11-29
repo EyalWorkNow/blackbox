@@ -78,6 +78,7 @@ fn user(name: &'static str, password: String, service: &str) -> User {
     let client = env("BB_CLIENT_ID");
     let browser = env("BB_E2E_BROWSER");
     let store = Arc::new(KeyringStore::new(service, &ep, &format!("{client}/{name}")));
+    let client = client.clone();
     store.clear();
     let logins = Arc::new(AtomicU32::new(0));
     let l = logins.clone();
@@ -96,6 +97,7 @@ fn user(name: &'static str, password: String, service: &str) -> User {
         session: Some(store.clone()),
         login: Some(LoginPolicy {
             auth_endpoint: ep,
+            client_id: client,
             opener,
         }),
         ..HelperConfig::new(PathBuf::from(env("BB_E2E_HELPER")))

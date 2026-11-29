@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Signs + notarizes the macOS .app (docs/ops/code-signing.md). Gated on secrets that do
-# not exist yet; with none set it SKIPS loudly, writes signing-status=UNSIGNED and exits 0
-# for CI builds. With BB_RELEASE=1 an unsigned or unnotarized result is a hard failure:
+# Signs + notarizes the macOS .app (docs/ops/code-signing.md). Secrets reach it ONLY in the
+# tag-triggered release workflow (release-desktop.yml, protected environment); PR CI has none.
+# With none set it SKIPS loudly, writes signing-status=UNSIGNED and exits 0. With BB_RELEASE=1 an unsigned or unnotarized result is a hard failure:
 # a release is never passed as signed when it is not.
 #
 #   APPLE_CERTIFICATE_P12_B64, APPLE_CERTIFICATE_PASSWORD  Developer ID Application cert

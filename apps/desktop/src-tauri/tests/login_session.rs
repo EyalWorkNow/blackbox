@@ -39,8 +39,9 @@ impl SessionStore for MemStore {
         *self.loads.lock().unwrap() += 1;
         self.value.lock().unwrap().clone().map(Zeroizing::new)
     }
-    fn save(&self, s: &str) {
+    fn save(&self, s: &str) -> bool {
         *self.value.lock().unwrap() = Some(s.to_string());
+        true
     }
     fn clear(&self) {
         *self.clears.lock().unwrap() += 1;
@@ -70,29 +71,84 @@ fn allowed(o: &Outcome) -> bool {
     matches!(o, Outcome::Allow { .. })
 }
 
-#[test]
-fn only_the_valid_login_url_is_opened_once() {
+fn recording_login() -> (LoginPolicy, Arc<Mutex<Vec<String>>>) {
     // SAFETY: tests in this binary that read the variable all set the same value.
     unsafe { std::env::set_var("BBFAKE_AUTH_EP", EP) };
     let opened: Arc<Mutex<Vec<String>>> = Arc::default();
     let rec = opened.clone();
-    let c = HelperConfig {
-        login: Some(LoginPolicy {
-            auth_endpoint: EP.to_string(),
-            opener: Arc::new(move |u: &str| {
-                rec.lock().unwrap().push(u.to_string());
-                true
-            }),
+    let p = LoginPolicy {
+        auth_endpoint: EP.to_string(),
+        client_id: "c".to_string(),
+        opener: Arc::new(move |u: &str| {
+            rec.lock().unwrap().push(u.to_string());
+            true
         }),
+    };
+    (p, opened)
+}
+
+#[test]
+fn only_the_nonce_framed_valid_login_url_is_opened_once() {
+    let (p, opened) = recording_login();
+    let c = HelperConfig {
+        login: Some(p),
         ..cfg()
     };
     let (d, f) = container("login.blackbox", "MODE:login");
     assert!(allowed(&open_pipeline(Some(&c), &f)));
-    std::thread::sleep(Duration::from_millis(200)); // stderr watcher thread
+    // No sleep: run_helper returns only after the stderr watcher finished.
     let v = opened.lock().unwrap().clone();
     assert_eq!(v.len(), 1, "exactly one URL opened: {v:?}");
-    assert!(v[0].starts_with(EP) && !v[0].contains("second=1"));
-    assert!(!v.iter().any(|u| u.contains("evil.invalid")));
+    assert!(v[0].starts_with(EP), "{v:?}");
+    assert!(
+        !v[0].contains("decoy") && !v[0].contains("nonce=second"),
+        "{v:?}"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn login_extends_the_deadline_beyond_the_base_timeout() {
+    let (p, opened) = recording_login();
+    // Base budget 1 s; the "browser login" takes 1.5 s after the URL was opened.
+    let c = HelperConfig {
+        timeout: Duration::from_secs(1),
+        login_budget: Duration::from_secs(4),
+        login: Some(p.clone()),
+        ..cfg()
+    };
+    let (d, f) = container("slow.blackbox", "MODE:loginslow");
+    assert!(allowed(&open_pipeline(Some(&c), &f)));
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    // Without a login line the base timeout still applies.
+    let no_login = HelperConfig {
+        timeout: Duration::from_millis(500),
+        ..cfg()
+    };
+    let (d2, f2) = container("sleep.blackbox", "MODE:sleep");
+    assert_eq!(
+        helper::run_helper(&no_login, &f2),
+        Err(helper::RunError::Timeout)
+    );
+    for d in [d, d2] {
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[test]
+fn rejected_session_is_cleared_even_when_the_open_fails_otherwise() {
+    let store = Arc::new(MemStore::default());
+    store.save("cached");
+    let c = HelperConfig {
+        session: Some(store.clone()),
+        ..cfg()
+    };
+    let (d, f) = container("r.blackbox", "MODE:rejected");
+    assert_eq!(
+        open_pipeline(Some(&c), &f),
+        helper::deny(helper::DEPENDENCY_UNAVAILABLE)
+    );
+    assert!(store.value.lock().unwrap().is_none());
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -139,7 +195,7 @@ fn session_is_stored_reused_and_cleared_on_auth_required() {
 #[test]
 fn malformed_session_from_helper_is_not_stored() {
     let out = br#"{"decision":"allow","mime":"application/pdf","content_b64":"JVBERi0=","session":{"access_token":"t"}}"#;
-    let (o, s) = helper::parse_full(out, 1 << 20);
-    assert!(allowed(&o));
-    assert!(s.is_none());
+    let p = helper::parse_full(out, 1 << 20);
+    assert!(allowed(&p.outcome));
+    assert!(p.session.is_none() && !p.session_rejected);
 }

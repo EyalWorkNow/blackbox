@@ -5,13 +5,14 @@ import { nextPosition, startWatermark, watermarkText } from "./watermark";
 import { installHardening, isBlockedShortcut } from "./hardening";
 
 let root: HTMLElement;
-const actions = { pickFile: vi.fn() };
+const actions = { pickFile: vi.fn(), signOut: vi.fn() };
 
 beforeEach(() => {
   document.body.innerHTML = "";
   root = document.createElement("main");
   document.body.appendChild(root);
   actions.pickFile.mockReset();
+  actions.signOut.mockReset();
 });
 afterEach(() => vi.useRealTimers());
 
@@ -53,6 +54,15 @@ describe("denial view", () => {
     renderDenied(root, { reason_code: "ACCESS_DENIED", capture: "unsupported" }, actions);
     (root.querySelector("button") as HTMLButtonElement).click();
     expect(actions.pickFile).toHaveBeenCalledOnce();
+  });
+
+  it("sign-out button calls sign_out and nothing else", () => {
+    renderDenied(root, { reason_code: "ACCESS_DENIED", capture: "unsupported" }, actions);
+    (root.querySelector('[data-testid="sign-out"]') as HTMLButtonElement).click();
+    expect(actions.signOut).toHaveBeenCalledOnce();
+    expect(actions.pickFile).not.toHaveBeenCalled();
+    renderIdle(root, { capture: "unsupported" }, actions);
+    expect(root.querySelector('[data-testid="sign-out"]')).not.toBeNull();
   });
 });
 
