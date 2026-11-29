@@ -47,3 +47,6 @@ integration:
 clean:
 	$(GO) clean
 	rm -f $(BIN)
+
+# Enterprise slice targets (ent-up, ent-down, ent-build, ent-demo, ent-mutation)
+include infra/dev/opentdf/ent.mk
