@@ -1,6 +1,6 @@
 # Workstream B — OpenTDF, crypto integration, protected-file lifecycle
 
-- Branch: `ent/vertical-slice`. Owner: workstream B (Claude agent). Human reviewers: SEC (OPEN-003).
+- Branch: `ent/vertical-slice` (draft PR #9, base `data-04-deletion-lifecycle` / PR #7). Owner: workstream B (Claude agent). Human reviewers: SEC (OPEN-003).
 - Highest evidence level claimed anywhere in this workstream: **INTEGRATION_TESTED** (dev stack on one laptop). Nothing is AI_REVIEWED, HUMAN_REVIEWED or VERIFIED. **Not production-ready.**
 - Stays OPEN, not resolved here: **OPEN-008** (OpenTDF BSD-3-Clause-Clear grants no patent rights; counsel needed) and **OPEN-009** (SEC-Q2..Q11 crypto approvals).
 
@@ -22,53 +22,96 @@ graph TD
   OPEN009{{OPEN-009 SEC-Q2..Q11}} -.blocks production.-> CR03
 ```
 
-## 2. Backlog and state
+## 2. Backlog and state (2026-11-29, rev 2)
 
-| Task | Part done here | State | Evidence |
-|---|---|---|---|
-| OSS-01 | Real encrypt/decrypt interop: Go SDK v0.36.0 against platform v0.31.0 (pinned digest) | INTEGRATION_TESTED | `docs/work/evidence/OSS-01.md` |
-| OSS-02 | Revocation after distribution (next rewrap denied), expired/foreign-aud/foreign-iss tokens, DPoP enforced, direct-KAS bypass refused, attribute-less policy refused by profile + gateway | partly INTEGRATION_TESTED | OSS-01.md steps 7–10, E1–E5 |
-| OSS-02 | Cached-key window, ERS/entitlement cache latency, DPoP jti replay across replicas, KAS-down fail-closed, unsupported claims | NOT STARTED | — |
-| CRYPTO-01 | Profile `bbx-tdf3-v1` draft spec + reader validator (allowlist, bounds, one KAO, tenant attr) | IMPLEMENTED, LOCALLY_TESTED (13 malformed cases), INTEGRATION_TESTED (E6) | `docs/security/container-profile-bbx-tdf3-v1.md` |
-| CRYPTO-02 | `bbhelper protect`: SDK streaming encrypt, random DEK per call, atomic output (temp + link) | IMPLEMENTED, INTEGRATION_TESTED (one 925-byte PDF) | step 2–3 |
-| CRYPTO-02 | Large files (>4 GiB), empty file, many segments, cross-SDK decrypt (Java/JS) | NOT STARTED | — |
-| CRYPTO-03 | Tenant-scoped KEK / KMS / HSM; gateway signing key custody | NOT STARTED (dev PEM key in local image; gateway keys in memory) | — |
-| CRYPTO-04 | KAS key rotation (r2), old-file readability, crypto-shred | NOT STARTED (an earlier unverified rotation draft was removed from the slice) | — |
-| POLICY-03 | Gateway binds token (iss/aud/exp, DPoP cnf), DPoP proof (htm/htu/iat/jti/ath), SRT signature, policy shape, grant; KAS trusts only gateway | IMPLEMENTED, INTEGRATION_TESTED | ADR-0006, steps 5, 9, 10 |
-| POLICY-03 | Device proof, challenge, asset-version binding, lease, cross-replica replay | NOT STARTED | — |
-| POLICY-04 | Stop new key releases after revoke | INTEGRATION_TESTED | step 9 + mutation |
-| POLICY-04 | Bounded lease, notify open viewer, recall of held DEK | NOT STARTED (upstream has none) | — |
+Status vocabulary: master directive §16.
 
-## 3. What the demo proves (`make ent-demo`)
+| Item | State | Evidence |
+|---|---|---|
+| OSS-01: real encrypt/decrypt interop (Go SDK v0.36.0 ↔ platform v0.31.0) | INTEGRATION_TESTED | demo steps 1–6 |
+| **TLS on every hop**, dev CA generated at runtime, only trust anchor | IMPLEMENTED, INTEGRATION_TESTED, ADVERSARIAL_TESTED (plain HTTP/PG refused; foreign CA, wrong name, missing/rogue client cert fail) | demo T1–T5 |
+| **PKCE** (Auth Code, S256 required, loopback redirect, DPoP-bound); password grant disabled | IMPLEMENTED, INTEGRATION_TESTED, ADVERSARIAL_TESTED (no challenge, plain method, wrong verifier, missing verifier, replayed code) | demo P0–P5 |
+| **Grant store → control-plane `bb.access_allowed`** via `bbkasdecide` (mTLS); revocation via ledgered `RevokeGrant`; fail closed when unreconciled | IMPLEMENTED, UNIT_TESTED, INTEGRATION_TESTED, mutation-tested (M1, M2, M4, M5) | demo 5, E1, E2, U, 7, 9; `bbkasdecide/main_test.go`, `decision_test.go` |
+| No direct-KAS bypass | INTEGRATION_TESTED | demo 5 (control), 10a–10c |
+| **Tenant isolation / policy-binding tampering across tenants** | INTEGRATION_TESTED, ADVERSARIAL_TESTED, mutation-tested (M3) | demo I1–I5 |
+| KAS/gateway privilege separation | DESIGNED (doc), partially IMPLEMENTED (no DB creds in the gateway, per-route mTLS identities) | `docs/security/kas-gateway-privilege-separation.md` |
+| RSA-OAEP-SHA1 evaluation | RESEARCHED, recommendation only; decision OPEN (OPEN-009/SEC-Q2) | `docs/security/kas-key-wrapping-evaluation.md` |
+| HA + KMS/HSM for gateway signing key and KAS keys | DESIGNED only | `docs/security/kas-ha-kms-design.md` |
+| CRYPTO-01 profile `bbx-tdf3-v1` (now requires one asset attribute) | IMPLEMENTED, UNIT_TESTED (16 malformed cases), INTEGRATION_TESTED | `container-profile-bbx-tdf3-v1.md` |
+| CRYPTO-02 large/empty/many-segment files, cross-SDK decrypt | NOT_STARTED | — |
+| CRYPTO-03/04 KMS custody, rotation, crypto-shred | DESIGNED (HA/KMS doc), NOT implemented | — |
+| POLICY-04 bounded lease, push revocation | NOT_STARTED (a lease would not revoke a copied key) | — |
+| Independent crypto review, licence/patent review | BLOCKED on humans (SEC-Q11, OPEN-008) | — |
 
-On a clean dev stack (real Keycloak 26.4.0, real PostgreSQL 15, real OpenTDF platform v0.31.0 KAS, real gateway), with no mocked crypto:
-1. A synthetic PDF is protected with the official OpenTDF Go SDK into a `.blackbox` (TDF3) container that our profile validator accepts and that is rejected when its KAS is not allowlisted.
-2. Alice authenticates with Keycloak (DPoP-bound token), obtains the key **through the BLACKBOX gateway**, and the decrypted bytes have the original SHA-256.
-3. Bob (no grant), Carol (other tenant), a foreign-audience token, a foreign-issuer token and an expired token are all denied.
-4. Tampered containers are denied: foreign KAS URL and truncation before any network call; payload bit flip by AEAD; policy rewritten to another tenant by KAS's policy binding even though the gateway allowed the request.
-5. After revocation in the BLACKBOX grant store, Alice's next key request is denied.
-6. **KAS is reachable** on a deliberately published port, yet a fully valid rewrap request with Alice's valid Keycloak token, valid DPoP proof and valid SRT sent **directly** to KAS is rejected (401) — also *before* revocation, while the same request via the gateway succeeds. A token forged to look gateway-issued is rejected by KAS and by the gateway.
-7. Mutation: if the gateway's revocation check is broken, the demo fails at step 9 (`make ent-mutation`).
+Nothing here is AI_REVIEWED by an independent reviewer, HUMAN_REVIEWED or SECURITY_APPROVED. **Not production-ready.**
+
+## 3. What the demo proves (`make ent-demo`, 64 checks)
+
+It runs from a clean state, on a real stack, with no mocks:
+- Keycloak 26.4.0
+- PostgreSQL 15 with the DATA-04 schema and a separate ledger DB
+- OpenTDF platform v0.31.0
+- gateway, control plane and reconciler
+
+TLS is on every hop.
+
+- **T:** plain HTTP to the gateway, KAS and control plane gets 400 "HTTPS server". Keycloak HTTP is closed. PostgreSQL without TLS is rejected by `pg_hba` ("no encryption").
+  - These fail: a client trusting another CA; the gateway cert checked as `keycloak`; the PG cert checked as `127.0.0.1`.
+  - The control plane refuses: no client cert; a rogue-CA cert claiming `bb-ent-gateway`; the admin cert on the decision route; the gateway cert on the revoke route.
+- **P:** Keycloak refuses all of these:
+  - the password grant;
+  - an authorization request without `code_challenge`;
+  - `code_challenge_method=plain`;
+  - a wrong verifier;
+  - a missing verifier;
+  - a replayed code.
+
+  A correct verifier works (the control).
+- **1–6:** alice protects (PKCE login) and opens through the gateway. The control-plane decision allows it, and the SHA-256 is unchanged.
+  - The same valid request sent directly to KAS gets 401, even while alice is authorized.
+- **E1–E6:**
+  - bob (a tenant-A member without a grant), carol (tenant B), a foreign audience, a foreign issuer and an expired token are all denied.
+  - A swapped KAS URL, a flipped payload bit and a truncated container are all rejected.
+- **I1–I5:** the attacker is carol, who holds a grant on asset B only.
+  - I1: policy asset rewritten A→B → 403 (no membership in A).
+  - I2: tenant rewritten A→B → 403 (asset A is invisible in B under RLS).
+  - I3: both rewritten → the gateway allows, and the **KAS policy binding** refuses.
+  - I4: one request mixing an A and a B policy → 403.
+  - I5: alice opening the B container → denied; carol opening it → allowed (control).
+- **U:** the reconciler is stopped for longer than `max_staleness` (10 s).
+  - alice, who is granted, gets `DEPENDENCY_UNAVAILABLE` / HTTP 503.
+  - Key release resumes once the reconciler is back.
+- **7–9:** the ledgered revoke returns `change`, a second revoke returns `noop`, and alice is then denied (403).
+- **10:** a direct KAS request with a valid IdP token, DPoP and SRT gets 401. A forged gateway-issuer token gets 401 at KAS and at the gateway.
+
+`make ent-mutation`: each mutant M1–M5 must be killed at its guarding step (U, E1, I4, T5, 7).
 
 ## 4. Limitations (honest)
-
-- Dev only: HTTP on loopback, password grant (headless), dev secrets/keys generated per run, KAS private key baked into a local image, gateway keys in memory, single replica, JSONL audit (contract §7 requires `bb.outbox`).
-- The grant store is a JSON file inside the gateway; the product needs the control-plane DB (POLICY-02, workstream A). Grants are keyed by IdP `sub`, not `bb.subjects.id` yet.
-- No lease, no push revocation: a client that already holds the DEK keeps it (upstream limitation; OPEN-006).
-- KAS tokens are 60 s and bound to the gateway's DPoP key; a compromised gateway can release any key KAS can unwrap — the gateway is a trust anchor (ADR-0006 consequences).
-- Gateway restart requires a platform restart (JWKS cache). DPoP replay caches are per process.
-- Policy-administration audit action missing from the shared-contract list; subject-mapping bootstrap is logged to stdout only.
-- Keycloak image is `ghcr.io/opentdf/keycloak-standard:26.4.0`, not the 26.8.2 pin proposed in ADR-0004.
-- Upstream RSA wrap = RSA-OAEP-SHA1 (SEC-Q2/Q4).
-- CI: no job added (`.github/workflows/**` is owned elsewhere). Proposed job: `ent-demo` on `ubuntu-24.04` with Docker, `make ent-build ent-demo ent-mutation`, nightly + on changes under `services/bbhelper/**` or `infra/dev/opentdf/**`, timeout 20 min, upload the demo log as an artifact.
+- **Dev only.**
+  - The dev CA and leaf keys, the KAS PEM key and all passwords are generated per run in `.state/` (gitignored), unencrypted on disk, and baked into local-only images.
+  - Single replica of everything.
+  - The OpenTDF platform uses the Postgres superuser.
+- **Gateway:**
+  - It is a **single crypto trust anchor**: a compromised gateway releases any key (F-B-1, see the privilege-separation doc).
+  - Its keys live in memory. A restart needs a platform restart (JWKS cache).
+  - DPoP replay caches are per process.
+- **Network:** gateway → KAS is server-auth TLS without mTLS (F-B-2). Both share one network namespace.
+- **Control plane:**
+  - The decision trusts the gateway's (issuer, subject) and does not re-verify the user token (F-B-4).
+  - Grant **creation** is not ledgered. That needs a core DB change, which was not made (F-B-3).
+- **Assets in OpenTDF:**
+  - Every protected asset needs an OpenTDF attribute value and a subject mapping, registered by `bbent-admin provision --assets`.
+  - Purge does not remove them yet.
+- **Revocation** stops future releases only. It cannot recall a delivered key or plaintext, and a lease does not revoke a copied key.
+- **Audit and Keycloak:**
+  - JSONL audit, while the contract requires `bb.outbox`.
+  - Keycloak image 26.4.0 ≠ ADR-0004 pin 26.8.2.
+- **CI:** no job added (`.github/workflows/**` is owned elsewhere). Proposed job: `make ent-build ent-demo ent-mutation` on `ubuntu-24.04` with Docker, timeout 60 min.
 
 ## 5. Remaining security requirements (before any production use)
-
-1. Counsel opinion on OPEN-008; SEC decisions SEC-Q2..Q11 (OPEN-009).
-2. Independent review of `internal/gateway`, `internal/dpop`, `internal/tokens` (SEC-Q11) and of upstream KAS rewrap path.
-3. Gateway keys in KMS/HSM with rotation and stable JWKS; HA design; shared replay cache; TLS everywhere; mTLS or private network gateway→KAS.
-4. Grant/lease decisions from the control-plane DB with tenant from membership (contract §2), asset-version binding, device binding (DEVICE-01), bounded leases (POLICY-04).
-5. Audit via `bb.outbox` in the same transaction (contract §7); fail closed already implemented for the JSONL sink.
-6. KAS key custody (CRYPTO-03), rotation and crypto-shred runbook (CRYPTO-04).
-7. Fuzzing of the profile parser and the gateway request decoder; large-file and resource-exhaustion limits.
-8. Remove the direct-KAS bypass-probe port from any non-dev deployment; keep the network control as defence in depth.
+1. Counsel opinion on OPEN-008; SEC decisions SEC-Q2..Q11 (OPEN-009), including the wrapping recommendation.
+2. Independent human review of `internal/gateway`, `internal/dpop`, `internal/tokens`, `internal/decision`, `services/control/cmd/bbkasdecide` and the upstream KAS rewrap path (SEC-Q11).
+3. The HA/KMS design implemented (CRYPTO-03): non-exportable gateway signing key, KAS keys in an HSM/KMS, shared replay cache, mTLS gateway→KAS.
+4. F-B-1: the PDP seam, or an independent second check in KAS. F-B-3: ledgered grant creation (core DB). F-B-4: the user token forwarded to and re-verified by the control plane.
+5. Device binding (DEVICE-01), asset-version binding, bounded leases (POLICY-04), audit via `bb.outbox`.
+6. Fuzzing of the profile parser and the gateway decoder; large-file and resource limits; cleanup of OpenTDF asset values on purge.

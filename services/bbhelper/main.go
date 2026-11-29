@@ -1,7 +1,12 @@
 // Command bbhelper protects and opens .blackbox files (profile bbx-tdf3-v1) using the
 // official OpenTDF Go SDK. DEV SLICE: not legally cleared for commercial distribution (OPEN-008).
 //
-//	bbhelper protect --in <file> --out <file.blackbox> --tenant <uuid> --classification <level> [--asset-id <uuid>] [--version-id <uuid>]
+//	bbhelper protect --in <file> --out <file.blackbox> --tenant <uuid> --classification <level> --asset-id <uuid> [--version-id <uuid>]
+//
+// Login is OAuth authorization code + PKCE S256 with a loopback redirect: bbhelper prints
+// one line "BB_LOGIN_URL <url>" on stderr and waits for the browser to come back. Every
+// network hop is https and trusts only BB_CA_FILE.
+//
 //	bbhelper open --file <file.blackbox>
 //
 // open prints exactly one JSON object on stdout and exits 0 for allow and deny; exit 2 is a
@@ -30,6 +35,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/audit"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/devtls"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/errs"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/idp"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/profile"
@@ -44,9 +50,9 @@ type cfg struct {
 	kasURL        string
 	kasAllowlist  []string
 	tokenEndpoint string
+	authEndpoint  string
 	clientID      string
-	username      string
-	password      string
+	caFile        string
 	auditPath     string
 }
 
@@ -58,9 +64,9 @@ func config() (cfg, error) {
 	c := cfg{
 		platformURL:   os.Getenv("BB_PLATFORM_URL"),
 		tokenEndpoint: os.Getenv("BB_TOKEN_ENDPOINT"),
+		authEndpoint:  os.Getenv("BB_AUTH_ENDPOINT"),
 		clientID:      os.Getenv("BB_CLIENT_ID"),
-		username:      os.Getenv("BB_USERNAME"),
-		password:      os.Getenv("BB_PASSWORD"),
+		caFile:        os.Getenv("BB_CA_FILE"),
 		auditPath:     os.Getenv("BB_AUDIT_LOG"),
 	}
 	c.kasURL = os.Getenv("BB_KAS_URL")
@@ -76,13 +82,21 @@ func config() (cfg, error) {
 		c.kasAllowlist = []string{c.kasURL}
 	}
 	var missing []string
-	for k, v := range map[string]string{"BB_PLATFORM_URL": c.platformURL, "BB_TOKEN_ENDPOINT": c.tokenEndpoint, "BB_CLIENT_ID": c.clientID, "BB_USERNAME": c.username, "BB_PASSWORD": c.password, "BB_AUDIT_LOG": c.auditPath} {
+	for k, v := range map[string]string{"BB_PLATFORM_URL": c.platformURL, "BB_TOKEN_ENDPOINT": c.tokenEndpoint, "BB_AUTH_ENDPOINT": c.authEndpoint, "BB_CLIENT_ID": c.clientID, "BB_CA_FILE": c.caFile, "BB_AUDIT_LOG": c.auditPath} {
 		if v == "" {
 			missing = append(missing, k)
 		}
 	}
 	if len(missing) > 0 {
 		return c, usageError{"missing configuration: " + strings.Join(missing, ", ")}
+	}
+	for k, v := range map[string]string{"BB_PLATFORM_URL": c.platformURL, "BB_KAS_URL": c.kasURL, "BB_TOKEN_ENDPOINT": c.tokenEndpoint, "BB_AUTH_ENDPOINT": c.authEndpoint} {
+		if err := devtls.RequireHTTPS(k, v); err != nil {
+			return c, usageError{err.Error()}
+		}
+	}
+	if err := devtls.InstallDefault(c.caFile); err != nil {
+		return c, usageError{"trust anchor: " + err.Error()}
 	}
 	return c, nil
 }
@@ -137,14 +151,11 @@ func cmdProtect(ctx context.Context, args []string, stdout io.Writer) error {
 	out := fs.String("out", "", "output .blackbox file (must not exist)")
 	tenant := fs.String("tenant", "", "tenant UUID")
 	class := fs.String("classification", "", "public|internal|confidential|restricted")
-	assetID := fs.String("asset-id", "", "asset UUID (generated if empty)")
+	assetID := fs.String("asset-id", "", "control-plane asset UUID (registered in OpenTDF by bbent-admin)")
 	versionID := fs.String("version-id", "", "asset version UUID (generated if empty)")
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		return usageError{err.Error()}
-	}
-	if *assetID == "" {
-		*assetID = audit.NewUUID()
 	}
 	if *versionID == "" {
 		*versionID = audit.NewUUID()
@@ -217,7 +228,7 @@ func cmdProtect(ctx context.Context, args []string, stdout io.Writer) error {
 	_, err = s.CreateTDFContext(ctx, tmp, src,
 		sdk.WithAutoconfigure(false),
 		sdk.WithKasInformation(sdk.KASInfo{URL: c.kasURL, Algorithm: "rsa:2048", Default: true}),
-		sdk.WithDataAttributes(profile.TenantFQN(*tenant), profile.ClassificationFQN(*class)),
+		sdk.WithDataAttributes(profile.TenantFQN(*tenant), profile.AssetFQN(*assetID), profile.ClassificationFQN(*class)),
 		sdk.WithMimeType(mimeFor(*in)),
 		sdk.WithInputSize(st.Size()),
 		sdk.WithAssertions(sdk.AssertionConfig{
@@ -253,7 +264,10 @@ func login(ctx context.Context, c cfg) (jwk.Key, *oauth2.Token, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	tok, err := idp.PasswordToken(ctx, c.tokenEndpoint, c.clientID, c.username, c.password, key)
+	tok, err := idp.PKCELogin(ctx, c.authEndpoint, c.tokenEndpoint, c.clientID, key, func(_ context.Context, u string) error {
+		_, err := fmt.Fprintf(os.Stderr, "BB_LOGIN_URL %s\n", u)
+		return err
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -262,7 +276,9 @@ func login(ctx context.Context, c cfg) (jwk.Key, *oauth2.Token, error) {
 
 func newSDK(c cfg, key jwk.Key, tok *oauth2.Token) (*sdk.SDK, error) {
 	return sdk.New(c.platformURL,
-		sdk.WithInsecurePlaintextConn(), // dev slice on loopback only
+		// Despite its name this option only selects http.DefaultTransport, which config()
+		// pinned to the dev CA; the URL is required to be https (no plaintext, no skip-verify).
+		sdk.WithInsecurePlaintextConn(),
 		sdk.WithDPoPJWK(key),
 		sdk.WithOAuthAccessTokenSource(oauth2.StaticTokenSource(tok)),
 	)
@@ -404,6 +420,8 @@ func classify(err error) string {
 		return errs.AccessDenied
 	case errors.Is(err, sdk.ErrTampered), strings.Contains(s, "message authentication failed"), strings.Contains(s, "tamper detected"):
 		return errs.InvalidRequest
+	case strings.Contains(s, "x509:"), strings.Contains(s, "tls:"):
+		return errs.DependencyUnavailable // untrusted or mismatched certificate: never proceed
 	case strings.Contains(s, "unauthenticated"):
 		return errs.AuthRequired
 	case strings.Contains(s, "connection refused"), strings.Contains(s, "unavailable"), strings.Contains(s, "bad gateway"),

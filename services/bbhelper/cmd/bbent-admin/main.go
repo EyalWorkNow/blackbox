@@ -1,15 +1,16 @@
 // Command bbent-admin administers the Enterprise dev slice. DEV ONLY.
 //
-//	bbent-admin provision --tenants <uuid>,<uuid>      OpenTDF namespace, attributes, subject mappings
-//	bbent-admin grant  --subject <uuid> --tenant <uuid> BLACKBOX grant (gateway grant store)
-//	bbent-admin revoke --subject <uuid> --tenant <uuid> BLACKBOX revocation
+//	bbent-admin provision --tenants <uuid>,<uuid> --assets <uuid>,<uuid>
+//	        OpenTDF namespace, tenant/asset/classification attributes, claim-based subject mappings
+//	bbent-admin revoke --tenant <uuid> --grant <uuid>
+//	        BLACKBOX revocation: control plane db.Lifecycle.RevokeGrant (ledgered), mTLS client "bb-ent-admin"
 //
 // It authenticates as the bb-ent-admin service account (client credentials, DPoP-bound).
 // OpenTDF policy calls use a gateway-issued admin token, because upstream KAS/policy trust
 // only the gateway as token issuer. Subject mappings are static and claim-based
-// (.bb_tenant, .bb_clearance): the per-user decision, including revocation, is BLACKBOX's
-// and lives in the gateway; OpenTDF re-checks tenant/classification ABAC on the claims the
-// gateway asserts.
+// (.bb_tenant, .bb_asset, .bb_clearance): the per-user decision, including revocation, is
+// the control plane's (bb.access_allowed); OpenTDF re-checks tenant/asset/classification
+// ABAC on the claims the gateway asserts, and the policy binding.
 package main
 
 import (
@@ -35,6 +36,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/audit"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/devtls"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/dpop"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/idp"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/profile"
@@ -57,11 +59,12 @@ type env struct {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("usage: bbent-admin provision|grant|revoke ...")
+		return errors.New("usage: bbent-admin provision|revoke ...")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ContinueOnError)
 	tenants := fs.String("tenants", "", "comma-separated tenant UUIDs")
-	subject := fs.String("subject", "", "user subject (IdP sub UUID)")
+	assets := fs.String("assets", "", "comma-separated control-plane asset UUIDs")
+	grant := fs.String("grant", "", "control-plane grant UUID")
 	tenant := fs.String("tenant", "", "tenant UUID")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		return err
@@ -70,8 +73,17 @@ func run() error {
 	if e.platform == "" || e.tokenEndpoint == "" || e.id == "" || e.secret == "" || e.auditPath == "" {
 		return errors.New("BB_PLATFORM_URL, BB_TOKEN_ENDPOINT, BB_ADMIN_CLIENT_ID, BB_ADMIN_CLIENT_SECRET and BB_AUDIT_LOG are required")
 	}
+	if err := devtls.InstallDefault(os.Getenv("BB_CA_FILE")); err != nil {
+		return err
+	}
+	if err := devtls.RequireHTTPS("BB_PLATFORM_URL", e.platform); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if os.Args[1] == "revoke" {
+		return revoke(ctx, *tenant, *grant)
+	}
 	key, err := dpop.NewKey()
 	if err != nil {
 		return err
@@ -82,12 +94,18 @@ func run() error {
 	}
 	switch os.Args[1] {
 	case "provision":
-		var ts []string
+		var ts, as []string
 		for _, t := range strings.Split(*tenants, ",") {
 			if !profile.ValidTenant(t) {
 				return fmt.Errorf("invalid tenant %q", t)
 			}
 			ts = append(ts, t)
+		}
+		for _, a := range strings.Split(*assets, ",") {
+			if !profile.ValidTenant(a) {
+				return fmt.Errorf("invalid asset %q", a)
+			}
+			as = append(as, a)
 		}
 		sink, err := audit.NewJSONL(e.auditPath)
 		if err != nil {
@@ -97,27 +115,14 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		// WithInsecurePlaintextConn only selects http.DefaultTransport (pinned to the dev CA above); the URL is https.
 		s, err := sdk.New(e.platform, sdk.WithInsecurePlaintextConn(), sdk.WithDPoPJWK(key),
 			sdk.WithOAuthAccessTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: gwTok, TokenType: "DPoP"})))
 		if err != nil {
 			return err
 		}
 		defer s.Close()
-		return (&admin{s: s, sink: sink}).provision(ctx, ts)
-	case "grant", "revoke":
-		if !profile.ValidTenant(*subject) || !profile.ValidTenant(*tenant) {
-			return errors.New("--subject and --tenant must be lowercase UUIDs")
-		}
-		method := http.MethodPost
-		if os.Args[1] == "revoke" {
-			method = http.MethodDelete
-		}
-		out, err := call(ctx, method, e.platform+"/bb/v1/grants", kc.AccessToken, key, map[string]string{"subject": *subject, "tenant": *tenant})
-		if err != nil {
-			return err
-		}
-		fmt.Printf("%s subject=%s tenant=%s -> %s\n", os.Args[1], *subject, *tenant, strings.TrimSpace(string(out)))
-		return nil
+		return (&admin{s: s, sink: sink}).provision(ctx, ts, as)
 	}
 	return fmt.Errorf("unknown command %q", os.Args[1])
 }
@@ -171,7 +176,7 @@ type admin struct {
 	sink audit.Sink
 }
 
-func (a *admin) provision(ctx context.Context, tenants []string) error {
+func (a *admin) provision(ctx context.Context, tenants, assets []string) error {
 	nsID := ""
 	nl, err := a.s.Namespaces.ListNamespaces(ctx, &namespaces.ListNamespacesRequest{})
 	if err != nil {
@@ -214,6 +219,9 @@ func (a *admin) provision(ctx context.Context, tenants []string) error {
 			}
 		}
 	}
+	if err := a.ensureValues(ctx, nsID, existing["asset"], "asset", assets); err != nil {
+		return err
+	}
 	if _, ok := existing["classification"]; !ok {
 		if _, err := a.s.Attributes.CreateAttribute(ctx, &attributes.CreateAttributeRequest{NamespaceId: nsID, Name: "classification", Rule: policy.AttributeRuleTypeEnum_ATTRIBUTE_RULE_TYPE_ENUM_HIERARCHY, Values: classLevels}); err != nil {
 			return fmt.Errorf("create classification attribute: %w", err)
@@ -224,10 +232,15 @@ func (a *admin) provision(ctx context.Context, tenants []string) error {
 			return err
 		}
 	}
+	for _, as := range assets {
+		if err := a.ensureMapping(ctx, profile.AssetFQN(as), ".bb_asset", as); err != nil {
+			return err
+		}
+	}
 	if err := a.ensureMapping(ctx, profile.ClassificationFQN(classLevels[0]), ".bb_clearance", classLevels[0]); err != nil {
 		return err
 	}
-	fmt.Printf("provisioned namespace %s, tenants %v, claim-based subject mappings\n", nsName, tenants)
+	fmt.Printf("provisioned namespace %s, tenants %v, assets %v, claim-based subject mappings\n", nsName, tenants, assets)
 	return nil
 }
 
@@ -287,5 +300,60 @@ func (a *admin) ensureMapping(ctx context.Context, fqn, selector, value string) 
 	// no policy-administration action yet (gap recorded in B-opentdf.md), so this is logged
 	// to stdout only; per-user grant.create/grant.revoke are audited by the gateway.
 	fmt.Printf("created subject mapping %s on %s (%s IN [%s])\n", cr.GetSubjectMapping().GetId(), fqn, selector, value)
+	return nil
+}
+
+// ensureValues creates attribute name (rule ALL_OF) with values, or adds missing values.
+func (a *admin) ensureValues(ctx context.Context, nsID string, at *policy.Attribute, name string, values []string) error {
+	if at == nil {
+		if _, err := a.s.Attributes.CreateAttribute(ctx, &attributes.CreateAttributeRequest{NamespaceId: nsID, Name: name, Rule: policy.AttributeRuleTypeEnum_ATTRIBUTE_RULE_TYPE_ENUM_ALL_OF, Values: values}); err != nil {
+			return fmt.Errorf("create %s attribute: %w", name, err)
+		}
+		return nil
+	}
+	have := map[string]bool{}
+	for _, v := range at.GetValues() {
+		have[v.GetValue()] = true
+	}
+	for _, v := range values {
+		if !have[v] {
+			if _, err := a.s.Attributes.CreateAttributeValue(ctx, &attributes.CreateAttributeValueRequest{AttributeId: at.GetId(), Value: v}); err != nil {
+				return fmt.Errorf("create %s value: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// revoke asks the control plane to revoke one grant through the revocation ledger. The
+// admin authenticates with its mTLS client certificate (BB_ADMIN_CERT/BB_ADMIN_KEY).
+func revoke(ctx context.Context, tenant, grant string) error {
+	if !profile.ValidTenant(tenant) || !profile.ValidTenant(grant) {
+		return errors.New("--tenant and --grant must be lowercase UUIDs")
+	}
+	base := os.Getenv("BB_CONTROL_URL")
+	if err := devtls.RequireHTTPS("BB_CONTROL_URL", base); err != nil {
+		return err
+	}
+	tc, err := devtls.ClientConfig(os.Getenv("BB_CA_FILE"), os.Getenv("BB_ADMIN_CERT"), os.Getenv("BB_ADMIN_KEY"))
+	if err != nil {
+		return err
+	}
+	b, _ := json.Marshal(map[string]string{"tenant": tenant, "grant": grant})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/admin/grants/revoke", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("revoke: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(out)))
+	}
+	fmt.Printf("revoke tenant=%s grant=%s -> %s\n", tenant, grant, strings.TrimSpace(string(out)))
 	return nil
 }

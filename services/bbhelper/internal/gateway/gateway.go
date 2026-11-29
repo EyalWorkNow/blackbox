@@ -14,8 +14,10 @@
 //  2. verifies the Signed Request Token (SRT) signature with the same DPoP key and applies
 //     profile.CheckPolicy to every embedded policy (tenant attribute required, no
 //     attribute-less policy, no dissem, no foreign attributes, one tenant per request);
-//  3. checks the grant store (revocation-aware) for subject x tenant;
-//  4. mints a 60 s KAS token (sub, tenant, cnf.jkt = gateway DPoP key), re-signs the SRT
+//  3. asks the control plane (bb.access_allowed over mTLS, revocation-ledger aware, fails
+//     closed when not reconciled) whether (issuer, subject) may "view" the policy's asset in
+//     the policy's tenant; any error or non-answer is a deny;
+//  4. mints a 60 s KAS token (sub, tenant, asset, cnf.jkt = gateway DPoP key), re-signs the SRT
 //     with the gateway DPoP key (v2 request content unchanged, so the client's ephemeral public
 //     key still receives the wrapped key: the gateway never sees the DEK; deprecated v1
 //     duplicate fields are checked and dropped), creates a fresh
@@ -49,9 +51,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/audit"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/decision"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/dpop"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/errs"
-	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/grants"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/profile"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/tokens"
 )
@@ -59,7 +61,6 @@ import (
 const (
 	rewrapPath    = "/kas.AccessService/Rewrap"
 	tokenPath     = "/bb/v1/admin-token"
-	grantsPath    = "/bb/v1/grants"
 	maxBodyBytes  = 1 << 20
 	kasTokenTTL   = 60 * time.Second
 	adminTokenTTL = 300 * time.Second
@@ -87,11 +88,11 @@ const adminPrefix = "/policy."
 
 // Config configures a Gateway.
 type Config struct {
-	PublicURL string // client-visible base URL (DPoP htu of client proofs), e.g. http://localhost:18100
+	PublicURL string // client-visible base URL (DPoP htu of client proofs), e.g. https://localhost:18100
 	Upstream  *url.URL
 	Users     *tokens.Validator
 	Issuer    *tokens.Issuer
-	Grants    *grants.Store
+	Decider   decision.Decider // control-plane key-release decision (bb.access_allowed)
 	Sink      audit.Sink
 	Log       *slog.Logger
 }
@@ -110,6 +111,7 @@ type policyRef struct {
 	reqID  string // request-local policy id, echoed by KAS in the response
 	uuid   string // policy UUID from the policy body (audit target)
 	tenant string
+	asset  string
 }
 
 // Gateway is an http.Handler.
@@ -123,7 +125,7 @@ type Gateway struct {
 
 // New builds a gateway.
 func New(cfg Config) (*Gateway, error) {
-	if cfg.PublicURL == "" || cfg.Upstream == nil || cfg.Users == nil || cfg.Issuer == nil || cfg.Grants == nil || cfg.Sink == nil || cfg.Log == nil {
+	if cfg.PublicURL == "" || cfg.Upstream == nil || cfg.Users == nil || cfg.Issuer == nil || cfg.Decider == nil || cfg.Sink == nil || cfg.Log == nil {
 		return nil, errors.New("gateway: incomplete configuration")
 	}
 	k, err := dpop.NewKey()
@@ -161,8 +163,6 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.rewrap(w, r)
 	case path == tokenPath && r.Method == http.MethodPost:
 		g.adminToken(w, r)
-	case path == grantsPath && (r.Method == http.MethodPost || r.Method == http.MethodDelete):
-		g.grants(w, r)
 	case strings.HasPrefix(path, adminPrefix) && r.Method == http.MethodPost:
 		g.proxy.ServeHTTP(w, r)
 	default:
@@ -263,15 +263,24 @@ func (g *Gateway) rewrap(w http.ResponseWriter, r *http.Request) {
 		forbid(err.Error(), "")
 		return
 	}
-	tenant := refs[0].tenant
-	// The BLACKBOX authorization decision (revocation-aware).
-	if !g.cfg.Grants.Allowed(user.Subject, tenant) {
-		forbid("no active grant for subject on tenant", tenant)
+	tenant, asset := refs[0].tenant, refs[0].asset
+	// The BLACKBOX authorization decision: control plane, revocation-ledger aware, fail closed.
+	ok, err := g.cfg.Decider.Allowed(r.Context(), decision.Request{Issuer: g.cfg.Users.Issuer, Subject: user.Subject, Tenant: tenant, Asset: asset, Action: "view"})
+	switch {
+	case errors.Is(err, decision.ErrPending):
+		deny(http.StatusServiceUnavailable, "unavailable", "authorization state not reconciled", tenant, errs.DependencyUnavailable)
+		return
+	case err != nil:
+		deny(http.StatusServiceUnavailable, "unavailable", "decision unavailable: "+err.Error(), tenant, errs.DependencyUnavailable)
+		return
+	case !ok:
+		forbid("control plane denied key release", tenant)
 		return
 	}
 
 	kasTok, err := g.cfg.Issuer.Mint(user.Subject, g.dpopTP, kasTokenTTL, map[string]any{
 		"bb_tenant":          tenant,
+		"bb_asset":           asset,
 		"bb_clearance":       "restricted",
 		"preferred_username": user.Username,
 		"realm_access":       map[string]any{"roles": []string{"opentdf-standard"}},
@@ -371,7 +380,7 @@ func inspectSRT(srt string, key jwk.Key) (string, []policyRef, error) {
 		rb = string(nb)
 	}
 	var refs []policyRef
-	tenant := ""
+	tenant, asset := "", ""
 	for _, pr := range u.GetRequests() {
 		p := pr.GetPolicy()
 		if p == nil {
@@ -381,11 +390,11 @@ func inspectSRT(srt string, key jwk.Key) (string, []policyRef, error) {
 		if err != nil {
 			return "", nil, err
 		}
-		if tenant != "" && d.Tenant != tenant {
-			return "", nil, errors.New("mixed tenants in one request")
+		if tenant != "" && (d.Tenant != tenant || d.Asset != asset) {
+			return "", nil, errors.New("mixed tenants or assets in one request")
 		}
-		tenant = d.Tenant
-		refs = append(refs, policyRef{reqID: p.GetId(), uuid: policyUUID(p.GetBody()), tenant: d.Tenant})
+		tenant, asset = d.Tenant, d.Asset
+		refs = append(refs, policyRef{reqID: p.GetId(), uuid: policyUUID(p.GetBody()), tenant: d.Tenant, asset: d.Asset})
 	}
 	return rb, refs, nil
 }
@@ -431,46 +440,6 @@ func (g *Gateway) adminToken(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": tok, "token_type": "DPoP", "expires_in": int(adminTokenTTL.Seconds())})
-}
-
-// grants handles POST (grant) and DELETE (revoke) of {"subject","tenant"}.
-func (g *Gateway) grants(w http.ResponseWriter, r *http.Request) {
-	corr := audit.NewCorrelationID()
-	u, err := g.adminUser(r)
-	if err != nil {
-		g.cfg.Log.Warn("grant admin refused", "error", err)
-		http.Error(w, "unauthenticated", http.StatusUnauthorized)
-		return
-	}
-	var in struct {
-		Subject string `json:"subject"`
-		Tenant  string `json:"tenant"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil || !profile.ValidTenant(in.Subject) || !profile.ValidTenant(in.Tenant) {
-		http.Error(w, "subject and tenant must be lowercase UUIDs", http.StatusBadRequest)
-		return
-	}
-	action, n := "grant.create", 0
-	if r.Method == http.MethodPost {
-		var created bool
-		created, err = g.cfg.Grants.Grant(in.Subject, in.Tenant)
-		if created {
-			n = 1
-		}
-	} else {
-		action = "grant.revoke"
-		n, err = g.cfg.Grants.Revoke(in.Subject, in.Tenant)
-	}
-	if err != nil {
-		http.Error(w, "grant store unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if err := g.emit(audit.New(in.Tenant, audit.Actor{Type: "service_account", ID: u.Subject}, action, audit.Target{Type: "user", ID: in.Subject}, "allow", "", corr)); err != nil {
-		http.Error(w, "audit unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"action": action, "changed": n})
 }
 
 func (g *Gateway) modifyResponse(resp *http.Response) error {
