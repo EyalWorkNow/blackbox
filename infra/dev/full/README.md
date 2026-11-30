@@ -57,7 +57,7 @@ it trusts the demo CA in the login keychain for the TLS policy only (`security a
 `DEMO_PURGE=1 make demo-down` deletes both CAs.
 
 ## Seeded demo data (`infra/dev/full/seed-demo.sh`, default hook)
-Three synthetic companies — Acme Holdings, Globex Analytics, Initech Software — each with an owner, an administrator
+Three synthetic companies — Acme Holdings, Globex Analytics, Initech Software — (workspaces set to encrypted desktop uploads by their owners through the API) each with an owner, an administrator
 (both with an authenticator), two members and an auditor, plus investor-1..3 (authenticator). Per company: Finance and
 Legal datasets, six documents (one in the bin, one under legal hold), grants active / expired / revoked, a published
 Series A data room with three documents, invitations used (investor-1) / pending (investor-2) / revoked (investor-3) and

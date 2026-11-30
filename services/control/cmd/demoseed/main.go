@@ -6,6 +6,7 @@
 //     CREDENTIALS file;
 //   - companies: tenant + workspace rows and the owner's membership THROUGH THE LEDGER
 //     (db.Lifecycle.CreateMembershipTx), adoption windows closed, the console's Supervisor roles bound;
+//   - each company's workspace switched to encrypted (desktop) uploads by its owner through the API;
 //   - everything else through the REAL control API handlers (pool.Service) served in this process
 //     against the stack's database and ledger: each request is authenticated as the seeded person
 //     (their Keycloak subject; a seed-only verifier stands in for the token, because the realm's
@@ -245,6 +246,10 @@ func run(ctx context.Context) error {
 				return fmt.Errorf("%s: %w", u, err)
 			}
 			ids[s] = r["membership_id"].(string)
+		}
+		// the owner enables encrypted (desktop) uploads for the workspace through the API
+		if _, err := as(ownerU).do(ctx, http.MethodPut, "/v1/workspaces/"+ws+"/ingestion-mode", map[string]any{"mode": "opaque"}, true); err != nil {
+			return fmt.Errorf("ingestion mode: %w", err)
 		}
 		ad := as(adminU)
 		fin, err := ad.post(ctx, "/v1/datasets", map[string]any{"workspace_id": ws, "name": "Finance", "description": "Board and finance material"})

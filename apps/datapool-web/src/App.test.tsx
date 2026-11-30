@@ -85,7 +85,7 @@ describe("App", () => {
       seen.push(`${init?.method ?? "GET"} ${url} ${(init?.headers as Record<string, string>)?.Authorization ?? ""}`);
       if (url === "/v1/me") return { status: 200, body: me("owner") };
       if (url === "/v1/datasets") return { status: 200, body: { items: [{ id: "d", workspace_id: "w", name: "Series A", description: "", created_at: "", asset_count: 1 }] } };
-      if (url === "/v1/workspaces") return { status: 200, body: { items: [{ id: "w", name: "main" }] } };
+      if (url === "/v1/workspaces") return { status: 200, body: { items: [{ id: "w", name: "main", ingestion_mode: "scanned" }] } };
       if (url.startsWith("/v1/assets")) return { status: 200, body: { items: [asset], total: 1 } };
     });
     window.history.replaceState(null, "", "/#/documents");
@@ -160,6 +160,48 @@ describe("App", () => {
     const payload = JSON.parse(atob(sent!.body.gateway_proof!.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
     expect(payload).toMatchObject({ htm: "POST", htu: `${htu}/${D}/state/approved` });
     await noAxeViolations(container);
+  });
+
+  it("encrypted uploads: an owner enables opaque ingestion for a workspace (PUT with the mode), with a confirmation", async () => {
+    _setTokensForTest("header.e30.sig");
+    let sent: { method?: string; body?: string } | null = null;
+    mockApi((url, init) => {
+      if (url === "/v1/me") return { status: 200, body: me("owner") };
+      if (url === "/v1/workspaces") return { status: 200, body: { items: [{ id: "w1", name: "Board", ingestion_mode: "scanned" }] } };
+      if (url === "/v1/workspaces/w1/ingestion-mode") {
+        sent = { method: init?.method, body: String(init?.body) };
+        return { status: 200, body: { id: "w1", ingestion_mode: "opaque", previous: "scanned" } };
+      }
+      if (url === "/v1/security/agent-audit") return { status: 200, body: { configured: false, entries: 0, verified: false, head: null, error: null, recent: [] } };
+      if (url === "/v1/security/overview")
+        return { status: 200, body: { tenant: { id: T, slug: "acme", state: "active", tombstone_retention_seconds: 0 }, authz_ready: true, counts: {}, supervisor: { kill_switch: false, audit_chain: false }, checked_at: "2026-11-30T00:00:00Z", rollback_anchor: "not_wired" } };
+      if (url.startsWith("/v1/")) return { status: 200, body: { items: [] } };
+    });
+    window.history.replaceState(null, "", "/#/security");
+    const { container } = render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "Enable encrypted uploads" }));
+    expect(screen.getByText(/will not be able to scan their content/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await vi.waitFor(() => expect(sent).not.toBeNull());
+    expect(sent!.method).toBe("PUT");
+    expect(JSON.parse(sent!.body!)).toEqual({ mode: "opaque" });
+    await noAxeViolations(container);
+  });
+
+  it("encrypted uploads: an admin sees the mode but cannot change it", async () => {
+    _setTokensForTest("header.e30.sig");
+    mockApi((url) => {
+      if (url === "/v1/me") return { status: 200, body: me("admin") };
+      if (url === "/v1/workspaces") return { status: 200, body: { items: [{ id: "w1", name: "Board", ingestion_mode: "opaque" }] } };
+      if (url === "/v1/security/agent-audit") return { status: 200, body: { configured: false, entries: 0, verified: false, head: null, error: null, recent: [] } };
+      if (url === "/v1/security/overview")
+        return { status: 200, body: { tenant: { id: T, slug: "acme", state: "active", tombstone_retention_seconds: 0 }, authz_ready: true, counts: {}, supervisor: { kill_switch: false, audit_chain: false }, checked_at: "2026-11-30T00:00:00Z", rollback_anchor: "not_wired" } };
+      if (url.startsWith("/v1/")) return { status: 200, body: { items: [] } };
+    });
+    window.history.replaceState(null, "", "/#/security");
+    render(<App />);
+    expect(await screen.findByText("encrypted (desktop)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /encrypted uploads|server scanning/ })).toBeNull();
   });
 
   it("guest whose access ended sees an explanation, not an error dump", async () => {

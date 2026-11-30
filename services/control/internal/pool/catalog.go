@@ -28,8 +28,9 @@ const visibleAsset = `(a.lifecycle <> 'purged' AND ($2::bool OR (a.lifecycle = '
 	  AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'metadata' = ANY (g.actions))))))`
 
 type Workspace struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	IngestionMode string `json:"ingestion_mode"` // scanned | opaque (client-side encrypted uploads)
 }
 
 type Member struct {
@@ -108,7 +109,7 @@ func (s *Service) listWorkspaces(ctx context.Context, tx pgx.Tx, a actor, w http
 	if err := requireCatalog(a); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT id::text, name FROM bb.workspaces ORDER BY name, id`)
+	rows, err := tx.Query(ctx, `SELECT id::text, name, ingestion_mode FROM bb.workspaces ORDER BY name, id`)
 	if err != nil {
 		return err
 	}
@@ -584,5 +585,39 @@ func (s *Service) listOpenableAssets(ctx context.Context, tx pgx.Tx, a actor, w 
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"total": len(items), "items": items})
+	return nil
+}
+
+// PUT /v1/workspaces/{id}/ingestion-mode {mode}: owner only, recent MFA.
+// "opaque" lets the BLACKBOX Desktop publish client-side encrypted versions
+// in this workspace: the server can no longer scan their content (it checks
+// structure only). "scanned" restores server-side scanning for new versions
+// (refused while a ciphertext upload is in progress; published ciphertext
+// versions stay). pool.set_ingestion_mode: row lock, tenant-bound (RLS).
+func (s *Service) setIngestionMode(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+	if a.Role != "owner" {
+		return errDenied
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var in struct {
+		Mode string `json:"mode"`
+	}
+	if err := decode(r, &in); err != nil || (in.Mode != "scanned" && in.Mode != "opaque") {
+		return errInvalid
+	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
+	var old string
+	if err := tx.QueryRow(ctx, `SELECT pool.set_ingestion_mode($1, $2)`, id, in.Mode).Scan(&old); err != nil {
+		return err
+	}
+	if err := audit(ctx, tx, a, "workspace.ingestion_mode", "workspace", id); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "ingestion_mode": in.Mode, "previous": old})
 	return nil
 }

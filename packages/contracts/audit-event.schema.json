@@ -81,6 +81,7 @@
             "policy",
             "membership",
             "tenant",
+            "workspace",
             "job",
             "service_account"
           ]
