@@ -312,6 +312,9 @@ func (e *e2e) token(t *testing.T, user string) string {
 	var tok string
 	if base, ok := strings.CutSuffix(user, "+mfa"); ok && e.local != nil {
 		tok = e.local.mint(t, e.local.key, base, map[string]any{"amr": []string{"pwd", "otp"}})
+	} else if base, ok := strings.CutSuffix(user, "+desktop"); ok && e.local != nil {
+		// the BLACKBOX Desktop client (protected uploads), with MFA
+		tok = e.local.mint(t, e.local.key, base, map[string]any{"amr": []string{"pwd", "otp"}, "azp": "bb-desktop"})
 	} else {
 		tok = e.idp.Token(t, user)
 	}

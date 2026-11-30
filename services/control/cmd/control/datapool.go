@@ -162,7 +162,8 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		if d.ObjectStoreEndpoint != "" {
 			o.BaseEndpoint, o.UsePathStyle = aws.String(d.ObjectStoreEndpoint), true
 		}
-		up = &pool.UploadConfig{Objects: storage.Objects{Client: s3.New(o), Bucket: d.ObjectStoreBucket}, MaxBytes: d.UploadMaxBytes, KASURLs: d.TDFKASURLs}
+		up = &pool.UploadConfig{Objects: storage.Objects{Client: s3.New(o), Bucket: d.ObjectStoreBucket}, MaxBytes: d.UploadMaxBytes, KASURLs: d.TDFKASURLs,
+			Clients: d.UploadClients, TempDir: d.UploadTempDir}
 	}
 	return &pool.Service{Uploads: up, Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, Anchor: an, DisableAnchor: off}},

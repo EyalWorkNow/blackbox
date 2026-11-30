@@ -1,6 +1,8 @@
 package pool
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -20,27 +23,39 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/tdfcheck"
 )
 
-// Protected uploads (POOL-02 server side). The BLACKBOX Desktop encrypts on
-// the client (TDF container profile bbx-tdf3-v1) and the server only ever sees
-// CIPHERTEXT: it checks the container's structure and that its key-release
-// policy names exactly this tenant and asset (tdfcheck, the same scheme as the
-// desktop helper and the KAS gateway), stores it under a tenant-namespaced
-// key, and serves it back to callers that pass the online access decision.
-// Content scanning is impossible on ciphertext: only structure is checked
-// (DATA-03 "opaque" ingestion; the workspace must be in opaque mode).
+// Protected uploads (POOL-02 server side). The BLACKBOX Desktop encrypts on the
+// client (TDF container profile bbx-tdf3-v1) and uploads the container. The
+// server cannot prove that the payload is encrypted: it checks the container's
+// STRUCTURE (zip from offset 0, no comment, the profile check of tdfcheck =
+// the desktop helper's and the KAS gateway's scheme, a key-release policy
+// naming exactly this tenant and asset, an allowed KAS) and refuses payloads
+// that look like well-known plaintext formats (best effort). Only the desktop
+// client may upload (azp allowlist). A malicious authorized client could still
+// upload unencrypted bytes: that is its own data. Content scanning is
+// impossible on ciphertext (DATA-03 "opaque" ingestion; the workspace must be
+// in opaque mode).
 
 // UploadConfig enables the protected-upload routes (nil: DEPENDENCY_UNAVAILABLE).
 type UploadConfig struct {
-	Objects  storage.Objects
-	MaxBytes int64    // ciphertext size cap (default 80 MiB, matching the desktop client)
-	KASURLs  []string // allowed KAS URLs in a container's key access object
-	TTL      time.Duration
+	Objects       storage.Objects
+	MaxBytes      int64    // ciphertext size cap (default 80 MiB, matching the desktop client)
+	KASURLs       []string // allowed KAS URLs in a container's key access object
+	Clients       []string // token azp allowed to reserve/upload (default bb-desktop)
+	TTL           time.Duration
+	TempDir       string        // where bodies are spooled (default os.TempDir())
+	MaxConcurrent int           // uploads in progress per tenant (default 4)
+	Transfer      time.Duration // read/write deadline for one transfer (default 15 min)
+	MaxOpen       int           // open reservations per admin and asset (default 3)
 }
 
 // DefaultUploadMaxBytes matches the desktop client's download cap.
 const DefaultUploadMaxBytes = 80 << 20
 
-const tdfContentType = "application/vnd.blackbox+tdf"
+const (
+	tdfContentType       = "application/vnd.blackbox+tdf"
+	maxOpenReservations  = 3 // per admin and asset
+	defaultMaxConcurrent = 4
+)
 
 var sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -58,11 +73,27 @@ func (u *UploadConfig) max() int64 {
 	return u.MaxBytes
 }
 
-func objectPath(tenant, key string) string { return "t/" + tenant + "/" + key + ".blackbox" }
+func (u *UploadConfig) transfer() time.Duration {
+	if u.Transfer <= 0 {
+		return 15 * time.Minute
+	}
+	return u.Transfer
+}
 
-// POST /v1/assets/{id}/uploads {size_bytes, sha256, format}: an owner/admin
-// reserves the next version of an ACTIVE asset in an opaque-ingestion
-// workspace. Returns the one-shot upload URL (same origin), valid TTL.
+func (u *UploadConfig) clientAllowed(azp string) bool {
+	if len(u.Clients) == 0 {
+		return azp == "bb-desktop"
+	}
+	return slices.Contains(u.Clients, azp)
+}
+
+// objectPath is the S3 key of a version's object: exactly what bb.purge_target
+// returns (tenant_id || '/' || object_key), so the DATA-04 purge deletes it.
+func objectPath(tenant, key string) string { return tenant + "/" + key }
+
+// POST /v1/assets/{id}/uploads {size_bytes, sha256, format}: an owner/admin,
+// using the desktop client, reserves the next version of an ACTIVE asset in an
+// opaque-ingestion workspace (at most 3 open reservations per admin and asset).
 func (s *Service) startUpload(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireAdmin(a); err != nil {
 		return err
@@ -86,6 +117,9 @@ func (s *Service) startUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if _, err := loadAsset(ctx, tx, a, id); err != nil { // pool asset of this tenant, not purged
 		return err
 	}
+	if !cfg.clientAllowed(a.AZP) {
+		return errDenied // uploads come from the desktop client only
+	}
 	var lifecycle, mode string
 	if err := tx.QueryRow(ctx, `SELECT s.lifecycle, w.ingestion_mode FROM bb.assets s
 		JOIN bb.workspaces w ON w.tenant_id = s.tenant_id AND w.id = s.workspace_id WHERE s.id = $1 FOR UPDATE OF s`, id).Scan(&lifecycle, &mode); err != nil {
@@ -96,6 +130,18 @@ func (s *Service) startUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	}
 	if err := s.reapUploads(ctx, tx, a, cfg); err != nil {
 		return err
+	}
+	var open int
+	if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM pool.uploads WHERE asset_id = $1 AND uploader = $2
+		AND state IN ('reserved', 'uploading') AND expires_at > now()`, id, a.MembershipID).Scan(&open); err != nil {
+		return err
+	}
+	maxOpen := cfg.MaxOpen
+	if maxOpen <= 0 {
+		maxOpen = maxOpenReservations
+	}
+	if open >= maxOpen {
+		return errConflict
 	}
 	sum, _ := hex.DecodeString(in.SHA256)
 	k := make([]byte, 32)
@@ -126,18 +172,46 @@ func (s *Service) startUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	return nil
 }
 
-// PUT /v1/uploads/{id}: the ciphertext of a reserved version, from the
-// membership that reserved it, before expiry, once; recent MFA required.
-// Size and SHA-256 must equal the reservation; the container must pass the
-// bbx-tdf3-v1 profile check with policy tenant = this tenant, policy asset =
-// the reserved asset, and a KAS URL in the allowlist. Then it is stored and the version published (bb.publish_version).
-// The request transaction is held while the body is read (bounded by size and
-// the server's read timeout).
-func (s *Service) putUpload(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+// ---- PUT /v1/uploads/{id}: three phases ------------------------------------
+//  1. claim (short transaction): same membership as the reservation, desktop
+//     client, recent MFA, not expired, state reserved -> uploading (a second
+//     PUT is refused), per-tenant concurrency limit;
+//  2. spool (NO transaction): the body is read to a temp file under a
+//     per-transfer read deadline, hashed and compared with the reservation;
+//  3. the request transaction (putUpload): structure checks, store, publish,
+//     state done. If it fails, the claim is released (reserved again) unless
+//     the transaction in fact committed.
+
+type uploadPhase struct {
+	s       *Service
+	cfg     *UploadConfig
+	ver     string
+	size    int64
+	sum     []byte
+	file    *os.File
+	claimed bool
+}
+
+type spoolKey struct{}
+
+func (s *Service) preBody(pattern string) func() bodyPhase {
+	if pattern != "PUT /v1/uploads/{id}" {
+		return nil
+	}
+	return func() bodyPhase { return &uploadPhase{s: s} }
+}
+
+type bodyPhase interface {
+	claim(ctx context.Context, tx pgx.Tx, a actor, r *http.Request) error
+	spool(w http.ResponseWriter, r *http.Request) (*http.Request, func(), error)
+	release(ctx context.Context, tenant string)
+}
+
+func (u *uploadPhase) claim(ctx context.Context, tx pgx.Tx, a actor, r *http.Request) error {
 	if err := requireAdmin(a); err != nil {
 		return err
 	}
-	cfg, err := s.uploadCfg()
+	cfg, err := u.s.uploadCfg()
 	if err != nil {
 		return err
 	}
@@ -145,58 +219,135 @@ func (s *Service) putUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	if err != nil {
 		return err
 	}
-	var asset, uploader, scan, objectKey string
+	var uploader, state, scan string
 	var live, published bool
-	var sum []byte
-	var size int64
-	err = tx.QueryRow(ctx, `SELECT u.asset_id::text, u.uploader::text, u.expires_at > now(), v.published_at IS NOT NULL, v.scan_state,
-		v.object_key, v.sha256, v.size_bytes
+	err = tx.QueryRow(ctx, `SELECT u.uploader::text, u.expires_at > now(), u.state, v.published_at IS NOT NULL, v.scan_state, v.sha256, v.size_bytes
 		FROM pool.uploads u JOIN bb.asset_versions v ON v.tenant_id = u.tenant_id AND v.id = u.version_id
-		WHERE u.version_id = $1 FOR UPDATE OF v`, ver).Scan(&asset, &uploader, &live, &published, &scan, &objectKey, &sum, &size)
+		WHERE u.version_id = $1 FOR UPDATE OF u`, ver).Scan(&uploader, &live, &state, &published, &scan, &u.sum, &u.size)
 	if err != nil {
 		return err // unknown or foreign upload: NOT_FOUND
 	}
 	if uploader != a.MembershipID || !live {
 		return errNotFound // another admin's reservation, or expired
 	}
-	if published || scan == "quarantined" {
-		return errConflict // single use
+	if !cfg.clientAllowed(a.AZP) {
+		return errDenied
+	}
+	if state != "reserved" || published || scan == "quarantined" {
+		return errConflict // in progress, done or failed: single use
 	}
 	if err := requireStepUp(a); err != nil {
 		return err
 	}
-	if ct := r.Header.Get("Content-Type"); ct != tdfContentType || r.ContentLength != size {
+	if ct := r.Header.Get("Content-Type"); ct != tdfContentType || r.ContentLength != u.size {
 		return errInvalid
 	}
-	f, err := os.CreateTemp("", "bb-upload-*")
+	limit := cfg.MaxConcurrent
+	if limit <= 0 {
+		limit = defaultMaxConcurrent
+	}
+	var busy int
+	if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM pool.uploads WHERE state = 'uploading' AND claimed_at > now() - make_interval(secs => $1)`,
+		cfg.transfer().Seconds()).Scan(&busy); err != nil {
+		return err
+	}
+	if busy >= limit {
+		return fail(apierr.QuotaExceeded)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'uploading', claimed_at = now() WHERE version_id = $1`, ver); err != nil {
+		return err
+	}
+	u.cfg, u.ver, u.claimed = cfg, ver, true
+	return nil
+}
+
+func (u *uploadPhase) spool(w http.ResponseWriter, r *http.Request) (*http.Request, func(), error) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(u.cfg.transfer()))
+	f, err := os.CreateTemp(u.cfg.TempDir, "bb-upload-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { f.Close(); os.Remove(f.Name()) }
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r.Body, u.size+1))
+	if err != nil || n != u.size || !bytes.Equal(h.Sum(nil), u.sum) {
+		cleanup()
+		return nil, nil, errInvalid // truncated, oversized or not the declared ciphertext
+	}
+	u.file = f
+	return r.WithContext(context.WithValue(r.Context(), spoolKey{}, f)), cleanup, nil
+}
+
+// release returns an unfinished claim to 'reserved' (retry possible) unless
+// the upload completed (state done: the request transaction committed).
+func (u *uploadPhase) release(ctx context.Context, tenant string) {
+	if !u.claimed {
+		return
+	}
+	u.claimed = false
+	err := u.s.Scoper.InTenant(ctx, u.s.DB, tenant, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'reserved', claimed_at = NULL WHERE version_id = $1 AND state = 'uploading'`, u.ver)
+		return err
+	})
+	if err != nil {
+		u.s.Log.Warn("upload: claim not released (it lapses with the reservation)", "version", u.ver, "err", err)
+	}
+}
+
+// putUpload is phase 3, in the request transaction.
+func (s *Service) putUpload(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+	cfg, err := s.uploadCfg()
 	if err != nil {
 		return err
 	}
-	defer func() { f.Close(); os.Remove(f.Name()) }()
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r.Body, size+1))
-	if err != nil || n != size || !bytesEqual(h.Sum(nil), sum) {
-		return errInvalid // truncated, oversized or not the declared ciphertext
+	f, _ := r.Context().Value(spoolKey{}).(*os.File)
+	ver, err := pathID(r, "id")
+	if err != nil || f == nil {
+		return errInvalid
+	}
+	var asset, uploader, state, objectKey string
+	var sum []byte
+	var size int64
+	if err := tx.QueryRow(ctx, `SELECT u.asset_id::text, u.uploader::text, u.state, v.object_key, v.sha256, v.size_bytes
+		FROM pool.uploads u JOIN bb.asset_versions v ON v.tenant_id = u.tenant_id AND v.id = u.version_id
+		WHERE u.version_id = $1 FOR UPDATE OF u`, ver).Scan(&asset, &uploader, &state, &objectKey, &sum, &size); err != nil {
+		return err
+	}
+	if uploader != a.MembershipID || state != "uploading" {
+		return errConflict
+	}
+	if err := checkCiphertext(f, size); err != nil {
+		return errInvalid
 	}
 	c, err := tdfcheck.ValidateContainer(f, size, cfg.KASURLs)
-	// The key-release policy (bound to the key by the policy binding) is
-	// authoritative: it must name exactly this tenant and asset. The bbx-meta
-	// version id is the client's own (it encrypts before reserving) and only
-	// informational, as in the profile.
+	// The key-release policy must name exactly this tenant and asset: KAS and
+	// bbkasdecide release keys by these attributes. The bbx-meta version id is
+	// the client's own (it encrypts before reserving), informational only.
 	if err != nil || c.Tenant != a.TenantID || c.Asset != asset {
-		return errInvalid // not a BLACKBOX container bound to this tenant and asset
+		return errInvalid
 	}
 	if err := audit(ctx, tx, a, "asset.version_upload", "asset_version", ver); err != nil {
+		return err
+	}
+	var xid string
+	if err := tx.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&xid); err != nil {
 		return err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	key := objectPath(a.TenantID, objectKey)
-	// From here on a failure (publication refused, COMMIT) must not leave the
-	// stored ciphertext behind: deleted best effort; the reaper retries.
+	// From here on a failure must not leave the stored object behind, unless
+	// the transaction did commit (a lost COMMIT acknowledgement): checked with
+	// pg_xact_status before deleting (as DATA-06 settles lost commits).
 	a.fx.onFail = append(a.fx.onFail, func() {
-		if err := cfg.Objects.Delete(context.WithoutCancel(ctx), key); err != nil {
+		bg := context.WithoutCancel(ctx)
+		var st *string
+		if err := s.DB.QueryRow(bg, `SELECT pg_xact_status($1::xid8)`, xid).Scan(&st); err != nil || (st != nil && *st != "aborted") {
+			s.Log.Warn("upload: outcome uncertain or committed: stored object kept", "correlation_id", a.Corr, "err", err)
+			return
+		}
+		if err := cfg.Objects.Delete(bg, key); err != nil {
 			s.Log.Warn("upload: stored object not removed after failure (the reaper retries)", "correlation_id", a.Corr, "err", err)
 		}
 	})
@@ -204,6 +355,9 @@ func (s *Service) putUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 		return err
 	}
 	if _, err := tx.Exec(ctx, `SELECT bb.publish_version($1)`, ver); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'done' WHERE version_id = $1`, ver); err != nil {
 		return err
 	}
 	var seq int
@@ -214,15 +368,51 @@ func (s *Service) putUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	return nil
 }
 
-func bytesEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
+// plaintextMagic: well-known plaintext formats a payload must not start with.
+var plaintextMagic = [][]byte{[]byte("%PDF"), []byte("PK\x03\x04"), []byte("\x89PNG"), []byte("\xff\xd8\xff"), []byte("GIF8"),
+	[]byte("{\\rtf"), []byte("\xd0\xcf\x11\xe0"), []byte("<?xml"), []byte("<!DOCTYPE"), []byte("<html")}
+
+// checkCiphertext: the container starts at offset 0 with a zip local header
+// (no prepended data: no polyglot), has no zip comment, and its payload does
+// not look like plaintext (known magic numbers, or mostly printable text).
+// Best effort: the server cannot prove encryption.
+func checkCiphertext(f *os.File, size int64) error {
+	head := make([]byte, 4)
+	if _, err := f.ReadAt(head, 0); err != nil || !bytes.Equal(head, []byte("PK\x03\x04")) {
+		return errors.New("not a zip from offset 0")
 	}
-	var d byte
-	for i := range a {
-		d |= a[i] ^ b[i]
+	zr, err := zip.NewReader(f, size)
+	if err != nil || zr.Comment != "" {
+		return errors.New("zip comment or unreadable")
 	}
-	return d == 0
+	for _, e := range zr.File {
+		if e.Name != "0.payload" {
+			continue
+		}
+		rc, err := e.Open()
+		if err != nil {
+			return err
+		}
+		b, _ := io.ReadAll(io.LimitReader(rc, 4096))
+		rc.Close()
+		for _, m := range plaintextMagic {
+			if bytes.HasPrefix(b, m) {
+				return errors.New("payload looks like plaintext")
+			}
+		}
+		if len(b) >= 64 {
+			printable := 0
+			for _, c := range b {
+				if c == '\n' || c == '\r' || c == '\t' || (c >= 0x20 && c < 0x7f) {
+					printable++
+				}
+			}
+			if printable*10 >= len(b)*9 {
+				return errors.New("payload looks like text")
+			}
+		}
+	}
+	return nil
 }
 
 type AssetVersion struct {
@@ -233,7 +423,8 @@ type AssetVersion struct {
 	UploadedAt *time.Time `json:"uploaded_at"`
 }
 
-// GET /v1/assets/{id}/versions: versions of an asset the caller may see.
+// GET /v1/assets/{id}/versions: versions of an asset the caller may see
+// (failed reservations are not listed).
 func (s *Service) listVersions(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireCatalog(a); err != nil {
 		return err
@@ -248,7 +439,8 @@ func (s *Service) listVersions(ctx context.Context, tx pgx.Tx, a actor, w http.R
 	rows, err := tx.Query(ctx, `SELECT seq, size_bytes, encode(sha256, 'hex'),
 		CASE WHEN published_at IS NOT NULL AND scan_state <> 'quarantined' THEN 'available'
 		     WHEN scan_state = 'quarantined' THEN 'rejected' ELSE 'awaiting_upload' END, published_at
-		FROM bb.asset_versions WHERE asset_id = $1 ORDER BY seq DESC LIMIT 100`, id)
+		FROM bb.asset_versions WHERE asset_id = $1 AND NOT (published_at IS NULL AND scan_state = 'quarantined')
+		ORDER BY seq DESC LIMIT 100`, id)
 	if err != nil {
 		return err
 	}
@@ -261,11 +453,13 @@ func (s *Service) listVersions(ctx context.Context, tx pgx.Tx, a actor, w http.R
 }
 
 // GET /v1/assets/{id}/versions/{seq}/content (seq or "latest"): the stored
-// ciphertext of a published version. Allowed for owners/admins, and for any
+// container of a published version. Allowed for owners/admins, and for any
 // member or guest that passes the online access decision for "view" on THIS
 // asset (Lifecycle.AccessAllowedAsTx: asset grant + revocation ledger +
 // anchor). Room grants do not count (POLICY-02). The server never decrypts;
-// key release (incl. the device check) happens later at bbkasdecide.
+// key release (incl. the device check) happens later at bbkasdecide. The
+// object's SHA-256 is verified before any byte is sent and announced in
+// X-BB-SHA256 (the client verifies it too).
 func (s *Service) downloadContent(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	cfg, err := s.uploadCfg()
 	if err != nil {
@@ -318,30 +512,44 @@ func (s *Service) downloadContent(ctx context.Context, tx pgx.Tx, a actor, w htt
 	w.WriteHeader(http.StatusOK)
 	key, tenant := objectPath(a.TenantID, objectKey), a.TenantID
 	a.fx.after = func(w http.ResponseWriter) {
-		body, n, err := cfg.Objects.Get(context.WithoutCancel(ctx), key)
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(cfg.transfer()))
+		bg := context.WithoutCancel(ctx)
+		body, n, err := cfg.Objects.Get(bg, key)
 		if err != nil || n != size {
 			s.Log.Error("protected download: object unavailable after authorization", "correlation_id", a.Corr, "tenant", tenant, "err", err)
 			panic(http.ErrAbortHandler) // headers are sent: abort so the client sees a broken transfer, never a short file
 		}
 		defer body.Close()
-		if _, err := io.Copy(w, io.LimitReader(body, size)); err != nil && !errors.Is(err, context.Canceled) {
+		f, err := os.CreateTemp(cfg.TempDir, "bb-download-*")
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		defer func() { f.Close(); os.Remove(f.Name()) }()
+		hh := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(f, hh), io.LimitReader(body, size)); err != nil || hex.EncodeToString(hh.Sum(nil)) != sum {
+			s.Log.Error("protected download: stored object does not match its recorded SHA-256", "correlation_id", a.Corr, "tenant", tenant, "err", err)
+			panic(http.ErrAbortHandler)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		if _, err := io.Copy(w, f); err != nil && !errors.Is(err, context.Canceled) {
 			s.Log.Warn("protected download interrupted", "correlation_id", a.Corr, "err", err)
 		}
 	}
 	return nil
 }
 
-// reapUploads ends this tenant's expired, never-completed reservations: their
-// version is marked failed (scan_state quarantined: never publishable) and any
-// object a failed PUT left behind is deleted (best effort; a failure is
-// retried on the next reservation). Bounded per call. It runs at every new
-// reservation of the tenant (no cross-tenant sweep: the runtime role only sees
-// one tenant at a time).
+// reapUploads ends this tenant's expired, never-completed reservations: any
+// object a failed PUT left behind is deleted (best effort; retried at the next
+// reservation) and the reservation and its version are marked failed
+// (scan_state quarantined: never publishable). Bounded per call; runs at every
+// new reservation of the tenant (the runtime role sees one tenant at a time).
 func (s *Service) reapUploads(ctx context.Context, tx pgx.Tx, a actor, cfg *UploadConfig) error {
 	rows, err := tx.Query(ctx, `SELECT v.id::text, v.object_key FROM pool.uploads u
 		JOIN bb.asset_versions v ON v.tenant_id = u.tenant_id AND v.id = u.version_id
-		WHERE u.expires_at <= now() AND v.published_at IS NULL AND v.scan_state <> 'quarantined'
-		ORDER BY u.expires_at LIMIT 50 FOR UPDATE OF v SKIP LOCKED`)
+		WHERE u.expires_at <= now() AND u.state IN ('reserved', 'uploading') AND v.published_at IS NULL AND v.scan_state <> 'quarantined'
+		ORDER BY u.expires_at LIMIT 50 FOR UPDATE OF u, v SKIP LOCKED`)
 	if err != nil {
 		return err
 	}
@@ -356,6 +564,9 @@ func (s *Service) reapUploads(ctx context.Context, tx pgx.Tx, a actor, cfg *Uplo
 			continue
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bb.asset_versions SET scan_state = 'quarantined' WHERE id = $1 AND published_at IS NULL`, o.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'failed' WHERE version_id = $1`, o.ID); err != nil {
 			return err
 		}
 	}
