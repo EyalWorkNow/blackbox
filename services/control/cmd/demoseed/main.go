@@ -77,8 +77,9 @@ func devLoopback(env, addr string) error {
 		return errors.New("BLACKBOX_ENV must be dev or test (this is a demo-only tool)")
 	}
 	h, _, err := net.SplitHostPort(addr)
-	if ip := net.ParseIP(h); err != nil || ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("DEMO_DB_ADDR %q must be a loopback IP:port (this is a demo-only tool)", addr)
+	// literal "localhost" too: the stack's database certificate names localhost only (no IP SANs)
+	if ip := net.ParseIP(h); err != nil || (h != "localhost" && (ip == nil || !ip.IsLoopback())) {
+		return fmt.Errorf("DEMO_DB_ADDR %q must be localhost or a loopback IP, with a port (this is a demo-only tool)", addr)
 	}
 	return nil
 }

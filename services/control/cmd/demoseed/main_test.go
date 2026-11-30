@@ -10,7 +10,7 @@ func TestGuards(t *testing.T) {
 		env, addr string
 		ok        bool
 	}{{"dev", "127.0.0.1:19003", true}, {"test", "[::1]:5432", true}, {"prod", "127.0.0.1:5432", false}, {"", "127.0.0.1:5432", false},
-		{"dev", "db.example.test:5432", false}, {"dev", "10.0.0.5:5432", false}, {"dev", "localhost:5432", false}} {
+		{"dev", "db.example.test:5432", false}, {"dev", "10.0.0.5:5432", false}, {"dev", "localhost:19003", true}, {"dev", "localhost", false}, {"dev", "localhost.example.test:5432", false}, {"dev", "127.0.0.2:5432", true}} {
 		if err := devLoopback(c.env, c.addr); (err == nil) != c.ok {
 			t.Errorf("devLoopback(%q, %q) = %v", c.env, c.addr, err)
 		}
