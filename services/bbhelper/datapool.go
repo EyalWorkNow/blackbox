@@ -151,6 +151,14 @@ var (
 // pkceLogin is idp.PKCELogin (tests substitute it: no browser).
 var pkceLogin = idp.PKCELogin
 
+func knownRole(r string) bool {
+	switch r {
+	case "owner", "admin", "member", "auditor", "guest":
+		return true
+	}
+	return false
+}
+
 // session plumbing shared by the Data Pool commands (same contract as open/enroll).
 type userSession struct {
 	c        cfg
@@ -218,7 +226,13 @@ func (u *userSession) retry(ctx context.Context, call func() string) string {
 }
 
 func (u *userSession) client(base string) *apiClient {
-	return &apiClient{base: base, key: u.key, tok: u.tok, hc: &http.Client{Timeout: 60 * time.Second}}
+	return &apiClient{base: base, key: u.key, tok: u.tok, hc: noRedirectClient(60 * time.Second)}
+}
+
+// noRedirectClient never follows redirects: a 3xx is answered as is (and refused by the
+// caller), so a DPoP-bound token or a ciphertext is never re-sent to another URL.
+func noRedirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 type catalogTenant struct {
@@ -259,7 +273,9 @@ type apiAsset struct {
 	Lifecycle      string `json:"lifecycle"`
 }
 
-// catalog lists the tenants where the user may upload (owner/admin) with their active assets.
+// catalog lists every tenant of the user with the active assets it may see (GET /v1/assets
+// is the server's view predicate: grants for members, shared documents for guests). Upload
+// is offered only where the role is owner or admin; the server decides either way.
 func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 	var me struct {
 		Memberships []struct {
@@ -273,7 +289,7 @@ func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 	}
 	var out []catalogTenant
 	for _, m := range me.Memberships {
-		if !uuidRe.MatchString(m.TenantID) || (m.Role != "owner" && m.Role != "admin") || len(out) >= 50 {
+		if !uuidRe.MatchString(m.TenantID) || !knownRole(m.Role) || len(out) >= 50 {
 			continue
 		}
 		var list struct {
@@ -539,12 +555,20 @@ func download(ctx context.Context, a *apiClient, tenant, asset string) ([]byte, 
 	if code := httpCode(resp); code != "" {
 		return nil, code
 	}
+	want := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-BB-SHA256")))
+	if len(want) != 64 {
+		return nil, errs.DependencyUnavailable // the server states the container's digest; no digest, no open
+	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxDownload+1))
 	if err != nil {
 		return nil, errs.DependencyUnavailable
 	}
 	if len(b) > maxDownload {
 		return nil, errs.UnsupportedFormat
+	}
+	got := sha256.Sum256(b)
+	if hex.EncodeToString(got[:]) != want {
+		return nil, errs.InvalidRequest // truncated or altered in transit/storage
 	}
 	return b, ""
 }

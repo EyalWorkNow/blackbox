@@ -3,10 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,6 +52,7 @@ type mockAPI struct {
 	stepUp   int  // number of PUTs answered with a step-up challenge
 	evilURL  bool // reserve answers an upload_url on another origin
 	proofErr []string
+	digest   string // download: "" correct X-BB-SHA256, "none" absent, else this value
 	calls    []string
 }
 
@@ -75,9 +83,15 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && r.URL.Path == "/v1/me":
 		_ = json.NewEncoder(w).Encode(map[string]any{"memberships": []map[string]string{
 			{"tenant_id": tA, "tenant_slug": "acme", "membership_id": upID, "role": "admin"},
-			{"tenant_id": tB, "tenant_slug": "other", "membership_id": upID, "role": "member"},
+			{"tenant_id": tB, "tenant_slug": "other", "membership_id": upID, "role": "guest"},
+			{"tenant_id": "c0c0c0c0-0000-4000-8000-000000000000", "tenant_slug": "x", "membership_id": upID, "role": "superuser"},
 		}})
 	case r.Method == "GET" && r.URL.Path == "/v1/assets":
+		if r.Header.Get("X-BB-Tenant") == tB { // a guest: one shared document
+			_ = json.NewEncoder(w).Encode(map[string]any{"total": 1, "items": []map[string]string{
+				{"id": "f6f6f6f6-0000-4000-8000-00000000000f", "name": "Shared memo", "classification": "internal", "lifecycle": "active"}}})
+			return
+		}
 		if r.Header.Get("X-BB-Tenant") != tA {
 			w.WriteHeader(404)
 			return
@@ -107,7 +121,18 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 		m.putCT = r.Header.Get("Content-Type")
 		w.WriteHeader(201)
 	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA+"/versions/latest/content":
-		_, _ = w.Write([]byte("PK-container-bytes"))
+		body := []byte("PK-container-bytes")
+		sum := sha256.Sum256(body)
+		switch m.digest {
+		case "":
+			w.Header().Set("X-BB-SHA256", hex.EncodeToString(sum[:]))
+		case "none":
+		default:
+			w.Header().Set("X-BB-SHA256", m.digest)
+		}
+		_, _ = w.Write(body)
+	case r.URL.Path == "/redirect":
+		http.Redirect(w, r, "https://evil.example/steal", http.StatusTemporaryRedirect)
 	default:
 		w.WriteHeader(404)
 	}
@@ -144,15 +169,19 @@ func pdfFile(t *testing.T) string {
 	return p
 }
 
-func TestCatalogListsOnlyAdministeredActiveAssets(t *testing.T) {
+func TestCatalogListsViewableActiveAssetsPerRole(t *testing.T) {
 	key, _ := dpop.NewKey()
 	m := newMockAPI(t, key)
 	u := testSession(t, m)
 	a := u.client(m.srv.URL)
 	a.hc = m.srv.Client()
 	ts, code := catalog(context.Background(), a)
-	if code != "" || len(ts) != 1 || ts[0].TenantID != tA || len(ts[0].Assets) != 1 || ts[0].Assets[0].ID != assetA {
+	if code != "" || len(ts) != 2 || ts[0].TenantID != tA || len(ts[0].Assets) != 1 || ts[0].Assets[0].ID != assetA {
 		t.Fatalf("catalog: %+v code=%s", ts, code)
+	}
+	// A guest sees the documents shared with it (to open); an unknown role is dropped.
+	if ts[1].TenantID != tB || ts[1].Role != "guest" || len(ts[1].Assets) != 1 {
+		t.Fatalf("guest tenant: %+v", ts[1])
 	}
 	if len(m.proofErr) != 0 {
 		t.Fatalf("proofs: %v", m.proofErr)
@@ -262,5 +291,58 @@ func TestDownloadIsBoundedAndDPoP(t *testing.T) {
 	b, code := download(context.Background(), a, tA, assetA)
 	if code != "" || string(b) != "PK-container-bytes" || len(m.proofErr) != 0 {
 		t.Fatalf("download: %q %s %v", b, code, m.proofErr)
+	}
+}
+
+func TestDownloadVerifiesTheStatedDigest(t *testing.T) {
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	a := testSession(t, m).client(m.srv.URL)
+	a.hc.Transport = m.srv.Client().Transport
+	for _, c := range []struct{ digest, want string }{{"none", errs.DependencyUnavailable}, {strings.Repeat("0", 64), errs.InvalidRequest}} {
+		m.digest = c.digest
+		if b, code := download(context.Background(), a, tA, assetA); code != c.want || b != nil {
+			t.Errorf("digest %q: code=%s", c.digest, code)
+		}
+	}
+}
+
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	a := testSession(t, m).client(m.srv.URL)
+	a.hc.Transport = m.srv.Client().Transport
+	var v map[string]any
+	if code := a.getJSON(context.Background(), "/redirect", tA, &v); code != errs.DependencyUnavailable {
+		t.Fatalf("redirect followed or misreported: %s", code)
+	}
+}
+
+func TestCACheck(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(isCA bool) []byte {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "bb dev CA"}, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour),
+			IsCA: isCA, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		der, _ := x509.CreateCertificate(rand.Reader, tpl, tpl, &k.PublicKey, k)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	write := func(name string, b []byte) string {
+		p := filepath.Join(dir, name)
+		_ = os.WriteFile(p, b, 0o600)
+		return p
+	}
+	never := func(*x509.Certificate) bool { return false }
+	ca := mk(true)
+	if r := checkCA(write("ca.pem", ca), never); !r.OK || len(r.SHA256) != 64 || !strings.Contains(r.Subject, "bb dev CA") {
+		t.Fatalf("private CA refused: %+v", r)
+	}
+	for name, b := range map[string][]byte{"bundle.pem": append(append([]byte{}, ca...), mk(true)...), "leaf.pem": mk(false), "junk.pem": []byte("not pem")} {
+		if r := checkCA(write(name, b), never); r.OK {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if r := checkCA(write("public.pem", ca), func(*x509.Certificate) bool { return true }); r.OK {
+		t.Error("a system-trusted root was accepted")
 	}
 }

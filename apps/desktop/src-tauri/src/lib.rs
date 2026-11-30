@@ -50,12 +50,17 @@ pub struct Ctx {
     pdf_picker: Picker,
     /// Picker for the CA bundle in the settings screen.
     ca_picker: Picker,
+    /// Native yes/no confirmation (settings changes); injected in tests.
+    confirm: Confirm,
+    /// The sidecar, also usable before the app is configured (CA check).
+    helper_path: Option<PathBuf>,
+    restart_on_save: bool,
     /// Where `settings.json` lives (None: settings cannot be saved).
     settings_dir: Option<PathBuf>,
     /// The connection settings in force (None: not configured yet).
     settings: Option<settings::Settings>,
-    /// CA bundle picked in the settings screen, not saved yet (native only).
-    pending_ca: std::sync::Mutex<Option<PathBuf>>,
+    /// CA certificate picked in the settings screen and vetted, not saved yet (native only).
+    pending_ca: std::sync::Mutex<Option<(PathBuf, helper::CaInfo)>>,
     /// The last catalog shown: uploads and Data Pool opens are limited to its entries.
     catalog: std::sync::Mutex<Vec<helper::CatalogTenant>>,
 }
@@ -72,13 +77,40 @@ impl Ctx {
         settings_dir: Option<PathBuf>,
         settings: Option<settings::Settings>,
     ) -> Arc<Self> {
+        Self::with_native(
+            helper,
+            Native {
+                picker,
+                pdf_picker,
+                ca_picker: native_ca_picker,
+                confirm: native_confirm,
+                helper_path: None,
+                restart_on_save: true,
+            },
+            settings_dir,
+            settings,
+        )
+    }
+
+    pub fn with_native(
+        helper: Option<HelperConfig>,
+        n: Native,
+        settings_dir: Option<PathBuf>,
+        settings: Option<settings::Settings>,
+    ) -> Arc<Self> {
+        let helper_path = n
+            .helper_path
+            .or_else(|| helper.as_ref().map(|h| h.path.clone()));
         Arc::new(Self {
             state: AppState::default(),
             helper,
-            picker,
+            picker: n.picker,
             last_path: std::sync::Mutex::new(None),
-            pdf_picker,
-            ca_picker: native_ca_picker,
+            pdf_picker: n.pdf_picker,
+            ca_picker: n.ca_picker,
+            confirm: n.confirm,
+            helper_path,
+            restart_on_save: n.restart_on_save,
             settings_dir,
             settings,
             pending_ca: std::sync::Mutex::new(None),
@@ -86,13 +118,18 @@ impl Ctx {
         })
     }
 
-    /// Whether (tenant, asset) is an entry of the last catalog the user saw.
-    fn in_catalog(&self, tenant: &str, asset: &str) -> bool {
+    /// Whether (tenant, asset) is an entry of the last catalog the user saw; `upload`
+    /// additionally requires the owner/admin role there (the server decides either way).
+    fn in_catalog(&self, tenant: &str, asset: &str, upload: bool) -> bool {
         self.catalog
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .any(|t| t.tenant_id == tenant && t.assets.iter().any(|a| a.id == asset))
+            .any(|t| {
+                t.tenant_id == tenant
+                    && (!upload || matches!(t.role.as_str(), "owner" | "admin"))
+                    && t.assets.iter().any(|a| a.id == asset)
+            })
     }
 
     fn last_path(&self) -> Option<PathBuf> {
@@ -101,6 +138,31 @@ impl Ctx {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+}
+
+/// Native yes/no question (title, text); true only for an explicit "yes".
+pub type Confirm = fn(&str, &str) -> bool;
+
+/// Pickers and dialogs the native side uses (real ones in the app, stand-ins in tests).
+pub struct Native {
+    pub picker: Picker,
+    pub pdf_picker: Picker,
+    pub ca_picker: Picker,
+    pub confirm: Confirm,
+    pub helper_path: Option<PathBuf>,
+    /// Restart the app after saving settings (false only in tests).
+    pub restart_on_save: bool,
+}
+
+/// Native confirmation dialog (macOS: NSAlert; Windows: MessageBox; Linux: GTK).
+pub fn native_confirm(title: &str, text: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(text)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
 }
 
 /// PDF picker for uploads (native dialog).
@@ -378,7 +440,7 @@ fn upload_document<R: Runtime>(
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
     let (tenant, asset) = ipc::asset_args(request.body())?;
-    if !ctx.in_catalog(&tenant, &asset) {
+    if !ctx.in_catalog(&tenant, &asset, true) {
         return Err(ipc::INVALID_REQUEST.into());
     }
     let picker = ctx.pdf_picker;
@@ -419,7 +481,7 @@ fn open_remote<R: Runtime>(
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
     let (tenant, asset) = ipc::asset_args(request.body())?;
-    if !ctx.in_catalog(&tenant, &asset) {
+    if !ctx.in_catalog(&tenant, &asset, false) {
         return Err(ipc::INVALID_REQUEST.into());
     }
     let ctx = ctx.inner().clone();
@@ -467,7 +529,8 @@ fn get_settings(
         .pending_ca
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone();
+        .clone()
+        .map(|(p, _)| p);
     let ca = pending.or_else(|| s.as_ref().map(|s| s.ca_file.clone()));
     let name = ca
         .as_ref()
@@ -496,7 +559,8 @@ fn get_settings(
     })
 }
 
-/// Native CA-bundle picker; returns only the file name.
+/// Native CA picker. The file is vetted by the helper (exactly one self-signed CA that the
+/// OS does not trust: a private deployment CA); returns its name and SHA-256 fingerprint.
 #[tauri::command]
 fn pick_ca_file(
     ctx: tauri::State<'_, Arc<Ctx>>,
@@ -506,12 +570,66 @@ fn pick_ca_file(
     let Some(p) = (ctx.ca_picker)() else {
         return Ok(String::new());
     };
+    let hp = ctx
+        .helper_path
+        .clone()
+        .ok_or_else(|| "helper".to_string())?;
+    let info = helper::ca_check(&hp, &p)?;
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    *ctx.pending_ca.lock().unwrap_or_else(|p| p.into_inner()) = Some(p);
-    Ok(name)
+    let shown = format!("{name} (SHA-256 {})", info.sha256);
+    *ctx.pending_ca.lock().unwrap_or_else(|p| p.into_inner()) = Some((p, info));
+    Ok(shown)
+}
+
+/// Text of the native confirmation for a settings change: every endpoint (changed ones as
+/// old → new) and the CA certificate's subject and fingerprint.
+pub fn settings_change_text(
+    old: Option<&settings::Settings>,
+    new: &settings::Settings,
+    ca: &helper::CaInfo,
+) -> String {
+    let mut t = String::from("BLACKBOX will connect to:\n");
+    let rows = [
+        (
+            "Control API",
+            old.map(|o| o.control_url.clone()),
+            &new.control_url,
+        ),
+        (
+            "Key gateway",
+            old.map(|o| o.gateway_url.clone()),
+            &new.gateway_url,
+        ),
+        (
+            "Sign-in (authorize)",
+            old.map(|o| o.auth_endpoint.clone()),
+            &new.auth_endpoint,
+        ),
+        (
+            "Sign-in (token)",
+            old.map(|o| o.token_endpoint.clone()),
+            &new.token_endpoint,
+        ),
+        (
+            "Client id",
+            old.map(|o| o.client_id.clone()),
+            &new.client_id,
+        ),
+    ];
+    for (label, was, now) in rows {
+        match was {
+            Some(w) if w != *now => t.push_str(&format!("\n{label}: {w} → {now}")),
+            _ => t.push_str(&format!("\n{label}: {now}")),
+        }
+    }
+    t.push_str(&format!(
+        "\n\nTrusted CA: {}\nSHA-256: {}\n\nOnly continue if your administrator gave you exactly these values.",
+        ca.subject, ca.sha256
+    ));
+    t
 }
 
 /// Validates and stores the connection settings, then restarts the app so every part
@@ -534,8 +652,15 @@ fn save_settings<R: Runtime>(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone()
+        .map(|(p, _)| p)
         .or_else(|| ctx.settings.as_ref().map(|s| s.ca_file.clone()))
         .ok_or_else(|| "ca_file".to_string())?;
+    // The CA is (re)vetted at save time, whichever file it is.
+    let hp = ctx
+        .helper_path
+        .clone()
+        .ok_or_else(|| "helper".to_string())?;
+    let ca = helper::ca_check(&hp, &ca_file).map_err(|_| "ca_file".to_string())?;
     let s = settings::Settings {
         control_url,
         gateway_url,
@@ -544,13 +669,24 @@ fn save_settings<R: Runtime>(
         client_id,
         ca_file,
     };
+    s.validate().map_err(|f| f.to_string())?;
+    // A changed endpoint or CA moves where tokens, device-key proofs and documents go: the
+    // user confirms in a NATIVE dialog the WebView can neither draw nor click.
+    let text = settings_change_text(ctx.settings.as_ref(), &s, &ca);
+    if !(ctx.confirm)("Confirm BLACKBOX connection settings", &text) {
+        event("settings change declined");
+        return Err("not_confirmed".to_string());
+    }
     let dir = ctx
         .settings_dir
         .clone()
         .ok_or_else(|| "settings".to_string())?;
     s.save(&dir).map_err(|f| f.to_string())?;
     event("settings saved");
-    app.restart()
+    if ctx.restart_on_save {
+        app.restart()
+    }
+    Ok(())
 }
 
 /// Registers state and the command allowlist on any runtime (the real one in
@@ -698,10 +834,16 @@ pub fn run() {
             (None, Some(s)) => Some(helper_config(p, Some(s), audit.as_deref())),
             (None, None) => None,
         });
-    let ctx = Ctx::with_config(
+    let ctx = Ctx::with_native(
         helper_cfg,
-        native_picker,
-        native_pdf_picker,
+        Native {
+            picker: native_picker,
+            pdf_picker: native_pdf_picker,
+            ca_picker: native_ca_picker,
+            confirm: native_confirm,
+            helper_path: helper::sidecar_path().filter(|p| helper::check_helper_path(p).is_ok()),
+            restart_on_save: true,
+        },
         config_dir,
         env_settings.or(saved),
     );
@@ -848,6 +990,33 @@ mod tests {
             helper::deny(INVALID_PATH)
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn settings_confirmation_shows_old_to_new_and_the_ca_fingerprint() {
+        let old = settings::Settings {
+            control_url: "https://control.test".into(),
+            gateway_url: "https://gw.test".into(),
+            auth_endpoint: "https://idp.test/auth".into(),
+            token_endpoint: "https://idp.test/token".into(),
+            client_id: "bb-desktop".into(),
+            ca_file: PathBuf::from("/ca.pem"),
+        };
+        let new = settings::Settings {
+            gateway_url: "https://evil.test".into(),
+            ..old.clone()
+        };
+        let ca = helper::CaInfo {
+            sha256: "ab".repeat(32),
+            subject: "CN=bb dev CA".into(),
+        };
+        let t = settings_change_text(Some(&old), &new, &ca);
+        assert!(
+            t.contains("Key gateway: https://gw.test → https://evil.test"),
+            "{t}"
+        );
+        assert!(t.contains("Control API: https://control.test"));
+        assert!(t.contains(&"ab".repeat(32)) && t.contains("CN=bb dev CA"));
     }
 
     #[test]

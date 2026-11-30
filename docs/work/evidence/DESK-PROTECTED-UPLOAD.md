@@ -60,3 +60,14 @@ Smoke launch of the release binary (8 s, no settings yet): "bbviewer: capture ac
 4. The macOS app is ad-hoc signed only (Gatekeeper workaround in `docs/product/desktop-macos-dev-build.md`);
    no Windows/Linux installer was built in this round.
 5. The catalog shows tenants where the user is owner/admin (from `/v1/me`); upload authorization is the server's.
+
+## Review round (orchestrator review of the upload feature)
+
+| # | Finding | Fix | Test (mutation) |
+|---|---|---|---|
+| 4 MED | `save_settings` could repoint endpoints / CA without the user noticing | every save shows a **native** yes/no dialog (rfd/NSAlert) with all endpoints (changed ones old → new) and the CA subject + SHA-256; declined → nothing saved. The CA is vetted by `bbhelper ca-check` at pick time and again at save: exactly one PEM block, a self-signed CA (basic constraints), and NOT verifiable against the OS trust store (public roots refused); the fingerprint is shown in the settings screen | `settings_need_a_vetted_ca_and_native_confirmation` (MCONF dialog bypassed → KILLED), `settings_confirmation_shows_old_to_new_and_the_ca_fingerprint`, `TestCACheck` (MCA bundle accepted → KILLED; MCA2 system-trusted accepted → KILLED) |
+| 7 LOW | download digest | `X-BB-SHA256` required (64 hex) and compared with the downloaded bytes before validation/opening; absent → DEPENDENCY_UNAVAILABLE, mismatch → INVALID_REQUEST | `TestDownloadVerifiesTheStatedDigest` (MD7 comparison removed → KILLED) |
+| 8 LOW | redirects | every helper HTTP client (control API, upload, download, capability, enrollment) uses `CheckRedirect → ErrUseLastResponse`; a 3xx is refused | `TestClientDoesNotFollowRedirects` (MD8 → KILLED) |
+| guests | Open from Data Pool for members/guests | catalog lists every membership (owner, admin, member, auditor, guest) with `GET /v1/assets` (the server's view predicate); Upload offered and accepted natively only for owner/admin entries; Open for all | `TestCatalogListsViewableActiveAssetsPerRole`, `upload_is_refused_for_view_only_catalog_entries` (MROLE native role check removed → first SURVIVED (no test), test added, MROLE2 → KILLED), vitest role test |
+
+Not done: KAS public-key TOFU pinning (optional in the review).

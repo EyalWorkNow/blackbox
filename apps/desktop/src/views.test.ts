@@ -352,3 +352,23 @@ describe("Data Pool upload and open (DESK protected upload)", () => {
     expect(root.querySelectorAll("input[type=password]").length).toBe(0);
   });
 });
+
+describe("Data Pool roles and CA refusal", () => {
+  it("guests and members get Open only; admins get Upload too", () => {
+    const T = "a1a1a1a1-0000-4000-8000-00000000000a";
+    renderCatalog(root, { tenants: [
+      { tenant_id: T, tenant_slug: "fund", role: "guest", assets: [{ id: "f6f6f6f6-0000-4000-8000-00000000000f", name: "Memo", classification: "internal" }] },
+    ] }, actions);
+    expect(root.querySelector('[data-testid^="upload-"]')).toBeNull();
+    (root.querySelector('[data-testid="open-f6f6f6f6-0000-4000-8000-00000000000f"]') as HTMLButtonElement).click();
+    expect(actions.openRemote).toHaveBeenCalledWith(T, "f6f6f6f6-0000-4000-8000-00000000000f");
+  });
+
+  it("a refused CA file is reported", async () => {
+    renderSettings(root, { configured: true, control_url: "", gateway_url: "", auth_endpoint: "", token_endpoint: "", client_id: "", ca_file_name: "" },
+      { save: async () => undefined, pickCa: async () => { throw "must contain exactly one certificate (a bundle is refused)"; } });
+    (root.querySelector('[data-testid="pick-ca"]') as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(root.querySelector('[data-testid="ca-name"]')!.textContent).toMatch(/refused: must contain exactly one/);
+  });
+});

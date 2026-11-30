@@ -212,7 +212,7 @@ fn data_pool(args: &[String]) -> bool {
         ["catalog"] => {
             let _ = write!(
                 out,
-                r#"{{"result":"ok","tenants":[{{"tenant_id":"a1a1a1a1-0000-4000-8000-00000000000a","tenant_slug":"acme","role":"admin","assets":[{{"id":"c3c3c3c3-0000-4000-8000-00000000000c","name":"Board deck","classification":"confidential"}},{{"id":"../etc","name":"x","classification":"confidential"}},{{"id":"d4d4d4d4-0000-4000-8000-00000000000d","name":"y","classification":"topsecret"}}]}},{{"tenant_id":"b2b2b2b2-0000-4000-8000-00000000000b","tenant_slug":"other","role":"member","assets":[]}}]}}"#
+                r#"{{"result":"ok","tenants":[{{"tenant_id":"a1a1a1a1-0000-4000-8000-00000000000a","tenant_slug":"acme","role":"admin","assets":[{{"id":"c3c3c3c3-0000-4000-8000-00000000000c","name":"Board deck","classification":"confidential"}},{{"id":"../etc","name":"x","classification":"confidential"}},{{"id":"d4d4d4d4-0000-4000-8000-00000000000d","name":"y","classification":"topsecret"}}]}},{{"tenant_id":"b2b2b2b2-0000-4000-8000-00000000000b","tenant_slug":"other","role":"member","assets":[{{"id":"e7e7e7e7-0000-4000-8000-00000000000e","name":"Shared","classification":"internal"}}]}}]}}"#
             );
         }
         ["upload", "--tenant", _, "--asset", _, "--file", f] => {
@@ -232,6 +232,20 @@ fn data_pool(args: &[String]) -> bool {
             };
         }
         ["open", "--tenant", _, "--asset", _] => allow(&mut out, ""),
+        ["ca-check", "--file", f] => {
+            let _ = if f.ends_with("good-ca.pem") {
+                write!(
+                    out,
+                    r#"{{"ok":true,"sha256":"{}","subject":"CN=bb dev CA"}}"#,
+                    "ab".repeat(32)
+                )
+            } else {
+                write!(
+                    out,
+                    r#"{{"ok":false,"reason":"must contain exactly one certificate (a bundle is refused)"}}"#
+                )
+            };
+        }
         _ => return false,
     }
     true

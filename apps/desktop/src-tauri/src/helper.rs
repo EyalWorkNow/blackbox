@@ -610,7 +610,44 @@ fn data_pool(
     }
 }
 
-/// Tenants (owner/admin) and their active assets, strictly re-validated.
+/// A vetted private CA certificate (`bbhelper ca-check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaInfo {
+    pub sha256: String,
+    pub subject: String,
+}
+
+/// Runs `bbhelper ca-check --file <path>` (no network, no configuration needed).
+pub fn ca_check(helper: &Path, ca: &Path) -> Result<CaInfo, String> {
+    let mut cfg = HelperConfig::new(helper.to_path_buf());
+    cfg.timeout = Duration::from_secs(10);
+    let out = run_helper_args(&cfg, &["ca-check".into(), "--file".into(), ca.into()])
+        .map_err(|_| "ca_file".to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(&out).map_err(|_| "ca_file".to_string())?;
+    let sha = v.get("sha256").and_then(|x| x.as_str()).unwrap_or("");
+    let subject = v.get("subject").and_then(|x| x.as_str()).unwrap_or("");
+    if v.get("ok") == Some(&serde_json::Value::Bool(true))
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && !subject.is_empty()
+        && subject.len() <= 512
+        && !subject.chars().any(char::is_control)
+    {
+        Ok(CaInfo {
+            sha256: sha.to_string(),
+            subject: subject.to_string(),
+        })
+    } else {
+        Err(v
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .filter(|r| r.len() < 200 && !r.chars().any(char::is_control))
+            .unwrap_or("not an acceptable CA certificate")
+            .to_string())
+    }
+}
+
+/// Tenants of the user and the active assets each lets it see, strictly re-validated.
 pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, String> {
     let obj = data_pool(cfg, &["catalog".into()])?;
     let mut out = Vec::new();
@@ -622,7 +659,12 @@ pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, Str
         .take(50)
     {
         let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("");
-        if !valid_uuid(s("tenant_id")) || !matches!(s("role"), "owner" | "admin") {
+        if !valid_uuid(s("tenant_id"))
+            || !matches!(
+                s("role"),
+                "owner" | "admin" | "member" | "auditor" | "guest"
+            )
+        {
             continue;
         }
         let mut assets = Vec::new();

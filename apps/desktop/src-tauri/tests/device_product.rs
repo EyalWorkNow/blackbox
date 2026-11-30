@@ -277,7 +277,9 @@ fn unavailable_keystore_refuses_and_enrollment_records_the_tenant() {
 fn data_pool_catalog_upload_and_remote_open() {
     let c = cfg(Arc::default(), Arc::default());
     let tenants = helper::catalog_with_helper(&c).unwrap();
-    assert_eq!(tenants.len(), 1);
+    // Every role is listed (members/guests open; owners/admins also upload).
+    assert_eq!(tenants.len(), 2);
+    assert_eq!(tenants[1].role, "member");
     assert_eq!(tenants[0].tenant_slug, "acme");
     assert_eq!(tenants[0].assets.len(), 1);
     assert_eq!(

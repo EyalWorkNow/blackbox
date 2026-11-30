@@ -134,6 +134,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdCatalog(ctx, args[1:], stdout)
 	case "upload":
 		err = cmdUpload(ctx, args[1:], stdout)
+	case "ca-check":
+		err = cmdCACheck(args[1:], stdout)
 	default:
 		err = usageError{"unknown command " + args[0]}
 	}
@@ -498,7 +500,7 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if remote {
 		fetch := func() string {
-			b, code := download(ctx, &apiClient{base: base, key: key, tok: tok, hc: &http.Client{Timeout: 60 * time.Second}}, *rTenant, *rAsset)
+			b, code := download(ctx, &apiClient{base: base, key: key, tok: tok, hc: noRedirectClient(60 * time.Second)}, *rTenant, *rAsset)
 			if code == "" {
 				f, size = bytes.NewReader(b), int64(len(b))
 			}
@@ -600,7 +602,7 @@ func requestCapability(ctx context.Context, kasURL, tenant, asset string, key jw
 	}
 	req.Header.Set("Authorization", "DPoP "+tok.AccessToken)
 	req.Header.Set("DPoP", proof)
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := noRedirectClient(20 * time.Second).Do(req)
 	if err != nil {
 		return nil, transportCode(err)
 	}

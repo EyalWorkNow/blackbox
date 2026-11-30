@@ -220,7 +220,7 @@ export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant
     el("p", "bb-note", "Documents are encrypted on this device before upload; the server never receives the plaintext or the keys."),
   );
   if (state.tenants.length === 0) {
-    wrap.append(el("p", "bb-reason", "You are not an owner or administrator of any organization's documents."));
+    wrap.append(el("p", "bb-reason", "No organization has shared documents with you yet."));
   }
   for (const t of state.tenants) {
     const sec = el("section", "bb-tenant");
@@ -233,8 +233,12 @@ export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant
       li.append(
         el("span", "bb-asset-name", a.name),
         el("span", "bb-code", ` (${a.classification})`),
-        actionButton("Upload new version…", "upload-" + a.id, () => actions.uploadDocument(t.tenant_id, a.id)),
-        actionButton("Open latest", "open-" + a.id, () => actions.openRemote(t.tenant_id, a.id), true),
+        // Upload is offered only where the user administers documents (owner/admin);
+        // members, auditors and guests (investors) open what the server lets them see.
+        ...(t.role === "owner" || t.role === "admin"
+          ? [actionButton("Upload new version…", "upload-" + a.id, () => actions.uploadDocument(t.tenant_id, a.id))]
+          : []),
+        actionButton("Open latest", "open-" + a.id, () => actions.openRemote(t.tenant_id, a.id), t.role === "owner" || t.role === "admin"),
       );
       list.appendChild(li);
     }
@@ -315,9 +319,14 @@ export function renderSettings(root: HTMLElement, data: SettingsData, act: Setti
   const ca = el("p", "bb-code", `CA certificate: ${data.ca_file_name || "not chosen"}`);
   ca.dataset.testid = "ca-name";
   const pick = actionButton("Choose CA certificate…", "pick-ca", () => {
-    void act.pickCa().then((n) => {
-      if (n) ca.textContent = `CA certificate: ${n}`;
-    });
+    act.pickCa().then(
+      (n) => {
+        if (n) ca.textContent = `CA certificate: ${n}`;
+      },
+      (e: unknown) => {
+        ca.textContent = `CA certificate refused: ${typeof e === "string" ? e : "not an acceptable CA certificate"}`;
+      },
+    );
   }, true);
   const err = el("p", "bb-reason");
   err.setAttribute("role", "alert");
