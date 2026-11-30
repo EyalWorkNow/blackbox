@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -536,5 +538,153 @@ func TestSecretRedacts(t *testing.T) {
 	s, _ := NewDummySecret()
 	if s.String() != "[REDACTED]" {
 		t.Fatal("Secret.String reveals the value")
+	}
+}
+
+// nilAddrConn mimics a closed socket on platforms whose RemoteAddr/LocalAddr return nil.
+type nilAddrConn struct{ net.Conn }
+
+func (nilAddrConn) RemoteAddr() net.Addr { return nil }
+func (nilAddrConn) LocalAddr() net.Addr  { return (*net.TCPAddr)(nil) }
+
+// The conn handed to net/http must always report usable addresses (net/http calls
+// RemoteAddr().String() on every connection).
+func TestPreambleConnAddrsNeverNil(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	l := &sessionListener{token: []byte("tok"), b: NewBroker(nil)}
+	go io.WriteString(b, SessionPreamble("tok"))
+	c, err := l.check(nilAddrConn{a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ad := range map[string]net.Addr{"remote": c.RemoteAddr(), "local": c.LocalAddr()} {
+		if ad == nil || reflectNil(ad) {
+			t.Fatalf("%s address is nil after the handshake", name)
+		}
+		_ = ad.String()
+	}
+}
+
+// A connection evicted while its handshake was in flight is no longer pending, so the
+// handshake goroutine must drop it instead of handing it to the HTTP server.
+func TestEvictedConnIsNotReleased(t *testing.T) {
+	l := &sessionListener{b: NewBroker(nil)}
+	src := netip.MustParseAddr("127.0.0.1")
+	first := &pendingConn{c: nilAddrConn{}, src: src}
+	l.admit(first)
+	for i := 0; i < maxPendingPerSource; i++ {
+		l.admit(&pendingConn{c: nilAddrConn{}, src: src})
+	}
+	if l.release(first) {
+		t.Fatal("an evicted connection was still released for serving")
+	}
+	other := &pendingConn{c: nilAddrConn{}, src: src}
+	l.admit(other)
+	if !l.release(other) {
+		t.Fatal("a pending connection was not released")
+	}
+}
+
+// Valid handshakes, silent connections, half preambles and abrupt closes all at once, so
+// that eviction races with handshake completion. Run with -race; a panic in the server or
+// a data race fails the test. The broker must still serve afterwards.
+func TestBrokerHandshakeEvictionHammer(t *testing.T) {
+	_, addr, tok, _ := startBroker(t, AllowList{"c GET up/*"})
+	var wg sync.WaitGroup
+	var ok atomic.Int64
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				c, err := net.DialTimeout("tcp", addr, time.Second)
+				if err != nil {
+					continue
+				}
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				io.WriteString(c, SessionPreamble(tok)+"GET http://up/v1/x HTTP/1.1\r\nHost: up\r\nConnection: close\r\n\r\n")
+				if resp, err := http.ReadResponse(bufio.NewReader(c), nil); err == nil {
+					if resp.StatusCode == 200 {
+						ok.Add(1)
+					}
+					resp.Body.Close()
+				}
+				c.Close()
+			}
+		}()
+	}
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			var held []net.Conn
+			for i := 0; i < 60; i++ {
+				c, err := net.DialTimeout("tcp", addr, time.Second)
+				if err != nil {
+					continue
+				}
+				switch (i + g) % 4 {
+				case 0: // silent
+					held = append(held, c)
+				case 1: // half a preamble, then hold
+					io.WriteString(c, "BB-SESSION "+tok[:8])
+					held = append(held, c)
+				case 2: // full preamble, then close before any request
+					io.WriteString(c, SessionPreamble(tok))
+					c.Close()
+				case 3: // connect and close at once
+					c.Close()
+				}
+			}
+			for _, c := range held {
+				c.Close()
+			}
+		}(g)
+	}
+	wg.Wait()
+	if code, _ := send(t, addr, SessionPreamble(tok), "GET", "http://up/v1/x", ""); code != 200 {
+		t.Fatalf("broker no longer serves after the hammer: %d", code)
+	}
+	t.Logf("valid requests that succeeded during the hammer: %d/90", ok.Load())
+}
+
+// Regression (CI windows-2025, run 46377169386): Close() could make Accept return
+// (nil, nil) before the accept loop recorded its error; net/http then served a nil
+// connection and panicked in (*conn).serve. Accept must always return a conn or an error.
+func TestSessionListenerAcceptAfterClose(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := newSessionListener(ln, "tok", NewBroker(nil))
+		l.Close()
+		c, err := l.Accept()
+		if c != nil || err == nil {
+			t.Fatalf("iteration %d: Accept after Close returned conn=%v err=%v", i, c, err)
+		}
+	}
+}
+
+// The same through the real server: shutting the broker down while clients connect must
+// not crash it.
+func TestBrokerCloseUnderLoad(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		b, addr, tok, _ := startBroker(t, AllowList{"c GET up/*"})
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+					io.WriteString(c, SessionPreamble(tok))
+					c.Close()
+				}
+			}()
+		}
+		b.Close()
+		wg.Wait()
 	}
 }

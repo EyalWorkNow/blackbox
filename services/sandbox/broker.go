@@ -355,22 +355,27 @@ func (l *sessionListener) admit(pc *pendingConn) []net.Conn {
 	return evicted
 }
 
-func (l *sessionListener) done1(pc *pendingConn) {
+// release removes pc from the pending table and reports whether it was still there. A
+// connection that was evicted (closed) concurrently is never handed to the HTTP server.
+func (l *sessionListener) release(pc *pendingConn) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i, p := range l.pending {
 		if p == pc {
 			l.pending = append(l.pending[:i], l.pending[i+1:]...)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (l *sessionListener) loop() {
 	for {
 		c, err := l.Listener.Accept()
 		if err != nil {
+			l.mu.Lock()
 			l.err = err
+			l.mu.Unlock()
 			l.once.Do(func() { close(l.done) })
 			return
 		}
@@ -386,9 +391,14 @@ func (l *sessionListener) loop() {
 			e.Close()
 		}
 		go func() {
-			defer l.done1(pc)
 			ok, err := l.check(c)
-			if err != nil {
+			// Leave the pending table before anything else: after this point eviction can
+			// no longer close the connection under the HTTP server.
+			stillPending := l.release(pc)
+			if err != nil || !stillPending {
+				if err == nil {
+					err = errors.New("evicted during handshake")
+				}
 				l.b.record(auditRecord{Event: "connection_denied", Detail: err.Error()})
 				c.Close()
 				return
@@ -402,12 +412,21 @@ func (l *sessionListener) loop() {
 	}
 }
 
+// Accept never returns (nil, nil): net/http would serve a nil connection and crash. When
+// the listener is closed before the accept loop has recorded its error, it reports
+// net.ErrClosed.
 func (l *sessionListener) Accept() (net.Conn, error) {
 	select {
 	case c := <-l.conns:
 		return c, nil
 	case <-l.done:
-		return nil, l.err
+		l.mu.Lock()
+		err := l.err
+		l.mu.Unlock()
+		if err == nil {
+			err = net.ErrClosed
+		}
+		return nil, err
 	}
 }
 
@@ -420,10 +439,32 @@ func (l *sessionListener) Close() error {
 // preambleConn replays bytes the bufio.Reader read past the preamble.
 type preambleConn struct {
 	net.Conn
-	r *bufio.Reader
+	r             *bufio.Reader
+	local, remote net.Addr // snapshotted at handshake: never nil, even after Close
 }
 
 func (c *preambleConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *preambleConn) LocalAddr() net.Addr        { return c.local }
+func (c *preambleConn) RemoteAddr() net.Addr       { return c.remote }
+
+// addrOr returns a, or a placeholder if a is nil (some platforms return nil for a closed
+// socket's address; net/http dereferences it).
+func addrOr(a net.Addr) net.Addr {
+	if a == nil || reflectNil(a) {
+		return &net.TCPAddr{}
+	}
+	return a
+}
+
+func reflectNil(a net.Addr) bool {
+	switch v := a.(type) {
+	case *net.TCPAddr:
+		return v == nil
+	case *net.UnixAddr:
+		return v == nil
+	}
+	return false
+}
 
 var errBadSession = errors.New("bad session preamble")
 
@@ -439,7 +480,7 @@ func (l *sessionListener) check(c net.Conn) (net.Conn, error) {
 	if !ok || subtle.ConstantTimeCompare(got, l.token) != 1 {
 		return nil, errBadSession
 	}
-	return &preambleConn{Conn: c, r: r}, nil
+	return &preambleConn{Conn: c, r: r, local: addrOr(c.LocalAddr()), remote: addrOr(c.RemoteAddr())}, nil
 }
 
 func deny(w http.ResponseWriter, code int, reason string) {

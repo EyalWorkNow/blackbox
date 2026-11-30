@@ -347,6 +347,54 @@ Each was applied, checked with `git diff --shortstat`, run, and reverted with `g
 | F8 | parent-directory permission check off | `parent world-writable: err=<nil>`, `parent group-writable: err=<nil>` |
 | F9 / F9b | agent / relay started by tag | `bbinit is not forced as the entrypoint of the checked image ID`, `images must be run by checked ID, never by tag` |
 
+## Broker crash found by CI after merging main (run 46377169386, go windows-2025)
+- **Symptom:** `panic: runtime error: invalid memory address or nil pointer dereference … net/http.(*conn).serve server.go:1954`.
+  It occurred 3 times in the unit tests and passed on re-run, so it is a race.
+- **Root cause, found with `-race -count=200`** (it reproduced on macOS too, with the same panic and a
+  DATA RACE report on `sessionListener.err`):
+  - `sessionListener.Close()` closed `done` before the accept loop had recorded its error.
+  - `Accept()` could therefore return `(nil, nil)`.
+  - `http.Server.Serve` treats that as a connection and starts `conn.serve` with a nil `rwc`.
+  - The tests that close a broker (`TestBrokerSourcesAllowlist`, …) hit this.
+  - A crashing broker is a denial of service.
+- **Fixes:**
+  - `Accept` returns `net.ErrClosed` when the error is not yet recorded, and `err` is read and written
+    under the mutex.
+  - Hardening of the round-3 path:
+    - a connection leaves the pending table atomically when its handshake ends;
+    - a connection evicted during the handshake is dropped instead of being handed to the server;
+    - `LocalAddr` and `RemoteAddr` are captured at handshake time and are never nil.
+- **Regression tests:**
+  - `TestSessionListenerAcceptAfterClose` (200 close/Accept iterations);
+  - `TestBrokerCloseUnderLoad`;
+  - `TestBrokerHandshakeEvictionHammer` (valid, silent, half-preamble and abrupt-close clients at once);
+  - `TestPreambleConnAddrsNeverNil`;
+  - `TestEvictedConnIsNotReleased`.
+- **Mutations:**
+
+  | # | Mutation | Result |
+  |---|---|---|
+  | G1 | `net.ErrClosed` fallback removed | `iteration 0: Accept after Close returned conn=<nil> err=<nil>` |
+  | G2 | `RemoteAddr` passes through the underlying conn | `remote address is nil after the handshake` |
+  | G3 | `release` always reports "still pending" | `an evicted connection was still released for serving` |
+- **Stress runs:**
+  - **Linux** (golang:1.27.4 container on the Colima kernel; `ip_local_port_range` 1024–65000 and
+    `tcp_tw_reuse=1`, set only in the container's network namespace):
+    ```
+    go test -race -count=200 ./services/sandbox -run "TestBroker|TestPreambleConn|TestEvictedConn|TestSessionListener"
+    ok  github.com/EyalWorkNow/blackbox/services/sandbox  70.500s
+    ```
+  - **macOS:** about 550 connections per iteration × 200 exhausts the ~16k ephemeral ports under
+    TIME_WAIT. Those failures (`can't assign requested address`, 502 `upstream_error`) are
+    environmental, so the macOS run is split:
+    ```
+    go test -race -count=200 … -run 'TestBroker(SessionPreamble|ServeGuards|StalledHandshake|AuthorizerQuery|NilAuthorizer|AuditBounded|SourcesAllowlist)|TestPreambleConn|TestEvictedConn|TestSessionListener'
+    ok  github.com/EyalWorkNow/blackbox/services/sandbox  14.027s
+    go test -race -count=20 … -run 'TestBrokerHandshakeEvictionHammer|TestBrokerHandshakeFlood|TestBrokerCloseUnderLoad'
+    ok  github.com/EyalWorkNow/blackbox/services/sandbox  10.705s
+    ```
+  - **Windows:** the test binary compiles for `GOOS=windows`. The Windows CI run is in the PR.
+
 ## Open findings and limits
 - **Shared Colima VM.** It mounts the user's home read-write and runs other containers. A kernel escape
   reaches them. A dedicated VM profile is needed (human decision: it creates a second VM).
