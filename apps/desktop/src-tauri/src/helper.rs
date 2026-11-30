@@ -541,6 +541,9 @@ pub struct CatalogAsset {
     pub id: String,
     pub name: String,
     pub classification: String,
+    /// The server's `can_open` when it sends one (false greys out Open).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_open: Option<bool>,
 }
 
 /// A tenant where the user may upload (owner/admin), with its active assets.
@@ -687,6 +690,7 @@ pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, Str
                         "(unnamed)".into()
                     },
                     classification: g("classification").into(),
+                    can_open: a.get("can_open").and_then(|v| v.as_bool()),
                 });
             }
         }

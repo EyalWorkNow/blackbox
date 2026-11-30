@@ -34,6 +34,8 @@ export interface CatalogAsset {
   id: string;
   name: string;
   classification: string;
+  /** From the server when present: false = this user cannot open it (Open greyed out). */
+  can_open?: boolean;
 }
 export interface CatalogTenant {
   tenant_id: string;
@@ -111,6 +113,15 @@ function openButton(actions: ViewActions, label: string): HTMLButtonElement {
   const b = el("button", "bb-button", label);
   b.type = "button";
   b.addEventListener("click", () => actions.pickFile());
+  return b;
+}
+
+function openLatest(t: CatalogTenant, a: CatalogAsset, actions: ViewActions): HTMLButtonElement {
+  const b = actionButton("Open latest", "open-" + a.id, () => actions.openRemote(t.tenant_id, a.id), t.role === "owner" || t.role === "admin");
+  if (a.can_open === false) {
+    b.disabled = true;
+    b.title = "You do not have access to open this document.";
+  }
   return b;
 }
 
@@ -244,7 +255,7 @@ export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant
         ...(t.role === "owner" || t.role === "admin"
           ? [actionButton("Upload new version…", "upload-" + a.id, () => actions.uploadDocument(t.tenant_id, a.id))]
           : []),
-        actionButton("Open latest", "open-" + a.id, () => actions.openRemote(t.tenant_id, a.id), t.role === "owner" || t.role === "admin"),
+        openLatest(t, a, actions),
       );
       list.appendChild(li);
     }

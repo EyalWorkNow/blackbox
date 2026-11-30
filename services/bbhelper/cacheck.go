@@ -37,6 +37,7 @@ type caResult struct {
 	Reason  string `json:"reason,omitempty"`
 	SHA256  string `json:"sha256,omitempty"`
 	Subject string `json:"subject,omitempty"`
+	cert    *x509.Certificate
 }
 
 func checkCA(path string, systemTrusted func(*x509.Certificate) bool) caResult {
@@ -72,5 +73,5 @@ func checkCA(path string, systemTrusted func(*x509.Certificate) bool) caResult {
 		return no("a publicly trusted root is not accepted; use your deployment's private CA")
 	}
 	sum := sha256.Sum256(c.Raw)
-	return caResult{OK: true, SHA256: hex.EncodeToString(sum[:]), Subject: c.Subject.String()}
+	return caResult{OK: true, SHA256: hex.EncodeToString(sum[:]), Subject: c.Subject.String(), cert: c}
 }

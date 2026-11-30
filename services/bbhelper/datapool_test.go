@@ -56,6 +56,10 @@ type mockAPI struct {
 	broken   bool   // GET /v1/assets fails (500) for the tenant c0c0…
 	stepUpRs int    // reserve answers with a step-up challenge this many times
 	hangUp   int    // PUTs whose connection is closed without an answer
+	lostAck  bool   // the first PUT is stored but its answer lost; later PUTs get 409
+	listSHA  string // GET versions: the sha256 listed for seq 3 ("" = the stored PUT's)
+	stall    bool   // download: send part of the body, then stop sending
+	trickle  bool   // download: send the body slowly but steadily
 	calls    []string
 }
 
@@ -100,8 +104,8 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Header.Get("X-BB-Tenant") == tB { // a guest: one shared document
-			_ = json.NewEncoder(w).Encode(map[string]any{"total": 1, "items": []map[string]string{
-				{"id": "f6f6f6f6-0000-4000-8000-00000000000f", "name": "Shared memo", "classification": "internal", "lifecycle": "active"}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"total": 1, "items": []map[string]any{
+				{"id": "f6f6f6f6-0000-4000-8000-00000000000f", "name": "Shared memo", "classification": "internal", "lifecycle": "active", "can_open": false}}})
 			return
 		}
 		if r.Header.Get("X-BB-Tenant") != tA {
@@ -119,6 +123,24 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 		m.stepUpRs--
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="mfa", max_age=300`)
 		w.WriteHeader(401)
+	case r.Method == "PUT" && r.URL.Path == "/v1/uploads/"+upID && m.lostAck:
+		if m.put != nil {
+			w.WriteHeader(409)
+			return
+		}
+		m.put, _ = io.ReadAll(r.Body)
+		if hj, ok := w.(http.Hijacker); ok {
+			c, _, _ := hj.Hijack()
+			_ = c.Close()
+		}
+	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA+"/versions":
+		sum := sha256.Sum256(m.put)
+		sha := hex.EncodeToString(sum[:])
+		if m.listSHA != "" {
+			sha = m.listSHA
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{
+			{"seq": 3, "size_bytes": len(m.put), "sha256": sha, "state": "available", "uploaded_at": "2026-11-30T00:00:00Z"}}})
 	case r.Method == "PUT" && r.URL.Path == "/v1/uploads/"+upID && m.hangUp > 0:
 		m.hangUp--
 		if hj, ok := w.(http.Hijacker); ok {
@@ -142,6 +164,24 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 		m.put, _ = io.ReadAll(r.Body)
 		m.putCT = r.Header.Get("Content-Type")
 		w.WriteHeader(201)
+	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA+"/versions/latest/content" && m.stall:
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte("PK"))
+		w.(http.Flusher).Flush()
+		m.mu.Unlock()
+		<-r.Context().Done()
+		m.mu.Lock()
+	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA+"/versions/latest/content" && m.trickle:
+		body := []byte("PK-container-bytes")
+		sum := sha256.Sum256(body)
+		w.Header().Set("X-BB-SHA256", hex.EncodeToString(sum[:]))
+		m.mu.Unlock()
+		for _, b := range body { // ~1.8 s in all, 100 ms between bytes
+			_, _ = w.Write([]byte{b})
+			w.(http.Flusher).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+		m.mu.Lock()
 	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA+"/versions/latest/content":
 		body := []byte("PK-container-bytes")
 		sum := sha256.Sum256(body)
@@ -204,6 +244,10 @@ func TestCatalogListsViewableActiveAssetsPerRole(t *testing.T) {
 	// A guest sees the documents shared with it (to open); an unknown role is dropped.
 	if ts[1].TenantID != tB || ts[1].Role != "guest" || len(ts[1].Assets) != 1 {
 		t.Fatalf("guest tenant: %+v", ts[1])
+	}
+	// The server's can_open passes through; absent stays absent (not "false").
+	if c := ts[1].Assets[0].CanOpen; c == nil || *c || ts[0].Assets[0].CanOpen != nil {
+		t.Fatalf("can_open: %+v %+v", ts[1].Assets[0], ts[0].Assets[0])
 	}
 	if len(m.proofErr) != 0 {
 		t.Fatalf("proofs: %v", m.proofErr)
@@ -411,5 +455,101 @@ func TestStepUpAtReserveAndPutHangUp(t *testing.T) {
 	m.put, m.hangUp = nil, 5
 	if _, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code == "" || m.put != nil {
 		t.Fatalf("persistent hang-up must fail: %s", code)
+	}
+}
+
+// A PUT whose answer was lost but which the server stored: the retry gets 409, the helper
+// finds its own digest in the version list and reports success, without uploading again.
+func TestPutRetryConflictConfirmsFromTheVersionList(t *testing.T) {
+	fakeTDF(t)
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	m.lostAck = true
+	res, code := uploadWith(t, m, testSession(t, m), pdfFile(t))
+	if code != "" || res.Result != "uploaded" || res.VersionSeq != 3 {
+		t.Fatalf("lost answer, stored version: %+v %s", res, code)
+	}
+	reserves := 0
+	for _, c := range m.calls {
+		if c == "POST /v1/assets/"+assetA+"/uploads" {
+			reserves++
+		}
+	}
+	if reserves != 1 {
+		t.Fatalf("must never re-reserve/re-upload automatically: %v", m.calls)
+	}
+	// The listed version is not ours (another digest): reported clearly, not as success.
+	m2 := newMockAPI(t, key)
+	m2.lostAck, m2.listSHA = true, strings.Repeat("ab", 32)
+	if res, code := uploadWith(t, m2, testSession(t, m2), pdfFile(t)); code != "UPLOAD_UNCONFIRMED" || res.Result == "uploaded" {
+		t.Fatalf("foreign digest must be UPLOAD_UNCONFIRMED: %+v %s", res, code)
+	}
+}
+
+// A transfer that stops making progress is aborted by the idle timeout although the overall
+// window is far away.
+func TestTransferAbortsWhenIdle(t *testing.T) {
+	ctx, done := transferCtx(context.Background(), time.Hour, 200*time.Millisecond)
+	defer done()
+	touch := ctx.Value(progressKey{}).(func())
+	for i := 0; i < 5; i++ { // progress keeps it alive past the idle span
+		time.Sleep(100 * time.Millisecond)
+		touch()
+	}
+	if ctx.Err() != nil {
+		t.Fatal("a progressing transfer must not be aborted")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("an idle transfer must be aborted")
+	}
+	// Integration: a download that stalls mid-body fails as a transport error.
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	m.stall = true
+	old := transferIdleFor
+	transferIdleFor = func() time.Duration { return 300 * time.Millisecond }
+	t.Cleanup(func() { transferIdleFor = old })
+	a := testSession(t, m).client(m.srv.URL)
+	a.hc = m.srv.Client()
+	a.hc.Timeout = time.Hour // only the idle timeout may end it
+	start := time.Now()
+	if _, code := download(context.Background(), a, tA, assetA); code == "" || time.Since(start) > 10*time.Second {
+		t.Fatalf("stalled download: code=%q after %s", code, time.Since(start))
+	}
+	// A slow download that keeps moving runs past the idle span (no total cap).
+	m.stall, m.trickle = false, true
+	if b, code := download(context.Background(), a, tA, assetA); code != "" || string(b) != "PK-container-bytes" {
+		t.Fatalf("slow but progressing download aborted: %q %s", b, code)
+	}
+}
+
+// The helper uses the CA file only while it is still the certificate the user confirmed
+// (BB_CA_SHA256 from the viewer); a replaced file is refused before any connection.
+func TestConfigRechecksTheConfirmedCA(t *testing.T) {
+	dir := t.TempDir()
+	mk := func() []byte {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "bb dev CA"}, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour),
+			IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		der, _ := x509.CreateCertificate(rand.Reader, tpl, tpl, &k.PublicKey, k)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	ca := filepath.Join(dir, "ca.pem")
+	_ = os.WriteFile(ca, mk(), 0o600)
+	good := checkCA(ca, func(*x509.Certificate) bool { return false }).SHA256
+	old := http.DefaultTransport.(*http.Transport).TLSClientConfig
+	t.Cleanup(func() { http.DefaultTransport.(*http.Transport).TLSClientConfig = old })
+	for k, v := range map[string]string{"BB_PLATFORM_URL": "https://p.example", "BB_TOKEN_ENDPOINT": "https://i.example/t", "BB_AUTH_ENDPOINT": "https://i.example/a",
+		"BB_CLIENT_ID": "c", "BB_CA_FILE": ca, "BB_AUDIT_LOG": filepath.Join(dir, "audit"), "BB_CA_SHA256": strings.ToUpper(good)} {
+		t.Setenv(k, v)
+	}
+	if _, err := config(); err != nil {
+		t.Fatalf("confirmed CA refused: %v", err)
+	}
+	_ = os.WriteFile(ca, mk(), 0o600) // replaced after confirmation
+	if _, err := config(); err == nil || !strings.Contains(err.Error(), "BB_CA_SHA256") {
+		t.Fatalf("a replaced CA file must be refused: %v", err)
 	}
 }

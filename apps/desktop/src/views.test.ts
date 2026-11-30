@@ -373,6 +373,24 @@ describe("Data Pool roles and CA refusal", () => {
   });
 });
 
+describe("catalog can_open", () => {
+  it("Open is greyed out only where the server says can_open: false", () => {
+    const T = "a1a1a1a1-0000-4000-8000-00000000000a";
+    renderCatalog(root, { tenants: [
+      { tenant_id: T, tenant_slug: "fund", role: "guest", assets: [
+        { id: "f6f6f6f6-0000-4000-8000-00000000000f", name: "Memo", classification: "internal", can_open: false },
+        { id: "c3c3c3c3-0000-4000-8000-00000000000c", name: "Deck", classification: "internal" },
+      ] },
+    ] }, actions);
+    const no = root.querySelector('[data-testid="open-f6f6f6f6-0000-4000-8000-00000000000f"]') as HTMLButtonElement;
+    const yes = root.querySelector('[data-testid="open-c3c3c3c3-0000-4000-8000-00000000000c"]') as HTMLButtonElement;
+    expect(no.disabled).toBe(true);
+    expect(yes.disabled).toBe(false);
+    no.click();
+    expect(actions.openRemote).not.toHaveBeenCalled();
+  });
+});
+
 describe("catalog notices", () => {
   it("a company that could not be listed shows a notice; others still render", () => {
     renderCatalog(root, { tenants: [

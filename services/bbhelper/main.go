@@ -20,6 +20,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -101,6 +102,21 @@ func config() (cfg, error) {
 		if err := devtls.RequireHTTPS(k, v); err != nil {
 			return c, usageError{err.Error()}
 		}
+	}
+	// The viewer passes the fingerprint of the CA the user confirmed; the file must still be
+	// exactly that certificate on every run (a replaced CA file is never used).
+	// The certificate that was checked is the one installed (no second read of the file).
+	if want := os.Getenv("BB_CA_SHA256"); want != "" {
+		got := checkCA(c.caFile, func(*x509.Certificate) bool { return false })
+		if !got.OK || !strings.EqualFold(got.SHA256, want) {
+			return c, usageError{"trust anchor changed since it was confirmed (BB_CA_SHA256 mismatch)"}
+		}
+		p := x509.NewCertPool()
+		p.AddCert(got.cert)
+		if err := devtls.InstallPool(p); err != nil {
+			return c, usageError{"trust anchor: " + err.Error()}
+		}
+		return c, nil
 	}
 	if err := devtls.InstallDefault(c.caFile); err != nil {
 		return c, usageError{"trust anchor: " + err.Error()}

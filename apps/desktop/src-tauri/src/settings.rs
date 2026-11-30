@@ -192,6 +192,10 @@ impl Settings {
         if !self.control_url.is_empty() {
             e.push(("BB_CONTROL_API".to_string(), self.control_url.clone()));
         }
+        // The helper re-checks the CA file against the fingerprint the user confirmed.
+        if !self.ca_sha256.is_empty() {
+            e.push(("BB_CA_SHA256".to_string(), self.ca_sha256.clone()));
+        }
         e
     }
 }
@@ -293,6 +297,12 @@ mod tests {
         assert_eq!(get("BB_CONTROL_API"), Some("https://localhost:18090"));
         assert_eq!(get("BB_KAS_ALLOWLIST"), Some("https://localhost:18100"));
         assert_eq!(get("BB_CLIENT_ID"), Some("bb-desktop"));
+        let fp = "ab".repeat(32);
+        assert_eq!(
+            get("BB_CA_SHA256"),
+            Some(fp.as_str()),
+            "the confirmed CA fingerprint must reach the helper"
+        );
     }
 
     #[test]

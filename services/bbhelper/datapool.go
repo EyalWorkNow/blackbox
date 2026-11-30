@@ -29,6 +29,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -53,7 +54,19 @@ const (
 	TDFContentType = "application/vnd.blackbox+tdf"
 	// errStepUp marks a 401 that demands a fresher/stronger authentication (RFC 9470).
 	codeStepUp = "STEP_UP_REQUIRED"
+	// codeConflict: the server refused the PUT as a conflict (409).
+	codeConflict = "CONFLICT"
+	// codeUnconfirmed: a retried PUT was refused and the version list does not show our
+	// upload as available; the user must check before uploading again (never automatic).
+	codeUnconfirmed = "UPLOAD_UNCONFIRMED"
+	// transferWindow bounds one upload/download overall (the server's transfer window);
+	// transferIdle aborts a transfer that makes no progress for this long.
+	transferWindow = 15 * time.Minute
+	transferIdle   = 60 * time.Second
 )
+
+// transferIdleFor is the idle timeout (a variable for tests).
+var transferIdleFor = func() time.Duration { return transferIdle }
 
 // apiClient talks to the control API as one user.
 type apiClient struct {
@@ -89,6 +102,9 @@ func (a *apiClient) do(ctx context.Context, method, target, tenant string, body 
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
+		if t, ok := ctx.Value(progressKey{}).(func()); ok {
+			rd = progressReader{rd, t}
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
@@ -135,6 +151,8 @@ func httpCode(resp *http.Response) string {
 		return errs.AuthRequired
 	case resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusNotFound:
 		return errs.AccessDenied
+	case resp.StatusCode == http.StatusConflict:
+		return codeConflict
 	case resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return errs.UnsupportedFormat
 	default:
@@ -249,6 +267,7 @@ type catalogAsset struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
 	Classification string `json:"classification"`
+	CanOpen        *bool  `json:"can_open,omitempty"` // passed through when the server sends it
 }
 
 type dpResult struct {
@@ -274,6 +293,7 @@ type apiAsset struct {
 	Name           string `json:"name"`
 	Classification string `json:"classification"`
 	Lifecycle      string `json:"lifecycle"`
+	CanOpen        *bool  `json:"can_open"`
 }
 
 // catalog lists every tenant of the user with the active assets it may see (GET /v1/assets
@@ -320,7 +340,7 @@ func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 			if !labelOK.MatchString(name) {
 				name = "(unnamed)"
 			}
-			t.Assets = append(t.Assets, catalogAsset{ID: as.ID, Name: name, Classification: as.Classification})
+			t.Assets = append(t.Assets, catalogAsset{ID: as.ID, Name: name, Classification: as.Classification, CanOpen: as.CanOpen})
 		}
 		out = append(out, t)
 	}
@@ -543,6 +563,15 @@ func upload(ctx context.Context, u *userSession, base, tenant, asset, file strin
 		// the connection: the client sees a transport error, not the answer. Retry the PUT
 		// once with a fresh proof; a step-up answer then arrives as a response.
 		code = putCiphertext(ctx, a, put, tenant, ct)
+		if code == codeConflict {
+			// The first PUT may have completed although its answer was lost: look for our
+			// version (same SHA-256, available). Never upload again automatically.
+			if confirmUploaded(ctx, a, tenant, asset, slot.VersionSeq, hex.EncodeToString(sum[:])) {
+				code = ""
+			} else {
+				code = codeUnconfirmed
+			}
+		}
 	}
 	if code == codeStepUp && !stepped {
 		// RFC 9470: the server wants a recent strong authentication; sign in again (same
@@ -573,8 +602,66 @@ func (u *userSession) stepUp(ctx context.Context) string {
 // lastChallenge keeps the WWW-Authenticate of the last step-up answer (one upload per process).
 var lastChallenge string
 
+type progressKey struct{}
+
+// progressReader reports every read (bytes moving) to touch.
+type progressReader struct {
+	r     io.Reader
+	touch func()
+}
+
+func (p progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.touch()
+	}
+	return n, err
+}
+
+// transferCtx bounds a transfer by the server's window overall and aborts it when no byte
+// moved for transferIdle (instead of a fixed total timeout that a slow link would hit).
+func transferCtx(parent context.Context, window, idle time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(parent, window)
+	var mu sync.Mutex
+	last := time.Now()
+	touch := func() { mu.Lock(); last = time.Now(); mu.Unlock() }
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(idle / 4)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				mu.Lock()
+				stalled := time.Since(last) > idle
+				mu.Unlock()
+				if stalled {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return context.WithValue(ctx, progressKey{}, touch), func() { close(stop); cancel() }
+}
+
+// transferClient is a copy without the client-wide timeout (the transfer context bounds it).
+func (a *apiClient) transferClient() *apiClient {
+	hc := *a.hc
+	hc.Timeout = 0
+	c := *a
+	c.hc = &hc
+	return &c
+}
+
 func putCiphertext(ctx context.Context, a *apiClient, target, tenant string, ct []byte) string {
-	resp, err := a.do(ctx, http.MethodPut, target, tenant, ct, TDFContentType)
+	ctx, done := transferCtx(ctx, transferWindow, transferIdleFor())
+	defer done()
+	resp, err := a.transferClient().do(ctx, http.MethodPut, target, tenant, ct, TDFContentType)
 	if err != nil {
 		return transportCode(err)
 	}
@@ -586,9 +673,32 @@ func putCiphertext(ctx context.Context, a *apiClient, target, tenant string, ct 
 	return code
 }
 
+// confirmUploaded reports whether the asset's version seq is available with exactly our
+// ciphertext digest.
+func confirmUploaded(ctx context.Context, a *apiClient, tenant, asset string, seq int64, sha string) bool {
+	var vs struct {
+		Items []struct {
+			Seq    int64  `json:"seq"`
+			SHA256 string `json:"sha256"`
+			State  string `json:"state"`
+		} `json:"items"`
+	}
+	if a.getJSON(ctx, "/v1/assets/"+asset+"/versions", tenant, &vs) != "" {
+		return false
+	}
+	for _, v := range vs.Items {
+		if v.Seq == seq && strings.EqualFold(v.SHA256, sha) && v.State == "available" {
+			return true
+		}
+	}
+	return false
+}
+
 // download fetches the latest version's .blackbox container into memory.
 func download(ctx context.Context, a *apiClient, tenant, asset string) ([]byte, string) {
-	resp, err := a.do(ctx, http.MethodGet, a.base+"/v1/assets/"+asset+"/versions/latest/content", tenant, nil, "")
+	ctx, done := transferCtx(ctx, transferWindow, transferIdleFor())
+	defer done()
+	resp, err := a.transferClient().do(ctx, http.MethodGet, a.base+"/v1/assets/"+asset+"/versions/latest/content", tenant, nil, "")
 	if err != nil {
 		return nil, transportCode(err)
 	}
@@ -600,7 +710,11 @@ func download(ctx context.Context, a *apiClient, tenant, asset string) ([]byte, 
 	if len(want) != 64 {
 		return nil, errs.DependencyUnavailable // the server states the container's digest; no digest, no open
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxDownload+1))
+	var body io.Reader = resp.Body
+	if t, ok := ctx.Value(progressKey{}).(func()); ok {
+		body = progressReader{body, t}
+	}
+	b, err := io.ReadAll(io.LimitReader(body, maxDownload+1))
 	if err != nil {
 		return nil, errs.DependencyUnavailable
 	}

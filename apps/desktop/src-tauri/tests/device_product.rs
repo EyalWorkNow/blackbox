@@ -280,6 +280,9 @@ fn data_pool_catalog_upload_and_remote_open() {
     // Every role is listed (members/guests open; owners/admins also upload).
     assert_eq!(tenants.len(), 3);
     assert_eq!(tenants[1].role, "member");
+    // The server's can_open passes through (false greys out Open); absent stays absent.
+    assert_eq!(tenants[1].assets[0].can_open, Some(false));
+    assert_eq!(tenants[0].assets[0].can_open, None);
     // One company that could not be listed carries a notice; the others are unaffected.
     assert_eq!(tenants[2].notice, "DEPENDENCY_UNAVAILABLE");
     assert!(tenants[0].notice.is_empty() && tenants[2].assets.is_empty());
