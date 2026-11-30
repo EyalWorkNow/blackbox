@@ -7,14 +7,15 @@
 | One migrator at a time | `pg_advisory_lock(727274)` | — |
 | Each file atomic | one transaction per file | — |
 | Applied files cannot change | SHA-256 per file in `public.bb_schema_migrations`; mismatch → error | isolation test (`sha256='tampered'`) |
-| **New:** lexical order is enforced | a pending file that sorts before the newest applied one is refused ("out of order") | `TestMigrateOrderingGuards` |
+| **New:** order is enforced within each hundred-block | a pending file that sorts before the newest applied file of its own block is refused ("out of order") | `TestMigrateOrderingGuards`, `TestMigrationBlock` |
 | **New:** old binary on a newer schema is refused | a database row the binary does not embed → `ErrSchemaNewer` | `TestMigrateOrderingGuards` |
 | Runtime grants refreshed | `GrantApp` after every migration | existing suites |
 
-Naming: `NNNN_description.sql`, strictly increasing; ranges in use: `0001–0099` core, `0100–0199` data pool,
-`0200–` supervisor. Because ordering is lexical across ranges, **a new core migration (`0009_…`) added after
-`0200_…` is applied would now be refused** — new migrations must take a number above the newest applied file
-(today: ≥ `0201`). This is intentional: out-of-order DDL against a live schema is not reviewed anywhere.
+Naming: `NNNN_description.sql`. Numbers are allocated per area in hundred-blocks (`0000–0099` core,
+`0100–0199` data pool, `0200–0299` supervisor/vault), with reservations in
+`docs/work/integration-registry.md` §2 (e.g. 0009–0011, 0104–0109, 0201–0205). A file may land in a lower block
+after a higher block is applied (0009 after 0200 is fine), but never below the newest applied file of its own
+block (0005 after 0008 is refused): out-of-order DDL within one area is not reviewed anywhere.
 Migrations are forward-only (no down migrations).
 
 ## Application upgrade (N → N+1)

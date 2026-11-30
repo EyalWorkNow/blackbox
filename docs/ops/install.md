@@ -22,7 +22,16 @@ Undocumented dependencies found by the clean-environment test (now listed above)
 dump a PostgreSQL 18 server); `ca-certificates` (a bare `debian:bookworm` has none, so `curl https://` fails).
 Details and raw output: `docs/work/evidence/OPS.md`.
 
-## dev-demo installation (tested)
+## One command: complete development demonstration environment
+```
+make demo-up      # stack + ledger + reconciler + control in the background; waits for /v1/readyz 200;
+                  # seeds synthetic tenants acme-demo / globex-demo and test identities (Keycloak users)
+make demo-down    # stops it and removes containers + volumes (DEMO_PURGE=1 also deletes generated dev secrets)
+DEMO_WITH_ENT=1 make demo-up   # also the enterprise slice (make ent-up) — not exercised by workstream E
+```
+Synthetic data only; passwords/TOTP secrets are random per install (`infra/dev/datapool/secrets/users.env`).
+
+## dev-demo installation, step by step (tested)
 ```
 git clone https://github.com/EyalWorkNow/blackbox && cd blackbox
 make build && make smoke                     # binary refuses unsafe config, serves /v1/healthz

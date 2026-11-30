@@ -88,3 +88,11 @@ clean:
 
 # Enterprise slice targets (ent-up, ent-down, ent-build, ent-demo, ent-mutation)
 include infra/dev/opentdf/ent.mk
+
+# Complete DEV demonstration environment (deploy/dev-demo/demo.sh): synthetic data and identities only.
+.PHONY: demo-up demo-down
+demo-up:
+	bash deploy/dev-demo/demo.sh up
+
+demo-down:
+	bash deploy/dev-demo/demo.sh down

@@ -77,7 +77,7 @@ func main() {
 		}
 		defer closeFn()
 		extra = append(extra, svc.Register)
-		ops.Checks = poolChecks(svc, cfg.Env)
+		ops.Checks = poolChecks(svc, cfg.Env, nil) // F-anchor: pass the wired anchor here
 	}
 	if cfg.OpsListenAddr != "" {
 		osrv := &http.Server{Addr: cfg.OpsListenAddr, Handler: ops.OpsHandler(), ReadHeaderTimeout: 5 * time.Second,

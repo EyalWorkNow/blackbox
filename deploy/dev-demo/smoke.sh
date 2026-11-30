@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # dev-demo acceptance run (deploy/dev-demo/README.md §Acceptance). DEV ONLY, loopback only.
 # Brings up infra/dev/datapool under its own name/ports, then checks, in order:
+#   A0 make demo-up (demo.sh up): readiness reached, synthetic tenants seeded
 #   A1 control config check passes (up.sh runs it before starting the server)
 #   A2 GET /v1/healthz 200 {"status":"ok"}
 #   A3 GET /v1/readyz 200 with database, ledger, authz_ready = ok (after the first reconcile)
@@ -16,27 +17,25 @@ pool="$root/infra/dev/datapool"
 export BB_POOL_NAME=${BB_POOL_NAME:-bb-demo} BB_POOL_PG_PORT=${BB_POOL_PG_PORT:-18210} BB_POOL_KC_PORT=${BB_POOL_KC_PORT:-18220}
 export BB_POOL_API_PORT=${BB_POOL_API_PORT:-18230} BB_POOL_OPS_PORT=${BB_POOL_OPS_PORT:-18231}
 api=http://127.0.0.1:$BB_POOL_API_PORT ops=http://127.0.0.1:$BB_POOL_OPS_PORT
-work=${BB_DEMO_WORK:-$(mktemp -d)}   # BB_DEMO_WORK: keep logs (up.log, backup.log, restore.log) there
+work=${BB_DEMO_WORK:-$(mktemp -d)}   # BB_DEMO_WORK: keep logs there
 mkdir -p "$work" && rm -rf "$work/backup"
-log=$work/up.log
+state="$pool/secrets/demo-$BB_POOL_NAME"
+log=$state/up.log
 ok() { echo "PASS $*"; }
 die() { echo "FAIL $*"; echo "--- up.sh log (tail)"; tail -30 "$log" || true; exit 1; }
 teardown() {
   set +e
-  [ -n "${up_pid:-}" ] && { pkill -P "$up_pid" 2>/dev/null; kill "$up_pid" 2>/dev/null; wait "$up_pid" 2>/dev/null; }
-  (cd "$pool" && docker compose down -v --remove-orphans >/dev/null 2>&1)
+  cp "$log" "$work/up.log" 2>/dev/null
+  bash "$here/demo.sh" down >"$work/down.log" 2>&1
   left=$(docker ps -aq --filter "name=^${BB_POOL_NAME}-"; docker volume ls -q --filter "name=^${BB_POOL_NAME}_")
-  [ -z "$left" ] && echo "PASS A7 teardown: no containers/volumes left for $BB_POOL_NAME" || echo "FAIL A7 left: $left"
+  [ -z "$left" ] && echo "PASS A7 teardown (make demo-down): no containers/volumes left for $BB_POOL_NAME" || echo "FAIL A7 left: $left"
   [ -n "${BB_DEMO_WORK:-}" ] || rm -rf "$work"
 }
 trap teardown EXIT
-bash "$pool/up.sh" >"$log" 2>&1 &
-up_pid=$!
-for _ in $(seq 600); do
-  kill -0 $up_pid 2>/dev/null || die "up.sh exited"
-  curl -fsS -o /dev/null "$api/v1/healthz" 2>/dev/null && break
-  sleep 1
-done
+# A0: the one-command demo environment (make demo-up): stack up, /v1/readyz 200, synthetic data seeded.
+bash "$here/demo.sh" up >"$work/demo-up.log" 2>&1 || { cat "$work/demo-up.log"; die "A0 demo-up"; }
+grep -q '^demo-up OK' "$work/demo-up.log" || die "A0 demo-up"
+ok "A0 make demo-up: $(grep -c '^tenant ' "$state/tenants.txt") synthetic tenants seeded ($(cut -d' ' -f1,2 "$state/tenants.txt" | tr '\n' ' '))"
 grep -q '^config OK: env=dev' "$log" || die "A1 config check"
 ok "A1 $(grep '^config OK' "$log")"
 [ "$(curl -fsS "$api/v1/healthz")" = '{"status":"ok"}' ] || die "A2 healthz"

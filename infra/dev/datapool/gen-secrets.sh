@@ -25,4 +25,4 @@ for k in BB_LEDGER_OWNER_PASSWORD BB_LEDGER_WRITER_PASSWORD BB_LEDGER_READER_PAS
 done
 [ -f secrets/scope.key ] || openssl rand -hex 32 >secrets/scope.key
 [ -f secrets/ledger.key ] || openssl rand -hex 32 >secrets/ledger.key
-chmod 600 secrets/*
+find secrets -maxdepth 1 -type f -exec chmod 600 {} +   # files only (demo state dirs live here too)

@@ -16,8 +16,9 @@ Never expose it beyond 127.0.0.1 and never load real data into it.
 
 ## Install / start / stop
 ```
-infra/dev/datapool/up.sh                 # foreground; Ctrl-C stops control and the reconciler
-(cd infra/dev/datapool && docker compose down -v)   # remove containers + data
+make demo-up        # one command: background stack, waits for /v1/readyz 200, seeds synthetic tenants + users
+make demo-down      # stop and remove containers + volumes (DEMO_PURGE=1: also generated dev secrets)
+infra/dev/datapool/up.sh                 # alternative: foreground; Ctrl-C stops control and the reconciler
 ```
 Provision a tenant: `infra/dev/datapool/provision.sh tenant <slug> acme-admin`.
 
@@ -29,15 +30,16 @@ ordering + checksum guards), restarts the reconciler. A schema newer than the bi
 ## Acceptance criteria (all automated in `smoke.sh`)
 | # | Criterion |
 |---|---|
+| A0 | `make demo-up` (deploy/dev-demo/demo.sh up) reaches readiness and seeds the synthetic tenants `acme-demo`, `globex-demo` |
 | A1 | `control config check` passes with the demo configuration |
 | A2 | `GET /v1/healthz` → 200 `{"status":"ok"}` |
 | A3 | `GET /v1/readyz` → 200 with `database`, `ledger`, `authz_ready` = ok (after the first reconcile) |
 | A4 | `GET /metrics` on the ops port has `bb_ready 1`; `/metrics` is 404 on the API port |
 | A5 | unauthenticated `GET /v1/me` → 401 `AUTH_REQUIRED` (standard error shape) |
 | A6 | `infra/ops/backup.sh` of `bb_pool` + `bb_ledger` and `restore.sh` into a new database succeed, checksums verified |
-| A7 | teardown leaves no containers or volumes of the stack |
+| A7 | `make demo-down` leaves no containers or volumes of the stack |
 ```
-BB_POOL_NAME=bb-demo deploy/dev-demo/smoke.sh       # PASS A1..A7, exit 0
+BB_POOL_NAME=bb-demo deploy/dev-demo/smoke.sh       # PASS A0..A7, exit 0
 ```
 
 ## Troubleshooting

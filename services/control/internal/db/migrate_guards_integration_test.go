@@ -10,7 +10,10 @@ import (
 )
 
 // OPS (upgrade/rollback): Migrate refuses a database migrated by a newer
-// binary and refuses to apply a pending migration out of order.
+// binary and refuses to apply a pending migration out of order within its
+// hundred-block (0005 pending while 0008 is applied). A pending file of a
+// LOWER block than an applied one (e.g. 0009 after 0200) is allowed: the
+// integration registry reserves such numbers.
 func TestMigrateOrderingGuards(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
@@ -37,7 +40,7 @@ func TestMigrateOrderingGuards(t *testing.T) {
 	exec(`DELETE FROM public.bb_schema_migrations WHERE name = 'migrations/9999_from_a_newer_release.sql'`)
 
 	var sum string
-	if err := c.QueryRow(ctx, `DELETE FROM public.bb_schema_migrations WHERE name = 'migrations/0008_lookup_subject.sql' RETURNING sha256`).Scan(&sum); err != nil {
+	if err := c.QueryRow(ctx, `DELETE FROM public.bb_schema_migrations WHERE name = 'migrations/0005_purge_scheduler.sql' RETURNING sha256`).Scan(&sum); err != nil {
 		t.Fatal(err)
 	}
 	err = Migrate(ctx, c.Conn())
@@ -45,7 +48,7 @@ func TestMigrateOrderingGuards(t *testing.T) {
 		t.Fatalf("out-of-order pending migration: %v", err)
 	}
 	t.Logf("out of order: %v", err)
-	if _, err := c.Exec(ctx, `INSERT INTO public.bb_schema_migrations(name, sha256) VALUES ('migrations/0008_lookup_subject.sql', $1)`, sum); err != nil {
+	if _, err := c.Exec(ctx, `INSERT INTO public.bb_schema_migrations(name, sha256) VALUES ('migrations/0005_purge_scheduler.sql', $1)`, sum); err != nil {
 		t.Fatal(err)
 	}
 	if err := Migrate(ctx, c.Conn()); err != nil {

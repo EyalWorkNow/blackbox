@@ -43,7 +43,7 @@ OpenTDF patents and BSL notes: `docs/legal/`. This is an aid, not legal clearanc
 |---|---|---|
 | Go (root module) | `govulncheck` (`make vuln`) | CI `go` job (existing) |
 | Desktop Rust | `cargo audit` 0.22.2 | CI `desktop-linux` (existing) |
-| `crates/e2ee-proto` | `cargo audit` 0.22.2 | **added**: CI `supply-chain` |
+| `crates/e2ee-proto` | `cargo audit` 0.22.2 | **added**: CI `supply-chain`. **First run FAILS (real finding OPS-S5):** RUSTSEC-2026-0387 `crypto-bigint` 0.5.5 (timing variability; fix ≥ 0.7.6) and RUSTSEC-2026-0620 `curve25519-dalek` 4.1.3 (AVX-512 backend scalar-mult bug; fix ≥ 5.1.0). Not fixed here: major-version bumps of the E2EE crypto stack belong to the E2EE track, and the dalek fix is 1 day old (14-day rule). The job stays red; it is not in `ci-ok` |
 | Desktop npm | `npm audit --package-lock-only --audit-level=high` | **added**: CI `supply-chain` (local: 0 vulnerabilities) |
 | `services/bbhelper` Go module (desktop helper + KAS gateway) | `govulncheck` v1.10.0 (same version as the root `tool`) | **added**: CI `supply-chain`. It found 5 reachable `golang.org/x/net` v0.58.0 HTTP/2 advisories (GO-2026-6617, -6612, -6611, -6610, -6603; fixed in v0.60.0, released 2026-10-08). **Fixed here** by bumping `golang.org/x/net` to v0.60.0 (+ `x/crypto` v0.57.0, `x/sys` v0.48.0, `x/text` v0.42.0, all ≥ 14 days old); rescan: "Your code is affected by 0 vulnerabilities" |
 | Container images | no image scanner (Trivy/Grype) | gap OPS-S2 |

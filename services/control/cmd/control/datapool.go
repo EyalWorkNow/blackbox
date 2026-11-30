@@ -230,14 +230,26 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 	}
 }
 
+// AnchorStatus is the rollback-anchor health the readiness check consumes
+// (ADR-0010). Status returns nil while a fresh, verified checkpoint covers the
+// ledger head. The implementation comes from the anchor wiring workstream
+// (F-anchor); until it is wired, poolChecks gets nil.
+type AnchorStatus interface {
+	Status(ctx context.Context) error
+}
+
 // poolChecks are the readiness checks of a data-pool server: both databases
 // reachable and the authorization state reconciled with the ledger (the same
-// pool.authz_ready() every request checks). The rollback anchor is not wired
-// into `control`: informational in dev, a failing check everywhere else.
-func poolChecks(svc *pool.Service, env config.Env) []Check {
-	anchor := Check{Name: "rollback_anchor", Info: "disabled-dev-only"}
-	if env != config.EnvDev {
-		anchor = Check{Name: "rollback_anchor", Run: func(context.Context) error {
+// pool.authz_ready() every request checks), plus the rollback anchor. With no
+// anchor (nil): informational "disabled-dev-only" in dev, a failing check
+// everywhere else.
+func poolChecks(svc *pool.Service, env config.Env, anchor AnchorStatus) []Check {
+	ac := Check{Name: "rollback_anchor", Info: "disabled-dev-only"}
+	switch {
+	case anchor != nil:
+		ac = Check{Name: "rollback_anchor", Run: anchor.Status}
+	case env != config.EnvDev:
+		ac = Check{Name: "rollback_anchor", Run: func(context.Context) error {
 			return errors.New("rollback anchor not wired into control (ADR-0010)")
 		}}
 	}
@@ -254,6 +266,6 @@ func poolChecks(svc *pool.Service, env config.Env) []Check {
 			}
 			return nil
 		}},
-		anchor,
+		ac,
 	}
 }

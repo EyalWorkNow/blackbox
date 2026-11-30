@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -43,13 +44,20 @@ func TestReadyzReflectsDependencies(t *testing.T) {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)) // check errors are logged, never returned
 	slow := time.Minute                                  // shared, heavily loaded test hosts; production uses the 5 s default
-	dev := &Ops{Log: log, Checks: poolChecks(e.svc, config.EnvDev), Timeout: slow}
+	dev := &Ops{Log: log, Checks: poolChecks(e.svc, config.EnvDev, nil), Timeout: slow}
 	if code, c := get(dev); code != 200 || c["authz_ready"] != "ok" || c["database"] != "ok" || c["ledger"] != "ok" || c["rollback_anchor"] != "disabled-dev-only" {
 		t.Fatalf("reconciled dev server must be ready: %d %v", code, c)
 	}
 	// Outside dev the unwired anchor keeps the server out of rotation.
-	if code, c := get(&Ops{Log: log, Checks: poolChecks(e.svc, config.EnvProd), Timeout: slow}); code != 503 || c["rollback_anchor"] != "fail" || c["authz_ready"] != "ok" {
+	if code, c := get(&Ops{Log: log, Checks: poolChecks(e.svc, config.EnvProd, nil), Timeout: slow}); code != 503 || c["rollback_anchor"] != "fail" || c["authz_ready"] != "ok" {
 		t.Fatalf("prod without anchor must not be ready: %d %v", code, c)
+	}
+	// A wired anchor decides the anchor check in every environment.
+	if code, c := get(&Ops{Log: log, Checks: poolChecks(e.svc, config.EnvProd, stubAnchor{nil}), Timeout: slow}); code != 200 || c["rollback_anchor"] != "ok" {
+		t.Fatalf("prod with a healthy anchor must be ready: %d %v", code, c)
+	}
+	if code, c := get(&Ops{Log: log, Checks: poolChecks(e.svc, config.EnvDev, stubAnchor{errors.New("rolled back")}), Timeout: slow}); code != 503 || c["rollback_anchor"] != "fail" {
+		t.Fatalf("anchor failure must make dev not ready too: %d %v", code, c)
 	}
 	// Stale authorization state: not ready, exactly when requests fail closed.
 	if _, err := e.owner.Exec(ctx, `UPDATE bb.authz_state SET reconciled_at = now() - interval '2 hours'`); err != nil {
@@ -68,7 +76,7 @@ func TestReadyzReflectsDependencies(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer down.Close()
-	checks := poolChecks(e.svc, config.EnvDev)
+	checks := poolChecks(e.svc, config.EnvDev, nil)
 	for i := range checks {
 		if checks[i].Name == "ledger" {
 			checks[i].Run = down.Ping
@@ -78,3 +86,7 @@ func TestReadyzReflectsDependencies(t *testing.T) {
 		t.Fatalf("ledger down must be not ready: %d %v", code, c)
 	}
 }
+
+type stubAnchor struct{ err error }
+
+func (s stubAnchor) Status(context.Context) error { return s.err }

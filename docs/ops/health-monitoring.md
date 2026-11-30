@@ -15,12 +15,15 @@ Readiness checks of a data-pool server (`poolChecks`):
 | `database` | `bb_app` pool ping | every request fails |
 | `ledger` | ledger writer pool ping | tracked changes and decisions fail closed |
 | `authz_ready` | `pool.authz_ready()` true: reconciled with the ledger within `max_staleness` (60 s default) AND same database fingerprint | every pool request returns `DEPENDENCY_UNAVAILABLE` (fail closed) |
-| `rollback_anchor` | dev: informational `disabled-dev-only`; staging/prod: **always fails** (anchor not wired into `control`) | a non-dev server never reports ready (deliberate; open finding OPS-F1) |
+| `rollback_anchor` | when an `AnchorStatus` is wired (interface in `cmd/control/datapool.go`, implementation from the F-anchor workstream): its `Status(ctx)`; without one: dev informational `disabled-dev-only`, staging/prod **always fails** | a non-dev server never reports ready until the anchor is wired (deliberate; OPS-F1) |
+
+`/v1/healthz` stays liveness-only and does not call the anchor (a failing anchor must take an instance out of
+rotation, not get it restarted).
 
 Check errors are logged (`readiness check failed`, with the check name) and never returned to the client.
 Each check has a 5 s timeout. Tests: `TestReadyz` (unit, includes "no error detail leaks"),
 `TestReadyzReflectsDependencies` (integration: real PostgreSQL + ledger; stale authz state → 503, reconcile → 200,
-ledger unreachable → 503, prod without anchor → 503).
+ledger unreachable → 503, prod without anchor → 503, a wired healthy anchor → 200 in prod, a failing anchor → 503 in dev).
 
 Probe script: `infra/ops/healthcheck.sh <api-url> [ops-url]` — exit 0 ready, 1 live-not-ready, 2 not live.
 
