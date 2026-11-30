@@ -309,6 +309,50 @@ ok  	github.com/EyalWorkNow/blackbox/services/control/internal/db	24.773s
 Real binary: `make smoke` → `smoke OK` (incl. the 3 startup refusals); `healthcheck.sh` against `control` (dev, ops listener)
 → `readyz 200 {"status":"ready","checks":{}}`, `bb_ready 1`, exit 0; `GET /v1/readyz` on the API port → 404.
 
+## Round 3 (owner directive 2026-11-30): merge of main (#30/#33/#35), RUSTSEC-2026-0620 scoped exception, owner setup doc
+- Merged origin/main f8ab080. Conflicts resolved by keeping main's command dispatcher, anchor wiring (`anchorwire`) and
+  datapool stack (`BB_POOL_PORT_BASE`), then re-applying: `control config check`, startup `config.Safety` (now the shared
+  rule: only exactly `dev`/`test` is development), ops listener; `/readyz` `rollback_anchor` now reports the wired reader
+  Anchor through `checkpoint.Anchor.Status()` (no WORM/ledger access per probe); `config check` also runs
+  `anchorwire.Load(Reader)`; Safety covers `BLACKBOX_LEDGER_STATE_KEY_FILE` and `BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE`.
+- Isolation of `crates/e2ee-proto` (static, from the committed manifests/locks):
+```
+== Cargo manifests: apps/desktop/src-tauri/{Cargo.toml,Cargo.lock}, crates/e2ee-proto/{Cargo.toml,Cargo.lock} (no root workspace)
+== path/git deps in apps/desktop/src-tauri/Cargo.toml: (none)
+== e2ee-proto|snow|curve25519-dalek|x25519-dalek in apps/desktop/src-tauri/Cargo.lock: (none)
+== references to crates/e2ee-proto outside the crate: .github/workflows/ci.yml (SBOM + audit steps only)
+```
+  `cargo tree` was not run for the desktop crate (no local Rust toolchain; a container run would fetch the full Tauri
+  dependency set on a loaded host); the lock file is the complete resolved package set, so the check above is
+  equivalent, and `cargo-audit-scoped.sh` repeats it on every CI run.
+- curve25519-dalek 5.1.0: crates.io `created_at 2026-11-29T06:38:12Z`, not yanked → eligible 2026-12-13. snow: latest
+  release 0.10.0 (2025-07-19); its Cargo.toml (release and main branch) pins `curve25519-dalek = "4.1.3"` → cannot use 5.x.
+- Scoped, expiring exception tests (`infra/ops/test-cargo-audit-scoped.sh`, stubbed `cargo audit`):
+```
+PASS before expiry: ignore passed, isolation checked
+PASS before expiry: isolation line
+PASS on expiry day still active
+PASS after expiry fails
+PASS after expiry exit 1
+PASS desktop: audit runs
+PASS desktop: exit 0
+PASS desktop audited with no ignores
+PASS exception for desktop refused
+PASS exception for desktop exit 1
+PASS prototype inside a shipped lock refuses the exception
+PASS isolation broken exit 1
+```
+  Mutations: A1 expiry check removed → KILLED ("after expiry fails"); A2 exception allowed for any dir → KILLED
+  ("exception for desktop refused"); A3 isolation check removed → SURVIVED on the first run (no test placed the
+  prototype in a shipped lock) → test added → KILLED.
+- Integration after the merge (PG 18.7 + RustFS, `IT=bb-e2-it`): `--- PASS: TestDataPoolE2E (12.63s)`,
+  `--- PASS: TestReadyzReflectsDependencies`, `--- PASS: TestMigrateRefusesPrivilegedOwner`, `--- PASS: TestMigrateOrderingGuards`
+  ("0005 … sorts before the applied migrations/0009_membership_ledger.sql of the same block"), `--- PASS: TestOpsBackupRestoreDrill`
+  ("no resurrection: …"), `rc=0`. `make lint`, `go test ./...`, `make smoke` green.
+- `docs/ops/github-owner-setup.md`: click-paths + `gh api` commands for branch protection, required checks (and the
+  criterion for `supply-chain`), CODEOWNERS, `desktop-v*` tag ruleset, `desktop-release` environment, signing secrets,
+  secret scanning/push protection, Actions defaults. No setting was changed by any agent.
+
 ## Files changed outside docs
 - `services/control/cmd/control/{ops.go,configcheck.go,main.go,datapool.go}`, `internal/config/config.go`, `internal/db/db.go`
 - `packages/contracts/openapi.yaml`: `/readyz` + `Readiness` schema (contract test covers it)
