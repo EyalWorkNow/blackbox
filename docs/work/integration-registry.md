@@ -78,7 +78,7 @@ and the catalog tripwire test in the same PR.
 - gateway: `BBKASGW_*`. desktop/helper: `BB_*` (AUTH_ENDPOINT, TOKEN_ENDPOINT, CLIENT_ID, KAS_URL, PLATFORM_URL, CA_FILE,
   CONTROL_URL, LOGIN_NONCE, SESSION). sandbox: `BB_PROXY_SOCK`, `BB_SESSION`, `BBINIT_REPORT`.
 - Known inconsistency: three prefixes (BLACKBOX_, BBKD_, BB_). Do not add a fourth; E (ops) documents the full table with
-  required/optional, defaults and production constraints. `*_ENV`/`BLACKBOX_ENV=production` must refuse dev escape hatches
+  required/optional, defaults and production constraints. `*_ENV`/`BLACKBOX_ENV` other than `dev`/`test` (canonical production value: `prod`) must refuse dev escape hatches
   (`*_ROLLBACK_ANCHOR=disabled-dev-only`, AllowInsecureTransport).
 - Test-only variables (`BLACKBOX_TEST_*`, `BB_*_PASSWORD`, `BB_TENANT_*`, `BB_RL_*`) must never be read by product code paths.
 

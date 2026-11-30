@@ -52,8 +52,8 @@ func run() error {
 		return fmt.Errorf("bad BLACKBOX_IDISSUER_BROKER_UID")
 	}
 	allowSame := env("ALLOW_SAME_UID") == "dev-only"
-	if allowSame && os.Getenv("BLACKBOX_ENV") == "production" {
-		return fmt.Errorf("BLACKBOX_IDISSUER_ALLOW_SAME_UID is refused in production")
+	if allowSame && !devOrTest(os.Getenv("BLACKBOX_ENV")) {
+		return fmt.Errorf("BLACKBOX_IDISSUER_ALLOW_SAME_UID is accepted only when BLACKBOX_ENV is dev or test")
 	}
 	if err := brokerauth.CheckBrokerUID(uid, os.Getuid(), allowSame); err != nil {
 		return err
@@ -114,3 +114,8 @@ func run() error {
 	}
 	return nil
 }
+
+// devOrTest is the fail-safe environment test for dev-only escape hatches: any
+// value other than exactly "dev" or "test" (unset, "prod", "production", typos)
+// is treated as production.
+func devOrTest(v string) bool { return v == "dev" || v == "test" }
