@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -107,7 +108,10 @@ func PrepareTempDir(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("BLACKBOX_UPLOAD_TMP_DIR: %w", err)
 	}
-	if !fi.IsDir() || fi.Mode().Perm()&0o077 != 0 {
+	// Windows has no POSIX mode bits (Go reports 0777 for every directory; access is ACL-based), so the 0700
+	// check applies outside Windows only — the same rule as config.CheckFileSafety. The control service is
+	// deployed on Linux; an ACL check for a Windows deployment is not implemented.
+	if !fi.IsDir() || runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		return "", errors.New("BLACKBOX_UPLOAD_TMP_DIR must be a directory with mode 0700")
 	}
 	for _, pat := range []string{"bb-upload-*", "bb-download-*"} {

@@ -3,6 +3,7 @@ package pool
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -11,7 +12,7 @@ func TestPrepareTempDir(t *testing.T) {
 	if err := os.Chmod(d, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PrepareTempDir(d); err == nil {
+	if _, err := PrepareTempDir(d); err == nil && runtime.GOOS != "windows" { // no POSIX modes on Windows
 		t.Fatal("group/world-readable temp dir accepted")
 	}
 	if _, err := PrepareTempDir(filepath.Join(d, "missing")); err == nil {
@@ -42,7 +43,7 @@ func TestPrepareTempDirDefaultIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o700 || filepath.Dir(d) != filepath.Clean(os.TempDir()) {
+	if fi, err := os.Stat(d); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700) || filepath.Dir(d) != filepath.Clean(os.TempDir()) {
 		t.Fatalf("default spool dir %s %v", d, err)
 	}
 	if _, err := os.Stat(shared); err != nil {
