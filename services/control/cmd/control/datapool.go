@@ -208,6 +208,9 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 			p.Close()
 			lp.Close()
 			closeSup()
+			if up != nil && d.UploadTempDir == "" {
+				_ = os.RemoveAll(up.TempDir) // the private default spool dir of this process
+			}
 		}, nil
 }
 
