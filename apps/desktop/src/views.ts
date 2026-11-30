@@ -18,6 +18,7 @@ export type ViewState =
       user: string;
       device: string;
     }
+  | { status: "confirm_rotate"; generation: number; capture: CaptureStatus; tenants: string[] }
   | {
       status: "enrolled";
       generation: number;
@@ -146,6 +147,33 @@ export function renderDenied(
   h.focus();
 }
 
+export function renderConfirmRotate(
+  root: HTMLElement,
+  state: { tenants: string[]; capture: CaptureStatus },
+  actions: ViewActions,
+): void {
+  reset(root);
+  const wrap = el("section", "bb-center");
+  wrap.dataset.testid = "confirm-rotate";
+  const h = el("h1", undefined, "Replace this device key?");
+  h.tabIndex = -1;
+  const msg = el(
+    "p",
+    "bb-reason",
+    `This device's key is enrolled in ${state.tenants.length} organization(s). A new key replaces it everywhere and has to be approved again by an administrator of each:`,
+  );
+  msg.setAttribute("role", "alert");
+  const list = el("ul", "bb-code");
+  for (const t of state.tenants) list.appendChild(el("li", undefined, t));
+  const ok = el("button", "bb-button", "Replace the key and enroll");
+  ok.type = "button";
+  ok.dataset.testid = "confirm-rotate-button";
+  ok.addEventListener("click", () => actions.enrollDevice());
+  wrap.append(h, msg, list, ok, openButton(actions, "Cancel: open another file…"));
+  root.appendChild(wrap);
+  h.focus();
+}
+
 export function renderEnrolled(
   root: HTMLElement,
   state: { device_state: string; device: string; device_id: string; capture: CaptureStatus },
@@ -234,6 +262,9 @@ export function render(
       return;
     case "enrolled":
       renderEnrolled(root, state, actions);
+      return;
+    case "confirm_rotate":
+      renderConfirmRotate(root, state, actions);
       return;
     case "allowed":
       // handled by main.ts (needs bytes from the native side)

@@ -16,13 +16,14 @@
 //	POST /v1/devices/enroll      mTLS client "bb-ent-gateway" only (relayed end-user proof)
 //	     {"access_token","dpop","tenant","public_jwk"} -> {"device_id","state"}: registers the
 //	     user's DPoP public key as a PENDING device of their membership (db.Lifecycle.EnrollDevice)
-//	POST /v1/admin/devices/state mTLS client "bb-ent-admin" AND an administrator's IdP token +
-//	     DPoP proof (htu {gateway}/bb/v1/admin/devices/state): the person must be an active
-//	     owner/admin of that tenant (db.Lifecycle.TenantAdmin) and not the device's owner.
-//	     {"access_token","dpop","tenant","device","state"} -> {"result"}; approval ledgers the
-//	     device digest (db.Lifecycle.ApproveDevice), suspend/revoke via SetDeviceState
-//	GET  /v1/admin/devices?tenant=  same two factors (proof over GET {gateway}/bb/v1/admin/devices,
-//	     Authorization: DPoP + DPoP headers) -> {"devices":[...]} with owner, key thumbprint, state
+//	POST /v1/admin/devices/{tenant}/{device}/state/{state}   mTLS client "bb-ent-admin" AND an
+//	     administrator's IdP token + DPoP proof over POST {gateway}/bb/v1/admin/devices/{tenant}/{device}/state/{state}
+//	     (the proof's htu binds tenant, device and target state); body {"access_token","dpop"} -> {"result"}.
+//	     The person must be a ledger-verified owner/admin of that tenant (db.Lifecycle.TenantAdmin →
+//	     VerifyActor) and not the device's owner; approval ledgers the device digest.
+//	GET  /v1/admin/devices/{tenant}?after=<device>&limit=<n>   same two factors (proof over GET
+//	     {gateway}/bb/v1/admin/devices/{tenant}; Authorization: DPoP + DPoP headers) ->
+//	     {"devices":[...],"next_after":"<device>"|""} with owner, key thumbprint, state
 //
 // Device binding (BBKD_DEVICE_BINDING=required): a capability is minted, and a recheck
 // allows, only when the DPoP key it is bound to is an APPROVED device of the user's
@@ -151,7 +152,7 @@ type Decider interface {
 	Admin(ctx context.Context, issuer, subject, tenant string) (string, error)
 	// SetDevice: "approved" ledgers the device digest (approver may not own it); else the state.
 	SetDevice(ctx context.Context, tenant, device, state, approver string) (string, error)
-	ListDevices(ctx context.Context, tenant string) ([]db.DeviceInfo, error)
+	ListDevices(ctx context.Context, tenant, after string, limit int) ([]db.DeviceInfo, error)
 }
 
 type dbDecider struct {
@@ -219,8 +220,8 @@ func (d dbDecider) Admin(ctx context.Context, issuer, subject, tenant string) (s
 	return d.lc.TenantAdmin(ctx, tenant, issuer, subject)
 }
 
-func (d dbDecider) ListDevices(ctx context.Context, tenant string) ([]db.DeviceInfo, error) {
-	return d.lc.ListDevices(ctx, tenant)
+func (d dbDecider) ListDevices(ctx context.Context, tenant, after string, limit int) ([]db.DeviceInfo, error) {
+	return d.lc.ListDevices(ctx, tenant, after, limit)
 }
 
 func (d dbDecider) Enroll(ctx context.Context, issuer, subject, tenant string, canonicalJWK []byte) (string, string, error) {
@@ -610,23 +611,22 @@ func devices(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer stri
 		}
 		return u, mem, true
 	}
-	mux.HandleFunc("POST /v1/admin/devices/state", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/admin/devices/{tenant}/{device}/state/{state}", func(w http.ResponseWriter, r *http.Request) {
+		tenant, device, state := r.PathValue("tenant"), r.PathValue("device"), r.PathValue("state")
 		var in struct {
 			AccessToken string `json:"access_token"`
 			DPoP        string `json:"dpop"`
-			Tenant      string `json:"tenant"`
-			Device      string `json:"device"`
-			State       string `json:"state"`
 		}
-		if err := decode(r, &in); err != nil || !uuidRe.MatchString(in.Device) || !slices.Contains(deviceStates, in.State) {
+		if err := decode(r, &in); err != nil || !uuidRe.MatchString(device) || !slices.Contains(deviceStates, state) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
 			return
 		}
-		u, mem, ok := admin(w, r, in.Tenant, in.AccessToken, in.DPoP, http.MethodPost, kascap.AdminDevicesPath+"/state")
+		// The proof must name exactly this tenant, device and target state.
+		u, mem, ok := admin(w, r, tenant, in.AccessToken, in.DPoP, http.MethodPost, kascap.AdminDevicesPath+"/"+tenant+"/"+device+"/state/"+state)
 		if !ok {
 			return
 		}
-		res, err := d.SetDevice(r.Context(), in.Tenant, in.Device, in.State, mem)
+		res, err := d.SetDevice(r.Context(), tenant, device, state, mem)
 		switch {
 		case errors.Is(err, db.ErrSelfApproval):
 			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
@@ -640,30 +640,47 @@ func devices(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer stri
 			return
 		}
 		// Audit record of the approver (bbkasdecide has no audit sink: structured log line).
-		log.Info("audit", "action", "device."+in.State, "tenant", in.Tenant, "device", in.Device, "result", res,
+		log.Info("audit", "action", "device."+state, "tenant", tenant, "device", device, "result", res,
 			"actor_subject", u.Subject, "actor_membership", mem, "actor_cnf_jkt", u.JKT)
 		writeJSON(w, http.StatusOK, map[string]string{"result": res})
 	})
-	mux.HandleFunc("GET /v1/admin/devices", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /v1/admin/devices/{tenant}", func(w http.ResponseWriter, r *http.Request) {
 		scheme, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 		if !strings.EqualFold(scheme, "DPoP") || len(r.Header.Values("DPoP")) != 1 {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
 			return
 		}
-		tenant := r.URL.Query().Get("tenant")
-		u, _, ok := admin(w, r, tenant, tok, r.Header.Get("DPoP"), http.MethodGet, kascap.AdminDevicesPath)
+		tenant := r.PathValue("tenant")
+		after, limit := r.URL.Query().Get("after"), 100
+		if v := r.URL.Query().Get("limit"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > db.MaxDevicePage {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
+				return
+			}
+			limit = n
+		}
+		if after != "" && !uuidRe.MatchString(after) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
+			return
+		}
+		u, _, ok := admin(w, r, tenant, tok, r.Header.Get("DPoP"), http.MethodGet, kascap.AdminDevicesPath+"/"+tenant)
 		if !ok {
 			return
 		}
-		list, err := d.ListDevices(r.Context(), tenant)
+		list, err := d.ListDevices(r.Context(), tenant, after, limit)
 		if !decisionOK(w, log, tenant, err) {
 			return
+		}
+		next := ""
+		if len(list) == limit {
+			next = list[len(list)-1].ID
 		}
 		if list == nil {
 			list = []db.DeviceInfo{}
 		}
 		log.Info("audit", "action", "device.list", "tenant", tenant, "actor_subject", u.Subject, "count", len(list))
-		writeJSON(w, http.StatusOK, map[string]any{"devices": list})
+		writeJSON(w, http.StatusOK, map[string]any{"devices": list, "next_after": next})
 	})
 }
 

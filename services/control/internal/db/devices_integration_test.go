@@ -32,7 +32,10 @@ func TestDeviceBinding(t *testing.T) {
 		}
 		return s
 	}
-	admin := l.newMember(t, a.id)
+	admin, err := l.app.CreateMembership(ctx, a.id, MembershipSpec{Issuer: memIss, Subject: "admin-" + randHex(6), Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	m := l.newMember(t, a.id)
 	if got := state(m, key(1)); got != DeviceUnknown {
@@ -79,7 +82,7 @@ func TestDeviceBinding(t *testing.T) {
 	if got := state(m, key(1)); got != DeviceApproved {
 		t.Fatalf("approved via ledger: %s", got)
 	}
-	ds, err := l.app.ListDevices(ctx, a.id)
+	ds, err := l.app.ListDevices(ctx, a.id, "", MaxDevicePage)
 	if err != nil || len(ds) == 0 {
 		t.Fatalf("list: %v", err)
 	}
@@ -135,20 +138,60 @@ func TestDeviceBinding(t *testing.T) {
 		t.Fatalf("re-enrolling a revoked key must not reset it: %s", got)
 	}
 
-	t.Run("administrator check", func(t *testing.T) {
-		iss, sub := who(admin)
+	t.Run("administrator check (ledger-verified role, DATA-06 VerifyActor)", func(t *testing.T) {
+		iss, sub := who(m)
 		if got, err := l.app.TenantAdmin(ctx, a.id, iss, sub); err != nil || got != "" {
 			t.Fatalf("plain member is not an admin: %q %v", got, err)
 		}
-		l.asOwner(t, a.id, `UPDATE bb.memberships SET role='admin', version=version+1 WHERE id=$1`, admin)
+		iss, sub = who(admin)
 		if got, err := l.app.TenantAdmin(ctx, a.id, iss, sub); err != nil || got != admin {
-			t.Fatalf("admin: %q %v", got, err)
+			t.Fatalf("ledgered admin: %q %v", got, err)
+		}
+		// A DBA promotes a member to admin in the main database: not an administrator.
+		esc := l.newMember(t, a.id)
+		l.asSuper(t, `ALTER TABLE bb.memberships DISABLE TRIGGER USER`,
+			fmt.Sprintf(`UPDATE bb.memberships SET role='admin' WHERE id='%s'`, esc),
+			`ALTER TABLE bb.memberships ENABLE TRIGGER USER`)
+		ei, es := who(esc)
+		if got, err := l.app.TenantAdmin(ctx, a.id, ei, es); err != nil || got != "" {
+			t.Fatalf("DB-escalated admin accepted: %q %v", got, err)
 		}
 		if _, err := l.app.SetMembershipStatus(ctx, a.id, admin, "suspended"); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := l.app.TenantAdmin(ctx, a.id, iss, sub); got != "" {
 			t.Fatal("suspended admin still an admin")
+		}
+	})
+
+	t.Run("listing pages by device id", func(t *testing.T) {
+		for i := 0; i < 3; i++ {
+			if _, _, err := l.app.EnrollDevice(ctx, a.id, m, key(50+i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		all, err := l.app.ListDevices(ctx, a.id, "", MaxDevicePage)
+		if err != nil || len(all) < 4 {
+			t.Fatalf("all: %d %v", len(all), err)
+		}
+		var paged []DeviceInfo
+		after := ""
+		for {
+			p, err := l.app.ListDevices(ctx, a.id, after, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(p) == 0 {
+				break
+			}
+			paged = append(paged, p...)
+			after = p[len(p)-1].ID
+		}
+		if len(paged) != len(all) || paged[0].ID != all[0].ID {
+			t.Fatalf("paging returned %d of %d", len(paged), len(all))
+		}
+		if _, err := l.app.ListDevices(ctx, a.id, "", MaxDevicePage+1); err == nil {
+			t.Fatal("oversized page accepted")
 		}
 	})
 

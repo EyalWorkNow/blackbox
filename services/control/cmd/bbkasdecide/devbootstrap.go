@@ -136,12 +136,8 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 					return err
 				}
 			}
-			if adminSub != "" { // a tenant administrator (approves devices; no grant)
-				var sa string
-				if err := q(&sa, `SELECT bb.resolve_subject($1,$2)::text`, iss, adminSub); err != nil {
-					return err
-				}
-				if err := q(&s.admin, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'admin') RETURNING id::text`, tenant, sa); err != nil {
+			if adminSub != "" { // a tenant administrator (approves devices; no grant), ledgered with its role
+				if s.admin, err = life.CreateMembershipTx(ctx, tx, tenant, db.MembershipSpec{Issuer: iss, Subject: adminSub, Role: "admin"}); err != nil {
 					return err
 				}
 			}

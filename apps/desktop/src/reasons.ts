@@ -34,6 +34,10 @@ const COPY: Record<string, ReasonCopy> = {
     title: "This device key was revoked",
     message: "Your administrator revoked this device's key. You can generate a new device key and enroll it; an administrator has to approve it before files open again.",
   },
+  DEVICE_KEY_UNAVAILABLE: {
+    title: "Your system keychain is not available",
+    message: "BLACKBOX keeps this device's key in your system keychain, which could not be opened. Unlock or set up the keychain (on Linux: a Secret Service such as GNOME Keyring), then try again.",
+  },
   DEVICE_KEY_CORRUPT: {
     title: "This device's key is damaged",
     message: "The device key stored in your system keychain cannot be read. Generate a new device key and enroll it; an administrator has to approve it.",

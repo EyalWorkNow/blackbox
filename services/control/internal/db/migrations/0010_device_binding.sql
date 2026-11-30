@@ -9,6 +9,11 @@
 --    person by a DBA no longer matches its approval. 'pending', 'suspended'
 --    and 'revoked' stay plain words; a plain 'approved' is refused.
 -- 2. bb.devices.enrolled_at for the admin listing (not security relevant).
+--
+-- UPGRADE NOTE: devices approved before this migration (ledger detail 'approved') stay
+-- 'approved' in their rows but are NOT approved by the decision any more (no digest):
+-- key release answers DEVICE_UNAPPROVED until an administrator re-approves each device
+-- (one ledgered digest approval per device). Revocations are unaffected.
 
 ALTER TABLE bb.devices ADD COLUMN enrolled_at timestamptz NOT NULL DEFAULT now();
 

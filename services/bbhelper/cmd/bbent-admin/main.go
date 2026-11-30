@@ -372,21 +372,23 @@ func deviceAdmin(ctx context.Context, cmd, tenant, device, state string) error {
 	if err != nil {
 		return fmt.Errorf("administrator login: %w", err)
 	}
-	const path = "/bb/v1/admin/devices" // kascap.AdminDevicesPath: what the proof names
+	// The proof's htu names the tenant (and device + target state): kascap.AdminDevicesPath.
+	path := "/bb/v1/admin/devices/" + tenant
 	if cmd == "device-list" {
 		proof, err := dpop.Proof(key, http.MethodGet, gw+path, tok.AccessToken)
 		if err != nil {
 			return err
 		}
-		return controlAdminReq(ctx, http.MethodGet, "/v1/admin/devices?tenant="+tenant, nil,
+		return controlAdminReq(ctx, http.MethodGet, "/v1/admin/devices/"+tenant+"?limit=200", nil,
 			map[string]string{"Authorization": "DPoP " + tok.AccessToken, "DPoP": proof}, "device-list tenant="+tenant)
 	}
-	proof, err := dpop.Proof(key, http.MethodPost, gw+path+"/state", tok.AccessToken)
+	suffix := "/" + device + "/state/" + state
+	proof, err := dpop.Proof(key, http.MethodPost, gw+path+suffix, tok.AccessToken)
 	if err != nil {
 		return err
 	}
-	return controlAdmin(ctx, "/v1/admin/devices/state",
-		map[string]string{"tenant": tenant, "device": device, "state": state, "access_token": tok.AccessToken, "dpop": proof},
+	b, _ := json.Marshal(map[string]string{"access_token": tok.AccessToken, "dpop": proof})
+	return controlAdminReq(ctx, http.MethodPost, "/v1/admin/devices/"+tenant+suffix, b, nil,
 		fmt.Sprintf("device-state tenant=%s device=%s state=%s", tenant, device, state))
 }
 

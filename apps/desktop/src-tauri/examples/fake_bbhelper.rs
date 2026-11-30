@@ -70,7 +70,7 @@ fn main() {
         let _ = if first == "MODE:enroll" {
             write!(
                 out,
-                r#"{{"result":"enrolled","device_id":"d4d4d4d4-0000-4000-8000-00000000000d","state":"pending","device":"AbCd1234"}}"#
+                r#"{{"result":"enrolled","device_id":"d4d4d4d4-0000-4000-8000-00000000000d","state":"pending","device":"AbCd1234","tenant":"a1a1a1a1-0000-4000-8000-00000000000a"}}"#
             )
         } else {
             write!(out, r#"{{"result":"deny","reason_code":"DEVICE_LIMIT"}}"#)

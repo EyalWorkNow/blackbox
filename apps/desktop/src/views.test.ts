@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KNOWN_REASON_CODES, reasonCopy } from "./reasons";
-import { captureLabel, renderAllowed, renderDenied, renderEnrolled, renderIdle } from "./views";
+import { captureLabel, renderAllowed, renderConfirmRotate, renderDenied, renderEnrolled, renderIdle } from "./views";
 import { nextPosition, startWatermark, watermarkText } from "./watermark";
 import { installHardening, isBlockedShortcut } from "./hardening";
 import css from "./style.css?raw";
@@ -119,6 +119,15 @@ describe("denial states (DESKTOP-PRODUCT)", () => {
     }
     expect(actions.enrollDevice).toHaveBeenCalledTimes(2);
     expect(reasonCopy("DEVICE_REVOKED").message).toMatch(/generate a new device key/);
+  });
+
+  it("rotation lists the tenants whose approval would be lost and needs a second click", () => {
+    renderConfirmRotate(root, { tenants: ["a1a1a1a1-0000-4000-8000-00000000000a", "b2b2b2b2-0000-4000-8000-00000000000b"], capture: "unsupported" }, actions);
+    const s = root.querySelector('[data-testid="confirm-rotate"]') as HTMLElement;
+    expect(s.querySelectorAll("li").length).toBe(2);
+    expect(s.textContent).toContain("b2b2b2b2-0000-4000-8000-00000000000b");
+    (root.querySelector('[data-testid="confirm-rotate-button"]') as HTMLButtonElement).click();
+    expect(actions.enrollDevice).toHaveBeenCalledOnce();
   });
 
   it("enrollment result shows the device id and the pending state", () => {

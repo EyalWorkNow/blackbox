@@ -42,11 +42,16 @@ pub const AUTH_REQUIRED: &str = "AUTH_REQUIRED";
 pub const SESSION_EXPIRED: &str = "SESSION_EXPIRED";
 /// The keystore holds a device-key entry that is not a valid key (never replaced silently).
 pub const DEVICE_KEY_CORRUPT: &str = "DEVICE_KEY_CORRUPT";
+/// The OS keystore cannot be used: no device key can be kept, so nothing is attempted.
+pub const DEVICE_KEY_UNAVAILABLE: &str = "DEVICE_KEY_UNAVAILABLE";
 
-fn device_key_corrupt(cfg: &HelperConfig) -> bool {
-    cfg.device
-        .as_ref()
-        .is_some_and(|d| d.status() == KeyStatus::Corrupt)
+/// A device-key condition that stops an open/enrollment before the helper runs.
+fn device_key_problem(cfg: &HelperConfig) -> Option<&'static str> {
+    match cfg.device.as_ref().map(|d| d.status()) {
+        Some(KeyStatus::Corrupt) => Some(DEVICE_KEY_CORRUPT),
+        Some(KeyStatus::Unavailable) => Some(DEVICE_KEY_UNAVAILABLE),
+        _ => None,
+    }
 }
 
 /// Starts over with a new device key: deletes the stored device key and session (the
@@ -477,8 +482,8 @@ fn try_open_login(line: &[u8], policy: &LoginPolicy, nonce: &str) -> bool {
 /// `AUTH_REQUIRED`) is deleted; a session handed back after a fresh login is stored. A
 /// store failure is reported with one fixed, non-sensitive line.
 pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
-    if device_key_corrupt(cfg) {
-        return deny(DEVICE_KEY_CORRUPT);
+    if let Some(code) = device_key_problem(cfg) {
+        return deny(code);
     }
     let epoch = cfg.session_epoch.load(Ordering::SeqCst);
     let stdout = match run_helper(cfg, file) {
@@ -543,6 +548,8 @@ pub enum Enrollment {
         state: String,
         device: String,
         device_id: String,
+        /// Tenant the key was enrolled in (recorded for a later rotation warning).
+        tenant: String,
     },
     Deny {
         reason_code: String,
@@ -554,8 +561,8 @@ pub fn enroll_with_helper(cfg: &HelperConfig, file: &Path) -> Enrollment {
     let fail = |c: &str| Enrollment::Deny {
         reason_code: c.to_string(),
     };
-    if device_key_corrupt(cfg) {
-        return fail(DEVICE_KEY_CORRUPT);
+    if let Some(code) = device_key_problem(cfg) {
+        return fail(code);
     }
     let epoch = cfg.session_epoch.load(Ordering::SeqCst);
     let Ok(stdout) =
@@ -586,6 +593,10 @@ pub fn enroll_with_helper(cfg: &HelperConfig, file: &Path) -> Enrollment {
                 .filter(|d| d.len() == 36 && sane_label(d))
                 .unwrap_or("")
                 .to_string(),
+            tenant: Some(str_of("tenant"))
+                .filter(|d| d.len() == 36 && sane_label(d))
+                .unwrap_or("")
+                .to_string(),
         },
         "deny" if sane_reason_code(str_of("reason_code")) => fail(str_of("reason_code")),
         _ => fail(DEPENDENCY_UNAVAILABLE),
@@ -593,6 +604,11 @@ pub fn enroll_with_helper(cfg: &HelperConfig, file: &Path) -> Enrollment {
     let auth_required =
         matches!(&out, Enrollment::Deny { reason_code } if reason_code == AUTH_REQUIRED);
     keep_session(cfg, epoch, session, rejected, auth_required);
+    if let (Enrollment::Enrolled { tenant, .. }, Some(dev)) = (&out, &cfg.device)
+        && !tenant.is_empty()
+    {
+        dev.add_tenant(tenant);
+    }
     out
 }
 

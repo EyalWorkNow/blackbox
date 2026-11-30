@@ -24,7 +24,8 @@ func TestKeyReleaseContract(t *testing.T) {
 	}
 	for _, p := range []string{
 		"/v1/kas/capability", "/v1/kas/recheck", "/v1/kas/admin-token", "/v1/admin/grants/revoke",
-		"/v1/devices/enroll", "/v1/admin/devices/state", "/bb/v1/device-enroll/{tenant}", "/bb/v1/kas-capability/{tenant}/{asset}",
+		"/v1/devices/enroll", "/v1/admin/devices/{tenant}/{device}/state/{state}", "/v1/admin/devices/{tenant}",
+		"/bb/v1/device-enroll/{tenant}", "/bb/v1/kas-capability/{tenant}/{asset}",
 	} {
 		if doc.Paths.Find(p) == nil {
 			t.Errorf("path %s missing", p)
@@ -64,8 +65,19 @@ func TestKeyReleaseContract(t *testing.T) {
 		}
 		return out
 	}
-	// bbkasdecide: literal reasons and the codes returned by deviceReason / DenyReason.
+	// bbkasdecide: every registered route is in the contract with its method.
 	ctl := read("../../services/control/cmd/bbkasdecide/main.go")
+	routes := regexp.MustCompile(`HandleFunc\("(GET|POST) (/v1/[^"]+)"`).FindAllStringSubmatch(ctl, -1)
+	if len(routes) < 8 {
+		t.Fatalf("route scanner found %d routes", len(routes))
+	}
+	for _, r := range routes {
+		item := doc.Paths.Find(r[2])
+		if item == nil || item.GetOperation(r[1]) == nil {
+			t.Errorf("bbkasdecide serves %s %s, not in kas-openapi.yaml", r[1], r[2])
+		}
+	}
+	// bbkasdecide: literal reasons and the codes returned by deviceReason / DenyReason.
 	emitted := append(codes(ctl, regexp.MustCompile(`"reason": "([A-Z_]+)"`)), codes(ctl, regexp.MustCompile(`return "([A-Z][A-Z_]+)"`))...)
 	if len(emitted) < 8 {
 		t.Fatalf("scanner found too few reasons: %v", emitted)

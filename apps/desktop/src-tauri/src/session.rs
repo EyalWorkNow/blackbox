@@ -210,6 +210,11 @@ pub trait DeviceKeyStore: Send + Sync {
     fn load(&self) -> Option<Zeroizing<String>>;
     fn save(&self, jwk: &serde_json::Value) -> bool;
     fn clear(&self);
+    /// Tenants this key was enrolled in (recorded by the viewer; shown before a rotation).
+    fn tenants(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn add_tenant(&self, _tenant: &str) {}
     /// Missing vs present vs corrupt: a corrupt entry is never silently replaced.
     fn status(&self) -> KeyStatus {
         if self.load().is_some() {
@@ -229,6 +234,31 @@ pub enum KeyStatus {
     Corrupt,
     /// The keystore itself failed.
     Unavailable,
+}
+
+/// Stand-in when the OS keystore cannot be opened: no key can be kept, so the viewer
+/// refuses to log in with a throw-away ("shadow") key and says why (DEVICE_KEY_UNAVAILABLE).
+pub struct UnavailableKeyStore;
+
+impl DeviceKeyStore for UnavailableKeyStore {
+    fn load(&self) -> Option<Zeroizing<String>> {
+        None
+    }
+    fn save(&self, _jwk: &serde_json::Value) -> bool {
+        false
+    }
+    fn clear(&self) {}
+    fn status(&self) -> KeyStatus {
+        KeyStatus::Unavailable
+    }
+}
+
+fn valid_tenant(t: &str) -> bool {
+    t.len() == 36
+        && t.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
 }
 
 /// Validates a private EC P-256 JWK and re-serialises only `crv, d, kty, x, y`.
@@ -297,6 +327,30 @@ impl<B: SecretBackend> DeviceKeyStore for DeviceKeyEntry<B> {
     }
     fn clear(&self) {
         self.backend.delete(&self.account);
+        self.backend.delete(&format!("tenants {}", self.account));
+    }
+    fn tenants(&self) -> Vec<String> {
+        let Ok(Some(raw)) = self.backend.get(&format!("tenants {}", self.account)) else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<Vec<String>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| valid_tenant(t))
+            .take(64)
+            .collect()
+    }
+    fn add_tenant(&self, tenant: &str) {
+        if !valid_tenant(tenant) {
+            return;
+        }
+        let mut ts = self.tenants();
+        if !ts.iter().any(|t| t == tenant) {
+            ts.push(tenant.to_string());
+            if let Ok(b) = serde_json::to_vec(&ts) {
+                let _ = self.backend.set(&format!("tenants {}", self.account), &b);
+            }
+        }
     }
     fn status(&self) -> KeyStatus {
         match self.backend.get(&self.account) {
@@ -650,5 +704,16 @@ mod tests {
         assert_eq!(k.status(), KeyStatus::Corrupt);
         assert!(k.save(&good));
         assert_eq!(k.status(), KeyStatus::Present);
+        let t = "a1a1a1a1-0000-4000-8000-00000000000a";
+        k.add_tenant(t);
+        k.add_tenant(t);
+        k.add_tenant("not-a-tenant");
+        assert_eq!(k.tenants(), vec![t.to_string()]);
+        k.clear();
+        assert!(
+            k.tenants().is_empty(),
+            "rotation forgets the old key's tenants"
+        );
+        assert_eq!(UnavailableKeyStore.status(), KeyStatus::Unavailable);
     }
 }

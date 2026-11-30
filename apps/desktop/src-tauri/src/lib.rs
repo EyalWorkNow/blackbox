@@ -173,6 +173,35 @@ fn sign_out(
     Ok(())
 }
 
+/// What "enroll" means for the view the user is looking at.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnrollStep {
+    /// Enroll the current key.
+    Enroll,
+    /// Ask first: a rotation would replace a key enrolled in these tenants.
+    Confirm(Vec<String>),
+    /// Delete the key (and session) and enroll a new one.
+    Rotate,
+}
+
+/// After a revoked device or a damaged key, enrolling means a NEW key; if the old key is
+/// enrolled in tenants, the user confirms first (a new key needs approval in each).
+pub fn enroll_step(view: &state::View, tenants: Vec<String>) -> EnrollStep {
+    match view {
+        state::View::ConfirmRotate { .. } => EnrollStep::Rotate,
+        state::View::Denied { reason_code }
+            if reason_code == "DEVICE_REVOKED" || reason_code == helper::DEVICE_KEY_CORRUPT =>
+        {
+            if tenants.is_empty() {
+                EnrollStep::Rotate
+            } else {
+                EnrollStep::Confirm(tenants)
+            }
+        }
+        _ => EnrollStep::Enroll,
+    }
+}
+
 /// Registers this device's key with the control plane in the tenant of the last opened
 /// file (`bbhelper enroll`). The result (normally "pending" until an administrator
 /// approves the device) becomes the view state. No arguments: the WebView supplies no path.
@@ -187,11 +216,27 @@ fn enroll_device<R: Runtime>(
     // Rotation is decided natively from the state the user is looking at: after a revoked
     // device or a corrupt key entry, "enroll" means start over with a NEW device key (which
     // needs a new approval). Otherwise the existing key is enrolled.
-    let rotate = matches!(&ctx.state.snapshot().view,
-        state::View::Denied { reason_code } if reason_code == "DEVICE_REVOKED" || reason_code == helper::DEVICE_KEY_CORRUPT);
-    if rotate && let Some(h) = ctx.helper.as_ref() {
-        helper::rotate_device_key(h);
-        event("device key rotated");
+    // If the key was enrolled in tenants, the user first sees which ones the rotation
+    // affects (a new key must be approved again in each) and confirms with a second click.
+    let tenants = ctx
+        .helper
+        .as_ref()
+        .and_then(|h| h.device.as_ref())
+        .map(|d| d.tenants())
+        .unwrap_or_default();
+    match enroll_step(&ctx.state.snapshot().view, tenants) {
+        EnrollStep::Confirm(tenants) => {
+            ctx.state.confirm_rotate(tenants);
+            let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
+            return Ok(());
+        }
+        EnrollStep::Rotate => {
+            if let Some(h) = ctx.helper.as_ref() {
+                helper::rotate_device_key(h);
+                event("device key rotated");
+            }
+        }
+        EnrollStep::Enroll => {}
     }
     let Some(generation) = ctx.state.begin_open() else {
         let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
@@ -256,7 +301,11 @@ pub fn helper_config_from_env(path: PathBuf) -> HelperConfig {
             client_id: client.clone(),
             opener: session::system_browser(),
         });
-        if session::KeyringStore::available() {
+        if !session::KeyringStore::available() {
+            // No keystore: refuse (DEVICE_KEY_UNAVAILABLE) instead of logging in with a
+            // throw-away key on every open.
+            cfg.device = Some(Arc::new(session::UnavailableKeyStore));
+        } else {
             cfg.session = Some(Arc::new(session::KeyringStore::new(
                 session::KeyringStore::SERVICE,
                 &ep,
@@ -472,6 +521,30 @@ mod tests {
             helper::deny(INVALID_PATH)
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn rotation_is_confirmed_when_other_tenants_use_the_key() {
+        let revoked = state::View::Denied {
+            reason_code: "DEVICE_REVOKED".into(),
+        };
+        let t = vec!["a1a1a1a1-0000-4000-8000-00000000000a".to_string()];
+        assert_eq!(
+            enroll_step(&revoked, t.clone()),
+            EnrollStep::Confirm(t.clone())
+        );
+        assert_eq!(enroll_step(&revoked, vec![]), EnrollStep::Rotate);
+        assert_eq!(
+            enroll_step(
+                &state::View::ConfirmRotate { tenants: t.clone() },
+                t.clone()
+            ),
+            EnrollStep::Rotate
+        );
+        let not_enrolled = state::View::Denied {
+            reason_code: "DEVICE_NOT_ENROLLED".into(),
+        };
+        assert_eq!(enroll_step(&not_enrolled, t), EnrollStep::Enroll);
     }
 
     #[test]

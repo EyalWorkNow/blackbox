@@ -34,6 +34,10 @@ pub enum View {
         device: String,
         device_id: String,
     },
+    /// Rotation would replace a key enrolled in these tenants: ask before doing it.
+    ConfirmRotate {
+        tenants: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -137,6 +141,14 @@ impl AppState {
         true
     }
 
+    /// Shows the rotation confirmation (bumps the generation; drops any document).
+    pub fn confirm_rotate(&self, tenants: Vec<String>) {
+        let mut g = self.lock();
+        g.generation += 1;
+        g.doc = None;
+        g.view = View::ConfirmRotate { tenants };
+    }
+
     /// Completes an enrollment started with [`AppState::begin_open`].
     pub fn finish_enroll(&self, generation: u64, e: Enrollment) -> bool {
         let mut g = self.lock();
@@ -150,6 +162,7 @@ impl AppState {
                 state,
                 device,
                 device_id,
+                ..
             } => View::Enrolled {
                 device_state: state,
                 device,
@@ -285,6 +298,7 @@ mod tests {
                 state: "pending".into(),
                 device: "dev1".into(),
                 device_id: "d4d4d4d4-0000-4000-8000-00000000000d".into(),
+                tenant: String::new(),
             }
         ));
         let j = serde_json::to_value(s.snapshot()).unwrap();

@@ -211,15 +211,22 @@ type DeviceInfo struct {
 	State      string    `json:"state"`     // effective (row AND ledger agree)
 }
 
-// ListDevices lists the tenant's devices with their owner identity and effective state.
-func (l Lifecycle) ListDevices(ctx context.Context, tenant string) ([]DeviceInfo, error) {
-	if !uuidRe.MatchString(tenant) {
-		return nil, errors.New("db: invalid tenant")
+// MaxDevicePage bounds one page of ListDevices.
+const MaxDevicePage = 200
+
+// ListDevices lists one page of the tenant's devices (ordered by device id, starting after
+// `after`, at most limit ≤ MaxDevicePage) with owner identity and effective state.
+func (l Lifecycle) ListDevices(ctx context.Context, tenant, after string, limit int) ([]DeviceInfo, error) {
+	if !uuidRe.MatchString(tenant) || (after != "" && !uuidRe.MatchString(after)) || limit < 1 || limit > MaxDevicePage {
+		return nil, errors.New("db: invalid device listing")
+	}
+	if after == "" {
+		after = "00000000-0000-0000-0000-000000000000"
 	}
 	var out []DeviceInfo
 	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
 		rs, err := tx.Query(ctx, `SELECT d.id::text, d.membership_id::text, i.issuer, i.subject, d.public_key, d.enrolled_at, d.state
-			FROM bb.devices d CROSS JOIN LATERAL bb.grantee(d.membership_id) i WHERE d.tenant_id = $1 ORDER BY d.enrolled_at, d.id LIMIT 1000`, tenant)
+			FROM bb.devices d CROSS JOIN LATERAL bb.grantee(d.membership_id) i WHERE d.tenant_id = $1 AND d.id > $2::uuid ORDER BY d.id LIMIT $3`, tenant, after, limit)
 		if err != nil {
 			return err
 		}
@@ -260,8 +267,10 @@ func (l Lifecycle) ListDevices(ctx context.Context, tenant string) ([]DeviceInfo
 }
 
 // TenantAdmin returns the membership of (issuer, subject) in tenant if it is an
-// active owner/admin whose membership the ledger has not suspended or removed.
-// "" means not an administrator of this tenant.
+// active owner/admin AND the ledger backs it (VerifyActor, DATA-06: one
+// membership.create/adopt bound to this person and THIS role, not removed or
+// suspended, tenant not offboarded). A role edited in the main database
+// therefore never makes an administrator. "" means not an administrator.
 func (l Lifecycle) TenantAdmin(ctx context.Context, tenant, issuer, subject string) (string, error) {
 	if !uuidRe.MatchString(tenant) {
 		return "", errors.New("db: invalid tenant")
@@ -271,24 +280,19 @@ func (l Lifecycle) TenantAdmin(ctx context.Context, tenant, issuer, subject stri
 		err := tx.QueryRow(ctx, `SELECT m.id::text FROM bb.memberships m WHERE m.tenant_id = $1 AND m.subject_id = bb.lookup_subject($2, $3)
 			AND m.status = 'active' AND m.role IN ('owner', 'admin')`, tenant, issuer, subject).Scan(&mem)
 		if errors.Is(err, pgx.ErrNoRows) {
+			mem = ""
 			return nil
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return l.VerifyActorTx(ctx, tx, tenant, issuer, subject, mem)
 	})
-	if err != nil || mem == "" {
+	switch {
+	case errors.Is(err, ErrActorNotLedgered):
+		return "", nil
+	case err != nil:
 		return "", mapLifecycleErr(err)
-	}
-	_, facts, err := l.Ledger.TargetState(ctx, []string{tenant, mem})
-	if err != nil {
-		return "", fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
-	}
-	for _, f := range facts {
-		if f.TenantID != tenant || f.Kind == ledger.TenantOffboard {
-			return "", nil
-		}
-		if f.Kind == ledger.MembershipState && f.TargetID == mem && f.Detail != "active" {
-			return "", nil // any suspension/removal in the ledger: not an administrator
-		}
 	}
 	return mem, nil
 }

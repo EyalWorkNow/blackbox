@@ -40,7 +40,7 @@ impl SessionStore for Mem {
     }
 }
 #[derive(Default)]
-struct MemKey(Mutex<Option<String>>);
+struct MemKey(Mutex<Option<String>>, Mutex<Vec<String>>);
 impl DeviceKeyStore for MemKey {
     fn load(&self) -> Option<Zeroizing<String>> {
         self.0.lock().unwrap().clone().map(Zeroizing::new)
@@ -54,6 +54,12 @@ impl DeviceKeyStore for MemKey {
     }
     fn clear(&self) {
         *self.0.lock().unwrap() = None;
+    }
+    fn tenants(&self) -> Vec<String> {
+        self.1.lock().unwrap().clone()
+    }
+    fn add_tenant(&self, t: &str) {
+        self.1.lock().unwrap().push(t.to_string());
     }
     fn status(&self) -> KeyStatus {
         match self.0.lock().unwrap().as_deref() {
@@ -159,6 +165,7 @@ fn enrollment_results_are_parsed_strictly() {
             state: "pending".into(),
             device: "AbCd1234".into(),
             device_id: "d4d4d4d4-0000-4000-8000-00000000000d".into(),
+            tenant: "a1a1a1a1-0000-4000-8000-00000000000a".into(),
         }
     );
     let (d2, f2) = container("MODE:other");
@@ -235,4 +242,30 @@ fn corrupt_device_key_is_reported_not_replaced() {
         "the new key is stored after rotation"
     );
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// No usable OS keystore: refuse (DEVICE_KEY_UNAVAILABLE) instead of creating a session
+/// with a throw-away key; the enrolled tenant is recorded for a later rotation warning.
+#[test]
+fn unavailable_keystore_refuses_and_enrollment_records_the_tenant() {
+    let (d, f) = container("MODE:devicekey");
+    let mut c = cfg(Arc::default(), Arc::default());
+    c.device = Some(Arc::new(blackbox_viewer_lib::session::UnavailableKeyStore));
+    assert_eq!(
+        open_pipeline(Some(&c), &f),
+        helper::deny(helper::DEVICE_KEY_UNAVAILABLE)
+    );
+    let (s, k) = (Arc::new(Mem::default()), Arc::new(MemKey::default()));
+    let c = cfg(s.clone(), k.clone());
+    let (d2, f2) = container("MODE:enroll");
+    assert!(matches!(
+        helper::enroll_with_helper(&c, &f2),
+        Enrollment::Enrolled { .. }
+    ));
+    assert_eq!(
+        *k.1.lock().unwrap(),
+        vec!["a1a1a1a1-0000-4000-8000-00000000000a".to_string()]
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+    std::fs::remove_dir_all(&d2).unwrap();
 }

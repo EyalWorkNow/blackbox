@@ -26,6 +26,7 @@ type enrollResult struct {
 	DeviceID   string   `json:"device_id,omitempty"`
 	State      string   `json:"state,omitempty"`  // control-plane device state (pending|approved|...)
 	Device     string   `json:"device,omitempty"` // full RFC 7638 key thumbprint (shown for out-of-band comparison)
+	Tenant     string   `json:"tenant,omitempty"` // tenant the key was enrolled in
 	ReasonCode string   `json:"reason_code,omitempty"`
 	Session    *session `json:"session,omitempty"`
 	// SessionRejected: as for open; the caller must delete its cached session.
@@ -121,7 +122,7 @@ func cmdEnroll(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 	if err := sink.Emit(audit.New(*tenant, actor, "device.enroll", target, "allow", "", audit.NewCorrelationID())); err != nil {
 		return err
 	}
-	res.Result = "enrolled"
+	res.Result, res.Tenant = "enrolled", *tenant
 	if tp, err := dpop.Thumbprint(key); err == nil {
 		res.Device = tp
 	}

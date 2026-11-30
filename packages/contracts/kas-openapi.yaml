@@ -129,23 +129,18 @@ paths:
         "401": { $ref: "#/components/responses/Denied" }
         "403": { $ref: "#/components/responses/Denied" }
         "503": { $ref: "#/components/responses/Denied" }
-  /v1/admin/devices/state:
+  /v1/admin/devices/{tenant}/{device}/state/{state}:
     post:
-      summary: "Approve, suspend or revoke a device. Two factors: mTLS client bb-ent-admin AND an administrator's own IdP token + DPoP proof over POST {gateway}/bb/v1/admin/devices/state; the person must be an active owner/admin of the tenant (ledger: membership not suspended/removed) and must not own the device. Approval ledgers a digest of (tenant, device, membership, owner identity, key thumbprint); suspension/revocation the state word. Revocation is permanent. The approver is logged (structured audit line)."
+      summary: "Approve, suspend or revoke a device. Two factors: mTLS client bb-ent-admin AND an administrator's own IdP token + DPoP proof over POST {gateway}/bb/v1/admin/devices/{tenant}/{device}/state/{state} — the htu binds tenant, device and target state, so a relayed proof cannot be reused for another device, tenant or state; single use. The person must be a ledger-verified (DATA-06 VerifyActor: membership.create/adopt bound to the person and the owner/admin role, not removed/suspended) administrator of the tenant and must not own the device. Approval ledgers a digest of (tenant, device, membership, owner identity, key thumbprint); suspension/revocation the state word. Revocation is permanent. The approver is logged (structured audit line)."
+      parameters:
+        - { name: tenant, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: device, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: state, in: path, required: true, schema: { type: string, enum: [approved, suspended, revoked] } }
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [access_token, dpop, tenant, device, state]
-              properties:
-                access_token: { type: string, maxLength: 8192 }
-                dpop: { type: string, maxLength: 4096 }
-                tenant: { $ref: "#/components/schemas/UUID" }
-                device: { $ref: "#/components/schemas/UUID" }
-                state: { type: string, enum: [approved, suspended, revoked] }
+            schema: { $ref: "#/components/schemas/UserProof" }
       responses:
         "200": { $ref: "#/components/responses/Result" }
         "400": { $ref: "#/components/responses/Denied" }
@@ -153,25 +148,28 @@ paths:
         "403": { $ref: "#/components/responses/Denied" }
         "404": { $ref: "#/components/responses/Denied" }
         "503": { $ref: "#/components/responses/Denied" }
-  /v1/admin/devices:
+  /v1/admin/devices/{tenant}:
     get:
-      summary: "List the tenant's devices for an administrator (same two factors; proof over GET {gateway}/bb/v1/admin/devices, sent as Authorization: DPoP <token> + DPoP header). For the web admin console."
+      summary: "List the tenant's devices for an administrator, paged by device id (same two factors; proof over GET {gateway}/bb/v1/admin/devices/{tenant}, sent as Authorization: DPoP <token> + DPoP header). For the web admin console."
       parameters:
-        - { name: tenant, in: query, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: tenant, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: after, in: query, required: false, schema: { $ref: "#/components/schemas/UUID" }, description: "Return devices with id greater than this (the previous page's next_after)." }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
         - { name: Authorization, in: header, required: true, schema: { type: string } }
         - { name: DPoP, in: header, required: true, schema: { type: string } }
       responses:
         "200":
-          description: Devices (at most 1000).
+          description: One page of devices ordered by device id.
           content:
             application/json:
               schema:
                 type: object
-                required: [devices]
+                required: [devices, next_after]
                 properties:
                   devices:
                     type: array
                     items: { $ref: "#/components/schemas/DeviceInfo" }
+                  next_after: { type: string, description: "Cursor for the next page; empty when this page was not full." }
         "400": { $ref: "#/components/responses/Denied" }
         "401": { $ref: "#/components/responses/Denied" }
         "403": { $ref: "#/components/responses/Denied" }
@@ -297,7 +295,7 @@ components:
       description: |
         `reason_code` of a bbhelper deny result and of the viewer's denial state
         (SHARED-CONTRACTS §8). OFFLINE is produced by the client only (no response from the
-        key-release path); SESSION_EXPIRED, DEVICE_KEY_CORRUPT and INVALID_PATH by the viewer only.
+        key-release path); SESSION_EXPIRED, DEVICE_KEY_CORRUPT, DEVICE_KEY_UNAVAILABLE and INVALID_PATH by the viewer only.
       type: string
       enum:
         - AUTH_REQUIRED
@@ -311,6 +309,7 @@ components:
         - DEVICE_LIMIT
         - MEMBERSHIP_INACTIVE
         - DEVICE_KEY_CORRUPT
+        - DEVICE_KEY_UNAVAILABLE
         - OFFLINE
         - UNSUPPORTED_FORMAT
         - QUARANTINED

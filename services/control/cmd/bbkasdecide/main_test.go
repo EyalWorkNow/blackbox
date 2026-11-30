@@ -43,6 +43,8 @@ type fake struct {
 	devSet   string
 	admin    string // Admin() answer: administrator membership ("" = not an admin)
 	approver string
+	after    string
+	limit    int
 }
 
 func (f *fake) DenyReason(context.Context, string, string, string, string) string {
@@ -63,7 +65,8 @@ func (f *fake) Enroll(_ context.Context, _, _, _ string, pub []byte) (string, st
 	return "d4d4d4d4-0000-4000-8000-00000000000d", "pending", nil
 }
 func (f *fake) Admin(context.Context, string, string, string) (string, error) { return f.admin, nil }
-func (f *fake) ListDevices(context.Context, string) ([]db.DeviceInfo, error) {
+func (f *fake) ListDevices(_ context.Context, _, after string, limit int) ([]db.DeviceInfo, error) {
+	f.after, f.limit = after, limit
 	return []db.DeviceInfo{{ID: aA, KeyID: "k", State: db.DevicePending}}, nil
 }
 func (f *fake) SetDevice(_ context.Context, _, _, state, approver string) (string, error) {
@@ -349,58 +352,79 @@ func TestDeviceBinding(t *testing.T) {
 		}
 	}
 
-	// Admin state change: admin mTLS identity AND an administrator's own token + proof.
+	// Admin state change: admin mTLS identity AND an administrator's own token + proof whose
+	// htu names exactly this tenant, device and target state.
 	const adminMem = "e5e5e5e5-0000-4000-8000-00000000000e"
-	stateBody := func(state, sub, htu string) string {
+	const dB = "d4d4d4d4-0000-4000-8000-00000000000d"
+	statePath := func(tenant, device, state string) string {
+		return "/v1/admin/devices/" + tenant + "/" + device + "/state/" + state
+	}
+	stateHTU := func(tenant, device, state string) string {
+		return gwURL + kascap.AdminDevicesPath + "/" + tenant + "/" + device + "/state/" + state
+	}
+	mkBody := func(sub, htu string) string {
 		at := e.userToken(sub)
-		b, _ := json.Marshal(map[string]string{"access_token": at, "dpop": e.proof(htu, at), "tenant": tA, "device": aA, "state": state})
+		b, _ := json.Marshal(map[string]string{"access_token": at, "dpop": e.proof(htu, at)})
 		return string(b)
 	}
-	stateURL := gwURL + kascap.AdminDevicesPath + "/state"
 	for name, c := range map[string]struct {
-		cn, body string
-		admin    string
-		want     int
+		cn, path, body string
+		admin          string
+		want           int
 	}{
-		"gateway cert":          {GatewayClient, stateBody("revoked", "dave", stateURL), adminMem, 403},
-		"not a tenant admin":    {AdminClient, stateBody("revoked", "mallory", stateURL), "", 403},
-		"proof for another URL": {AdminClient, stateBody("revoked", "dave", gwURL+"/bb/v1/admin/devices"), adminMem, 401},
-		"no user token":         {AdminClient, `{"tenant":"` + tA + `","device":"` + aA + `","state":"revoked"}`, adminMem, 400},
-		"state pending":         {AdminClient, stateBody("pending", "dave", stateURL), adminMem, 400},
+		"gateway cert":                         {GatewayClient, statePath(tA, aA, "revoked"), mkBody("dave", stateHTU(tA, aA, "revoked")), adminMem, 403},
+		"not a tenant admin":                   {AdminClient, statePath(tA, aA, "revoked"), mkBody("mallory", stateHTU(tA, aA, "revoked")), "", 403},
+		"proof for device X used for device Y": {AdminClient, statePath(tA, dB, "revoked"), mkBody("dave", stateHTU(tA, aA, "revoked")), adminMem, 401},
+		"proof for another tenant":             {AdminClient, statePath(tA, aA, "revoked"), mkBody("dave", stateHTU(aA, aA, "revoked")), adminMem, 401},
+		"proof for another target state":       {AdminClient, statePath(tA, aA, "approved"), mkBody("dave", stateHTU(tA, aA, "revoked")), adminMem, 401},
+		"proof for the listing URL":            {AdminClient, statePath(tA, aA, "revoked"), mkBody("dave", gwURL+kascap.AdminDevicesPath+"/"+tA), adminMem, 401},
+		"no user token":                        {AdminClient, statePath(tA, aA, "revoked"), `{}`, adminMem, 400},
+		"state pending":                        {AdminClient, statePath(tA, aA, "pending"), mkBody("dave", stateHTU(tA, aA, "pending")), adminMem, 400},
+		"device not a uuid":                    {AdminClient, statePath(tA, "x", "revoked"), mkBody("dave", stateHTU(tA, "x", "revoked")), adminMem, 400},
 	} {
 		f := &fake{admin: c.admin}
-		dns := []string{c.cn}
-		if code, body := run(Handler(f, e.ca, idp, log), req("/v1/admin/devices/state", c.cn, dns, c.body)); code != c.want || f.devSet != "" {
-			t.Errorf("%s: %d %s set=%q", name, code, body, f.devSet)
+		if code, b := run(Handler(f, e.ca, idp, log), req(c.path, c.cn, []string{c.cn}, c.body)); code != c.want || f.devSet != "" {
+			t.Errorf("%s: %d %s set=%q", name, code, b, f.devSet)
 		}
 	}
 	f = &fake{admin: adminMem}
 	h := Handler(f, e.ca, idp, log)
-	same := stateBody("approved", "dave", stateURL)
-	if code, body := run(h, req("/v1/admin/devices/state", AdminClient, adm, same)); code != 200 || f.devSet != "approved" || f.approver != adminMem {
-		t.Errorf("admin approve: %d %s %q by %q", code, body, f.devSet, f.approver)
+	same := mkBody("dave", stateHTU(tA, aA, "approved"))
+	if code, b := run(h, req(statePath(tA, aA, "approved"), AdminClient, adm, same)); code != 200 || f.devSet != "approved" || f.approver != adminMem {
+		t.Errorf("admin approve: %d %s %q by %q", code, b, f.devSet, f.approver)
 	}
 	f.devSet = ""
-	if code, _ := run(h, req("/v1/admin/devices/state", AdminClient, adm, same)); code != 401 || f.devSet != "" {
+	if code, _ := run(h, req(statePath(tA, aA, "approved"), AdminClient, adm, same)); code != 401 || f.devSet != "" {
 		t.Errorf("replayed admin request: %d", code)
 	}
-	// Listing: GET with the proof over GET {gateway}/bb/v1/admin/devices.
-	list := func(htm string) *http.Request {
+	// Listing: GET with the proof over GET {gateway}/bb/v1/admin/devices/{tenant}; paged.
+	list := func(htm, htuTenant, query string) *http.Request {
 		at := e.userToken("dave")
-		r := httptest.NewRequest(http.MethodGet, "/v1/admin/devices?tenant="+tA, nil)
+		r := httptest.NewRequest(http.MethodGet, "/v1/admin/devices/"+tA+query, nil)
 		c := &x509.Certificate{Subject: pkix.Name{CommonName: AdminClient}, DNSNames: adm}
 		r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{c}}}
 		r.Header.Set("Authorization", "DPoP "+at)
-		r.Header.Set("DPoP", e.proofM(htm, gwURL+kascap.AdminDevicesPath, at))
+		r.Header.Set("DPoP", e.proofM(htm, gwURL+kascap.AdminDevicesPath+"/"+htuTenant, at))
 		return r
 	}
-	if code, body := run(h, list("GET")); code != 200 || !strings.Contains(body, `"key_thumbprint":"k"`) {
-		t.Errorf("list: %d %s", code, body)
+	if code, b := run(h, list("GET", tA, "?after="+dB+"&limit=1")); code != 200 || !strings.Contains(b, `"key_thumbprint":"k"`) ||
+		!strings.Contains(b, `"next_after":"`+aA+`"`) || f.after != dB || f.limit != 1 {
+		t.Errorf("list: %d %s after=%q limit=%d", code, b, f.after, f.limit)
 	}
-	if code, _ := run(h, list("POST")); code != 401 {
-		t.Errorf("list with a POST proof: %d", code)
+	for name, r := range map[string]*http.Request{
+		"POST proof":               list("POST", tA, ""),
+		"proof for another tenant": list("GET", aA, ""),
+	} {
+		if code, _ := run(h, r); code != 401 {
+			t.Errorf("list with %s: %d", name, code)
+		}
 	}
-	if code, _ := run(Handler(&fake{}, e.ca, idp, log), list("GET")); code != 403 {
+	for _, q := range []string{"?limit=0", "?limit=201", "?after=x"} {
+		if code, _ := run(h, list("GET", tA, q)); code != 400 {
+			t.Errorf("list %s: %d", q, code)
+		}
+	}
+	if code, _ := run(Handler(&fake{}, e.ca, idp, log), list("GET", tA, "")); code != 403 {
 		t.Errorf("list by a non-admin: %d", code)
 	}
 }
