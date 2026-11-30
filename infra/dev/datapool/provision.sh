@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 cmd=$1 arg=$2 user=$3 role=${4:-owner}
 set -a; . secrets/kc.env; . secrets/app.env; set +a
-kc() { docker exec -i bb-pool-kc /opt/keycloak/bin/kcadm.sh "$@"; }
+kc() { docker exec -i "${BB_POOL_NAME:-bb-pool}-kc" /opt/keycloak/bin/kcadm.sh "$@"; }
 kc config credentials --server http://127.0.0.1:8080 --realm master \
   --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
 sub=$(kc get users -r blackbox -q "username=$user" -q exact=true --fields id --format csv --noquotes | head -1)
@@ -19,8 +19,8 @@ case $cmd in
   member) tid=$arg; slug= ;;
   *) echo "usage: see header" >&2; exit 2 ;;
 esac
-docker exec -i -e PGPASSWORD="$BB_OWNER_PASSWORD" bb-pool-pg psql -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U bb_owner -d bb_pool \
-  -v tid="$tid" -v slug="$slug" -v sub="$sub" -v role="$role" -v iss=http://127.0.0.1:18220/realms/blackbox <<'SQL'
+docker exec -i -e PGPASSWORD="$BB_OWNER_PASSWORD" "${BB_POOL_NAME:-bb-pool}-pg" psql -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U bb_owner -d bb_pool \
+  -v tid="$tid" -v slug="$slug" -v sub="$sub" -v role="$role" -v iss=http://127.0.0.1:${BB_POOL_PORT_BASE:-182}20/realms/blackbox <<'SQL'
 BEGIN;
 SELECT set_config('bb.scope', m || '.' || encode(hmac(convert_to(m, 'UTF8'), (SELECT key FROM bb.scope_key WHERE id = 1), 'sha256'), 'hex'), true) IS NOT NULL AS scoped
   FROM (SELECT :'tid' || '.' || (extract(epoch FROM now())::int8 + 60) || '.' || pg_backend_pid() || '.'
@@ -36,10 +36,10 @@ SQL
 # The membership is created through the revocation ledger, bound to the person (DATA-06).
 root=$(cd ../../.. && pwd)
 (cd "$root" && go build -trimpath -o bin/control ./services/control/cmd/control)
-pg() { printf 'postgres://%s:%s@127.0.0.1:18210/%s?sslmode=disable' "$1" "$2" "$3"; }
+pg() { printf "postgres://%s:%s@127.0.0.1:${BB_POOL_PORT_BASE:-182}10/%s?sslmode=disable" "$1" "$2" "$3"; }
 BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_SCOPE_KEY_FILE="$PWD/secrets/scope.key" \
   BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" BLACKBOX_TENANT_ID="$tid" \
-  BLACKBOX_MEMBER_ISSUER=http://127.0.0.1:18220/realms/blackbox BLACKBOX_MEMBER_SUBJECT="$sub" BLACKBOX_MEMBER_ROLE="$role" \
+  BLACKBOX_MEMBER_ISSUER=http://127.0.0.1:${BB_POOL_PORT_BASE:-182}20/realms/blackbox BLACKBOX_MEMBER_SUBJECT="$sub" BLACKBOX_MEMBER_ROLE="$role" \
   BLACKBOX_MEMBER_DISPLAY_NAME="$sub" "$root/bin/control" member-create
 # A new tenant has no pre-0006/0009 rows: close both adoption windows now (one-shot ledger facts).
 if [ -n "$slug" ]; then

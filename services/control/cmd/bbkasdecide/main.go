@@ -42,6 +42,7 @@
 //	bbkasdecide serve            (env BBKD_*: see serveConfig)
 //	bbkasdecide reconcile        reconciler loop (owner pool), see reconcileLoop
 //	bbkasdecide bootstrap        dev-only database bootstrap, see devbootstrap.go
+//	bbkasdecide anchor-bootstrap first rollback-anchor checkpoint (one-time human action), see anchor.go
 //
 // The decision is exactly db.Lifecycle.AccessAllowed (bb.access_allowed): it fails
 // closed unless the database is reconciled with the revocation ledger. Tenant and asset
@@ -72,6 +73,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
@@ -95,7 +97,7 @@ var (
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: bbkasdecide serve|reconcile|bootstrap")
+		fmt.Fprintln(os.Stderr, "usage: bbkasdecide serve|reconcile|bootstrap|anchor-bootstrap")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -108,6 +110,8 @@ func main() {
 		err = reconcileLoop(ctx, log)
 	case "bootstrap":
 		err = devBootstrap(ctx, os.Stdout)
+	case "anchor-bootstrap":
+		err = anchorBootstrap(ctx, log)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -159,6 +163,10 @@ type dbDecider struct {
 	lc db.Lifecycle
 }
 
+// decisionTimeout bounds one key-release decision, including a wait for the
+// rollback anchor's refresh: past it the decision fails closed.
+const decisionTimeout = 10 * time.Second
+
 // member looks up (read-only) the membership of (issuer, subject) in tenant ("" if none).
 func (d dbDecider) member(ctx context.Context, issuer, subject, tenant string) (string, error) {
 	var mem string
@@ -175,6 +183,8 @@ func (d dbDecider) member(ctx context.Context, issuer, subject, tenant string) (
 
 // Allowed looks up the membership of (issuer, subject) in tenant and asks bb.access_allowed.
 func (d dbDecider) Allowed(ctx context.Context, issuer, subject, tenant, asset, action string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, decisionTimeout)
+	defer cancel()
 	mem, err := d.member(ctx, issuer, subject, tenant)
 	if err != nil || mem == "" {
 		return false, err
@@ -206,6 +216,8 @@ func (d dbDecider) DenyReason(ctx context.Context, issuer, subject, tenant, asse
 }
 
 func (d dbDecider) Device(ctx context.Context, issuer, subject, tenant, jkt string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, decisionTimeout)
+	defer cancel()
 	mem, err := d.member(ctx, issuer, subject, tenant)
 	if err != nil {
 		return "", err
@@ -350,7 +362,7 @@ func HandlerWith(d Decider, ca *kascap.Authority, idpIssuer string, log *slog.Lo
 		}
 		switch {
 		case errors.Is(err, db.ErrAuthzPending):
-			log.Warn("decision pending: authorization state not reconciled", "tenant", c.Tenant)
+			log.Warn("decision pending: authorization state not reconciled or rollback anchor check failed", "tenant", c.Tenant, "error", err.Error())
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "AUTHZ_PENDING"})
 		case err != nil:
 			log.Error("decision failed", "error", err.Error())
@@ -492,7 +504,7 @@ func capability(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer s
 func decisionOK(w http.ResponseWriter, log *slog.Logger, tenant string, err error) bool {
 	switch {
 	case errors.Is(err, db.ErrAuthzPending):
-		log.Warn("capability pending: authorization state not reconciled", "tenant", tenant)
+		log.Warn("capability pending: authorization state not reconciled or rollback anchor check failed", "tenant", tenant, "error", err.Error())
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "AUTHZ_PENDING"})
 		return false
 	case err != nil:
@@ -740,7 +752,10 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	noAnchor, err := anchorDisabled()
+	// ROLLBACK anchor (ADR-0010): checked on every decision. The decision
+	// process holds no ledger MAC key, so the chain is verified by hash links
+	// ending in a signed checkpoint (checkpoint.HashChain).
+	an, noAnchor, err := readerAnchor(ctx, log, checkpoint.HashChain{Pool: lp})
 	if err != nil {
 		return err
 	}
@@ -755,8 +770,11 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if opt.DeviceBindingDisabled {
 		log.Warn("DEVICE BINDING DISABLED (dev only): capabilities are minted without an approved device")
 	}
-	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, StateKey: lsk}, DisableAnchor: noAnchor}
-	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: HandlerWith(dbDecider{lc: lc}, ca, e["BBKD_IDP_ISSUER"], log, opt), TLSConfig: tc,
+	lc := decisionLifecycle(sk, app, ledger.Store{Pool: lp, StateKey: lsk}, an, noAnchor)
+	mux := http.NewServeMux()
+	mux.Handle("/", HandlerWith(dbDecider{lc: lc}, ca, e["BBKD_IDP_ISSUER"], log, opt))
+	mux.Handle("GET /v1/readyz", Readyz(anchorStatus(an))) // any verified client (mTLS), no hashes
+	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: mux, TLSConfig: tc,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	pc := tc.Clone()
 	pc.ClientAuth, pc.ClientCAs = tls.NoClientCert, nil
@@ -850,16 +868,6 @@ func deviceBinding(v, env string) (Options, error) {
 	return Options{}, errors.New("BBKD_DEVICE_BINDING must be required or disabled-dev-only")
 }
 
-// anchorDisabled: the ROLLBACK anchor (WORM + KMS checkpoints, ADR-0010) is
-// not wired into this dev tool yet, so it refuses to run unless the operator
-// states explicitly that joint DB+ledger rollback detection is off.
-func anchorDisabled() (bool, error) {
-	if os.Getenv("BBKD_ROLLBACK_ANCHOR") != "disabled-dev-only" {
-		return false, errors.New("BBKD_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in bbkasdecide (joint DB+ledger rollback is NOT detected)")
-	}
-	return true, nil
-}
-
 // reconcileLoop runs db.Reconciler every BBKD_RECONCILE_EVERY seconds. When it stops
 // (or the ledger is unreachable), decisions fail closed after authz_state.max_staleness.
 func reconcileLoop(ctx context.Context, log *slog.Logger) error {
@@ -889,11 +897,12 @@ func reconcileLoop(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	defer lp.Close()
-	noAnchor, err := anchorDisabled()
+	st := ledger.Store{Pool: lp, Key: lk}
+	an, noAnchor, err := writerAnchor(ctx, log, st)
 	if err != nil {
 		return err
 	}
-	rec := db.Reconciler{Owner: owner, Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Ledger: ledger.Store{Pool: lp, Key: lk}, LedgerID: e["BBKD_LEDGER_ID"], DisableAnchor: noAnchor}
+	rec := anchoredReconciler(owner, sk, st, e["BBKD_LEDGER_ID"], an, noAnchor)
 	t := time.NewTicker(time.Duration(every) * time.Second)
 	defer t.Stop()
 	for {

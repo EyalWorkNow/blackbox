@@ -36,7 +36,22 @@ BB_LEDGER_KEY=$(k)
 BB_LEDGER_STATE_KEY=$(k)
 S
 fi
+# ROLLBACK anchor (ADR-0010), DEV ONLY: WORM credentials and a DEV Ed25519 checkpoint key. The
+# public key is pinned in the services' configuration; the seed is handed to the reconciler (dev signer).
+if ! grep -q '^BB_ANCHOR_DEV_SEED=' "$STATE/secrets.env"; then
+  openssl genpkey -algorithm ed25519 -outform DER -out "$STATE/anchor-dev.der" 2>/dev/null
+  cat >>"$STATE/secrets.env" <<S
+BB_ANCHOR_WORM_ID=$(openssl rand -hex 10)
+BB_ANCHOR_WORM_PW=$(openssl rand -hex 20)
+BB_ANCHOR_DEV_SEED=$(tail -c 32 "$STATE/anchor-dev.der" | xxd -p -c 64)
+BB_ANCHOR_PUBLIC_KEY=$(openssl pkey -inform DER -in "$STATE/anchor-dev.der" -pubout -outform DER | base64 | tr -d '\n')
+S
+  rm -f "$STATE/anchor-dev.der"
+fi
 set -a; source "$STATE/secrets.env"; set +a
+# WORM credentials are handed to the services as a 0600 file, never as environment values.
+printf 'access_key_id=%s\nsecret_access_key=%s\n' "$BB_ANCHOR_WORM_ID" "$BB_ANCHOR_WORM_PW" >"$STATE/worm.cred"
+chmod 0600 "$STATE/worm.cred"
 
 # 2. dev CA and leaf certificates (EC P-256, 30 days). The CA key never leaves $STATE.
 T="$STATE/tls"
@@ -113,8 +128,8 @@ D=$(ctx gateway); put "$D" ca gateway gateway-client; mkdir -p "$D/state"; cp "$
 printf 'FROM %s\nCOPY --chown=65532:65532 state /state\nCOPY tls /bb/tls\nCOPY --chmod=0555 bbkasgw /bb/bbkasgw\nENTRYPOINT ["/bb/bbkasgw"]\n' "$DISTROLESS" >"$D/Dockerfile"
 img "$BB_ENT_NAME-gateway:dev" "$D"
 # control + reconciler
-D=$(ctx control); put "$D" ca control; cp "$STATE/bin/bbkasdecide" "$D/"
-printf 'FROM %s\nCOPY tls /bb/tls\nCOPY --chmod=0555 bbkasdecide /bb/bbkasdecide\nENTRYPOINT ["/bb/bbkasdecide"]\n' "$DISTROLESS" >"$D/Dockerfile"
+D=$(ctx control); put "$D" ca control; cp "$STATE/bin/bbkasdecide" "$D/"; cp "$STATE/worm.cred" "$D/worm.cred"
+printf 'FROM %s\nCOPY tls /bb/tls\nCOPY --chown=65532:65532 --chmod=0400 worm.cred /bb/worm.cred\nCOPY --chmod=0555 bbkasdecide /bb/bbkasdecide\nENTRYPOINT ["/bb/bbkasdecide"]\n' "$DISTROLESS" >"$D/Dockerfile"
 img "$BB_ENT_NAME-control:dev" "$D"
 
 export BB_ENT_STATE="$STATE"
@@ -122,7 +137,7 @@ DC=(docker compose -f "$HERE/compose.yaml" -p "$BB_ENT_NAME")
 CURL=(curl --cacert "$T/ca.pem" -fsS --proto =https)
 
 # 6. database + Keycloak, then realm provisioning
-"${DC[@]}" up -d db keycloak
+"${DC[@]}" up -d db keycloak worm
 step "waiting for keycloak (https)..."
 for _ in $(seq "${BB_ENT_WAIT_ITER:-120}"); do "${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_KC_PORT/auth/realms/master 2>/dev/null && break; sleep 2; done
 "${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_KC_PORT/auth/realms/master
@@ -139,6 +154,18 @@ BBKD_LEDGER_OWNER_PASSWORD=$BB_LEDGER_OWNER_PASSWORD BBKD_LEDGER_WRITER_PASSWORD
 BBKD_SCOPE_KEY=$BB_SCOPE_KEY BBKD_LEDGER_KEY=$BB_LEDGER_KEY BBKD_LEDGER_STATE_KEY=$BB_LEDGER_STATE_KEY BBKD_IDP_ISSUER=https://localhost:$BB_ENT_KC_PORT/auth/realms/blackbox \
   "$STATE/bin/bbkasdecide-host" bootstrap >"$STATE/control.env"
 set -a; source "$STATE/control.env"; set +a
+
+# 7b. rollback anchor: Object Lock bucket + FIRST checkpoint. In production the bootstrap is a one-time
+# human action on an inspected ledger head; here the dev script approves the head it just created.
+step "rollback anchor: DEV bootstrap (RustFS Object Lock bucket, first checkpoint over the current ledger head)"
+for _ in $(seq 60); do curl -s -o /dev/null "http://127.0.0.1:$BB_ENT_WORM_PORT/" && break; sleep 1; done
+ANCHOR_HEAD=$(docker exec "$BB_ENT_NAME-db" psql -U postgres -d bb_ledger -Atc "SELECT encode(hash, 'hex') FROM entries ORDER BY seq DESC LIMIT 1")
+BBKD_ENV=dev BBKD_ROLLBACK_ANCHOR=worm BBKD_LEDGER_ID=$BB_LEDGER_ID BBKD_LEDGER_KEY=$BB_LEDGER_KEY \
+BBKD_LEDGER_DSN="postgres://bb_lgw:$BB_LEDGER_WRITER_PASSWORD@localhost:$BB_ENT_DB_PORT/bb_ledger?sslmode=verify-full&sslrootcert=${T// /%20}/ca.pem" \
+BBKD_ANCHOR_WORM_ENDPOINT=http://127.0.0.1:$BB_ENT_WORM_PORT BBKD_ANCHOR_WORM_BUCKET=bb-anchor BBKD_ANCHOR_WORM_PREFIX="ledger/$BB_LEDGER_ID/" \
+BBKD_ANCHOR_WORM_CREDENTIALS_FILE="$STATE/worm.cred" \
+BBKD_ANCHOR_PUBLIC_KEY=$BB_ANCHOR_PUBLIC_KEY BBKD_ANCHOR_SIGNER=dev-ed25519 BBKD_ANCHOR_SIGNER_KEY_REF=$BB_ANCHOR_DEV_SEED BBKD_ANCHOR_RETAIN=24h \
+BBKD_ANCHOR_DEV_CREATE_BUCKET=1 BBKD_ANCHOR_BOOTSTRAP_HEAD="${ANCHOR_HEAD:-empty}" "$STATE/bin/bbkasdecide-host" anchor-bootstrap
 
 # 8. control plane, reconciler, gateway, then platform (the platform discovers its issuer, the gateway, at start)
 "${DC[@]}" up -d --force-recreate control reconciler
@@ -160,6 +187,7 @@ export BB_KAS_URL=https://localhost:$BB_ENT_GW_PORT
 export BB_KAS_ALLOWLIST=https://localhost:$BB_ENT_GW_PORT
 export BB_DIRECT_KAS_URL=https://localhost:$BB_ENT_KAS_PORT
 export BB_CONTROL_URL=https://localhost:$BB_ENT_CTL_PORT
+export BB_ANCHOR_WORM_URL=http://127.0.0.1:$BB_ENT_WORM_PORT
 export BB_DB_ADDR=localhost:$BB_ENT_DB_PORT
 export BB_KC_URL=https://localhost:$BB_ENT_KC_PORT/auth
 export BB_TOKEN_ENDPOINT=https://localhost:$BB_ENT_KC_PORT/auth/realms/blackbox/protocol/openid-connect/token

@@ -55,7 +55,7 @@ For **every role including the owner** (until it disables the trigger):
 - `bb.stage_grant` refuses a grant for a pending membership, before the ledger. `bb.access_allowed` requires `created_seq` on the membership too (second layer).
 - Pre-0009 memberships: listed once in `bb.membership_legacy_ids`; `Lifecycle.AdoptMembership` (`membership.adopt`) while the tenant's **membership** adoption window is open (separate from the grant window); `CloseMembershipAdoption` closes it as a ledger fact (`TestMembershipAdoption`, `TestMembershipLegacyMigration`).
 - Lost reply on creation (CreateMembership and invitation redemption): `pg_xact_status` of the captured transaction id decides. Committed → success, nothing abandoned; aborted → abandoned; unknown after a bounded wait → not abandoned, `ErrOutcomeUnknown`.
-- The actor check verifies the rollback-anchor snapshot (dev opt-out `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only` until F-anchor). Ledger down → every tenant request 503 (availability coupling).
+- The actor check verifies the rollback-anchor snapshot (reader Anchor wired by #30 via `anchorwire`; disabled only through its dev/test opt-out). Ledger down → every tenant request 503 (availability coupling).
 - Upgrade: pre-0009 memberships have no authority until adopted from a reviewed list (`control adopt`, `control close-adoption`; runbook `docs/ops/upgrade-adoption.md`).
 - **Limits:** same trust roots as §3a (ledger writer credential + DB write; ledger owner/state key; joint rollback). Adoption binds the identity the main DB reports at adoption time. Role is fixed at creation (no ledgered role change exists yet). Details: `revocation-recovery.md` §7.8.
 

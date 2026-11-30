@@ -85,15 +85,15 @@ and the catalog tripwire test in the same PR.
 ## 6. Configuration variables (by component)
 - control: `BLACKBOX_*` (ENV, PG_DSN, PG_OWNER_DSN, LEDGER_*, SCOPE_KEY_FILE, OIDC_*, DATAPOOL, AUDIT_DSN, RECONCILE_EVERY,
   ROLLBACK_ANCHOR, TRUSTED_PROXY_CIDRS, REDEEM_STEPUP_*, LISTEN_ADDR, APP_ROLE, LEDGER_STATE_KEY_FILE [A1: required with
-  DATAPOOL=enabled and for `control ledger-init`]). With DATAPOOL=enabled the server also requires
-  `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only` until F-anchor wires the anchor (same rule as `control reconcile`).
-  Operator commands: migrate, ledger-init, member-create, adopt, close-adoption, reconcile.
+  DATAPOOL=enabled and for `control ledger-init`]). The Data Pool server's reader Anchor (#30, `anchorwire`) also
+  serves A1's per-request actor check (`VerifyActorTx`).
+  Operator commands: migrate, ledger-init, member-create, adopt, close-adoption, reconcile, anchor-bootstrap.
 - bbkasdecide: `BBKD_*` (TLS/CA, APP/OWNER/SUPER DSN, LEDGER_{DSN,ID,KEY,STATE_KEY}, SCOPE_KEY, IDP_{ISSUER,AUDIENCE,JWKS,CLIENTS},
   CAP_ISSUER, KAS_AUDIENCE, GATEWAY_URL, PUBLIC_LISTEN, RECONCILE_EVERY, ROLLBACK_ANCHOR).
 - gateway: `BBKASGW_*`. desktop/helper: `BB_*` (AUTH_ENDPOINT, TOKEN_ENDPOINT, CLIENT_ID, KAS_URL, PLATFORM_URL, CA_FILE,
   CONTROL_URL, LOGIN_NONCE, SESSION). sandbox: `BB_PROXY_SOCK`, `BB_SESSION`, `BBINIT_REPORT`.
 - Known inconsistency: three prefixes (BLACKBOX_, BBKD_, BB_). Do not add a fourth; E (ops) documents the full table with
-  required/optional, defaults and production constraints. `*_ENV`/`BLACKBOX_ENV=production` must refuse dev escape hatches
+  required/optional, defaults and production constraints. `*_ENV`/`BLACKBOX_ENV` other than `dev`/`test` (canonical production value: `prod`) must refuse dev escape hatches
   (`*_ROLLBACK_ANCHOR=disabled-dev-only`, AllowInsecureTransport).
 - Test-only variables (`BLACKBOX_TEST_*`, `BB_*_PASSWORD`, `BB_TENANT_*`, `BB_RL_*`) must never be read by product code paths.
 

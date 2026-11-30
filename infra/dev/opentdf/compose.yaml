@@ -13,6 +13,8 @@
 #    + capability issuer discovery/JWKS https://control:18104 (compose network only, no client cert)
 #  Ports and names are overridable for parallel stacks: BB_ENT_NAME (default bb-ent) and
 #  BB_ENT_PORT_BASE (default 181 -> 181xx); see up.sh.
+#  - rollback-anchor WORM (RustFS)  http://localhost:18105    DEV ONLY: Object Lock COMPLIANCE bucket bb-anchor (ADR-0010);
+#    LOCAL simulation, plain HTTP inside the compose network, root credentials shared by writer and readers
 #  - PostgreSQL                     localhost:18103           hostssl only (pg_hba rejects non-TLS), scram-sha-256
 #  - gateway -> KAS https://127.0.0.1:8080 (shared netns), gateway -> Keycloak JWKS https://keycloak:18180,
 #    gateway -> control https://control:18102 (mTLS), KAS/control/reconciler -> db sslmode=verify-full.
@@ -83,7 +85,18 @@ services:
       BBKD_LEDGER_DSN: postgres://bb_lgw:${BB_LEDGER_WRITER_PASSWORD:?}@db:5432/bb_ledger?sslmode=verify-full&sslrootcert=/bb/tls/ca.pem
       BBKD_LEDGER_STATE_KEY: ${BB_LEDGER_STATE_KEY:?} # verifies the online revocation authority (state key; never in the main DB)
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
-      BBKD_ROLLBACK_ANCHOR: disabled-dev-only # ROLLBACK anchor not wired here: joint DB+ledger rollback NOT detected (dev only)
+      # ROLLBACK anchor (ADR-0010) ENABLED. LOCAL verification only: RustFS WORM + DEV Ed25519 signer
+      # (a seed in an env var gives no protection against whoever runs this stack). Public key pinned here.
+      BBKD_ENV: dev
+      BBKD_ROLLBACK_ANCHOR: worm
+      BBKD_LEDGER_ID: ${BB_LEDGER_ID:-}
+      BBKD_ANCHOR_WORM_ENDPOINT: http://worm:9000
+      BBKD_ANCHOR_WORM_BUCKET: bb-anchor
+      BBKD_ANCHOR_WORM_PREFIX: ledger/${BB_LEDGER_ID:-unset}/
+      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/worm.cred # 0400, baked into the local-only image by up.sh (COPY --chmod would also chmod a new parent dir)
+      BBKD_ANCHOR_PUBLIC_KEY: ${BB_ANCHOR_PUBLIC_KEY:?}
+      BBKD_ANCHOR_MAX_AGE: 60s
+      BBKD_ANCHOR_REFRESH: 1s
       # ADR-0011 capability authority: verifies the END USER's IdP token + DPoP proof itself and
       # is the only token issuer KAS trusts (discovery/JWKS on the public listener below).
       BBKD_PUBLIC_LISTEN: 0.0.0.0:${BB_ENT_CAP_PORT:-18104}
@@ -97,10 +110,11 @@ services:
       # Key release needs an APPROVED device (the DPoP key the capability binds). Only the
       # explicit dev-only opt-out disables it (bbkasdecide refuses to start otherwise).
       BBKD_DEVICE_BINDING: ${BB_ENT_DEVICE_BINDING:-required}
-      BBKD_ENV: dev # dev stack: dev-only escape hatches accepted; anything but exactly dev/test = production (refused)
     depends_on:
       db:
         condition: service_healthy
+      worm:
+        condition: service_started
     ports:
       - "127.0.0.1:${BB_ENT_CTL_PORT:-18102}:${BB_ENT_CTL_PORT:-18102}"
     mem_limit: 64m
@@ -115,12 +129,42 @@ services:
       BBKD_LEDGER_KEY: ${BB_LEDGER_KEY:?} # receipt key: verifies ledger entries during reconcile
       BBKD_LEDGER_ID: ${BB_LEDGER_ID:-} # empty until bootstrap; the reconciler refuses to start without it
       BBKD_SCOPE_KEY: ${BB_SCOPE_KEY:?}
-      BBKD_ROLLBACK_ANCHOR: disabled-dev-only # ROLLBACK anchor not wired here: joint DB+ledger rollback NOT detected (dev only)
+      # ROLLBACK anchor (ADR-0010) ENABLED. LOCAL verification only: RustFS WORM + DEV Ed25519 signer
+      # (a seed in an env var gives no protection against whoever runs this stack). Public key pinned here.
+      BBKD_ENV: dev
+      BBKD_ROLLBACK_ANCHOR: worm
+      BBKD_ANCHOR_WORM_ENDPOINT: http://worm:9000
+      BBKD_ANCHOR_WORM_BUCKET: bb-anchor
+      BBKD_ANCHOR_WORM_PREFIX: ledger/${BB_LEDGER_ID:-unset}/
+      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/worm.cred
+      BBKD_ANCHOR_PUBLIC_KEY: ${BB_ANCHOR_PUBLIC_KEY:?}
+      BBKD_ANCHOR_MAX_AGE: 60s
+      BBKD_ANCHOR_REFRESH: 1s
+      BBKD_ANCHOR_SIGNER: dev-ed25519 # DEV ONLY: refused unless BBKD_ENV=dev|test
+      BBKD_ANCHOR_SIGNER_KEY_REF: ${BB_ANCHOR_DEV_SEED:?}
+      BBKD_ANCHOR_INTERVAL: 10s
+      BBKD_ANCHOR_WATCH: 1s
+      BBKD_ANCHOR_RETAIN: 24h
       BBKD_RECONCILE_EVERY: "2"
     depends_on:
       db:
         condition: service_healthy
+      worm:
+        condition: service_started
     mem_limit: 64m
+
+  worm:
+    container_name: ${BB_ENT_NAME:-bb-ent}-worm
+    # DEV WORM for the rollback anchor: Object Lock COMPLIANCE verified against this exact image
+    # (TestS3ObjectLockWORM). LOCAL simulation: whoever runs Docker can delete it and its data.
+    image: rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: ${BB_ANCHOR_WORM_ID:?}
+      RUSTFS_SECRET_KEY: ${BB_ANCHOR_WORM_PW:?}
+    ports:
+      - "127.0.0.1:${BB_ENT_WORM_PORT:-18105}:9000"
+    mem_limit: 256m
 
   gateway:
     container_name: ${BB_ENT_NAME:-bb-ent}-gateway

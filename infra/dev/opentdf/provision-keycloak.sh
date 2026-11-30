@@ -13,8 +13,7 @@
 #   bb-dev-noaud same as bb-dev-cli WITHOUT bb-gateway audience (DEV ONLY: wrong-audience test)
 #   No client of either realm allows the password grant (directAccessGrantsEnabled=false).
 #   bb-ent-admin confidential service account, realm role bb-grant-admin, audience bb-gateway
-#   users: alice (authorized, tenant A), bob (unauthorized), carol (authorized, tenant B),
-#          dave (tenant A administrator: approves devices; no grant)
+#   users: alice (authorized, tenant A), bob (unauthorized), carol (authorized, tenant B)
 # Realm `bb-other` (wrong-issuer test): user alice (same password) + bb-dev-cli (PKCE) with bb-gateway audience.
 # Tokens never carry audience bb-kas: KAS trusts only the control-plane capability issuer (ADR-0011).
 # Writes the user subject IDs to SUBS_FILE (BB_ALICE_SUB=... etc.).
@@ -29,11 +28,11 @@ tok() {
     --data-urlencode grant_type=password --data-urlencode client_id=admin-cli \
     --data-urlencode "username=$KC_ADMIN_USER" --data-urlencode "password=$KC_ADMIN_PASSWORD" | jq -r .access_token
 }
+TOKEN=$(tok); TOKEN_AT=$SECONDS
 api() { # method path [json]
-  local m=$1 p=$2 d=${3:-} TOKEN
-  # A fresh admin token per call: the master realm's 60 s admin token expires mid-provisioning
-  # on a loaded host (observed: HTTP 401 creating a client).
-  TOKEN=$(tok)
+  local m=$1 p=$2 d=${3:-}
+  # admin-cli tokens live 60 s; on a loaded host provisioning takes longer (seen: HTTP 401)
+  if (( SECONDS - TOKEN_AT > 30 )); then TOKEN=$(tok); TOKEN_AT=$SECONDS; fi
   if [ -n "$d" ]; then
     curl -sS -o /dev/null -w '%{http_code}' -X "$m" "$KC_URL/admin$p" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$d"
   else
@@ -77,7 +76,6 @@ ok "$(api POST "/realms/blackbox/users/$said/role-mappings/realm" "[$role]")" ro
 user blackbox alice "$BB_ALICE_PASSWORD"
 user blackbox bob "$BB_BOB_PASSWORD"
 user blackbox carol "$BB_CAROL_PASSWORD"
-user blackbox dave "$BB_DAVE_PASSWORD"
 
 realm bb-other
 client bb-other '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
@@ -87,6 +85,5 @@ sub() { api GET "/realms/$1/users?username=$2&exact=true" | jq -er '.[0].id'; }
   echo "BB_ALICE_SUB=$(sub blackbox alice)"
   echo "BB_BOB_SUB=$(sub blackbox bob)"
   echo "BB_CAROL_SUB=$(sub blackbox carol)"
-  echo "BB_DAVE_SUB=$(sub blackbox dave)"
 } >"$SUBS_FILE"
 echo "keycloak realms provisioned"
