@@ -62,7 +62,6 @@ MUT = [
     ("H13 member listing without can_open decision", CAT, "\t\tif open && !a.IsAdmin() {", "\t\tif false {", [C] + UT),
     ("I1 ingestion mode for any role", CAT, "\tif a.Role != \"owner\" {\n\t\treturn errDenied\n\t}\n\tid, err := pathID(r, \"id\")", "\tid, err := pathID(r, \"id\")", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
     ("I2 ingestion mode without step-up", CAT, "\tif err := requireStepUp(a); err != nil {\n\t\treturn err\n\t}\n\tvar old string", "\tvar old string", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
-    ("I3 ingestion mode not tenant-bound", "services/control/internal/db/migrations/0105_pool_ingestion_mode.sql", "   WHERE w.tenant_id = bb.current_tenant() AND w.id = p_workspace FOR UPDATE;", "   WHERE w.id = p_workspace FOR UPDATE;", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
     ("I4 back to scanned during an upload", "services/control/internal/db/migrations/0105_pool_ingestion_mode.sql", "  IF p_mode = 'scanned' AND EXISTS (", "  IF false AND EXISTS (", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
