@@ -410,7 +410,7 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	ctx := context.Background()
 	ov := e.do(t, "acme-admin", "GET", "/v1/security/overview", nil)
 	e.want(t, ov, 200, "")
-	if ov.body["authz_ready"] != true || ov.body["tenant"].(map[string]any)["id"] != acme {
+	if ov.body["authz_ready"] != true || ov.body["tenant"].(map[string]any)["id"] != acme || ov.str("rollback_anchor") != map[bool]string{true: "disabled-dev-only", false: "ok"}[e.svc.Life.DisableAnchor] {
 		t.Fatalf("overview %s", ov.raw)
 	}
 	e.want(t, e.do(t, "outsider", "GET", "/v1/security/overview", nil), 200, "") // auditor reads
@@ -435,6 +435,8 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	}
 
 	// Supervisor kill switch through the tenant-bound role (migration 0202).
+	// Not bound yet: the kill role's BB403 is a deployment gap, answered as DEPENDENCY_UNAVAILABLE
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/kill", map[string]any{}), 503, "DEPENDENCY_UNAVAILABLE")
 	// The operator binds the API's kill/audit roles to acme and globex.
 	for _, tid := range []string{acme, globex} {
 		for k, kind := range map[supervisor.Role]string{supervisor.RoleTenantKill: "kill", supervisor.RoleTenantAudit: "audit"} {

@@ -121,6 +121,11 @@ Mutations (re-review): S1 tenant binding (SQL), S3 device SoD, S4 step-up never 
 - control's pool service now uses main's rollback-anchor wiring (`readerAnchor`); the earlier dev-only opt-out check in `dataPool` was dropped in favour of main's.
 - Dev stack: main's naming (`BB_POOL_NAME`, `BB_POOL_PORT_BASE`) replaces this branch's `env.sh`; up.sh keeps the web app, DPoP and Keycloak-wait options.
 
+## Pre-landing fixes (merge-delta review)
+- `GET /v1/devices` reads inside the request transaction (`Lifecycle.ListDevicesTx`, new; `ListDevices` now shares its code): no second pool connection. `TestPoolDevicesListInRequestTx`: 16 concurrent listings on a 2-connection pool all 200; mutation (back to `ListDevices`) → the test hangs and FAILS (10 min timeout). A full page returns `next_after` (list truncated; `?after=` continues); the console says so.
+- Overview reports the real rollback-anchor state (`ok`, `stale`, `denied`, `disabled-dev-only`, `not_configured`) from `Lifecycle.Anchor.Status()`.
+- `sup.tenant_kill` refusing an unbound tenant (BB403) → 503 DEPENDENCY_UNAVAILABLE, asserted in the e2e test.
+
 ## Merge of `origin/sec/membership-binding` (#33, DATA-06)
 Merged (no rebase). Every pool request now passes `Lifecycle.VerifyActorTx`; `POST /v1/members` creates the membership with `Lifecycle.CreateMembershipTx` (ledgered `membership.create` bound to the IdP identity). Account codes therefore name the IdP identity (issuer, subject) instead of the internal subject id; a membership created in a request that fails is abandoned in the ledger (`AbandonMembership`), like grants. Test fixtures create memberships through the ledger (`e.spec`).
 

@@ -16,14 +16,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/apierr"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 )
 
 // Security administration (the web app's admin console). Thin routes over
-// existing mechanisms only: tenant and authorization state, device state
-// through the ledger (device.state), document policies (read), and the agent
-// Supervisor's kill switch and audit chain through the Supervisor's own
-// database roles. Who may act is the tenant membership role, as everywhere
+// existing mechanisms only: tenant, authorization and rollback-anchor state,
+// devices (read only, effective state; changes belong to the device
+// authority), document policies (read), and the agent Supervisor's kill switch
+// and audit chain through tenant-bound Supervisor roles. Who may act is the tenant membership role, as everywhere
 // else in this package: owner/admin act, auditor reads.
 
 // SupervisorAccess holds pools logged in as TENANT-BOUND Supervisor roles
@@ -147,9 +148,30 @@ func (s *Service) securityOverview(ctx context.Context, tx pgx.Tx, a actor, w ht
 		"counts":          counts,
 		"supervisor":      sup,
 		"checked_at":      time.Now().UTC(),
-		"rollback_anchor": "not_wired", // `control reconcile` runs with the anchor disabled (dev only); see docs/work/evidence/ROLLBACK.md
+		"rollback_anchor": s.anchorState(),
 	})
 	return nil
+}
+
+// anchorState: the rollback anchor as the API's decisions see it (ADR-0010):
+// "ok", "stale" (no checkpoint recent enough: decisions deny), "denied"
+// (integrity failure or not verified yet), "disabled-dev-only", or
+// "not_configured".
+func (s *Service) anchorState() string {
+	switch {
+	case s.Life.DisableAnchor:
+		return "disabled-dev-only"
+	case s.Life.Anchor == nil:
+		return "not_configured"
+	}
+	st := s.Life.Anchor.Status()
+	switch {
+	case st.Ready:
+		return "ok"
+	case strings.Contains(st.Error, checkpoint.ErrStale.Error()):
+		return "stale"
+	}
+	return "denied"
 }
 
 // GET /v1/devices (owner/admin): read only. The EFFECTIVE state (row and
@@ -162,7 +184,16 @@ func (s *Service) listDevices(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if err := requireAdmin(a); err != nil {
 		return err
 	}
-	items, err := s.Life.ListDevices(ctx, a.TenantID, "", db.MaxDevicePage)
+	after := r.URL.Query().Get("after")
+	if after != "" && !validUUID(after) {
+		return errInvalid
+	}
+	// In the request transaction: no second pool connection (ListDevicesTx).
+	page := s.DevicePage
+	if page < 1 || page > db.MaxDevicePage {
+		page = db.MaxDevicePage
+	}
+	items, err := s.Life.ListDevicesTx(ctx, tx, a.TenantID, after, page)
 	if err != nil {
 		return err
 	}
@@ -172,11 +203,16 @@ func (s *Service) listDevices(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 		KeyID        string `json:"key_thumbprint"`
 		State        string `json:"state"`
 	}
+	resp := map[string]any{}
+	if len(items) == page {
+		resp["next_after"] = items[len(items)-1].ID // a full page: more devices may exist (list truncated)
+	}
 	out := []device{}
 	for _, d := range items {
 		out = append(out, device{d.ID, d.Membership, d.KeyID, d.State})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	resp["items"] = out
+	writeJSON(w, http.StatusOK, resp)
 	return nil
 }
 
