@@ -2,6 +2,7 @@
 
 - Date: 2026-11-30 · Author: Claude (integration agent) · Branch `integration/e2e-env-r2` (clean branch from main 42c0448; replaces `integration/e2e-env`, see "Failures met")
 - Evidence level: **INTEGRATION_TESTED (local dev stack: Colima/Docker on macOS arm64, Ubuntu 24.04 VM kernel 6.8, Go 1.27.4) · ADVERSARIAL_TESTED for the new adapters (unit mutants U1–U7, e2e mutants E1, E4, E5)**. Not AI_REVIEWED, not HUMAN_REVIEWED, not SEC-approved. Dev-stack demonstration only.
+- Base: main 8665c88 merged (VAULT F1, VERIFY, COORD).
 - Directive: MASTER_DIRECTIVE follow-up §5 as refined by the owner (§4 lifecycle). The run is **not complete**: step 13b is BLOCKED on `rollback/anchor-wiring`, and steps 1, 3, 8 are PARTIAL (below).
 - RUN_PLACEHOLDER
 
@@ -16,9 +17,9 @@ the Keycloak boot (about 5 min on an idle host; up to 40 min on the shared host 
 
 `run.sh`, from a clean state, with every secret generated per run (`openssl rand`; kept only in the gitignored
 `infra/dev/e2e/.state/` and in containers removed at the end):
-1. OpenBao 2.7.3 dev server (pinned digest) on 127.0.0.1:57191;
+1. OpenBao 2.7.3 dev server (pinned digest) on 127.0.0.1:57191 and RustFS 1.0.6 (document store) on 127.0.0.1:57190;
 2. the existing Enterprise stack `infra/dev/opentdf/up.sh` (Keycloak 26.4 + DPoP, OpenTDF platform/KAS v0.31, BLACKBOX
-   gateway, `bbkasdecide`, PostgreSQL 15, TLS on every hop) plus `infra/dev/e2e/compose.e2e.yaml` (RustFS 1.0.6 document store);
+   gateway, `bbkasdecide`, PostgreSQL 15, TLS on every hop), unchanged;
 3. `go test -tags e2e -run TestE2E ./services/control/e2e/`, then teardown.
 
 Outputs: raw log `infra/dev/e2e/.state/e2e-run.log`; machine-readable `infra/dev/e2e/.state/e2e-summary.json`
@@ -44,29 +45,29 @@ BLOCKED-ON-DEPENDENCY = needs a track that is not on main; the observed behaviou
 | 7 | Request + release key | IMPLEMENTED | `bob … -> allow`; control log `"capability issued"` with `cnf_jkt`; plaintext sha256 equal; audit check | Direct-KAS bypass / compromised-gateway probes are in `make ent-demo` (TDF-GW.md). |
 | 8 | Open via the desktop viewer | PARTIAL (viewer app BLOCKED on this host) | real `bbhelper open --session-stdin` with `BB_LOGIN_NONCE`: open #1 fresh login + session returned; open #2 reuses the session, 0 logins | Tauri app / `e2e_real_helper.rs` not run: no Rust toolchain on this host. Headless, nothing rendered, no OS keystore. |
 | 9 | Authorized agent in the sandbox | IMPLEMENTED (agent + approver device SIMULATED) | workspace read OK; outside file / direct TCP / non-allowlisted → denied; share.external: no capability, issuance without approval, issuer-key-minted capability, compromised-supervisor registration, wider target → refused; approved → partner receives once; replay → denied | Agent = scripted workload; approver = in-process Ed25519 key registered to alice's OIDC subject; request body not bound by the digest. |
-| 10 | Narrowly scoped secret via broker | IMPLEMENTED | agent → sandbox broker → Secrets Broker → OpenBao (JWT login, KV) → upstream `200 … quarterly-figures`; the credential is nowhere the agent can see; cross-tenant capability refused | OpenBao dev mode, plain HTTP on loopback; vault JWT not bound to the capability (`sec/vault-capability-binding`). |
+| 10 | Narrowly scoped secret via broker | IMPLEMENTED | agent → sandbox broker → Secrets Broker (`brokerauth.Authorizer`) → `bbidissuer` over a Unix socket (re-verifies the capability, signs a capability-bound JWT) → OpenBao `auth/jwt-agent` + KV → upstream `200 … quarterly-figures`; the credential is nowhere the agent can see; cross-tenant capability refused | Uses VAULT F1 from main (8665c88). DEV: OpenBao dev server over loopback HTTP; issuer and broker run as the same OS user (`ALLOW_SAME_UID=dev-only`), so the two-uid boundary is covered by `make brokerauth-two-uid-it`, not here. |
 | 11 | Revoke | IMPLEMENTED | `grants/revoke -> change`; ledger `grant.revoke`; `sup.revoke_capability` | — |
 | 12 | Subsequent denial | IMPLEMENTED | bob → `ACCESS_DENIED`; **bob's cached viewer session → deny**; alice still allowed; revoked capability → 403; after kill → `capability_denied` | KAS honours an already-issued capability ≤ 60 s (ADR-0011 R5); not re-shown. |
-| 13 | Restore without resurrection | PARTIAL | B0 = `pg_dump -Fc` of both DBs while bob was granted. **13a** single-DB `pg_restore`: row active again, decision deny, reconciler re-revokes from the ledger. **13c** `bbauditverify -anchor` → `truncated or rolled back`. **13b** joint DB+ledger restore: **BLOCKED-ON-DEPENDENCY**, observed decision printed | The rollback anchor is not wired into `bbkasdecide` on main (owned by `rollback/anchor-wiring`). Without it a joint restore is the documented DATA-04 limitation. When the track lands, `compose.e2e.yaml` + two env vars switch the test to *require* the denial (no test change). |
+| 13 | Restore without resurrection | PARTIAL | B0 = `pg_dump -Fc` of both DBs while bob was granted. **13a** single-DB `pg_restore`: row active again, decision deny, reconciler re-revokes from the ledger. **13c** `bbauditverify -anchor` → `truncated or rolled back`. **13b** joint DB+ledger restore: **BLOCKED-ON-DEPENDENCY**, observed decision printed | The rollback anchor is not wired into `bbkasdecide` on main (owned by `rollback/anchor-wiring`). Without it a joint restore is the documented DATA-04 limitation. When the track lands, exporting `BB_E2E_ANCHOR_BUCKET`/`BB_E2E_ANCHOR_PUB` switches the test to *require* the denial (no test change). |
 | — | Audit integrity throughout | IMPLEMENTED | `bbauditverify` + ledger chain/MAC verification after steps 7, 10 and before the restore (`A`); supervisor event kinds; outbox `asset.tombstoned idem_key=ledger:<asset>:<seq>` | Grant/device changes emit no outbox rows (ledger facts); outbox shown for an asset tombstone. Audit heads are not anchored outside the test. |
 
 ## Running unchanged on main (owner rule)
 No branch-specific switches. Coupling points to revisit when the other tracks land:
-- **F-anchor (`rollback/anchor-wiring`)**: add its control/reconciler settings to `compose.e2e.yaml`, create its WORM bucket
-  and export `BB_E2E_ANCHOR_BUCKET` / `BB_E2E_ANCHOR_PUB` in `run.sh`; the test then requires 13b = deny, a checkpoint covering
-  the revocation, and that the newest checkpoint cannot be deleted.
+- **F-anchor (`rollback/anchor-wiring`)**: once its wiring is in the stack (`infra/dev/opentdf`), export
+  `BB_E2E_ANCHOR_BUCKET` / `BB_E2E_ANCHOR_PUB` from `run.sh` (the test creates the Object Lock bucket on the same RustFS if its
+  settings point there); the test then requires 13b = deny, a checkpoint covering the revocation, and that the newest
+  checkpoint cannot be deleted.
 - **A1/A2/C** change what steps 6, 10 and 3 can assert (membership.create, JWT↔capability binding, device check at key release).
 - Shared contract changed: `bbkasdecide` gains `POST /v1/admin/grants/create`. `packages/contracts/openapi.yaml` documents only
   the control API (no bbkasdecide endpoint is in it), so it is not updated here — flagged for the registry owner.
 - `infra/dev/opentdf/provision-keycloak.sh` now refreshes the master admin token when it is older than 30 s (a provisioning run
-  on the overloaded host outlived the 60 s token: `keycloak admin call failed: HTTP 401`). `up.sh`/`down.sh` accept an optional
-  `BB_ENT_COMPOSE_EXTRA` file. Defaults unchanged.
+  on the overloaded host outlived the 60 s token: `keycloak admin call failed: HTTP 401`). Defaults unchanged.
 
 ## Product code changed (minimal)
 - `services/control/internal/supervisor/authorizers.go`: `SandboxAuthorizer` (sandbox `Authorizer`: route → operation map,
-  subject = the agent the launcher started, HTTP method bound as a parameter) and `SecretsAuthorizer` (secrets-broker `Authorizer`:
-  tenant and agent from the broker-built resource, broker op bound). Both call `Verifier.Verify` (signature, scope, digest,
-  approval re-verification, online consume) with a 5 s context. Tests `TestSandboxAuthorizer`, `TestSecretsAuthorizer`.
+  subject = the agent the launcher started, HTTP method bound as a parameter). It calls `Verifier.Verify` (signature, scope,
+  digest, approval re-verification, online consume) with a 5 s context. Test `TestSandboxAuthorizer`. (An earlier
+  `SecretsAuthorizer` was dropped in favour of main's `internal/brokerauth`, VAULT F1.)
 - `bbkasdecide`: `POST /v1/admin/grants/create` (mTLS `bb-ent-admin` only; UUIDs; 1–5 distinct actions from the `bb.grants` set)
   → `db.Lifecycle.CreateGrant` (ledger `grant.create`). `TestHandler` extended.
 
@@ -74,13 +75,10 @@ No branch-specific switches. Coupling points to revisit when the other tracks la
 Unit mutants (package `go test`, restored after each):
 ```
 U1 method not bound: KILLED  authorizers_test.go:17: granted request refused: supervisor: denied: operation digest mismatch (parameters changed)
-U2 tenant prefix check in SecretsAuthorizer: KILLED  authorizers_test.go:64: want "another tenant" in supervisor: denied: resource outside scope
-U3 subject from broker resource (constant instead): KILLED  authorizers_test.go:63: want "another subject" in supervisor: denied: resource outside scope
 U6 grant create admin-only: KILLED  main_test.go:235: gateway cert on grant create: 200 created=[view]
 U7 duplicate actions refused: KILLED  main_test.go:239: grant create with actions ["view","view"]: 200
 ```
-U2/U3 are killed by the *reason* only: the Verifier's scope check still denies (second layer). (U4/U5 targeted anchor
-configuration that has been removed from this branch.)
+(U2/U3 targeted the dropped `SecretsAuthorizer`, U4/U5 the removed anchor configuration; both were KILLED before removal.)
 
 E2E mutants (full clean `run.sh` each; exact-count replacement, diff printed, sources compared byte-for-byte after).
 These ran on the previous revision of the test (same checks; old step numbers 8 = secret, 9 = approval, 11 = denial):
@@ -109,7 +107,10 @@ mutation E5: KILLED at step 9 (FAIL [9] the supervisor refuses to issue share.ex
 - pgx parses `+` in a DSN query as a literal plus: the CA path (spaces) broke the first run → encoded as `%20`.
 - 13a first raced the reconciler (it re-revoked within 2 s) → the reconciler is paused for the observation, then restarted.
 - Keycloak boots took 25–40 min on the shared host (load average up to ~186); two full runs failed in stack start-up
-  (`stack failed to start`, once `keycloak admin call failed: HTTP 401` → provisioning token refresh above).
+  (`stack failed to start`, once `keycloak admin call failed: HTTP 401` → provisioning token refresh above; once
+  `bbent-admin: identity provider unavailable … Client.Timeout exceeded` while provisioning OpenTDF policy).
+- After the anchor override was dropped, RustFS was no longer started (nothing depended on it): `CreateBucket … connection
+  refused` → RustFS is now a plain `docker run` in `run.sh`, and `up.sh`/`down.sh` are unchanged from main.
 - Editing `run.sh` while it ran corrupted the running bash (syntax error at teardown) → `run.sh` is now one function parsed
   before it runs.
 - The first pushed branch `integration/e2e-env` contained a commit that tripped gitleaks `generic-api-key` (a false positive on

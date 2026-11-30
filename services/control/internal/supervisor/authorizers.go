@@ -6,12 +6,11 @@ import (
 	"time"
 )
 
-// The two adapters below make a Verifier the Authorizer of an enforcement point:
-// SandboxAuthorizer for the sandbox Network broker (services/sandbox), and
-// SecretsAuthorizer for the Secrets Broker (services/secretsbroker). Neither
-// interface carries a context or a caller identity, so the adapter supplies a
-// bounded context and the subject the enforcement point established itself.
-// Every call consumes one use online (Verifier.Verify); any error denies.
+// SandboxAuthorizer makes a Verifier the Authorizer of the sandbox Network broker
+// (services/sandbox). That interface carries no context and no caller identity, so
+// the adapter supplies a bounded context and the subject the launcher established.
+// Every call consumes one use online (Verifier.Verify); any error denies. (The
+// Secrets Broker's Supervisor adapter is internal/brokerauth, VAULT F1.)
 
 const authorizeTimeout = 5 * time.Second
 
@@ -41,34 +40,5 @@ func (a SandboxAuthorizer) Verify(capability, method, resource string) error {
 	defer cancel()
 	_, err := a.V.Verify(ctx, capability, Request{Subject: a.Subject, Operation: op, Resource: resource,
 		Params: map[string]string{"method": method}})
-	return err
-}
-
-// SecretsAuthorizer authorizes one brokered operation of the Secrets Broker.
-// Ops maps a broker operation ("http.call", "db.query") to the supervisor
-// operation (normally "secret.use": the secret is used, never disclosed). The
-// broker's resource is "<tenant>/<agent>/<target>/<query>#<args hash>", built
-// from its registry and the agent's channel; tenant and subject are taken from
-// it and the tenant must be the Verifier's. The broker operation is bound as
-// the parameter "op".
-type SecretsAuthorizer struct {
-	V   *Verifier
-	Ops map[string]Operation
-}
-
-// Verify implements secretsbroker.Authorizer.
-func (a SecretsAuthorizer) Verify(capability []byte, op, resource string) error {
-	parts := strings.SplitN(resource, "/", 3)
-	sop, ok := a.Ops[op]
-	switch {
-	case !ok || a.V == nil:
-		return deny("broker operation %q is not mapped", op)
-	case len(parts) != 3 || parts[0] != a.V.Tenant || parts[1] == "":
-		return deny("resource is for another tenant or malformed")
-	}
-	ctx, cancel := bounded()
-	defer cancel()
-	_, err := a.V.Verify(ctx, string(capability), Request{Subject: parts[1], Operation: sop, Resource: resource,
-		Params: map[string]string{"op": op}})
 	return err
 }

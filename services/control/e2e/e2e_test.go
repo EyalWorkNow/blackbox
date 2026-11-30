@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,7 @@ import (
 	"github.com/lestrrat-go/jwx/v2/jws"
 	"github.com/lestrrat-go/jwx/v2/jwt"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/brokerauth"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
@@ -58,7 +60,7 @@ import (
 // Compile-time proof that the Supervisor adapters ARE the enforcement points' Authorizers.
 var (
 	_ sandbox.Authorizer       = supervisor.SandboxAuthorizer{}
-	_ secretsbroker.Authorizer = supervisor.SecretsAuthorizer{}
+	_ secretsbroker.Authorizer = &brokerauth.Authorizer{}
 )
 
 const agentID = "agent-1" // the sandboxed agent's identity (secrets broker channel + supervisor subject)
@@ -220,14 +222,24 @@ func (e *e2e) admin(path string, in any) (int, map[string]string) {
 type user struct{ name, pass string }
 
 // browser plays the user at the REAL Keycloak login form (bbent-browser).
+// A transport timeout (the IdP did not answer within bbent-browser's 20 s on a loaded host) is
+// retried up to 3 times; any other outcome, including a rejected login, is returned at once.
 func (e *e2e) browser(u user, authURL string) error {
-	cmd := exec.Command(e.bin["bbent-browser"], authURL)
-	cmd.Env = append(os.Environ(), "BB_E2E_USER="+u.name, "BB_E2E_PASSWORD="+u.pass)
-	b, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(b)))
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		cmd := exec.Command(e.bin["bbent-browser"], authURL)
+		cmd.Env = append(os.Environ(), "BB_E2E_USER="+u.name, "BB_E2E_PASSWORD="+u.pass)
+		b, rerr := cmd.CombinedOutput()
+		if rerr == nil {
+			return nil
+		}
+		err = fmt.Errorf("%v: %s", rerr, strings.TrimSpace(string(b)))
+		if !strings.Contains(string(b), "Client.Timeout exceeded") {
+			return err
+		}
+		say("    (browser: IdP timeout, attempt %d/3)", attempt)
 	}
-	return nil
+	return err
 }
 
 type openRes struct {
@@ -304,7 +316,7 @@ type viewerRes struct {
 // tagged with the viewer's nonce (BB_LOGIN_NONCE), a fresh session comes back in the result.
 // It returns the result, the session to cache, and how many logins happened.
 func (e *e2e) viewerOpen(u user, file string, session []byte) (openRes, []byte, int) {
-	nonce := randHex(8)
+	nonce := randHex(16) // 32 hex: the viewer nonce format bbhelper accepts (else it falls back to the legacy line)
 	cmd := exec.Command(e.bin["bbhelper"], "open", "--file", file, "--session-stdin")
 	cmd.Env = append(os.Environ(), "BB_LOGIN_NONCE="+nonce, "BB_AUDIT_LOG="+filepath.Join(e.dir, "viewer-audit.jsonl"))
 	cmd.Stdin = bytes.NewReader(session)
@@ -549,8 +561,11 @@ func TestE2E(t *testing.T) {
 	lw := e.pool(e.dsn("bb_lgw", e.must("BB_LEDGER_WRITER_PASSWORD"), "bb_ledger"))
 	sc := db.Scoper{Key: scopeKey, TTL: 30 * time.Second}
 
-	// Supervisor: four least-privilege DB roles (supervisor.Grant), one tenant issuer key.
-	roles := map[string]supervisor.Role{"sup": supervisor.RoleSupervisor, "enf": supervisor.RoleEnforcer, "adm": supervisor.RoleAdmin, "aud": supervisor.RoleAuditor}
+	// Supervisor: least-privilege DB roles (supervisor.Grant), one issuer key per tenant.
+	// enf = the sandbox broker (enforcer), sbx = the secrets broker (enforcer bound as
+	// secrets-broker), id = the workload-identity issuer bbidissuer (VAULT F1).
+	roles := map[string]supervisor.Role{"sup": supervisor.RoleSupervisor, "enf": supervisor.RoleEnforcer, "sbx": supervisor.RoleEnforcer,
+		"id": supervisor.RoleIdentity, "adm": supervisor.RoleAdmin, "aud": supervisor.RoleAuditor}
 	sfx := randHex(3)
 	dsns := map[string]string{}
 	oc, err := pgx.Connect(ctx, e.dsn("bb_owner", e.must("BB_OWNER_DB_PASSWORD"), "blackbox"))
@@ -564,16 +579,21 @@ func TestE2E(t *testing.T) {
 	}
 	oc.Close(ctx)
 	supPool, enfPool, admPool := e.pool(dsns["sup"]), e.pool(dsns["enf"]), e.pool(dsns["adm"])
-	e.noErr("setup", supervisor.PGAdmin{Pool: admPool}.BindEnforcer(ctx, "bbx_enf_"+sfx, tenantA), "bind enforcer")
+	for _, tn := range []string{tenantA, tenantB} {
+		for role, kind := range map[string]string{"bbx_enf_" + sfx: supervisor.BindEnforcer, "bbx_sbx_" + sfx: supervisor.BindSecretsBroker, "bbx_id_" + sfx: supervisor.BindIdentity} {
+			e.noErr("setup", supervisor.PGAdmin{Pool: admPool}.BindEnforcerKind(ctx, role, tn, kind), "bind "+role)
+		}
+	}
 	issuerPub, issuerPriv, _ := ed25519.GenerateKey(rand.Reader)
+	issuerPubB, issuerPrivB, _ := ed25519.GenerateKey(rand.Reader)
 	approverPub, approverPriv, _ := ed25519.GenerateKey(rand.Reader) // alice's approval device (simulated in-process)
 	aliceOIDC := idpIssuer + "#" + e.must("BB_ALICE_SUB")
 	e.noErr("setup", supervisor.PGAdmin{Pool: admPool}.RegisterApprover(ctx, tenantA, "alice-phone-"+sfx, aliceOIDC, approverPub), "register approver")
-	sup := &supervisor.Supervisor{ID: "supervisor:e2e", Keys: map[string]ed25519.PrivateKey{tenantA: issuerPriv}, Store: supervisor.PGSupervisor{Pool: supPool},
+	sup := &supervisor.Supervisor{ID: "supervisor:e2e", Keys: map[string]ed25519.PrivateKey{tenantA: issuerPriv, tenantB: issuerPrivB}, Store: supervisor.PGSupervisor{Pool: supPool},
 		Approvers: supervisor.PGApprovers{Pool: supPool}, PolicyVersion: 1, MaxTTL: time.Hour}
 	ver := &supervisor.Verifier{Tenant: tenantA, IssuerKey: issuerPub, SupervisorID: sup.ID, Approvers: supervisor.PGEnforcer{Pool: enfPool},
 		Online: supervisor.PGEnforcer{Pool: enfPool}, PolicyVersion: 1}
-	say("    supervisor roles bbx_{sup,enf,adm,aud}_%s granted; approver alice-phone-%s registered for %s", sfx, sfx, aliceOIDC)
+	say("    supervisor roles bbx_{sup,enf,sbx,id,adm,aud}_%s granted; approver alice-phone-%s registered for %s", sfx, sfx, aliceOIDC)
 
 	// Upstream that needs the brokered credential, and the "partner" (external share) sink.
 	upstreamSecret := randHex(24) // generated at runtime, written to OpenBao only
@@ -608,31 +628,83 @@ func TestE2E(t *testing.T) {
 		return append([]string(nil), partnerGot...)
 	}
 
-	// Secrets Broker over OpenBao: provision (root token used only here), write the upstream
-	// credential through the rotator workload identity, then the broker (no vault token).
-	baoAddr := e.must("BB_E2E_BAO_ADDR")
-	_, idPriv, _ := ed25519.GenerateKey(rand.Reader)
-	der, _ := x509.MarshalPKIXPublicKey(idPriv.Public())
-	issuer := &secretsbroker.JWTIssuer{Key: idPriv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}
-	agents := map[string]secretsbroker.Agent{agentID: {Tenant: tenantA, HTTP: map[string]bool{"upstream": true}}, "agent-b": {Tenant: tenantB, HTTP: map[string]bool{"upstream": true}}}
-	targets := map[string]secretsbroker.HTTPTarget{tenantA + "/upstream": {URL: "http://" + upLn.Addr().String() + "/v1/report", Secret: "upstream-token"},
-		tenantB + "/upstream": {URL: "http://" + upLn.Addr().String() + "/v1/report", Secret: "upstream-token-b"}}
-	acc, err := secretsbroker.Provision{Addr: baoAddr, Token: e.must("BB_E2E_BAO_TOKEN"), IssuerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
-		Issuer: issuer.Issuer, Agents: agents, HTTPTargets: targets, DBTTL: "60s", DBMaxTTL: "120s", AllowInsecureTransport: true}.Run(ctx)
+	// Secrets Broker over OpenBao with VAULT F1 workload identity: the broker's Authorizer is
+	// brokerauth.Authorizer (Supervisor Verify + consume, role bound as secrets-broker); its
+	// IdentitySource is the separate bbidissuer process over a Unix socket, which verifies the
+	// same capability again (role bound as identity) and alone holds the agent JWT key
+	// (OpenBao auth/jwt-agent). Vault tenant names map to the BLACKBOX tenant UUIDs.
+	// DEV: issuer and broker run as the same OS user (BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only).
+	baoAddr, root := e.must("BB_E2E_BAO_ADDR"), e.must("BB_E2E_BAO_TOKEN")
+	const vtA, vtB, issName = "tenant-a", "tenant-b", "blackbox-supervisor"
+	tenants := brokerauth.Tenants{vtA: {ID: tenantA, IssuerKey: issuerPub}, vtB: {ID: tenantB, IssuerKey: issuerPubB}}
+	_, agentKey, _ := ed25519.GenerateKey(rand.Reader)
+	_, opsKey, _ := ed25519.GenerateKey(rand.Reader)
+	idDir, err := os.MkdirTemp("/tmp", "bbx-id") // short path: Unix socket length limit
+	e.noErr("setup", err, "issuer dir")
+	t.Cleanup(func() { os.RemoveAll(idDir) })
+	writeKey := func(name string, k ed25519.PrivateKey) string {
+		d, _ := x509.MarshalPKCS8PrivateKey(k)
+		p := filepath.Join(idDir, name)
+		e.noErr("setup", os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: d}), 0o600), "key file")
+		return p
+	}
+	tj := map[string]map[string]string{}
+	for name, tn := range tenants {
+		d, _ := x509.MarshalPKIXPublicKey(tn.IssuerKey)
+		tj[name] = map[string]string{"id": tn.ID, "issuer_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: d}))}
+	}
+	tjb, _ := json.Marshal(tj)
+	e.noErr("setup", os.WriteFile(filepath.Join(idDir, "tenants.json"), tjb, 0o600), "tenants file")
+	e.bin["bbidissuer"] = filepath.Join(e.dir, "bbidissuer")
+	e.goBuild(e.root, e.bin["bbidissuer"], nil, "./services/control/cmd/bbidissuer")
+	sock := filepath.Join(idDir, "s")
+	idCmd := exec.Command(e.bin["bbidissuer"])
+	idCmd.Env = append(os.Environ(), "BLACKBOX_IDISSUER_SOCKET="+sock, "BLACKBOX_IDISSUER_BROKER_UID="+strconv.Itoa(os.Getuid()),
+		"BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only", "BLACKBOX_IDISSUER_AGENT_KEY_FILE="+writeKey("agent.pem", agentKey),
+		"BLACKBOX_IDISSUER_OPS_KEY_FILE="+writeKey("ops.pem", opsKey), "BLACKBOX_IDISSUER_PG_DSN="+dsns["id"],
+		"BLACKBOX_IDISSUER_TENANTS_FILE="+filepath.Join(idDir, "tenants.json"), "BLACKBOX_IDISSUER_POLICY_VERSION=1",
+		"BLACKBOX_IDISSUER_ISSUER="+issName)
+	var idErr bytes.Buffer
+	idCmd.Stderr = &idErr
+	e.noErr("setup", idCmd.Start(), "start bbidissuer")
+	t.Cleanup(func() { _ = idCmd.Process.Signal(os.Interrupt); _ = idCmd.Wait() })
+	for i := 0; i < 300; i++ {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := os.Stat(sock); err != nil {
+		e.check("setup", false, "bbidissuer did not start: %s", idErr.String())
+	}
+	agents := map[string]secretsbroker.Agent{agentID: {Tenant: vtA, HTTP: map[string]bool{"upstream": true}}, "agent-b": {Tenant: vtB, HTTP: map[string]bool{"upstream": true}}}
+	targets := map[string]secretsbroker.HTTPTarget{vtA + "/upstream": {URL: "http://" + upLn.Addr().String() + "/v1/report", Secret: "upstream-token"},
+		vtB + "/upstream": {URL: "http://" + upLn.Addr().String() + "/v1/report", Secret: "upstream-token"}}
+	derOps, _ := x509.MarshalPKIXPublicKey(opsKey.Public())
+	derAgent, _ := x509.MarshalPKIXPublicKey(agentKey.Public())
+	acc, err := secretsbroker.Provision{Addr: baoAddr, Token: root, IssuerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: derOps})),
+		AgentKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: derAgent})), Issuer: issName,
+		Agents: agents, HTTPTargets: targets, DBTTL: "60s", DBMaxTTL: "120s", AllowInsecureTransport: true}.Run(ctx)
 	e.noErr("setup", err, "provision OpenBao")
-	e.noErr("setup", secretsbroker.Rotator{BaoAddr: baoAddr, Identity: issuer, AllowInsecureTransport: true}.RotateSecret(ctx, tenantA, "upstream-token", upstreamSecret), "write upstream credential")
-	e.noErr("setup", secretsbroker.Rotator{BaoAddr: baoAddr, Identity: issuer, AllowInsecureTransport: true}.RotateSecret(ctx, tenantB, "upstream-token-b", randHex(24)), "write tenant-B credential")
+	for tn, v := range map[string]string{vtA: upstreamSecret, vtB: randHex(24)} { // PROVISIONING (root): seed the upstream bearers
+		code, err := secretsbroker.Call(ctx, &http.Client{Timeout: 10 * time.Second}, baoAddr, "POST", root, "kv/data/"+tn+"/upstream-token",
+			map[string]any{"data": map[string]string{"token": v}}, nil)
+		e.check("setup", err == nil && code < 300, "seed kv %s: HTTP %d %v", tn, code, err)
+	}
 	var sbLog bytes.Buffer
 	var sbLogMu sync.Mutex
-	broker, err := secretsbroker.New(secretsbroker.Config{BaoAddr: baoAddr, JWTMountAccessor: acc, Identity: issuer,
-		Authz:  supervisor.SecretsAuthorizer{V: ver, Ops: map[string]supervisor.Operation{secretsbroker.OpHTTPCall: "secret.use"}},
-		Agents: agents, HTTP: targets, Log: lockedWriter{&sbLogMu, &sbLog}, AllowInsecureTransport: true})
+	broker, err := secretsbroker.New(secretsbroker.Config{BaoAddr: baoAddr, JWTMountAccessor: acc,
+		Identity: secretsbroker.SocketIdentity{Path: sock, IssuerUID: os.Getuid()},
+		Authz:    &brokerauth.Authorizer{Tenants: tenants, Online: supervisor.PGEnforcer{Pool: e.pool(dsns["sbx"])}, PolicyVersion: 1},
+		Agents:   agents, HTTP: targets, Log: lockedWriter{&sbLogMu, &sbLog}, AllowInsecureTransport: true})
 	e.noErr("setup", err, "secrets broker")
 	sbLn, _ := net.Listen("tcp", "127.0.0.1:0")
 	sbSrv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: broker.Handler(agentID)} // this channel IS agent-1
 	go func() { _ = sbSrv.Serve(sbLn) }()
 	t.Cleanup(func() { sbSrv.Close() })
-	say("    OpenBao provisioned (jwt accessor %s); secrets broker channel for %s on %s", acc, agentID, sbLn.Addr())
+	secretRes := secretsbroker.Resource(secretsbroker.Workload{Role: secretsbroker.RoleAgentOp, Tenant: vtA, Agent: agentID, KV: "upstream-token"},
+		secretsbroker.Request{Op: secretsbroker.OpHTTPCall, Target: "upstream"})
+	say("    OpenBao provisioned (agent mount accessor %s); bbidissuer on a Unix socket; secrets broker channel for %s on %s", acc, agentID, sbLn.Addr())
 
 	// auditCheck verifies audit integrity at a point of the lifecycle: the supervisor's
 	// per-tenant hash chains (cmd/bbauditverify, auditor role, no key) and the revocation
@@ -925,12 +997,11 @@ func TestE2E(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(ws, name), []byte(tok), 0o644)
 		return "/work/" + name
 	}
-	secretCap, secretC, err := sup.Issue(ctx, supervisor.Spec{Tenant: tenantA, Subject: agentID, Operation: "secret.use", Scope: []string{tenantA + "/" + agentID + "/upstream/"},
-		Params: map[string]string{"op": "http.call"}, TTL: 30 * time.Minute, MaxUses: 5}, "")
+	secretCap, secretC, err := sup.Issue(ctx, supervisor.Spec{Tenant: tenantA, Subject: agentID, Operation: "secret.use", Scope: []string{secretRes}, TTL: 30 * time.Minute, MaxUses: 5}, "")
 	e.noErr("10", err, "issue secret.use")
 	o, _ = s.run(t, netCap, "", "secret", "upstream", capFile("cap.txt", secretCap))
 	e.check("10", strings.HasPrefix(o, "OK status 200") && strings.Contains(o, "quarterly-figures") && upstreamOK.Load() == 1,
-		"agent -> sandbox broker (supervisor: net.connect) -> secrets broker (supervisor: secret.use) -> OpenBao JWT login + KV read -> upstream: %s", trunc(o, 200))
+		"agent -> sandbox broker (supervisor: net.connect) -> secrets broker (brokerauth: secret.use) -> bbidissuer (re-verifies the capability, signs a capability-bound JWT) -> OpenBao auth/jwt-agent + KV read -> upstream: %s", trunc(o, 200))
 	sbLogMu.Lock()
 	leaked := strings.Contains(o, upstreamSecret) || strings.Contains(strings.Join(s.lastAudit, "\n"), upstreamSecret) || strings.Contains(sbLog.String(), upstreamSecret)
 	sbLogMu.Unlock()
@@ -948,17 +1019,16 @@ func TestE2E(t *testing.T) {
 	e.check("10", strings.Contains(o, "403") && upstreamOK.Load() == 1, "same call without a valid capability -> %s", trunc(o, 160))
 	o, _ = s.run(t, "", "", "secret", "upstream", capFile("cap.txt", secretCap))
 	e.check("10", strings.Contains(o, "capability_denied") && upstreamOK.Load() == 1, "sandbox broker route without its net.connect capability -> %s", trunc(o, 160))
-	capA, _, err := sup.Issue(ctx, supervisor.Spec{Tenant: tenantA, Subject: agentID, Operation: "secret.use", Scope: []string{tenantA + "/" + agentID + "/upstream/"},
-		Params: map[string]string{"op": "http.call"}, TTL: 30 * time.Minute, MaxUses: 1}, "")
+	capA, _, err := sup.Issue(ctx, supervisor.Spec{Tenant: tenantA, Subject: agentID, Operation: "secret.use", Scope: []string{secretRes}, TTL: 30 * time.Minute, MaxUses: 1}, "")
 	e.noErr("10", err, "issue")
 	res, err := broker.Do(ctx, "agent-b", secretsbroker.Request{Op: secretsbroker.OpHTTPCall, Target: "upstream", Cap: []byte(capA)})
 	e.check("10", err != nil && upstreamOK.Load() == 1, "tenant-B agent presenting tenant A's capability -> %v (result %+v)", err, res)
 	verB := *ver
 	verB.Tenant = tenantB
-	_, err = verB.Verify(ctx, capA, supervisor.Request{Subject: agentID, Operation: "secret.use", Resource: tenantA + "/" + agentID + "/upstream/#x", Params: map[string]string{"op": "http.call"}})
+	_, err = verB.Verify(ctx, capA, supervisor.Request{Subject: agentID, Operation: "secret.use", Resource: secretRes})
 	e.check("10", errors.Is(err, supervisor.ErrDenied), "tenant-A capability at a tenant-B enforcement point -> %v", err)
 	auditCheck("10")
-	e.result("10", "IMPLEMENTED", "OpenBao 2.7.3 dev server over plain HTTP on loopback (AllowInsecureTransport, dev only); workload JWTs from an in-process Ed25519 key; the vault JWT is not yet bound to the capability (sec/vault-capability-binding, in progress)")
+	e.result("10", "IMPLEMENTED", "VAULT F1 wiring from main: brokerauth.Authorizer + bbidissuer (capability-bound JWT). DEV: OpenBao dev server over plain HTTP on loopback; issuer and broker as the same OS user (ALLOW_SAME_UID=dev-only), so the OS boundary between them is not exercised (make brokerauth-two-uid-it covers it)")
 
 	// ------------------------------------------------------------ STEP 11
 	e.step("11", "revoke authorization: RevokeGrant through the ledger; supervisor capability revoke and kill switch")
@@ -968,7 +1038,7 @@ func TestE2E(t *testing.T) {
 	e.check("11", err == nil && len(rvEntries) == 1, "ledger has grant.revoke for %s at seq %v", bobGrant, seqs(rvEntries))
 	revokeSeq := rvEntries[0].Seq
 	e.noErr("11", supervisor.PGSupervisor{Pool: supPool}.RevokeCapability(ctx, tenantA, secretC.ID), "revoke capability")
-	e.check("11", true, "supervisor: secret.use capability %s revoked (4 of its 5 uses left unused)", secretC.ID)
+	e.check("11", true, "supervisor: secret.use capability %s revoked while it still has unused uses", secretC.ID)
 	e.result("11", "IMPLEMENTED", "grant revocation is ledgered (bbkasdecide -> db.Lifecycle.RevokeGrant); capability revoke and kill via sup.revoke_capability / sup.kill (kill in step 12)")
 
 	// ------------------------------------------------------------ STEP 12
@@ -982,8 +1052,7 @@ func TestE2E(t *testing.T) {
 	before := upstreamOK.Load()
 	o, _ = s.run(t, netCap, "", "secret", "upstream", capFile("cap.txt", secretCap))
 	e.check("12", strings.Contains(o, "403") && upstreamOK.Load() == before, "agent uses the REVOKED secret.use capability -> %s", trunc(o, 160))
-	fresh, _, err := sup.Issue(ctx, supervisor.Spec{Tenant: tenantA, Subject: agentID, Operation: "secret.use", Scope: []string{tenantA + "/" + agentID + "/upstream/"},
-		Params: map[string]string{"op": "http.call"}, TTL: 30 * time.Minute, MaxUses: 2}, "")
+	fresh, _, err := sup.Issue(ctx, supervisor.Spec{Tenant: tenantA, Subject: agentID, Operation: "secret.use", Scope: []string{secretRes}, TTL: 30 * time.Minute, MaxUses: 2}, "")
 	e.noErr("12", err, "issue")
 	o, _ = s.run(t, netCap, "", "secret", "upstream", capFile("cap2.txt", fresh))
 	e.check("12", strings.HasPrefix(o, "OK status 200"), "control: a freshly issued capability still works -> %s", trunc(o, 80))
@@ -1085,13 +1154,19 @@ func TestE2E(t *testing.T) {
 		"reconciler resumed: grant row revoked again from the ledger (%v); bob -> decision=%s reason=%s", revokedAgain, r.Decision, r.ReasonCode)
 	r = e.open(alice, stored)
 	e.check("13a", r.Decision == "allow", "control: after the single-DB restore alice is served again -> decision=%s", r.Decision)
-	// 13b: joint restore of the main database AND the ledger (the ledger then holds no revocation).
+	// 13b: joint restore of the main database AND the ledger (the ledger then holds no
+	// revocation), done like an operator restore: the reconciler is stopped meanwhile, so it
+	// cannot reconcile the restored main DB against the not-yet-restored ledger.
+	docker("stop", "-t", "2", entName+"-reconciler")
 	restore("blackbox", "bb_owner", dumpMain)
 	restore("bb_ledger", "bb_lgown", dumpLedger)
 	lp2 := e.pool(e.dsn("bb_lgw", e.must("BB_LEDGER_WRITER_PASSWORD"), "bb_ledger"))
-	rb, _ := ledger.Store{Pool: lp2}.Find(ctx, tenantA, ledger.GrantRevoke, bobGrant)
-	rc, _ := ledger.Store{Pool: lp2}.Find(ctx, tenantA, ledger.GrantCreate, bobGrant)
-	e.check("13b", len(rb) == 0 && len(rc) == 1 && !grantRevokedInDB(), "joint restore: ledger has grant.create but NO grant.revoke for bob; DB grant active (both agree: without an anchor this is ALLOW)")
+	rb, err1 := ledger.Store{Pool: lp2}.Find(ctx, tenantA, ledger.GrantRevoke, bobGrant)
+	rc, err2 := ledger.Store{Pool: lp2}.Find(ctx, tenantA, ledger.GrantCreate, bobGrant)
+	active := !grantRevokedInDB()
+	e.check("13b", err1 == nil && err2 == nil && len(rb) == 0 && len(rc) == 1 && active,
+		"joint restore: ledger grant.revoke entries=%d grant.create entries=%d (errs %v %v); DB grant active=%v (both agree: without an anchor this is ALLOW)", len(rb), len(rc), err1, err2, active)
+	docker("start", entName+"-reconciler")
 	if anchored {
 		for i := 0; i < 3; i++ {
 			r = e.open(bob, stored)

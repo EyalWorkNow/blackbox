@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # make e2e: ONE reproducible integration run (MASTER_DIRECTIVE follow-up §5). From a clean
 # state it starts the Enterprise stack (infra/dev/opentdf: Keycloak, OpenTDF platform/KAS,
-# gateway, control plane, PostgreSQL) plus RustFS (compose.e2e.yaml) and a dev OpenBao for the
+# gateway, control plane, PostgreSQL) plus RustFS (document store) and a dev OpenBao for the
 # Secrets Broker, then runs the
 # 13-step end-to-end test (services/control/e2e, build tag e2e) and tears everything down.
 # Every secret is generated here per run and lives only in $STATE (gitignored) and the
@@ -14,16 +14,17 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/../../.." && pwd)
 export BB_ENT_NAME=${BB_E2E_NAME:-bb-x} BB_ENT_PORT_BASE=${BB_E2E_PORT_BASE:-571}
 export BB_ENT_WAIT_ITER=${BB_ENT_WAIT_ITER:-600}
-export BB_ENT_STATE="$HERE/.state/ent" BB_ENT_COMPOSE_EXTRA="$HERE/compose.e2e.yaml"
+export BB_ENT_STATE="$HERE/.state/ent"
 STATE="$HERE/.state"
+S3_IMAGE=rustfs/rustfs:1.0.6 # same pin as the Makefile integration target
 BAO_IMAGE=openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
 export BB_E2E_S3_PORT=${BB_ENT_PORT_BASE}90 BB_E2E_BAO_PORT=${BB_ENT_PORT_BASE}91 BB_E2E_BROKER_PORT=${BB_ENT_PORT_BASE}92
 LOG="$STATE/e2e-run.log"
 export BB_E2E_SUMMARY="$STATE/e2e-summary.json" # machine-readable per-step statuses
 
 down() {
-  BB_E2E_S3_USER=x BB_E2E_S3_PASS=x BB_ENT_PURGE=${1:-0} bash "$ROOT/infra/dev/opentdf/down.sh" >/dev/null 2>&1
-  docker rm -f "$BB_ENT_NAME-bao" >/dev/null 2>&1
+  BB_ENT_PURGE=${1:-0} bash "$ROOT/infra/dev/opentdf/down.sh" >/dev/null 2>&1
+  docker rm -f "$BB_ENT_NAME-bao" "$BB_ENT_NAME-s3" >/dev/null 2>&1
   local ids; ids=$(docker ps -aq --filter "name=^$BB_ENT_NAME-[0-9a-f]{8}") # leftover sandboxes
   if [ -n "$ids" ]; then docker rm -f $ids >/dev/null 2>&1; fi
   return 0
@@ -48,9 +49,13 @@ export BB_E2E_S3_ENDPOINT=http://127.0.0.1:$BB_E2E_S3_PORT BB_E2E_BAO_ADDR=http:
   echo "[e2e] OpenBao 2.7.3 dev server on 127.0.0.1:$BB_E2E_BAO_PORT"
   docker run -d --name "$BB_ENT_NAME-bao" --rm -p "127.0.0.1:$BB_E2E_BAO_PORT:8200" -e "BAO_DEV_ROOT_TOKEN_ID=$BB_E2E_BAO_TOKEN" \
     "$BAO_IMAGE" server -dev -dev-listen-address=0.0.0.0:8200 >/dev/null || exit 1
-  echo "[e2e] Enterprise stack $BB_ENT_NAME (ports ${BB_ENT_PORT_BASE}xx) + RustFS"
+  echo "[e2e] RustFS 1.0.6 (document store) on 127.0.0.1:$BB_E2E_S3_PORT"
+  docker run -d --name "$BB_ENT_NAME-s3" --rm -p "127.0.0.1:$BB_E2E_S3_PORT:9000" -e "RUSTFS_ACCESS_KEY=$BB_E2E_S3_USER" \
+    -e "RUSTFS_SECRET_KEY=$BB_E2E_S3_PASS" "$S3_IMAGE" /data >/dev/null || exit 1
+  echo "[e2e] Enterprise stack $BB_ENT_NAME (ports ${BB_ENT_PORT_BASE}xx)"
   if ! bash "$ROOT/infra/dev/opentdf/up.sh"; then echo "e2e: stack failed to start"; exit 1; fi
   for _ in $(seq 60); do curl -sf -o /dev/null "$BB_E2E_BAO_ADDR/v1/sys/health" && break; sleep 1; done
+  for _ in $(seq 60); do curl -s -o /dev/null "$BB_E2E_S3_ENDPOINT/" && break; sleep 1; done
   # shellcheck disable=SC1091
   source "$BB_ENT_STATE/env"
   export BB_E2E_NAME=$BB_ENT_NAME

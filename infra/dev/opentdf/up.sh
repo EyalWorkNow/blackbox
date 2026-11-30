@@ -117,9 +117,7 @@ printf 'FROM %s\nCOPY tls /bb/tls\nCOPY --chmod=0555 bbkasdecide /bb/bbkasdecide
 img "$BB_ENT_NAME-control:dev" "$D"
 
 export BB_ENT_STATE="$STATE"
-# BB_ENT_COMPOSE_EXTRA: an optional override file (e.g. infra/dev/e2e/compose.anchor.yaml wires the
-# rollback anchor into control/reconciler); default unchanged.
-DC=(docker compose -f "$HERE/compose.yaml" ${BB_ENT_COMPOSE_EXTRA:+-f "$BB_ENT_COMPOSE_EXTRA"} -p "$BB_ENT_NAME")
+DC=(docker compose -f "$HERE/compose.yaml" -p "$BB_ENT_NAME")
 CURL=(curl --cacert "$T/ca.pem" -fsS --proto =https)
 
 # 6. database + Keycloak, then realm provisioning
@@ -180,8 +178,20 @@ export BB_ADMIN_CLIENT_SECRET=\$BB_ENT_ADMIN_SECRET
 E
 source "$STATE/env"
 
+# The control plane can start after the platform on a loaded host; provisioning needs it (admin token).
+for _ in $(seq "${BB_ENT_WAIT_ITER:-120}"); do
+  "${CURL[@]}" -o /dev/null --cert "$T/admin-client.pem" --key "$T/admin-client-key.pem" "https://localhost:$BB_ENT_CTL_PORT/v1/healthz" 2>/dev/null && break; sleep 2
+done
+
 # 10. OpenTDF policy (namespace, tenant/asset/classification attributes, claim-based subject mappings)
 (cd "$ROOT/services/bbhelper" && go build -trimpath -o "$STATE/bin/bbent-admin" ./cmd/bbent-admin)
 export BB_AUDIT_LOG="$STATE/audit/admin-audit.jsonl"
-"$STATE/bin/bbent-admin" provision --tenants "$BB_TENANT_A,$BB_TENANT_B" --assets "$BB_ASSET_A,$BB_ASSET_B"
+# Retried only when the admin token itself could not be obtained (nothing provisioned yet): on a
+# loaded host Keycloak or the control plane can miss bbent-admin's 20 s timeout.
+for attempt in 1 2 3 4 5; do
+  if out=$("$STATE/bin/bbent-admin" provision --tenants "$BB_TENANT_A,$BB_TENANT_B" --assets "$BB_ASSET_A,$BB_ASSET_B" 2>&1); then echo "$out"; break; fi
+  echo "$out" >&2
+  case "$out" in *"identity provider unavailable"*|*"control plane unavailable"*) [ "$attempt" -lt 5 ] && { step "provision retry $attempt"; sleep 10; continue; };; esac
+  exit 1
+done
 step "enterprise stack up (TLS everywhere). source $STATE/env"
