@@ -81,7 +81,22 @@ DB-only and ledger-only restores were already denied by DATA-04 (fingerprint, le
 
 `make integration IT=bb-f1-it … IT_ARGS='-run "TestAnchorWiring|TestRollbackAnchor|…"'` on commit 4649f4a (host load average ~70): all unit/WORM/Bao tests PASS, but `TestAnchorWiring/clock_discrepancies` (a 7 s writer lead was within MaxSkew once the refresh ran seconds later; lead raised to 30 s in d67fe9b) and the pre-existing `TestRollbackAnchor/M1_concurrent` ("not enough concurrent activity to mean anything", a load guard) FAILED. Both pass in the run above. Re-run `make integration` on a quiet host before merge.
 
-**Final `make integration` on commit d2be10a, raw:** (an earlier run on 70ffbaf also passed; the run on 4ae90d2 failed `substitution` once: a warm caller used the cache while its refresh ran on a now-fast host; the test now polls, d2be10a)
+**Final `make integration` on the merge with main 8665c88 (a5df30c), raw:**
+```
+--- PASS: TestDisabledOnlyInDevOrTest · TestValidConfig · TestMisconfigRefused
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire   0.291s
+--- PASS: TestAnchor · TestAnchorStatus · TestAnchorFirstDecisionAfterIdle
+--- PASS: TestS3ObjectLockWORM (4.61s)
+--- PASS: TestBaoTransitSigner (0.75s)
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint   5.923s
+--- PASS: TestAnchorWiring (143.12s)     12/12
+--- PASS: TestRollbackAnchor (102.98s)   8/8
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/db           246.219s
+make exit=0
+```
+`make lint` clean and `make test` (race) all ok on a5df30c.
+
+Earlier run on commit d2be10a, raw: (an earlier run on 70ffbaf also passed; the run on 4ae90d2 failed `substitution` once: a warm caller used the cache while its refresh ran on a now-fast host; the test now polls, d2be10a)
 ```
 --- PASS: TestDisabledOnlyInDevOrTest · TestValidConfig · TestMisconfigRefused · TestAnchor · TestAnchorStatus
 --- PASS: TestAnchorFirstDecisionAfterIdle (0.00s)
