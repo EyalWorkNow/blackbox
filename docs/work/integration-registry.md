@@ -40,7 +40,11 @@ and the catalog tripwire test in the same PR.
   peer-uid checked (`secretsbroker.SocketIdentity`, `brokerauth.ListenUnix`). Claims `jti=<cap id>.<rand>`, `bb_cap`, `bb_tenant_id`,
   `bb_op`, `bb_resource`, `exp ≤ min(cap exp, 60 s)`; no `bb_device`. Go API changes: `IdentitySource.Token(ctx, w, Grant)`,
   `Authorizer.Verify(ctx, Grant)`, `Resource(w, r)`, `LoginJWT` picks the mount by role; `JWTIssuer` signs operator roles only.
-  New env prefix use: `BLACKBOX_IDISSUER_*` (existing BLACKBOX_ prefix). `lease-admin` stays unbound (rate-limited, logged).
+  New env prefix use: `BLACKBOX_IDISSUER_*` (existing BLACKBOX_ prefix): SOCKET, SOCKET_GROUP, BROKER_UID, AGENT_KEY_FILE,
+  OPS_KEY_FILE, PG_DSN, TENANTS_FILE, POLICY_VERSION, ISSUER, ALLOW_SAME_UID (=dev-only; refused in production).
+  Deployment contract (review round 2): issuer and broker are different OS users (uid 0 refused); socket dir owned by the
+  issuer, no other access; socket 0660 with the shared group; broker sets `SocketIdentity.IssuerUID`. OpenBao policies
+  `agent-db` / `agent-kv` replace `agent-op`. `lease-admin` stays unbound (rate-limited, stderr-logged).
 - Step-up: `BLACKBOX_REDEEM_STEPUP_*` for invitation redemption.
 
 ## 4. Authorization semantics (authoritative boundaries — do not redefine without coordination)
