@@ -277,3 +277,16 @@ orchestrator on integrated main):
   disabled (7bc6de4). The device-binding-REQUIRED ent-demo (step D) and the E2E with dave as approver were NOT completed:
   runs 7–10 were stopped by IdP timeouts at high load or by me (code changing / orchestrator abort). Status of the stack
   flows for rounds 2–3: IMPLEMENTED, not INTEGRATION_TESTED on the real stack.
+
+## Merge with main f8ab080 (#35 env fail-safe, #30 anchor wiring, #33 final)
+
+Conflicts resolved: files that came into this branch only through the earlier #33 merge take main's final
+version; `bbkasdecide/main.go` keeps `member()` + device checks with main's `decisionTimeout` (also applied to the
+device decision), anchorwire `readerAnchor`/`Readyz`, `HandlerWith(…, opt)`; the old `anchorDisabled()` is dropped;
+`devbootstrap.go` keeps dave as a ledgered admin; compose keeps one `BBKD_ENV: dev`; device notes re-applied to
+`docs/security/revocation-recovery.md`. No desktop or contract file changed in the merge.
+Results on the merge commit: `make lint` rc 0, `make test` rc 0, `make ent-build` rc 0; full `make integration`
+(bb-c-it, 5745x, load ~12–17): every package `ok` (contracts, bbkasdecide, control 167 s, anchorwire, checkpoint,
+config, db 278 s, kascap, pool, sandbox 297 s, secretsbroker, …) except one supervisor test,
+`TestPGRevokeAllOrderedByLockNotTxStart` (`register capability: supervisor: denied: capability expiry out of range`;
+supervisor code identical to main), which passed on an immediate isolated rerun (`--- PASS (3.26s)`).
