@@ -84,9 +84,10 @@ function Catalog({ me }: { me: Membership }) {
           {admin && (
             <form onSubmit={createDataset} className="inline">
               <Field label="New dataset name">{(id) => <input id={id} value={newDs} onChange={(e) => setNewDs(e.target.value)} required maxLength={200} />}</Field>
-              <button type="submit" disabled={act.busy || !newDs.trim()}>
+              <button type="submit" disabled={act.busy || !newDs.trim() || !workspaces.data?.items.length}>
                 Create dataset
               </button>
+              <ErrorBox error={workspaces.error} onRetry={workspaces.reload} />
             </form>
           )}
           {admin && ds && (

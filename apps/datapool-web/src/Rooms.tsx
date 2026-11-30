@@ -62,9 +62,10 @@ function RoomList({ me }: { me: Membership }) {
             <Field label="Guests must accept an NDA">{(id) => <input id={id} type="checkbox" checked={nda} onChange={(e) => setNda(e.target.checked)} />}</Field>
             <ErrorBox error={act.error} />
             {act.notice && <Notice text={act.notice} />}
-            <button type="submit" disabled={act.busy || !name.trim()}>
+            <button type="submit" disabled={act.busy || !name.trim() || !ws.data?.items.length}>
               Create room
             </button>
+            <ErrorBox error={ws.error} onRetry={ws.reload} />
           </form>
         </Section>
       )}
@@ -312,7 +313,7 @@ function Guests({ roomId }: { roomId: string }) {
           <tbody>
             {list.data.items.map((g) => (
               <tr key={g.grant_id}>
-                <td>{g.display_name || g.membership_id.slice(0, 8)}</td>
+                <td>{g.display_name || `Guest ${g.membership_id.slice(0, 8)}`}</td>
                 <td>{g.expired ? `Expired ${fmtDate(g.expires_at)}` : g.expires_at ? fmtDate(g.expires_at) : "No end date"}</td>
                 <td>
                   {!g.expired && (

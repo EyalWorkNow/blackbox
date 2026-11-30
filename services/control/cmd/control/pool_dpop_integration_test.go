@@ -70,10 +70,16 @@ func TestPoolDPoPSenderConstrainedTokens(t *testing.T) {
 		t.Fatal("this test mints DPoP-bound tokens with the local issuer")
 	}
 	e.provision(t, "acme", "acme-admin")
+	key, thief := dpopKey(t), dpopKey(t)
+	// DPoP not enabled (dev): a key-bound token is still never a bearer token.
+	if r := e.do(t, "raw:"+e.local.mint(t, e.local.key, "acme-admin", map[string]any{"typ": "DPoP", "cnf": map[string]any{"jkt": jktOf(key)}}), "GET", "/v1/datasets", nil); r.status != 401 {
+		t.Fatalf("bound token accepted as bearer with DPoP disabled: %d", r.status)
+	}
 	e.svc.DPoP = &pool.DPoP{PublicURL: e.srv.URL, Replay: kascap.NewReplay(), MaxAge: time.Minute, Skew: 5 * time.Second}
 
-	key, thief := dpopKey(t), dpopKey(t)
-	bound := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"cnf": map[string]any{"jkt": jktOf(key)}})
+	// Keycloak issues DPoP-bound access tokens with typ=DPoP and cnf.jkt.
+	bound := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"typ": "DPoP", "cnf": map[string]any{"jkt": jktOf(key)}})
+	dpopTypNoCnf := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"typ": "DPoP"})
 	unbound := e.local.mint(t, e.local.key, "acme-admin", nil)
 	other := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"cnf": map[string]any{"jkt": jktOf(key)}, "jti": "x"})
 	url := e.srv.URL + "/v1/datasets"
@@ -107,9 +113,10 @@ func TestPoolDPoPSenderConstrainedTokens(t *testing.T) {
 		"proof bound to another token":      send("GET", "/v1/datasets", "DPoP", bound, dpopProof(t, key, "GET", url, other)),
 		"token not bound to any key":        send("GET", "/v1/datasets", "DPoP", unbound, dpopProof(t, key, "GET", url, unbound)),
 		"unbound token as Bearer":           send("GET", "/v1/datasets", "Bearer", unbound, ""),
+		"typ=DPoP without cnf.jkt":          send("GET", "/v1/datasets", "DPoP", dpopTypNoCnf, dpopProof(t, key, "GET", url, dpopTypNoCnf)),
 		"redemption with stolen token only": send("POST", "/v1/invitations/redeem", "DPoP", bound, ""),
 	} {
-		if r.StatusCode != 401 || !strings.Contains(r.Header.Get("WWW-Authenticate"), "invalid_dpop_proof") {
+		if r.StatusCode != 401 || (name != "typ=DPoP without cnf.jkt" && !strings.Contains(r.Header.Get("WWW-Authenticate"), "invalid_dpop_proof")) {
 			t.Errorf("%s: %d %q, want 401 with the DPoP challenge", name, r.StatusCode, r.Header.Get("WWW-Authenticate"))
 		}
 	}

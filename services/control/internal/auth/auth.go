@@ -149,7 +149,9 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 		return Principal{}, ErrUnauthenticated
 	}
 	// Keycloak marks access tokens typ=Bearer; ID/refresh tokens must not pass.
-	if !strings.EqualFold(c.Typ, "Bearer") || !slices.Contains(v.allowedAZP, c.AZP) {
+	// A DPoP-bound Keycloak access token is typ=DPoP and must carry cnf.jkt.
+	isAT := strings.EqualFold(c.Typ, "Bearer") || (strings.EqualFold(c.Typ, "DPoP") && c.Cnf.JKT != "")
+	if !isAT || !slices.Contains(v.allowedAZP, c.AZP) {
 		return Principal{}, ErrUnauthenticated
 	}
 	if tok.Subject == "" || len(tok.Subject) > 512 || len(tok.Issuer) > 512 {

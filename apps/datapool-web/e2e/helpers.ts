@@ -42,7 +42,7 @@ export async function keycloakLogin(page: Page, user: string) {
 // signIn opens the app at hash, follows "Sign in" to the IdP and back.
 export async function signIn(page: Page, user: string, hash = "#/") {
   await page.goto("/" + hash);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await keycloakLogin(page, user);
 }
 

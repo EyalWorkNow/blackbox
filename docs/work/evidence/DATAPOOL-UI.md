@@ -1,7 +1,7 @@
 # DATAPOOL-UI evidence: Data Pool web application, management and security-admin API routes
 
 - Date: 2026-11-30. Author: Claude (workstream D). Branch `pool/web-ui` (from main 42c0448), draft PR #29.
-- Evidence level: backend routes **INTEGRATION_TESTED** (real PostgreSQL 18.7, real ledger DB, local in-process OIDC issuer) and **ADVERSARIAL_TESTED** for the listed mutations; web app **UNIT_TESTED** (vitest + axe-core in jsdom). Playwright journeys against the real stack (Keycloak): see "Playwright" below for what actually ran. Not AI_REVIEWED by an independent reviewer, not HUMAN_REVIEWED.
+- Evidence level: backend routes **INTEGRATION_TESTED** (real PostgreSQL 18.7, real ledger DB, local in-process OIDC issuer) and **ADVERSARIAL_TESTED** for the listed mutations; web app **UNIT_TESTED** (vitest + axe-core in jsdom) and **INTEGRATION_TESTED** end to end (Playwright, Chromium, against control + PostgreSQL + ledger + reconciler + Keycloak 26.8.2 with password + TOTP and DPoP-bound tokens: 13/13 passed). Not AI_REVIEWED by an independent reviewer, not HUMAN_REVIEWED.
 - Personal-data pre-commit check: clean (staged index; no binaries, no file > 1 MB).
 
 ## What was built
@@ -13,6 +13,7 @@
 | Distinct experiences: owner/admin (Documents, Data rooms, Team, Activity, Security), member/employee (Documents), auditor (Activity, Security read-only), investor guest (Data rooms) | IMPLEMENTED, UNIT_TESTED | `App.test.tsx` (nav per role, typed-in admin page refused) |
 | Design system `src/ds.tsx` (Button, PageHeader, EmptyState, Badge, Table, Dialog, Toast) + tokens in `styles.css`; responsive below 640 px | IMPLEMENTED | `wiring.test.tsx` renders them |
 | Every visible button wired: a test clicks every button on 11 pages (fresh render per button) and fails if a click changes nothing (no API call, no DOM change, no navigation) unless the button is disabled with a visible label | UNIT_TESTED | `wiring.test.tsx` (found and fixed 3 inert buttons: Search with nothing to search, Copy link without feedback, Cancel in a closed dialog) |
+| **ADV-6 DPoP (RFC 9449)**: `BLACKBOX_DPOP=required` (+ `BLACKBOX_PUBLIC_URL`; mandatory outside dev). Every request needs a DPoP-bound token (`cnf.jkt`; Keycloak typ=DPoP accepted only with cnf.jkt), the `DPoP` scheme and a proof for this method + URL with `ath`, verified by `kascap.CheckProof` (extracted unchanged from the key-release authority) and a `(jkt, jti)` replay cache with per-subject quota (`kascap.Replay`). A key-bound token is never accepted as a plain bearer token, even with DPoP disabled. Browser: one non-extractable WebCrypto P-256 key per page load, in memory; proofs at the token endpoint and on every API call | INTEGRATION_TESTED, ADVERSARIAL_TESTED | `TestPoolDPoPSenderConstrainedTokens` (stolen token without proof / as Bearer / with the thief's key, replayed proof, wrong htu/htm/ath, unbound token, typ=DPoP without cnf → 401 + `WWW-Authenticate: DPoP error="invalid_dpop_proof"`); `dpop.test.ts`; Playwright (token copied out of the browser → 401); mutations D1–D3 |
 | Accessibility: landmarks, skip link, labelled controls, focus outlines, aria-live status, native `<dialog>`; axe-core in jsdom (contrast off: no layout) and via `@axe-core/playwright` (WCAG 2.1 AA tags) in the journeys | UNIT_TESTED | `App.test.tsx` 5 pages axe-clean |
 
 ### Backend routes added (all tenant-scoped through `pool.Service.tenant`, role checked server-side, OpenAPI updated, every mutation audited)
@@ -38,10 +39,10 @@ No migrations were needed (0104–0109 stay unused).
 ## Reproduce
 ```
 make lint && make test
-make integration IT=bb-pui-it IT_PG_PORT=57501 IT_S3_PORT=57502 IT_BAO_PORT=57503 IT_ARGS='-timeout 60m -v -run "TestDataPoolE2E|TestPoolUI"'
+make integration IT=bb-pui-it IT_PG_PORT=57501 IT_S3_PORT=57502 IT_BAO_PORT=57503 IT_ARGS='-timeout 60m -v -run "TestDataPoolE2E|TestPoolUI|TestPoolDPoP"'
 cd apps/datapool-web && npm ci && npm run build && npm test
 # real stack (one Keycloak), then the journeys:
-cd infra/dev/datapool && BB_POOL_PREFIX=bb-pui BB_POOL_PG_PORT=57510 BB_POOL_KC_PORT=57520 BB_POOL_API_PORT=57530 BB_POOL_KC_WAIT=600 \
+cd infra/dev/datapool && BB_POOL_DPOP=required BB_POOL_PREFIX=bb-pui BB_POOL_PG_PORT=57510 BB_POOL_KC_PORT=57520 BB_POOL_API_PORT=57530 BB_POOL_KC_WAIT=600 \
   BLACKBOX_WEB_DIR="$PWD/../../../apps/datapool-web/dist" ./up.sh
 cd apps/datapool-web && npx playwright install chromium && BB_POOL_PREFIX=bb-pui BB_POOL_PG_PORT=57510 BB_POOL_KC_PORT=57520 npx playwright test
 # mutations (PG only):
@@ -49,7 +50,14 @@ BLACKBOX_TEST_PG_OWNER_DSN=... BLACKBOX_TEST_PG_EXEC='docker exec -i <pg>' pytho
 ```
 
 ## Runs (actual output)
-Integration (run 4, commit ee08122 + test fix):
+Integration (final run, this commit, `-run "TestDataPoolE2E|TestPoolUI|TestPoolDPoP"`):
+```
+--- PASS: TestDataPoolE2E (69.67s)
+--- PASS: TestPoolDPoPSenderConstrainedTokens (11.51s)
+--- PASS: TestPoolUIPurgeExpiryAndRoles (40.84s)
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	122.171s
+```
+Earlier run 4 (commit ee08122 + test fix):
 ```
 --- PASS: TestDataPoolE2E (396.14s)
     --- PASS: TestDataPoolE2E/web_app_management_routes_(members,_hold,_retention,_purge,_guest_expiry,_listings,_audit_export) (52.19s)
@@ -59,7 +67,7 @@ ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	459.528s
 ```
 Earlier runs on the same day failed for environmental reasons on a host with load average 25–73 on 8 cores: cached 5-minute test tokens expired mid-suite (fixed: the harness re-mints a token within a minute of expiry), PostgreSQL connection EOFs, and limiter timeouts (503) in the existing rate-limit subtest. One failure was a bug in my test (an asset name containing `_` matched `q=_`; renamed).
 
-vitest: `Tests 22 passed (22)` (auth 4, App 7, wiring 11). `tsc --noEmit` clean, `vite build` clean.
+vitest: `Tests 24 passed (24)` (auth 4, DPoP 2, App 7, wiring 11). `tsc --noEmit` clean, `vite build` clean.
 
 Mutations (`mutations_ui.py`, each applied, `git diff --stat` shown by the script, killing test run, file restored; `git status` clean afterwards):
 ```
@@ -68,11 +76,31 @@ U2 CSV formula neutralisation dropped: KILLED      U7 LIKE metacharacters not es
 U3 web CSP header dropped: KILLED                  U8 guest expiry may be lengthened (pre-check dropped): KILLED
 U4 web asset name allowlist dropped: KILLED        U9 device state change without admin check: KILLED
 U5 audit export open to every role: KILLED         U10 kill switch open to every role: KILLED
+D1 DPoP proof replay not checked: KILLED           D2 DPoP proof optional (stolen token alone accepted): KILLED
+D3 DPoP key not bound to cnf.jkt (kascap.CheckProof): KILLED
 ```
 Caveat: U9 and U10 are killed by the whole `TestDataPoolE2E`, which on this host also has an intermittent limiter-timeout subtest; the specific failing assertion was not inspected for those two.
 
 ## Playwright
-PLAYWRIGHT_RESULTS
+Stack: `BB_POOL_DPOP=required` up.sh on prefix `bb-pui` (PG 57510, Keycloak 57520, control + web app 57530), Chromium 1.65.1, real Keycloak login (investors with TOTP via `otpauth`), real control API with DPoP required. Run 9 (after fixing selectors and three app bugs the journeys found: Create dataset/room clicked before workspaces loaded did nothing; Keycloak's DPoP tokens are typ=DPoP; stale room page):
+```
+  ✓   1 onboarding: the provisioned owner signs in to the new company (accessible) (7.8s)
+  ✓   2 invite a team member by account code, with a role (12.0s)
+  ✓   3 documents: dataset, folder, register with metadata and retention, search (9.9s)
+  ✓   4 document-specific, expiring access for a member (10.0s)
+  ✓   5 investor room: create, add documents, publish a version, invite (6.5s)
+  ✓   6 investor journey: accept invitation (MFA + NDA), view room and documents (9.6s)
+  ✓   7 expiring access: the admin sets an end, the investor is denied after it (33.6s)
+  ✓   8 revocation: a second investor is revoked and loses access at once (12.5s)
+  ✓   9 deletion with retention and legal hold, purge (7.9s)
+  ✓  10 activity history and audit export (CSV and JSON) (5.5s)
+  ✓  11 security administration: health, devices, agent controls (real backend state) (1.5s)
+  ✓  12 cross-tenant: another company sees nothing of this one, and the API refuses (19.2s)
+  ✓  13 authorization negatives: hidden in the UI AND refused by the API (4.6s)
+  13 passed (3.5m)
+```
+axe (WCAG 2.0/2.1 A+AA, real layout incl. contrast) ran clean on: documents (empty, list), account, team, document detail, room (admin), room (guest), activity, security.
+Backend refusals in the browser journeys are observed on the app's own requests (404 for a foreign room / ungranted document, 404 + "not available" after expiry and revocation). Direct API calls with a token copied out of the browser are refused with 401 (DPoP); role-by-role refusals of direct calls are covered by the Go integration tests (they can sign proofs). Screenshots: none committed.
 
 ## Not done / limitations (honest list)
 - **Company onboarding** has no API: tenants are inserted by the schema owner only (RLS `tenant_provision`), and the API process never holds owner credentials. The UI labels it "Not available yet"; the journeys start from `provision.sh` (operator step). Needs the IAM provisioning path.
@@ -84,4 +112,6 @@ PLAYWRIGHT_RESULTS
 - Kill switch: the Supervisor call runs on its own connection; if the request transaction fails after a successful kill, the kill stays in effect (safe direction) but its audit event is lost.
 - Account codes do not expire; anyone the person gives the code to can add them to a company (only that company is affected).
 - `jsdom 31` declares node ≥ 24.15; tests ran on node 24.5.
+- DPoP replay cache is per process (as in kascap): several API instances do not share it. Proof `iat` window 60 s + 5 s skew. A reload creates a new key and re-authenticates silently.
+- Guests have no display name (redemption sets none); the console shows "Guest <id>".
 - Keycloak dev realm: `kc-setup.sh` now sets the master realm admin token lifespan to 15 min (dev only) because the 60 s default expired mid-script on the loaded host.

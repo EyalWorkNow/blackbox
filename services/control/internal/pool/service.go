@@ -326,6 +326,9 @@ func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Pri
 		raw = ""
 	}
 	p, err := s.Verifier.Verify(r.Context(), raw)
+	if err == nil && s.DPoP == nil && p.JKT != "" {
+		err = errDPoP // a key-bound token is never accepted as a plain bearer token
+	}
 	if err == nil && s.DPoP != nil {
 		if err = s.DPoP.check(r, raw, scheme, p); err != nil {
 			w.Header().Set("WWW-Authenticate", dpopChallenge)
