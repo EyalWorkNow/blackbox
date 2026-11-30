@@ -58,7 +58,7 @@ paths:
   /workspaces/{id}/ingestion-mode:
     put:
       operationId: setIngestionMode
-      summary: "Owner only, recent MFA (401 + RFC 9470 challenge otherwise). opaque: the BLACKBOX Desktop can publish client-side encrypted versions in this workspace; the server cannot scan their content (structure checks only). scanned: server-side scanning for new versions; refused (CONFLICT) while a ciphertext upload is in progress; published ciphertext versions stay. Audited workspace.ingestion_mode."
+      summary: "Owner only, recent MFA (401 + RFC 9470 challenge otherwise). opaque: the BLACKBOX Desktop can publish client-side encrypted versions in this workspace; the server cannot scan their content (structure checks only). scanned: server-side scanning for new versions; refused (CONFLICT) while a ciphertext upload is in progress; published ciphertext versions stay. Audited workspace.ingestion_mode with details ingestion_mode_from/_to (changes only)."
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
         - $ref: "#/components/parameters/Tenant"
@@ -80,11 +80,12 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [id, ingestion_mode, previous]
+                required: [id, ingestion_mode, previous, result]
                 properties:
                   id: { type: string, format: uuid }
                   ingestion_mode: { type: string, enum: [scanned, opaque] }
                   previous: { type: string, enum: [scanned, opaque] }
+                  result: { type: string, enum: [changed, unchanged], description: "unchanged: the workspace already had this mode (no audit event)." }
         default:
           $ref: "#/components/responses/Error"
   /members:

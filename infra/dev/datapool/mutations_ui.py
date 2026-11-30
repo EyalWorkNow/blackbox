@@ -63,6 +63,8 @@ MUT = [
     ("I1 ingestion mode for any role", CAT, "\tif a.Role != \"owner\" {\n\t\treturn errDenied\n\t}\n\tid, err := pathID(r, \"id\")", "\tid, err := pathID(r, \"id\")", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
     ("I2 ingestion mode without step-up", CAT, "\tif err := requireStepUp(a); err != nil {\n\t\treturn err\n\t}\n\tvar old string", "\tvar old string", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
     ("I4 back to scanned during an upload", "services/control/internal/db/migrations/0105_pool_ingestion_mode.sql", "  IF p_mode = 'scanned' AND EXISTS (", "  IF false AND EXISTS (", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
+    ("I5 stale claims block the switch", "services/control/internal/db/migrations/0105_pool_ingestion_mode.sql", "\n          AND u.claimed_at > pg_catalog.now() - pg_catalog.make_interval(secs => p_transfer_secs)) THEN", ") THEN", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
+    ("I6 no-op recorded as a change", CAT, "\tif old != in.Mode {\n\t\tresult = \"changed\"", "\tif true {\n\t\tresult = \"changed\"", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),

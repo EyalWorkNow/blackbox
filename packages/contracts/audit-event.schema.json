@@ -107,6 +107,16 @@
       "type": "integer",
       "minimum": 0
     },
+    "details": {
+      "description": "Optional, closed: only enumerated, non-secret values (never free text, tokens or content).",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "ingestion_mode_from": { "enum": ["scanned", "opaque"] },
+        "ingestion_mode_to": { "enum": ["scanned", "opaque"] }
+      }
+    },
     "correlation_id": {
       "type": "string",
       "pattern": "^[0-9a-f]{32}$"
