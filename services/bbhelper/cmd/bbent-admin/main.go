@@ -6,11 +6,12 @@
 //	        BLACKBOX revocation: control plane db.Lifecycle.RevokeGrant (ledgered), mTLS client "bb-ent-admin"
 //
 // It authenticates as the bb-ent-admin service account (client credentials, DPoP-bound).
-// OpenTDF policy calls use a gateway-issued admin token, because upstream KAS/policy trust
-// only the gateway as token issuer. Subject mappings are static and claim-based
-// (.bb_tenant, .bb_asset, .bb_clearance): the per-user decision, including revocation, is
-// the control plane's (bb.access_allowed); OpenTDF re-checks tenant/asset/classification
-// ABAC on the claims the gateway asserts, and the policy binding.
+// OpenTDF policy calls use a control-plane-issued admin token (requested through the gateway,
+// ADR-0011), because upstream KAS/policy trust only the control-plane issuer. Subject
+// mappings are static and claim-based (.bb_tenant, .bb_asset, and .bb_clearance for every
+// classification level): the per-user decision, including revocation, is the control plane's
+// (bb.access_allowed); OpenTDF re-checks tenant/asset ABAC, classification ABAC against the
+// asset's registered classification (the capability's bb_clearance), and the policy binding.
 package main
 
 import (
@@ -116,7 +117,7 @@ func run() error {
 			return err
 		}
 		// WithInsecurePlaintextConn only selects http.DefaultTransport (pinned to the dev CA above); the URL is https.
-		s, err := sdk.New(e.platform, sdk.WithInsecurePlaintextConn(), sdk.WithDPoPJWK(key),
+		s, err := sdk.New(e.platform, sdk.WithInsecurePlaintextConn(), sdk.WithDPoPJWK(key), sdk.WithTokenEndpoint(e.tokenEndpoint),
 			sdk.WithOAuthAccessTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: gwTok, TokenType: "DPoP"})))
 		if err != nil {
 			return err
@@ -237,8 +238,10 @@ func (a *admin) provision(ctx context.Context, tenants, assets []string) error {
 			return err
 		}
 	}
-	if err := a.ensureMapping(ctx, profile.ClassificationFQN(classLevels[0]), ".bb_clearance", classLevels[0]); err != nil {
-		return err
+	for _, l := range classLevels { // clearance = the asset's registered classification (HIERARCHY covers lower levels)
+		if err := a.ensureMapping(ctx, profile.ClassificationFQN(l), ".bb_clearance", l); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("provisioned namespace %s, tenants %v, assets %v, claim-based subject mappings\n", nsName, tenants, assets)
 	return nil

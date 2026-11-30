@@ -15,7 +15,7 @@
 #   bb-ent-admin confidential service account, realm role bb-grant-admin, audience bb-gateway
 #   users: alice (authorized, tenant A), bob (unauthorized), carol (authorized, tenant B)
 # Realm `bb-other` (wrong-issuer test): user alice (same password) + bb-dev-cli (PKCE) with bb-gateway audience.
-# Tokens never carry audience bb-kas: KAS trusts only the gateway as issuer.
+# Tokens never carry audience bb-kas: KAS trusts only the control-plane capability issuer (ADR-0011).
 # Writes the user subject IDs to SUBS_FILE (BB_ALICE_SUB=... etc.).
 set -euo pipefail
 : "${KC_CA:?}" "${KC_URL:?}" "${KC_ADMIN_USER:?}" "${KC_ADMIN_PASSWORD:?}" "${SECRETS_FILE:?}" "${SUBS_FILE:?}"
