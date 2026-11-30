@@ -118,6 +118,9 @@ Each mutant applied with an exact-once text replacement, `git diff --numstat` ch
 | M12 | `bbkasdecide reconcile` disables the anchor (ent) | demo step R | ENT_M12 |
 
 
+## 5b. Bug found by wiring (fixed)
+The first enterprise-demo run with the anchor wired denied the very first key release (`STEP 5 … reason=DEPENDENCY_UNAVAILABLE`; control log: `checkpoint: newest verified checkpoint is too old: 2m2.148s old (max 1m0s)`) although the writer had stored a checkpoint every 10 s. Cause: `bbkasdecide serve` made no decision for > MaxAge after start-up; the next decision found a stale cache, started a refresh but, being "warm", did not wait for it. Fix (4ae90d2): a cached checkpoint older than MaxAge counts as not ready, so the caller waits for the refresh (bounded by its ctx) and still denies if no fresh checkpoint exists. Regression test `TestAnchorFirstDecisionAfterIdle`: without the fix `first decision after idle: … newest verified checkpoint is too old: 5m0s old (max 1m0s)` (FAIL), with it PASS. The library tests did not catch it because their decisions were never idle for MaxAge.
+
 ## 6. Open findings and limitations
 - **LOCAL only.** RustFS and the DEV signer are run by the same person who could roll back the databases; the dev stacks prove code behaviour, not operator separation (rollback-resistance.md §5–6).
 - **Dev stacks share one WORM credential** (RustFS root) between writer and readers, and the DEV seed sits in an env var. Production needs separate Put/Get/List vs Get/List identities and a non-exportable KMS key.

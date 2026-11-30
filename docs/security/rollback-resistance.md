@@ -56,7 +56,7 @@ The DATA-04 revocation ledger is an online authority, so a restore of the main d
 - **Refresh concurrency (review L3, N3).**
   - Every refresh, warm or cold, is **single-flight** and detached from the caller. Only its starter clears the flight.
   - The monotonicity checks and the chain extension run inside it, so they always compare against the state after the previous extension.
-  - A **warm** caller never waits: it uses the cached state, bounded by `MaxAge`.
+  - A **warm** caller never waits: it uses the cached state, bounded by `MaxAge`. A cache whose checkpoint is already older than `MaxAge` is not warm (ROLLBACK-WIRING fix): the caller waits for the refresh, so the first decision after an idle period is not denied while a fresh checkpoint exists.
   - A caller with nothing verified (cold, or after an integrity failure) waits for the in-flight refresh up to its **own ctx deadline**, then denies.
 - **Cold start (review N2).**
   - The first refresh verifies the whole ledger from genesis. It is bounded by `ColdStartTimeout` (default 10 min), not by `Timeout` (default 2 s, which bounds warm refreshes).
