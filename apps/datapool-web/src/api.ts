@@ -24,6 +24,7 @@ export type Asset = {
   legal_hold: boolean;
   purge_after: string | null;
   created_at: string;
+  can_open?: boolean;
 };
 export type Grant = { id: string; asset_id: string; membership_id: string; actions: string[]; expires_at: string | null; revoked_at: string | null };
 export type RoomVersion = { id: string; seq: number; published_at: string | null };

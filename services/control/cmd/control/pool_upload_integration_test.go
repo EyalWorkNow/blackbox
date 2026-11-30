@@ -203,6 +203,19 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res, _ := put("acme-admin", path, append(append([]byte{}, good...), 0)); res.StatusCode != 400 {
 			t.Fatalf("body longer than reserved: %d", res.StatusCode)
 		}
+		// a rejected body (after an authorized claim: right length, not the declared bytes) is audited
+		flipped := append([]byte{}, good...)
+		flipped[len(flipped)/2] ^= 0xff
+		if res, _ := put("acme-admin", path, flipped); res.StatusCode != 400 {
+			t.Fatalf("body with another hash: %d", res.StatusCode)
+		}
+		bodyAudited := false
+		for _, ev := range e.outboxEvents(t, acme) {
+			bodyAudited = bodyAudited || (ev["action"] == "asset.version_upload" && ev["reason_code"] == "INVALID_REQUEST")
+		}
+		if !bodyAudited {
+			t.Fatal("rejected upload body not audited")
+		}
 		if res, _ := put("acme-analyst", path, good); res.StatusCode != 403 {
 			t.Fatalf("member PUT: %d", res.StatusCode)
 		}
@@ -434,6 +447,16 @@ func TestPoolProtectedUpload(t *testing.T) {
 		e.want(t, g, 201, "")
 		if res, b := get("acme-analyst"); res.StatusCode != 200 || !bytes.Equal(b, good) {
 			t.Fatalf("member with grant: %d", res.StatusCode)
+		}
+		// members see metadata-only assets too, marked not openable (same decision as the download)
+		meta := e.newAsset(t, "acme-admin", ds, "meta-only.pdf", nil)["id"].(string)
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+meta+"/grants", map[string]any{"membership_id": analyst, "actions": []string{"metadata"}}), 201, "")
+		canOpen := map[string]any{}
+		for _, it := range e.do(t, "acme-analyst", "GET", "/v1/assets", nil).items() {
+			canOpen[it["id"].(string)] = it["can_open"]
+		}
+		if canOpen[asset] != true || canOpen[meta] != false {
+			t.Fatalf("member can_open: %v", canOpen)
 		}
 		// an external investor (guest) with a document-specific grant
 		room := e.do(t, "acme-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": ws, "name": "r", "template": "empty", "nda_required": false}).str("id")

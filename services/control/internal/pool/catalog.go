@@ -76,6 +76,9 @@ type Asset struct {
 	LegalHold         bool       `json:"legal_hold"`
 	PurgeAfter        *time.Time `json:"purge_after"`
 	CreatedAt         time.Time  `json:"created_at"`
+	// CanOpen (listings only): the caller passes the download decision for this
+	// asset (admins: active assets; others: Lifecycle.AccessAllowedAsTx view).
+	CanOpen *bool `json:"can_open,omitempty"`
 }
 
 type Grant struct {
@@ -449,6 +452,18 @@ func (s *Service) listAssets(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 		items = items[:limit]
 		out["next_cursor"] = s.makeCursor(a, kind, items[limit-1].ID)
 	}
+	// visibility is wider than openability for members (metadata grants, own
+	// assets): each item says whether the caller can open it, by the same
+	// decision as the download, so clients grey out the others
+	for i := range items {
+		open := items[i].Lifecycle == "active"
+		if open && !a.IsAdmin() {
+			if open, err = s.Life.AccessAllowedAsTx(ctx, tx, a.TenantID, a.Issuer, a.Subject, items[i].ID, a.MembershipID, "view"); err != nil {
+				return err
+			}
+		}
+		items[i].CanOpen = &open
+	}
 	out["items"] = items
 	writeJSON(w, http.StatusOK, out)
 	return nil
@@ -563,6 +578,9 @@ func (s *Service) listOpenableAssets(ctx context.Context, tx pgx.Tx, a actor, w 
 		}
 		if items, err = pgx.CollectRows(rows, scanAsset); err != nil {
 			return err
+		}
+		for i := range items {
+			items[i].CanOpen = &[]bool{true}[0]
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"total": len(items), "items": items})

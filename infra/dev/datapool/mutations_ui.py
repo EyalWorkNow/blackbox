@@ -58,6 +58,8 @@ MUT = [
     ("H9 step-up freshness not re-judged at publish", SV, "\t\t\tstrong = s.actionStepUp().Satisfied(p, time.Now())\n", "", [C] + UT),
     ("H10 guest catalog without the access decision", CAT, "\t\tif allowed {\n\t\t\tok = append(ok, id)", "\t\tif allowed || true {\n\t\t\tok = append(ok, id)", [C] + UT),
     ("H11 claim-phase refusals not audited", SV, "\t\t\t\ts.auditDenial(ctx, rt, tid, claimer, r, err)\n", "", [C] + UT),
+    ("H12 upload body failures not audited", SV, "\t\t\t\ts.auditRefusal(context.WithoutCancel(ctx), rt, tid, claimer, r, errCode(err))\n", "", [C] + UT),
+    ("H13 member listing without can_open decision", CAT, "\t\tif open && !a.IsAdmin() {", "\t\tif false {", [C] + UT),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),

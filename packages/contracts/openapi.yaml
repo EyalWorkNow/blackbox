@@ -1265,6 +1265,7 @@ components:
         legal_hold: { type: boolean }
         purge_after: { type: string, format: date-time, nullable: true, description: "Tombstoned assets: earliest purge." }
         created_at: { type: string, format: date-time }
+        can_open: { type: boolean, description: "Listings only: whether the caller passes the download decision for this asset (members see metadata-only assets with false)." }
     AssetList:
       type: object
       additionalProperties: false

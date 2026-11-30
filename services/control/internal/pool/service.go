@@ -498,6 +498,9 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			}
 			nr, release, err := pre.spool(w, r)
 			if err != nil {
+				// a body that is truncated, too long, timed out or not the declared
+				// ciphertext is audited too (the claim was authorized)
+				s.auditRefusal(context.WithoutCancel(ctx), rt, tid, claimer, r, errCode(err))
 				pre.release(context.WithoutCancel(ctx), tid)
 				w.Header().Set("Connection", "close")
 				s.writeErr(w, r, err)
@@ -627,7 +630,15 @@ func (s *Service) abandon(ctx context.Context, tenant string, grants []string, c
 // known actor. Best effort: a failure is logged, never shown to the caller.
 func (s *Service) auditDenial(ctx context.Context, rt route, tid string, who *actor, r *http.Request, cause error) {
 	code := errCode(cause)
-	if rt.action == "" || who == nil || (code != apierr.AccessDenied && code != apierr.NotFound) {
+	if code != apierr.AccessDenied && code != apierr.NotFound {
+		return
+	}
+	s.auditRefusal(ctx, rt, tid, who, r, code)
+}
+
+// auditRefusal records a refused request with its error code (any code).
+func (s *Service) auditRefusal(ctx context.Context, rt route, tid string, who *actor, r *http.Request, code apierr.Code) {
+	if rt.action == "" || who == nil {
 		return
 	}
 	ttype, target := "tenant", tid
