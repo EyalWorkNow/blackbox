@@ -5,6 +5,8 @@ Workflow states: NOT_STARTED, READY, IN_PROGRESS, BLOCKED.
 Evidence levels (cumulative, product-owner directive 2026-11-29): IMPLEMENTED → LOCALLY_TESTED → INTEGRATION_TESTED → AI_REVIEWED → HUMAN_REVIEWED → VERIFIED → RELEASE_APPROVED.
 AI review is never human review. A clean vulnerability scan is not evidence of security. VERIFIED requires HUMAN_REVIEWED for security-sensitive tasks.
 
+> 2026-11-30 (workstream F): the status vocabulary is now NOT_IMPLEMENTED, PARTIALLY_IMPLEMENTED, IMPLEMENTED, UNIT_TESTED, INTEGRATION_TESTED, ADVERSARIAL_TESTED, AI_REVIEWED, HUMAN_REVIEWED, RELEASE_APPROVED (`AGENT_BRIEF_COMMON.md` round 2). Rows updated on that date carry levels re-run or read on that date; the per-product view is `docs/product/readiness.md`. Rows not mentioned there were not re-verified.
+
 Packages: 23 · Tasks: 92
 
 ## FOUND — Repository and developer foundation
@@ -32,7 +34,7 @@ Roles: SEC,ARCH,BE · Prerequisites: FOUND,THREAT
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| OSS-01 | Qualify OpenTDF | Record source references and run actual encrypt decrypt interoperability tests. | IN_PROGRESS — desk research | — |
+| OSS-01 | Qualify OpenTDF | Record source references and run actual encrypt decrypt interoperability tests. | INTEGRATION_TESTED (dev stack, Go SDK only; no cross-SDK interop) · merged #14/#24 | OSS-01.md, TDF-GW.md |
 | OSS-02 | Prove policy and revocation | Document actual behavior and any adapter gap; reject if core invariants fail. | NOT_STARTED | — |
 | OSS-03 | Qualify supporting components | SBOM and fit-gap matrix with pinned versions and alternatives. | IN_PROGRESS — storage+PG desk-qualified; identity/keys/desktop in progress | docs/oss/ |
 | OSS-04 | Decide build versus buy | SEC approves algorithm and library selection before production work. | NOT_STARTED | — |
@@ -45,7 +47,7 @@ Roles: BE,SEC · Prerequisites: FOUND,THREAT
 | DATA-01 | Design schema | ERD and migrations enforce tenant-scoped foreign keys. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-01-02.md |
 | DATA-02 | Enforce tenant scope | Two-tenant negative tests for every query and mutation. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-01-02.md |
 | DATA-03 | Implement transaction boundaries | Concurrent updates do not lose policy changes. | INTEGRATION_TESTED (local+CI PG 18.7) · AI_REVIEWED r1 fixed · awaiting human SEC | DATA-03.md |
-| DATA-04 | Design deletion lifecycle | Legal hold blocks purge and restore does not resurrect revoked access. | INTEGRATION_TESTED (local PG 18.7 + RustFS) · AI_REVIEWED pending · awaiting human SEC | DATA-04.md |
+| DATA-04 | Design deletion lifecycle | Legal hold blocks purge and restore does not resurrect revoked access. | ADVERSARIAL_TESTED (re-run 2026-11-30) · AI review rounds 1-2 recorded · joint rollback detected only by the anchor library, not wired in services · awaiting human SEC | DATA-04.md, DATA-05.md, ROLLBACK.md |
 
 ## IAM — Identity and sessions
 Roles: BE,SEC · Prerequisites: DATA,OSS
@@ -72,7 +74,7 @@ Roles: SEC,BE,DESK · Prerequisites: OSS,DATA,IAM
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| CRYPTO-01 | Specify container profile | Malformed or modified container fails without network requests to arbitrary hosts. | NOT_STARTED | — |
+| CRYPTO-01 | Specify container profile | Malformed or modified container fails without network requests to arbitrary hosts. | ADVERSARIAL_TESTED for the profile validator (`TestMaliciousContainerRefusedBeforeNetwork`, 2026-11-30); profile `bbx-tdf3-v1` not SEC-approved | ADVERSARIAL.md, container-profile-bbx-tdf3-v1.md |
 | CRYPTO-02 | Encrypt arbitrary bytes | Round-trip hashes match for empty binary Unicode and large fixtures. | NOT_STARTED | — |
 | CRYPTO-03 | Implement key custody | Cross-tenant unwrap and unauthorized KMS calls fail. | NOT_STARTED | — |
 | CRYPTO-04 | Implement rotation and recovery | Rotation and restore tests preserve authorized access without reviving revoked grants. | NOT_STARTED | — |
@@ -84,7 +86,7 @@ Roles: BE,SEC · Prerequisites: DATA,IAM,DEVICE,CRYPTO
 |---|---|---|---|---|
 | POLICY-01 | Define policy grammar | Truth table covers conflicts missing claims and inheritance. | NOT_STARTED | — |
 | POLICY-02 | Implement decision endpoint | Client-supplied role or policy cannot override server. | NOT_STARTED | — |
-| POLICY-03 | Bind KAS requests | Direct KAS call cannot bypass control plane. | NOT_STARTED | — |
+| POLICY-03 | Bind KAS requests | Direct KAS call cannot bypass control plane. | INTEGRATION_TESTED (dev stack, demo step 10; a user's own valid capability works directly at KAS by design, ADR-0011) | TDF-GW.md |
 | POLICY-04 | Revoke active access | Race tests measure exposure window; no claim of recalling plaintext. | NOT_STARTED | — |
 
 ## STORAGE — Encrypted object storage and upload
@@ -112,10 +114,10 @@ Roles: DESK,SEC · Prerequisites: DEVICE,CRYPTO,POLICY
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| DESKTOP-01 | Build shell and IPC | Untrusted web content cannot call privileged native commands. | NOT_STARTED | — |
-| DESKTOP-02 | Implement file association | Malformed path and file association tests pass. | NOT_STARTED | — |
-| DESKTOP-03 | Implement session lifecycle | No persistent plaintext or key cache by default; forensic checks documented. | NOT_STARTED | — |
-| DESKTOP-04 | Implement denial experience | Hash unchanged after denial and offline open. | NOT_STARTED | — |
+| DESKTOP-01 | Build shell and IPC | Untrusted web content cannot call privileged native commands. | UNIT_TESTED (CI Windows/Linux/macOS, Tauri mock runtime) · merged #6/#19 | DESKTOP-01.md, DESKTOP.md |
+| DESKTOP-02 | Implement file association | Malformed path and file association tests pass. | UNIT_TESTED (CI) · merged #6 | DESKTOP-02.md |
+| DESKTOP-03 | Implement session lifecycle | No persistent plaintext or key cache by default; forensic checks documented. | INTEGRATION_TESTED on macOS (recorded by DESKTOP.md, not re-run) · CI forensic run on Windows (test-double helper) | DESKTOP-03.md, DESKTOP.md |
+| DESKTOP-04 | Implement denial experience | Hash unchanged after denial and offline open. | UNIT_TESTED (CI) · merged #6 | DESKTOP-04.md |
 
 ## VIEW — Protected rendering and endpoint controls
 Roles: DESK,SEC,QA · Prerequisites: DESKTOP,INGEST
@@ -142,7 +144,7 @@ Roles: BE,FE,UX · Prerequisites: DATA,STORAGE,INGEST,POLICY
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| POOL-01 | Build workspace and catalog | User sees only authorized metadata and counts. | NOT_STARTED | — |
+| POOL-01 | Build workspace and catalog | User sees only authorized metadata and counts. | ADVERSARIAL_TESTED (re-run 2026-11-30) · merged #8 | POOL-01.md, POOL.md |
 | POOL-02 | Build upload and version UX | Refresh and retry preserve state without duplicate assets. | NOT_STARTED | — |
 | POOL-03 | Implement search | Search snippets facets and counts cannot leak foreign assets. | NOT_STARTED | — |
 | POOL-04 | Implement lifecycle controls | Lifecycle tests include index cleanup and backup retention semantics. | NOT_STARTED | — |
@@ -152,10 +154,10 @@ Roles: BE,FE,UX · Prerequisites: POOL,IAM,POLICY
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| ROOM-01 | Build room templates | Only explicitly published versions visible to authorized guests. | NOT_STARTED | — |
-| ROOM-02 | Implement invitations | Forwarded link alone grants no access. | NOT_STARTED | — |
+| ROOM-01 | Build room templates | Only explicitly published versions visible to authorized guests. | INTEGRATION_TESTED (re-run 2026-11-30) · merged #8 | ROOM-01.md |
+| ROOM-02 | Implement invitations | Forwarded link alone grants no access. | ADVERSARIAL_TESTED (re-run 2026-11-30, `TestPoolRedeemR1Adversarial`) · merged #8 | ROOM-02.md, POOL.md |
 | ROOM-03 | Implement guest viewing | Browser never advertised as screenshot-proof; revoked guest cannot fetch new pages. | NOT_STARTED | — |
-| ROOM-04 | Implement Q&A | Guests cannot read other guests' private threads. | NOT_STARTED | — |
+| ROOM-04 | Implement Q&A | Guests cannot read other guests' private threads. | INTEGRATION_TESTED (re-run 2026-11-30) · merged #8 | ROOM-04.md |
 
 ## API — Public API and integrations
 Roles: BE,OPS · Prerequisites: POOL,ROOM
@@ -183,7 +185,7 @@ Roles: SEC,BE,OPS · Prerequisites: IAM,POLICY,DATA
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
 | AUDIT-01 | Define event schema | Schema tests and redaction fixtures pass. | NOT_STARTED | — |
-| AUDIT-02 | Implement durable audit | Privileged changes cannot succeed silently when mandatory audit unavailable. | NOT_STARTED | — |
+| AUDIT-02 | Implement durable audit | Privileged changes cannot succeed silently when mandatory audit unavailable. | ADVERSARIAL_TESTED for the Data Pool API and the KAS gateway (`TestAdversarialAuditUnavailable`, `TestAuditUnavailableWithholdsKeyRelease`); denials are not stored while the audit store is down (open) | ADVERSARIAL.md |
 | AUDIT-03 | Implement reporting | Auditor reconstructs share open deny revoke sequence. | NOT_STARTED | — |
 | AUDIT-04 | Define privacy controls | Privacy review and technical evidence complete; no certification claim. | NOT_STARTED | — |
 
