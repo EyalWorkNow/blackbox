@@ -181,5 +181,10 @@ source "$STATE/env"
 # 10. OpenTDF policy (namespace, tenant/asset/classification attributes, claim-based subject mappings)
 (cd "$ROOT/services/bbhelper" && go build -trimpath -o "$STATE/bin/bbent-admin" ./cmd/bbent-admin)
 export BB_AUDIT_LOG="$STATE/audit/admin-audit.jsonl"
-"$STATE/bin/bbent-admin" provision --tenants "$BB_TENANT_A,$BB_TENANT_B" --assets "$BB_ASSET_A,$BB_ASSET_B"
+# Idempotent; retried because a loaded host can make the first IdP token call time out.
+for i in 1 2 3; do
+  "$STATE/bin/bbent-admin" provision --tenants "$BB_TENANT_A,$BB_TENANT_B" --assets "$BB_ASSET_A,$BB_ASSET_B" && break
+  [ "$i" = 3 ] && exit 1
+  echo "[ent-up] provision attempt $i failed; retrying in 20 s" >&2; sleep 20
+done
 step "enterprise stack up (TLS everywhere). source $STATE/env"

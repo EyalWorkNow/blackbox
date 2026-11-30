@@ -4,6 +4,8 @@
 //! viewer open pipeline (this crate) -> REAL bbhelper (Go, OpenTDF SDK) -> OIDC
 //! authorization code + PKCE (loopback redirect) -> KAS rewrap via the BLACKBOX gateway
 //! -> plaintext over the helper's stdout pipe into this process's memory.
+//! DESKTOP-PRODUCT: device key (keystore) -> enroll -> admin approve/revoke (ledger),
+//! OFFLINE (gateway container stopped), ACCESS_REVOKED, every denial code has UI copy.
 //!
 //! What is real: helper process, login-URL policy, OS keystore (macOS Keychain via the
 //! `keyring` crate), Keycloak, gateway, control-plane decision, revocation ledger, KAS.
@@ -208,7 +210,7 @@ fn docker(args: &[&str]) -> bool {
 
 /// Waits until the gateway answers its health check through TLS (dev CA only).
 fn wait_gateway() -> bool {
-    for _ in 0..120 {
+    for _ in 0..600 {
         let ok = Command::new("curl")
             .args(["-sf", "--cacert", &env("BB_CA_FILE"), "-o", "/dev/null"])
             .arg(format!("{}/healthz", env("BB_PLATFORM_URL")))
@@ -388,25 +390,33 @@ fn main() {
         "bob logged in once (authn ok)",
     );
 
-    println!("\n=== E2E-5: network disconnection: gateway stopped -> fail closed OFFLINE");
+    println!("\n=== E2E-5: network disconnection: gateway frozen -> fail closed OFFLINE");
+    // `docker pause` freezes the gateway (the only network path to KAS and the control
+    // plane): connections get no answer, like a dropped network. (`docker stop` would break
+    // the platform container, which shares the gateway's network namespace.)
     let gw = format!("{}-gateway", env("BB_ENT_NAME"));
-    check(
-        "5",
-        docker(&["stop", "-t", "2", &gw]),
-        &format!("docker stop {gw}"),
-    );
+    check("5", docker(&["pause", &gw]), &format!("docker pause {gw}"));
     let o = run(&alice, &mut temp_hits, &mut scans);
     observe(&o);
+    let offline = denied(&o, "OFFLINE");
+    let up = docker(&["unpause", &gw]) && wait_gateway();
+    if !up
+        && let Ok(l) = Command::new("docker")
+            .args(["logs", "--tail", "15", &gw])
+            .output()
+    {
+        println!(
+            "    gateway log tail:\n{}{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&l.stderr)
+        );
+    }
     check(
         "5",
-        denied(&o, "OFFLINE"),
+        offline,
         "deny OFFLINE (no plaintext, nothing cached for offline use)",
     );
-    check(
-        "5",
-        docker(&["start", &gw]) && wait_gateway(),
-        "gateway restarted and healthy",
-    );
+    check("5", up, "gateway unpaused and healthy");
     let o = run(&alice, &mut temp_hits, &mut scans);
     check(
         "5",

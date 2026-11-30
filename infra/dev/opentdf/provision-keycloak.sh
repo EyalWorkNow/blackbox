@@ -28,9 +28,11 @@ tok() {
     --data-urlencode grant_type=password --data-urlencode client_id=admin-cli \
     --data-urlencode "username=$KC_ADMIN_USER" --data-urlencode "password=$KC_ADMIN_PASSWORD" | jq -r .access_token
 }
-TOKEN=$(tok)
 api() { # method path [json]
-  local m=$1 p=$2 d=${3:-}
+  local m=$1 p=$2 d=${3:-} TOKEN
+  # A fresh admin token per call: the master realm's 60 s admin token expires mid-provisioning
+  # on a loaded host (observed: HTTP 401 creating a client).
+  TOKEN=$(tok)
   if [ -n "$d" ]; then
     curl -sS -o /dev/null -w '%{http_code}' -X "$m" "$KC_URL/admin$p" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$d"
   else

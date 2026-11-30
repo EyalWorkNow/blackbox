@@ -2,7 +2,7 @@
 # Real desktop decrypt end-to-end on this machine (macOS verified; DEV ONLY):
 #   upload (bbhelper protect) -> login (PKCE, loopback) -> device not enrolled -> enroll
 #   (pending) -> admin approves (ledger) -> decrypt via KAS through the gateway -> no-grant
-#   user denied -> gateway stopped (OFFLINE) -> device revoked (DEVICE_REVOKED) -> new
+#   user denied -> gateway frozen (OFFLINE) -> device revoked (DEVICE_REVOKED) -> new
 #   device approved -> grant revoked (ACCESS_REVOKED), driven through the viewer's open and
 #   enroll pipeline (src-tauri/examples/e2e_real_helper.rs) with the OS keystore holding the
 #   session and the device key. The control plane runs with BBKD_DEVICE_BINDING=required.
@@ -19,7 +19,7 @@ step() { printf '\n[e2e] %s\n' "$*"; }
 export BB_ENT_NAME="${BB_ENT_NAME:-bb-d}" BB_ENT_PORT_BASE="${BB_ENT_PORT_BASE:-565}" BB_ENT_STATE="$here/.e2e-stack/state"
 export BB_ENT_DEVICE_BINDING=required
 # The Docker VM is shared with other workstreams; Keycloak's first start can take minutes.
-export BB_ENT_WAIT_ITER=600
+export BB_ENT_WAIT_ITER="${BB_ENT_WAIT_ITER:-600}"
 
 cleanup() {
   local rc=$?
