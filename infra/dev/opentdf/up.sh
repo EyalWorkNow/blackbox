@@ -117,7 +117,9 @@ printf 'FROM %s\nCOPY tls /bb/tls\nCOPY --chmod=0555 bbkasdecide /bb/bbkasdecide
 img "$BB_ENT_NAME-control:dev" "$D"
 
 export BB_ENT_STATE="$STATE"
-DC=(docker compose -f "$HERE/compose.yaml" -p "$BB_ENT_NAME")
+# BB_ENT_COMPOSE_EXTRA: an optional override file (e.g. infra/dev/e2e/compose.anchor.yaml wires the
+# rollback anchor into control/reconciler); default unchanged.
+DC=(docker compose -f "$HERE/compose.yaml" ${BB_ENT_COMPOSE_EXTRA:+-f "$BB_ENT_COMPOSE_EXTRA"} -p "$BB_ENT_NAME")
 CURL=(curl --cacert "$T/ca.pem" -fsS --proto =https)
 
 # 6. database + Keycloak, then realm provisioning

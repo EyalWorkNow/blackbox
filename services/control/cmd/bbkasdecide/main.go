@@ -11,6 +11,8 @@
 //	     {"capability"} -> {"allow":bool}; the subject, tenant and asset come from a
 //	     capability this process signed, never from the gateway
 //	     503 {"reason":"AUTHZ_PENDING"} when bb.access_allowed fails closed (BB503)
+//	POST /v1/admin/grants/create mTLS client "bb-ent-admin" only
+//	     {"tenant","asset","membership","actions"} -> {"grant"} via db.Lifecycle.CreateGrant (ledger grant.create)
 //	POST /v1/admin/grants/revoke mTLS client "bb-ent-admin" only
 //	     {"tenant","grant"} -> {"result":"change"|"noop"} via db.Lifecycle.RevokeGrant (ledgered)
 //	GET  /v1/healthz             any verified client
@@ -119,6 +121,7 @@ type Decider interface {
 	Allowed(ctx context.Context, issuer, subject, tenant, asset, action string) (bool, error)
 	Classification(ctx context.Context, tenant, asset string) (string, error)
 	Revoke(ctx context.Context, tenant, grant string) (string, error)
+	CreateGrant(ctx context.Context, tenant, asset, membership string, actions []string) (string, error)
 }
 
 type dbDecider struct {
@@ -153,6 +156,11 @@ func (d dbDecider) Classification(ctx context.Context, tenant, asset string) (st
 
 func (d dbDecider) Revoke(ctx context.Context, tenant, grant string) (string, error) {
 	return d.lc.RevokeGrant(ctx, tenant, grant)
+}
+
+// CreateGrant creates an asset grant through the revocation ledger (DATA-05 grant.create).
+func (d dbDecider) CreateGrant(ctx context.Context, tenant, asset, membership string, actions []string) (string, error) {
+	return d.lc.CreateGrant(ctx, tenant, db.GrantSpec{Asset: asset, Membership: membership, Actions: actions})
 }
 
 // clientID returns the verified client certificate identity. The TLS layer already
@@ -218,6 +226,29 @@ func Handler(d Decider, ca *kascap.Authority, idpIssuer string, log *slog.Logger
 			writeJSON(w, http.StatusOK, map[string]bool{"allow": ok})
 		}
 	})
+	mux.HandleFunc("POST /v1/admin/grants/create", func(w http.ResponseWriter, r *http.Request) {
+		if clientID(r) != AdminClient {
+			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
+			return
+		}
+		var in struct {
+			Tenant, Asset, Membership string
+			Actions                   []string
+		}
+		if err := decode(r, &in); err != nil || !uuidRe.MatchString(in.Tenant) || !uuidRe.MatchString(in.Asset) ||
+			!uuidRe.MatchString(in.Membership) || !validActions(in.Actions) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
+			return
+		}
+		id, err := d.CreateGrant(r.Context(), in.Tenant, in.Asset, in.Membership, in.Actions)
+		if err != nil {
+			log.Error("grant create failed", "error", err.Error())
+			writeJSON(w, http.StatusConflict, map[string]string{"reason": "REFUSED"})
+			return
+		}
+		log.Info("grant created via ledger", "tenant", in.Tenant, "asset", in.Asset, "grant", id)
+		writeJSON(w, http.StatusOK, map[string]string{"grant": id})
+	})
 	mux.HandleFunc("POST /v1/admin/grants/revoke", func(w http.ResponseWriter, r *http.Request) {
 		if clientID(r) != AdminClient {
 			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
@@ -238,6 +269,21 @@ func Handler(d Decider, ca *kascap.Authority, idpIssuer string, log *slog.Logger
 		writeJSON(w, http.StatusOK, map[string]string{"result": res})
 	})
 	return mux
+}
+
+// validActions: 1..5 distinct grant actions (the bb.grants CHECK set).
+func validActions(a []string) bool {
+	if len(a) == 0 || len(a) > 5 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, x := range a {
+		if seen[x] || !slices.Contains([]string{"metadata", "view", "download", "share", "write"}, x) {
+			return false
+		}
+		seen[x] = true
+	}
+	return true
 }
 
 // capability registers the ADR-0011 endpoints. Both require the gateway's mTLS identity AND

@@ -1,5 +1,5 @@
 # Single entry point. Every target works from a clean checkout (FOUND-02).
-.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it
+.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it e2e e2e-mutation
 GO ?= go
 EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 BIN := bin/control$(EXE)
@@ -80,6 +80,15 @@ secrets-broker-it:
 	BLACKBOX_TEST_PG_OWNER_DSN="postgres://bb_owner:$$pgpw@127.0.0.1:$(SB_PG_PORT)/blackbox?sslmode=disable" BLACKBOX_TEST_PG_NET_ADDR=$(SB_IT)-pg:5432 \
 	$(GO) test -count=1 -race -timeout 300s -tags vault -v -run TestOpenBaoSecretsBroker ./services/secretsbroker/ $(IT_ARGS); rc=$$?; \
 	docker stop $(SB_IT)-bao $(SB_IT)-pg >/dev/null 2>&1; docker network rm $(SB_IT)-net >/dev/null 2>&1; exit $$rc
+
+# ONE end-to-end run of steps 1-13 against real local components (infra/dev/e2e/run.sh).
+# BB_E2E_NAME / BB_E2E_PORT_BASE override names and ports (default bb-x, 571xx).
+e2e:
+	bash infra/dev/e2e/run.sh
+
+# Mutations that the e2e run must catch (infra/dev/e2e/mutation.sh); MUTANTS=E1,E2 runs a subset.
+e2e-mutation:
+	bash infra/dev/e2e/mutation.sh
 
 clean:
 	$(GO) clean
