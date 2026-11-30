@@ -24,7 +24,7 @@ func (r Rotator) with(ctx context.Context, fn func(hc *http.Client, tok string) 
 		return err
 	}
 	hc := noRedirects(r.HTTPClient)
-	jwt, err := r.Identity.Token(ctx, Workload{Role: RoleRotator})
+	jwt, err := r.Identity.Token(ctx, Workload{Role: RoleRotator}, Grant{})
 	if err != nil {
 		return err
 	}
