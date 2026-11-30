@@ -7,16 +7,20 @@ make demo-up       # one command; several minutes (the identity provider is the 
 make demo-status   # what is running, readiness, URLs
 make demo-down     # stop and remove containers; keeps the generated CA/keys/passwords (DEMO_PURGE=1 deletes them)
 ```
-Options for `make demo-up`: `DEMO_DESKTOP_SETTINGS=1` writes the desktop app's `settings.json`; `DEMO_TRUST_CA=1` adds the
-stack's development CA to your login keychain (macOS asks for your password); `DEMO_SEED_HOOK=<script>` seeds synthetic data.
+`make demo-invitee EMAIL=<address>` (stack running) creates a sign-in for that address in the demo realm: e-mail
+verified, a temporary password printed, a new password and an authenticator app enrolled at first sign-in
+(Keycloak required action `CONFIGURE_TOTP`). Use it to accept an invitation sent to your own address; no mail server.
+
+Options for `make demo-up`: `DEMO_DESKTOP_SETTINGS=1` writes the desktop app's `settings.json`; `DEMO_TRUST_CA=1` trusts the
+demo CA in your login keychain for TLS only (macOS asks for your password; `make demo-down` removes it); `DEMO_SEED_HOOK=<script>` seeds synthetic data.
 
 ## What runs (one stack, one identity provider, one database)
 | Part | Where | Notes |
 |---|---|---|
-| Identity provider (Keycloak, realm `blackbox`) | https://localhost:19080/auth/realms/blackbox | clients `bb-portal` (web app), `bb-desktop` (desktop app: audiences gateway + control API), `bb-dev-cli`, `bb-ent-admin`; users alice, bob, carol, dave, erin |
+| Identity provider (Keycloak, realm `blackbox`) | https://localhost:19080/auth/realms/blackbox (TLS front → 19082) | clients `bb-portal` (web app), `bb-desktop` (desktop app: audiences gateway + control API), `bb-dev-cli`, `bb-ent-admin`; users alice, bob, carol, dave, erin |
 | PostgreSQL: main database + revocation ledger | 127.0.0.1:19003 (TLS) | one database shared by the control API and the key-release authority |
 | Rollback anchor (RustFS Object Lock WORM + dev signer) | 127.0.0.1:19005 | checked by the key-release authority, its reconciler and the control API |
-| Key gateway (+ OpenTDF platform/KAS behind it) | https://localhost:19000 | what the desktop app calls for key release and device enrollment |
+| Key gateway (+ OpenTDF platform/KAS behind it) | https://localhost:19000 (TLS front → 19006) | what the desktop app calls for key release and device enrollment |
 | Key-release authority (`bbkasdecide`) + reconciler | https://localhost:19002 (mTLS) | device binding required |
 | Control API + Data Pool web app | https://localhost:19030 (TLS front, `infra/dev/full/tlsproxy`) | DPoP required; readiness http://127.0.0.1:19031/readyz |
 | Supervisor console roles | database | tenant kill switch + audit view of the web app's security console |
@@ -37,14 +41,25 @@ writes the right file to `infra/dev/full/.state/desktop-settings.json` and print
 (or use `DEMO_DESKTOP_SETTINGS=1`). It points to the TLS origins above, client `bb-desktop` and the stack's CA file.
 A device must be enrolled by the app and approved by a tenant administrator (dave) before a document opens.
 
-## Browser trust
-The stack uses its own development CA. Either accept the browser warning once per site (19030 and 19080), or trust the CA
-(printed command; undo: `security delete-certificate -c "BLACKBOX ent dev CA (runtime, untrusted elsewhere)"`). The CA key
-stays in `infra/dev/full/.state/ent/tls` on this machine; `DEMO_PURGE=1 make demo-down` deletes it.
+## Browser trust (two CAs)
+Everything a person or the desktop app talks to (19080, 19000, 19030) is served by `infra/dev/full/tlsproxy` with a
+certificate from the **demo CA** (`public-ca.sh`). It vouches for TLS servers on this machine and nothing else:
+critical `nameConstraints` (permitted `DNS:localhost`, `IP:127.0.0.1/32`, `IP:::1/128`, e-mail only under `.invalid`),
+`extendedKeyUsage=serverAuth` on the CA itself (no code signing, S/MIME or client certificates), and its private key is
+deleted as soon as the one TLS leaf is issued. `TestPublicCAIsNameConstrained` signs, with a kept test key, certificates
+for `example.com`, `10.0.0.1`, an e-mail address and code signing, and Go's x509 verification must refuse each.
+CA and leaf live 30/29 days; `make demo-up` re-creates both when fewer than 7 days remain: a NEW CA, so trust it again
+(the old keychain trust is removed and a notice is printed).
+The stack's internal CA (container names `keycloak`, `control`, `db`, client identities) never leaves `.state/ent/tls` and is
+never meant to be trusted by a person. Either accept the browser warning once per site, or `DEMO_TRUST_CA=1 make demo-up`:
+it trusts the demo CA in the login keychain for the TLS policy only (`security add-trusted-cert -p ssl`) and records it, and
+`make demo-down` removes it again.
+`DEMO_PURGE=1 make demo-down` deletes both CAs.
 
 ## Seed hook contract
 `DEMO_SEED_HOOK` (default `infra/dev/full/seed-demo.sh` when present and executable) runs once after readiness with
-`DEMO_ENV_FILE` pointing to a 0600 file with: `DEMO_WEB_URL`, `DEMO_IDP_ISSUER`, `DEMO_CA_FILE`, `DEMO_GATEWAY_URL`, the
+`DEMO_ENV_FILE` pointing to a 0600 file with: `DEMO_WEB_URL`, `DEMO_IDP_ISSUER`, `DEMO_CA_FILE` (demo CA: every https URL
+above), `DEMO_DB_CA_FILE` (internal CA: PostgreSQL TLS only), `DEMO_GATEWAY_URL`, the
 Keycloak admin URL/user/password, tenant ids, database address and owner/ledger-writer passwords, the scope key file, the
 Enterprise env file and the credentials file. A seed must create data through the control API where an API exists.
 

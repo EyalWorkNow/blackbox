@@ -123,7 +123,7 @@ include infra/dev/opentdf/ent.mk
 # The WHOLE local system as one stack (infra/dev/full/full.sh): web app + control API, desktop-app backend
 # (key gateway, KAS, key-release authority), one identity provider, one database + ledger + rollback anchor.
 # DEV ONLY, synthetic data, loopback only. demo-status prints URLs and readiness.
-.PHONY: demo-up demo-down demo-status pool-demo-up pool-demo-down
+.PHONY: demo-up demo-down demo-status demo-invitee pool-demo-up pool-demo-down
 demo-up:
 	bash infra/dev/full/full.sh up
 
@@ -132,6 +132,10 @@ demo-down:
 
 demo-status:
 	bash infra/dev/full/full.sh status
+
+# A sign-in for your own address (e-mail verified, authenticator at first sign-in) to accept a demo invitation.
+demo-invitee:
+	bash infra/dev/full/full.sh invitee "$(EMAIL)"
 
 # The Data Pool-only demonstration environment (deploy/dev-demo/demo.sh), unchanged.
 pool-demo-up:
