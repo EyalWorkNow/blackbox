@@ -337,6 +337,21 @@ func TestDeletionLifecycle(t *testing.T) {
 			if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
 				t.Fatal(err)
 			}
+			// Setup: the purge must be due when the race starts. purge_after is the
+			// tombstone's ledger time (retention 0 s) and the purge compares it with
+			// its own transaction time; under host load the database clock was seen
+			// behind purge_after (BB425 "purge not due", 1 of 30 runs). Wait on the
+			// DATABASE clock, with a margin, instead of assuming it moved forward.
+			for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+				var due bool
+				l.query(t, a.id, []any{&due}, `SELECT clock_timestamp() >= purge_after + interval '100 milliseconds' FROM bb.assets WHERE id = $1`, asset)
+				if due {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("setup: purge never became due")
+				}
+			}
 			var wg sync.WaitGroup
 			var holdErr, purgeErr error
 			wg.Add(2)

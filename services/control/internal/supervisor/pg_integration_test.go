@@ -200,6 +200,44 @@ func (e *pgEnv) auditKinds(t *testing.T) []string {
 	return k
 }
 
+// issueShortLived issues a capability whose TTL is short on purpose. Issue
+// truncates the expiry to whole seconds and the database refuses an expiry
+// that is already past when it registers the capability, so under host load a
+// short-lived capability can die before it is registered (seen with 1 s, and
+// once with 3 s, at load average ~80). That is a setup failure: it is retried
+// (bounded); the expiry assertions themselves are not.
+func (e *pgEnv) issueShortLived(t *testing.T, sp Spec) (string, *Capability) {
+	t.Helper()
+	for attempt := 1; ; attempt++ {
+		tok, c, err := e.supervisor.Issue(context.Background(), sp, "")
+		if err == nil {
+			return tok, c
+		}
+		if attempt == 5 || !strings.Contains(err.Error(), "capability expiry out of range") {
+			t.Fatal(err)
+		}
+		t.Logf("setup: short-lived capability expired before registration (attempt %d), retrying", attempt)
+	}
+}
+
+// waitDBClockPast blocks until the DATABASE clock (the clock sup.consume uses)
+// is at or past unix second ts, instead of sleeping a fixed wall-clock time.
+func (e *pgEnv) waitDBClockPast(t *testing.T, ts int64) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(50 * time.Millisecond) {
+		var past bool
+		if err := e.owner.QueryRow(context.Background(), `SELECT clock_timestamp() >= to_timestamp($1)`, ts).Scan(&past); err != nil {
+			t.Fatal(err)
+		}
+		if past {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("database clock did not reach %d", ts)
+		}
+	}
+}
+
 var readReq = Request{Subject: agent, Operation: "fs.read", Resource: "fs:/work/proj/a.go"}
 
 func TestPGIssueConsumeReplayAudit(t *testing.T) {
@@ -410,9 +448,9 @@ func TestPGKillSwitch(t *testing.T) {
 func TestPGExpiryUsesDatabaseClock(t *testing.T) {
 	e := pgSetup(t)
 	sp := readSpec()
-	sp.TTL = time.Second
-	tok, c := e.issue(t, sp)
-	time.Sleep(2100 * time.Millisecond)
+	sp.TTL = 5 * time.Second
+	tok, c := e.issueShortLived(t, sp)
+	e.waitDBClockPast(t, c.ExpiresAt)
 	v := e.verifier(tenantA)
 	v.Now = func() time.Time { return time.Unix(c.NotBefore, 0) } // enforcement point whose clock is stuck in the past
 	_, err := v.Verify(ctx, tok, readReq)
@@ -834,17 +872,31 @@ func TestPGRevokeAllOrderedByLockNotTxStart(t *testing.T) {
 
 	// Consume inside a transaction that started before expiry is still refused after it.
 	sp := readSpec()
-	sp.TTL = time.Second
-	tok2, c2 := e.issue(t, sp)
-	etx, err := e.enf.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
+	sp.TTL = 5 * time.Second
+	var (
+		tok2 string
+		c2   *Capability
+		etx  pgx.Tx
+	)
+	for attempt := 1; ; attempt++ { // setup: the transaction must start while the capability is live
+		tok2, c2 = e.issueShortLived(t, sp)
+		if etx, err = e.enf.Begin(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var live bool
+		if err := etx.QueryRow(ctx, `SELECT now() < to_timestamp($1)`, c2.ExpiresAt).Scan(&live); err != nil {
+			t.Fatal(err)
+		}
+		if live {
+			break
+		}
+		_ = etx.Rollback(ctx)
+		if attempt == 5 {
+			t.Fatal("setup: could not start a transaction before the capability expired")
+		}
 	}
 	defer etx.Rollback(ctx)
-	if _, err := etx.Exec(ctx, `SELECT 1`); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(2100 * time.Millisecond)
+	e.waitDBClockPast(t, c2.ExpiresAt)
 	var res string
 	if err := etx.QueryRow(ctx, `SELECT sup.consume($1,$2,$3,$4,NULL,$5,$6)`, c2.ID, tenantA, agent, "fs.read", tokenDigest(tok2), "fs:/work/proj/a").Scan(&res); err != nil {
 		t.Fatal(err)

@@ -137,7 +137,16 @@ func TestOutboxDelivery(t *testing.T) {
 	if _, err := (Relay{}).Claim(ctx, c); err == nil {
 		t.Fatal("unconfigured relay accepted")
 	}
-	r := Relay{Lease: 300 * time.Millisecond, MaxAttempts: 3, Batch: 2}
+	// The lease is long so that no lease can run out while the test (or a loaded
+	// host) is slow; lease expiry is then produced on the DATABASE side by
+	// moving the leases back by exactly one Lease (elapse), not by sleeping.
+	r := Relay{Lease: time.Minute, MaxAttempts: 3, Batch: 2}
+	elapse := func() { // the lease period passes for every outstanding lease
+		if _, err := c.Exec(ctx, `UPDATE bb.outbox SET leased_until = leased_until - $1::interval
+			WHERE leased_until IS NOT NULL AND done_at IS NULL`, r.Lease); err != nil {
+			t.Fatal(err)
+		}
+	}
 	drain := func() (all []Event) {
 		for {
 			ev, err := r.Claim(ctx, c)
@@ -174,19 +183,25 @@ func TestOutboxDelivery(t *testing.T) {
 	if again := drain(); len(again) != 0 {
 		t.Fatalf("leased events were claimed again before lease expiry: %d", len(again))
 	}
+	ids := []string{first[0].ID, first[1].ID, first[2].ID}
+	var leased int // each lease ends within Lease of its claim (so elapse() really ends it)
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM bb.outbox WHERE id::text = ANY($1)
+		AND leased_until > now() AND leased_until <= now() + $2::interval`, ids, r.Lease).Scan(&leased); err != nil || leased != 3 {
+		t.Fatalf("leases not in (now, now+Lease]: %d of 3 (%v)", leased, err)
+	}
 	ack(first[:2])
-	ack(first[:1])                             // double ack is a no-op
-	time.Sleep(r.Lease + 200*time.Millisecond) // simulated consumer crash on first[2]
+	ack(first[:1]) // double ack is a no-op
+	elapse()       // simulated consumer crash on first[2]
 	redelivered := drain()
 	if len(redelivered) != 1 || redelivered[0].ID != first[2].ID || redelivered[0].Attempts != 2 {
 		t.Fatalf("crash: want exactly %s redelivered with attempts=2, got %+v", first[2].ID, redelivered)
 	}
 	t.Logf("at-least-once: event %s delivered twice (consumer must dedupe on idem key %s)", redelivered[0].ID, redelivered[0].IdemKey)
-	time.Sleep(r.Lease + 200*time.Millisecond)
+	elapse()
 	if ev := drain(); len(ev) != 1 { // attempt 3
 		t.Fatalf("attempt 3: %d", len(ev))
 	}
-	time.Sleep(r.Lease + 200*time.Millisecond)
+	elapse()
 	if ev := drain(); len(ev) != 0 {
 		t.Fatalf("exhausted event claimed again: %+v", ev)
 	}
