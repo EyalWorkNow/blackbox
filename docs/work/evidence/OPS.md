@@ -2,7 +2,7 @@
 
 - Date: 2026-11-30 · Author: Claude (workstream E) · Branch `ops/readiness` (from main 42c0448) · PR #27 (draft)
 - Evidence level: code items **INTEGRATION_TESTED** (local PostgreSQL 18.7 + RustFS 1.0.6, own containers `bb-e2-*`,
-  ports 57550–57572); runbooks DOCUMENTED; deployment packages: dev-demo IMPLEMENTED (acceptance not yet green on this host), others
+  ports 57550–57572); runbooks DOCUMENTED; deployment packages: dev-demo INTEGRATION_TESTED (passed on the 10th attempt), others
   DOCUMENTED-ONLY / BLOCKED. Not AI_REVIEWED (no independent reviewer ran), not HUMAN_REVIEWED.
 - Host note: the shared workstation ran at load averages 30–200 during this work; several timeouts were raised
   for tests on purpose (readiness check timeout in the integration test only, Keycloak wait in `up.sh`). The
@@ -11,7 +11,7 @@
 ## Status per item
 | # | Item | Status | Where |
 |---|---|---|---|
-| 1a | Fresh installation runbook, `make demo-up/down` | clean-env install INTEGRATION_TESTED; dev-demo compose acceptance NOT yet green | docs/ops/install.md, deploy/dev-demo |
+| 1a | Fresh installation runbook, `make demo-up/down` | INTEGRATION_TESTED (clean-env install; dev-demo acceptance A0–A7) | docs/ops/install.md, deploy/dev-demo |
 | 1b | `control config check` (refuses unsafe prod settings) | UNIT_TESTED + mutation-tested | cmd/control/configcheck.go |
 | 1c | Startup/shutdown | INTEGRATION_TESTED (dev) | docs/ops/startup-shutdown.md |
 | 1d | `/v1/readyz` (db, ledger, authz_ready, anchor) | INTEGRATION_TESTED + mutation-tested | cmd/control/ops.go |
@@ -26,7 +26,7 @@
 | 2 | Clean-environment installation test | see §Clean environment | infra/ops/clean-env-test.sh |
 | 3 | SPOF table | DOCUMENTED | docs/ops/spof.md |
 | 4 | Supply chain | IMPLEMENTED; local parts run; CI job runs on the PR | docs/ops/supply-chain.md |
-| 5 | Deployment packages | dev-demo IMPLEMENTED (acceptance run not yet green on this host, see §dev-demo); single-tenant DOCUMENTED-ONLY/BLOCKED; enterprise + multi-tenant BLOCKED | deploy/ |
+| 5 | Deployment packages | dev-demo INTEGRATION_TESTED (A0–A7, run 10); single-tenant DOCUMENTED-ONLY/BLOCKED; enterprise + multi-tenant BLOCKED | deploy/ |
 
 ## Commands
 ```
@@ -89,7 +89,7 @@ The drill also asserts (silently on success): restore over an existing DB is ref
 is refused with `checksum mismatch` before anything is created; the backup directory is mode 0700.
 
 ### dev-demo acceptance (`deploy/dev-demo/smoke.sh` → `make demo-up` … `make demo-down`)
-**Not yet passed end to end on this host.** Ten attempts, each with its own `bb-e2-demo` stack (one Keycloak at
+**Passed on the 10th attempt.** Ten attempts, each with its own `bb-e2-demo` stack (one Keycloak at
 a time, torn down after every attempt — A7 `no containers/volumes left` passed every time). Failures, in order:
 | Run | Failure | Fix |
 |---|---|---|
@@ -100,10 +100,24 @@ a time, torn down after every attempt — A7 `no containers/volumes left` passed
 | 7 | progressed through Keycloak setup, `control migrate`, **`config OK: env=dev listen=127.0.0.1:57562 ops_listen="127.0.0.1:57563" datapool=enabled`**, then `data pool unavailable … openid-configuration: context deadline exceeded` | up.sh warms discovery and restarts control on exit 2 |
 | 8 | `HTTP 401` again | raise the dev master-realm `accessTokenLifespan` via REST before kcadm |
 | 9 | `curl: (28) Operation timed out after 30005 ms` on the Keycloak token endpoint | 600 s + retries |
-| 10 | __RUN10__ | |
-All failures are Keycloak start/latency on a host at load 20–200, not control-plane behaviour; but the A0–A6
-assertions (readyz, metrics, 401 shape, backup/restore against the stack) have therefore **not** run against
-the compose stack. The same endpoints and scripts ARE covered by the integration tests and the clean-env run above.
+| 10 | **PASSED** (A0–A7 below; tree 7b222f8) | |
+All failures were Keycloak start/latency or dev-script robustness on a host at load 20–200, not control-plane
+behaviour. Run 10, verbatim (`BB_POOL_NAME=bb-e2-demo`, ports 57560–57563; the A6 file count printed "1" because of
+a grep alternation bug in smoke.sh, fixed afterwards — restore.sh itself verified all 3 MANIFEST checksums):
+```
+PASS A0 make demo-up: 2 synthetic tenants seeded (tenant b6ae419a-7359-47a6-b6c7-f95f03cfd2e9 tenant 3e4f0892-5d18-4db1-b7e3-1a35767457ac )
+PASS A1 config OK: env=dev listen=127.0.0.1:57562 ops_listen="127.0.0.1:57563" datapool=enabled
+PASS A2 healthz
+PASS A3 readyz {"authz_ready": "ok", "database": "ok", "ledger": "ok", "rollback_anchor": "disabled-dev-only"}
+PASS A4 metrics (11 series; not on the API port)
+PASS A5 unauthenticated /v1/me -> 401 AUTH_REQUIRED
+PASS A6 backup+restore (1 files checksummed; restored DB has 13 migrations)
+pg_dump=pg_dump (PostgreSQL) 18.7 (Debian 18.7-1.pgdg12+5)
+main_db=bb_pool authz_state(ledger_id reconciled_seq)=a38765e5-69a8-4460-9bea-398f771bc95e 0
+ledger_db=bb_ledger ledger(ledger_id head_seq)=a38765e5-69a8-4460-9bea-398f771bc95e 0
+PASS A7 teardown (make demo-down): no containers/volumes left for bb-e2-demo
+rc=0
+```
 
 
 ### Clean environment (`infra/ops/clean-env-test.sh`, commit f978c2a)

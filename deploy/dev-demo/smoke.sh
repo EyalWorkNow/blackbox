@@ -56,5 +56,5 @@ export BB_PG_EXEC="docker exec -i $BB_POOL_NAME-pg" BB_PG_USER=$POSTGRES_USER
 BB_MAIN_DB=bb_pool BB_LEDGER_DB=bb_ledger BB_BACKUP_DIR="$work/backup" bash "$root/infra/ops/backup.sh" >"$work/backup.log" 2>&1 || { cat "$work/backup.log"; die "A6 backup"; }
 BB_BACKUP_DIR="$work/backup" BB_TARGET_MAIN_DB=bb_pool_restored BB_MAIN_OWNER=bb_owner bash "$root/infra/ops/restore.sh" >"$work/restore.log" 2>&1 || { cat "$work/restore.log"; die "A6 restore"; }
 n=$(docker exec -i "$BB_POOL_NAME-pg" psql -qAt -U "$POSTGRES_USER" -d bb_pool_restored -c 'SELECT count(*) FROM public.bb_schema_migrations')
-ok "A6 backup+restore ($(grep -c '\.dump$\|globals.sql$' "$work/backup/MANIFEST") files checksummed; restored DB has $n migrations)"
+ok "A6 backup+restore ($(grep -cE '(\.dump|globals\.sql)$' "$work/backup/MANIFEST") files checksummed; restored DB has $n migrations)"
 grep -E '^(main_db|ledger_db|pg_dump)=' "$work/backup/MANIFEST"
