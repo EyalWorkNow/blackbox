@@ -56,6 +56,15 @@ it trusts the demo CA in the login keychain for the TLS policy only (`security a
 `make demo-down` removes it again.
 `DEMO_PURGE=1 make demo-down` deletes both CAs.
 
+## Seeded demo data (`infra/dev/full/seed-demo.sh`, default hook)
+Three synthetic companies — Acme Holdings, Globex Analytics, Initech Software — each with an owner, an administrator
+(both with an authenticator), two members and an auditor, plus investor-1..3 (authenticator). Per company: Finance and
+Legal datasets, six documents (one in the bin, one under legal hold), grants active / expired / revoked, a published
+Series A data room with three documents, invitations used (investor-1) / pending (investor-2) / revoked (investor-3) and
+a question. Passwords and authenticator URIs are appended to `CREDENTIALS.md`. Created through Keycloak's admin API,
+the ledger (company owners) and the control API's own handlers (`services/control/cmd/demoseed`), never by SQL.
+Device approval in the web console (Security → Devices) is relayed to the key-release authority (mTLS `bb-ent-admin`).
+
 ## Seed hook contract
 `DEMO_SEED_HOOK` (default `infra/dev/full/seed-demo.sh` when present and executable) runs once after readiness with
 `DEMO_ENV_FILE` pointing to a 0600 file with: `DEMO_WEB_URL`, `DEMO_IDP_ISSUER`, `DEMO_CA_FILE` (demo CA: every https URL

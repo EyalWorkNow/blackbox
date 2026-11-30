@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,6 +37,9 @@ func testCert(t *testing.T, cn string, ca *x509.Certificate, caKey *ecdsa.Privat
 	tpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: cn}, DNSNames: []string{cn},
 		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), BasicConstraintsValid: true, IsCA: isCA,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	if ip := net.ParseIP(cn); ip != nil {
+		tpl.IPAddresses, tpl.DNSNames = []net.IP{ip}, nil
+	}
 	if isCA {
 		tpl.KeyUsage = x509.KeyUsageCertSign
 		ca, caKey = tpl, k
@@ -60,7 +64,6 @@ func TestPoolDeviceStateRelay(t *testing.T) {
 	// the device authority stand-in: requires the admin client certificate
 	ca, caKey, _ := testCert(t, "test CA", nil, nil, true)
 	_, _, srvCert := testCert(t, "127.0.0.1", ca, caKey, false)
-	srvCert.Leaf.IPAddresses = nil
 	_, _, cliCert := testCert(t, "bb-ent-admin", ca, caKey, false)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
@@ -81,7 +84,7 @@ func TestPoolDeviceStateRelay(t *testing.T) {
 		w.WriteHeader(st)
 		_, _ = io.WriteString(w, `{"result":"approved"}`)
 	}))
-	kd.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, MinVersion: tls.VersionTLS12}
+	kd.TLS = &tls.Config{Certificates: []tls.Certificate{srvCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, MinVersion: tls.VersionTLS12}
 	kd.StartTLS()
 	defer kd.Close()
 	gw := "https://gateway.test"

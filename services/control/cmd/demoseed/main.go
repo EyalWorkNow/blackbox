@@ -70,20 +70,23 @@ func rnd(n int) string {
 }
 
 func run(ctx context.Context) error {
-	for _, k := range []string{"DEMO_IDP_ISSUER", "DEMO_CA_FILE", "DEMO_KC_ADMIN_URL", "DEMO_KC_ADMIN_USER", "DEMO_KC_ADMIN_PASSWORD",
+	for _, k := range []string{"DEMO_IDP_ISSUER", "DEMO_CA_FILE", "DEMO_DB_CA_FILE", "DEMO_KC_ADMIN_URL", "DEMO_KC_ADMIN_USER", "DEMO_KC_ADMIN_PASSWORD",
 		"DEMO_DB_ADDR", "DEMO_OWNER_DB_PASSWORD", "DEMO_LEDGER_WRITER_PASSWORD", "DEMO_SCOPE_KEY_FILE", "DEMO_CREDENTIALS",
 		"BB_APP_DB_PASSWORD", "BB_ENT_DB_PASSWORD", "BB_LEDGER_STATE_KEY"} {
 		if env(k) == "" {
 			return fmt.Errorf("%s is required", k)
 		}
 	}
-	caPEM, err := os.ReadFile(env("DEMO_CA_FILE"))
-	if err != nil {
-		return err
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(caPEM) {
-		return errors.New("DEMO_CA_FILE: no certificate")
+	var err error
+	roots := x509.NewCertPool() // the browser-facing TLS CA (Keycloak); the internal CA as well
+	for _, f := range []string{env("DEMO_CA_FILE"), env("DEMO_DB_CA_FILE")} {
+		caPEM, err := os.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		if !roots.AppendCertsFromPEM(caPEM) {
+			return fmt.Errorf("%s: no certificate", f)
+		}
 	}
 	hc := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
 
@@ -132,7 +135,7 @@ func run(ctx context.Context) error {
 	}
 	dsn := func(user, pass, name string) string {
 		u := url.URL{Scheme: "postgres", User: url.UserPassword(user, pass), Host: env("DEMO_DB_ADDR"), Path: "/" + name,
-			RawQuery: strings.ReplaceAll(url.Values{"sslmode": {"verify-full"}, "sslrootcert": {env("DEMO_CA_FILE")}}.Encode(), "+", "%20")}
+			RawQuery: strings.ReplaceAll(url.Values{"sslmode": {"verify-full"}, "sslrootcert": {env("DEMO_DB_CA_FILE")}}.Encode(), "+", "%20")}
 		return u.String()
 	}
 	owner, err := pgxpool.New(ctx, dsn("bb_owner", env("DEMO_OWNER_DB_PASSWORD"), "blackbox"))
