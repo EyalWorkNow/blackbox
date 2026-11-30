@@ -174,3 +174,20 @@ Full run after round 2 (`make integration IT=bb-a1-it … IT_ARGS='-timeout 120m
 - `make ent-demo` was not re-run this round: three earlier attempts failed on Keycloak start-up under load.
 
 Anchor coordination: `VerifyActorTx` uses `l.Anchor` exactly like `accessAllowed`, and a nil Anchor without `DisableAnchor` denies. `control serve` sets `DisableAnchor` only behind `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only`. Once #30 wires the reader Anchor into control's Lifecycle, that opt-out goes and every Data Pool request is anchored.
+
+## Merge with main ee0cf79 (#35 env fail-safe, #30 anchor wiring), 74bd093
+Conflicts were resolved by keeping both sides:
+- `control serve` gets #30's `anchorwire` reader Anchor in its Lifecycle (`Anchor: an, DisableAnchor: off`) together with A1's ledger state key. A1's own `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only` gate and config field were removed: #30's loader is now the single source.
+- `control` command dispatch: A1's `adopt`, `close-adoption` and `member-create`, plus #30's `anchor-bootstrap`.
+- `up.sh`: #30's `$N`/`$P` naming and anchor environment, plus A1's state key. `provision.sh` `member-create` now uses `$BB_POOL_PORT_BASE`.
+
+Results:
+```
+make lint → clean (staticcheck also -tags integration) · make test → 17 packages ok
+make integration IT=bb-a1-it IT_PG_PORT=57301 IT_S3_PORT=57302 IT_BAO_PORT=57303 IT_ARGS='-timeout 120m'
+ok cmd/bbidissuer · ok cmd/bbkasdecide · ok cmd/control 86.6s · ok internal/anchorwire · ok internal/checkpoint · ok internal/db 175.3s
+ok internal/supervisor 46.2s · ok secretsbroker · ok (all other control packages, contracts, vault)
+FAIL services/sandbox TestValidateBinary
+go test -tags integration ./services/sandbox/ → ok 84.4s
+```
+The sandbox failure was an artifact of the run setup. The host disk was full, so GOTMPDIR pointed at the external volume, and that volume's root is group-writable without the sticky bit, which the test's binary check refuses. With the system temp directory it passes: integration `ok 84.4s`, and `make test` 17 packages ok.
