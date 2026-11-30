@@ -67,6 +67,7 @@ client blackbox '{"clientId":"bb-control","enabled":true,"publicClient":false,"b
 portal_redirects='"http://localhost:18300/*","http://127.0.0.1/callback"'; portal_origins=''
 if [ -n "${BB_PORTAL_ORIGIN:-}" ]; then portal_redirects+=',"'"$BB_PORTAL_ORIGIN"'/"'; portal_origins='"webOrigins":["'"$BB_PORTAL_ORIGIN"'"],'; fi
 client blackbox '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":['"$portal_redirects"'],'"$portal_origins"'"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$ctl_aud_mapper"','"$amr_mapper"']}'
+# The desktop also calls the control API's Data Pool routes (protected upload/download): aud bb-control, amr for step-up.
 client blackbox '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"','"$ctl_aud_mapper"','"$amr_mapper"']}'
 CLI='"enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/callback"]'
 client blackbox '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'

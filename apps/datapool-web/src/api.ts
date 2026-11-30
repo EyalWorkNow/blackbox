@@ -156,6 +156,8 @@ export type AgentAudit = { configured: boolean; entries: number; verified: boole
 
 export type AssetVersion = { seq: number; size_bytes: number; sha256: string; state: "awaiting_upload" | "available" | "rejected"; uploaded_at: string | null };
 
+export type AssetVersion = { seq: number; size_bytes: number; sha256: string; state: "awaiting_upload" | "available" | "rejected"; uploaded_at: string | null };
+
 export const api = {
   me: () => call<Me>("/v1/me"),
   workspaces: () => call<{ items: Workspace[] }>("/v1/workspaces"),
