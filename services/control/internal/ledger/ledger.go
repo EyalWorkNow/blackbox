@@ -46,11 +46,15 @@ const (
 	GrantCreate     = "grant.create"    // (grant material digest, db.grantDigest) — DATA-05: a grant is effective only with this entry
 	GrantAdopt      = "grant.adopt"     // (same digest) — a pre-0006 grant, only while the tenant's adoption window is open
 	GrantRevoke     = "grant.revoke"
-	GrantExpiry     = "grant.expiry"          // (unix µs) — extending is privileged
-	MembershipState = "membership.status"     // (active|suspended|removed)
-	DeviceState     = "device.state"          // (pending|approved|suspended|revoked)
-	TenantOffboard  = "tenant.offboard"       // privileged
-	AdoptionClose   = "tenant.adoption_close" // privileged, permanent: later grant.adopt entries never authorize
+	GrantExpiry     = "grant.expiry"      // (unix µs) — extending is privileged
+	MembershipState = "membership.status" // (active|suspended|removed)
+	// DATA-06: a membership is effective only with exactly one create/adopt entry (detail: db.membershipDigest)
+	MembershipCreate        = "membership.create"
+	MembershipAdopt         = "membership.adopt"                 // a pre-0009 membership, only while the tenant's membership adoption window is open
+	MembershipAdoptionClose = "tenant.membership_adoption_close" // privileged, permanent: later membership.adopt entries never authorize
+	DeviceState             = "device.state"                     // (pending|approved|suspended|revoked)
+	TenantOffboard          = "tenant.offboard"                  // privileged
+	AdoptionClose           = "tenant.adoption_close"            // privileged, permanent: later grant.adopt entries never authorize
 )
 
 var (

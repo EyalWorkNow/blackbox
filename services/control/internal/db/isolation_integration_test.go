@@ -266,7 +266,7 @@ func TestTenantIsolation(t *testing.T) {
 				t.Errorf("%s: app role has DELETE", name)
 			}
 			switch name {
-			case "subjects", "scope_key", "authz_state", "ledger_key", "ledger_applied", "grant_legacy_ids":
+			case "subjects", "scope_key", "authz_state", "ledger_key", "ledger_applied", "grant_legacy_ids", "membership_legacy_ids":
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
@@ -277,8 +277,8 @@ func TestTenantIsolation(t *testing.T) {
 				}
 			}
 		}
-		if seen != len(tenantTables)+9 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+9, seen)
+		if seen != len(tenantTables)+10 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+10, seen)
 		}
 	})
 
