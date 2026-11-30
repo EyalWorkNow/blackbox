@@ -17,7 +17,9 @@ N=${BB_POOL_NAME:-bb-pool} P=${BB_POOL_PORT_BASE:-182}
 export BB_POOL_NAME=$N BB_POOL_PORT_BASE=$P
 ./gen-secrets.sh
 docker compose up -d
-for _ in $(seq "${BB_POOL_KC_WAIT:-120}"); do curl -fsS -o /dev/null http://127.0.0.1:${P}20/realms/master 2>/dev/null && break; sleep 1; done
+kc_ok=
+for _ in $(seq "${BB_POOL_KC_WAIT:-600}"); do curl -fsS -o /dev/null http://127.0.0.1:${P}20/realms/master 2>/dev/null && kc_ok=1 && break; sleep 1; done
+[ -n "$kc_ok" ] || { echo "keycloak not ready after ${BB_POOL_KC_WAIT:-600}s" >&2; exit 1; }
 for _ in $(seq 60); do docker exec "$N-pg" pg_isready -q && break; sleep 1; done
 BB_POOL_DPOP=${BB_POOL_DPOP:-disabled-dev-only} ./kc-setup.sh "$N-kc" "http://127.0.0.1:${P}30"
 set -a; . secrets/pg.env; . secrets/app.env; . secrets/anchor.env; set +a
@@ -33,12 +35,13 @@ SELECT 'CREATE DATABASE bb_ledger OWNER bb_ledger_owner' WHERE NOT EXISTS (SELEC
 SQL
 (cd "$root" && go build -trimpath -o bin/control ./services/control/cmd/control)
 pg() { printf "postgres://%s:%s@127.0.0.1:${P}10/%s?sslmode=disable" "$1" "$2" "$3"; }
-ledger_id=$(BLACKBOX_LEDGER_OWNER_DSN="$(pg bb_ledger_owner "$BB_LEDGER_OWNER_PASSWORD" bb_ledger)" \
+# Every control command enforces config.Safety at start-up: BLACKBOX_ENV=dev permits these plaintext loopback DSNs.
+ledger_id=$(BLACKBOX_ENV=dev BLACKBOX_LEDGER_OWNER_DSN="$(pg bb_ledger_owner "$BB_LEDGER_OWNER_PASSWORD" bb_ledger)" \
   BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key" \
   BLACKBOX_LEDGER_WRITER_ROLE=bb_ledger_writer "$root/bin/control" ledger-init | python3 -I -c 'import json,sys; print(json.loads(sys.stdin.read())["ledger_id"])')
 docker exec -i -e PGPASSWORD="$BB_LEDGER_OWNER_PASSWORD" "$N-pg" psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 \
   -U bb_ledger_owner -d bb_ledger -c 'GRANT SELECT ON entries, ledger_meta TO bb_ledger_reader'
-BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_APP_ROLE=bb_app \
+BLACKBOX_ENV=dev BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_APP_ROLE=bb_app \
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" "$root/bin/control" migrate
 # Rollback anchor: Object Lock bucket + FIRST checkpoint (one-time; in production a human approves the
 # inspected ledger head, here the dev script approves the head it sees).
@@ -59,15 +62,23 @@ fi
 # request fails closed (DEPENDENCY_UNAVAILABLE) once max_staleness (60 s) passes.
 env "${anchor_env[@]}" BLACKBOX_RECONCILE_EVERY=20s "$root/bin/control" reconcile >"$here/secrets/reconcile.log" 2>&1 &
 trap 'kill $! 2>/dev/null' EXIT
-webenv=()
-[ -n "${BLACKBOX_WEB_DIR:-}" ] && webenv=(BLACKBOX_WEB_DIR="$BLACKBOX_WEB_DIR" BLACKBOX_WEB_OIDC_CLIENT_ID=bb-portal)
-echo "provision a tenant with ./provision.sh <slug> <keycloak-username>, then call http://127.0.0.1:${P}30/v1/..."
-env "${anchor_read[@]}" BLACKBOX_LISTEN_ADDR=127.0.0.1:${P}30 BLACKBOX_DATAPOOL=enabled \
-  BLACKBOX_PG_DSN="$(pg bb_app "$BB_APP_PASSWORD" bb_pool)" \
-  BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" \
-  BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key" \
-  BLACKBOX_OIDC_ISSUER=http://127.0.0.1:${P}20/realms/blackbox BLACKBOX_OIDC_AUDIENCE=bb-control \
-  BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop \
-  BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m \
-  BLACKBOX_DPOP="${BB_POOL_DPOP:-disabled-dev-only}" BLACKBOX_PUBLIC_URL="http://127.0.0.1:${P}30" \
-  ${webenv[@]+"${webenv[@]}"} "$root/bin/control"
+echo "provision a tenant with ./provision.sh tenant <slug> <keycloak-username>, then call http://127.0.0.1:${P}30/v1/... (readiness: http://127.0.0.1:${P}31/readyz)"
+run_env=("${anchor_read[@]}" BLACKBOX_LISTEN_ADDR=127.0.0.1:${P}30 BLACKBOX_OPS_LISTEN_ADDR=127.0.0.1:${P}31 BLACKBOX_DATAPOOL=enabled
+  BLACKBOX_PG_DSN="$(pg bb_app "$BB_APP_PASSWORD" bb_pool)"
+  BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)"
+  BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key"
+  BLACKBOX_OIDC_ISSUER=http://127.0.0.1:${P}20/realms/blackbox BLACKBOX_OIDC_AUDIENCE=bb-control
+  BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop
+  BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m
+  BLACKBOX_DPOP="${BB_POOL_DPOP:-disabled-dev-only}" BLACKBOX_PUBLIC_URL="http://127.0.0.1:${P}30")
+[ -n "${BLACKBOX_WEB_DIR:-}" ] && run_env+=(BLACKBOX_WEB_DIR="$BLACKBOX_WEB_DIR" BLACKBOX_WEB_OIDC_CLIENT_ID=bb-portal)
+env "${run_env[@]}" "$root/bin/control" config check
+# Warm the realm's discovery endpoint (first hit is slow on a loaded host). control exits 2 when a
+# dependency is unreachable at start (config already checked above): restart it a few times (dev only).
+curl -fsS -m 120 -o /dev/null "http://127.0.0.1:${P}20/realms/blackbox/.well-known/openid-configuration" || true
+for attempt in 1 2 3 4 5 6; do
+  rc=0; env "${run_env[@]}" "$root/bin/control" || rc=$?
+  [ "$rc" = 2 ] || exit "$rc"
+  echo "control exited 2 (dependency unavailable at start); retry $attempt" >&2; sleep 10
+done
+exit 2

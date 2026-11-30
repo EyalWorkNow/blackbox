@@ -10,28 +10,17 @@ set -euo pipefail
 cd "$(dirname "$0")"
 c=${1:-"${BB_POOL_NAME:-bb-pool}-kc"} web=${2:-}
 set -a; . secrets/kc.env; . secrets/users.env; set +a
-login() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh config credentials --server http://127.0.0.1:8080 --realm master \
-  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null; }
-# On a loaded host the admin CLI token can expire between calls: log in again
-# and retry once on HTTP 401 (stdin is buffered so a piped body can be resent).
-kc() {
-  local in="" out rc a
-  for a in "$@"; do [ "$a" = "-" ] && in=$(cat); done # only "-f -" reads a body
-  out=$(printf '%s' "$in" | docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@" 2>&1) && { printf '%s\n' "$out"; return 0; }
-  rc=$?
-  if printf '%s' "$out" | grep -q 'HTTP 401'; then
-    login
-    printf '%s' "$in" | docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"
-    return
-  fi
-  printf '%s\n' "$out" >&2
-  return $rc
-}
-kc config credentials --server http://127.0.0.1:8080 --realm master \
-  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
-# The admin CLI token lives 60 s by default: too short for this script on a loaded
-# host (HTTP 401 halfway). DEV-ONLY: 15 min for the master realm, then log in again.
-kc update realms/master -s accessTokenLifespan=900 >/dev/null
+# DEV ONLY: master-realm admin tokens live 60 s; on a loaded host kcadm's JVM start alone can exceed
+# that (HTTP 401 mid-setup). Raise the dev master-realm token lifespan once via the REST API (curl is
+# fast), then log kcadm in once.
+kc_url=http://127.0.0.1:${BB_POOL_PORT_BASE:-182}20
+tok=$(printf %s "$KC_BOOTSTRAP_ADMIN_PASSWORD" | curl -fsS -m 600 --retry 5 --retry-all-errors "$kc_url/realms/master/protocol/openid-connect/token" \
+  --data-urlencode grant_type=password --data-urlencode client_id=admin-cli --data-urlencode "username=$KC_BOOTSTRAP_ADMIN_USERNAME" \
+  --data-urlencode password@- | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+printf 'Authorization: Bearer %s\n' "$tok" | curl -fsS -m 600 --retry 5 --retry-all-errors -X PUT -H @- -H 'Content-Type: application/json' \
+  -d '{"accessTokenLifespan":3600}' "$kc_url/admin/realms/master" >/dev/null
+unset tok
+kc() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"; }
 kc config credentials --server http://127.0.0.1:8080 --realm master \
   --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
 if ! kc get realms/blackbox >/dev/null 2>&1; then

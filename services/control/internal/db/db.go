@@ -26,6 +26,18 @@ var migrations embed.FS
 
 const lockID = 727274
 
+// block is the hundred-block of a migration file name ("migrations/0103_x.sql" -> "01").
+func block(name string) string {
+	b := strings.TrimPrefix(name, "migrations/")
+	if len(b) < 2 {
+		return b
+	}
+	return b[:2]
+}
+
+// ErrSchemaNewer: the database was migrated by a newer binary.
+var ErrSchemaNewer = errors.New("migrate: database schema is newer than this binary")
+
 // Migrate applies pending migrations as the (non-superuser) schema owner, each
 // in its own transaction, serialized by an advisory lock. Applied files are
 // checksummed; an edited, already-applied migration is an error.
@@ -48,6 +60,32 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 		return err
 	}
 	sort.Strings(names)
+	// Ordering guards: a database that holds a migration this binary does not
+	// embed is NEWER than the binary (app rollback after a schema upgrade):
+	// refuse rather than run old code against a newer schema. Numbers are
+	// allocated in hundred-blocks per area (0000-0099 core, 0100-0199 pool,
+	// 0200-0299 supervisor; docs/work/integration-registry.md §2), so a pending
+	// file that sorts before the newest applied file OF ITS OWN BLOCK would run
+	// out of order within that area: refuse. Lower blocks may still gain files.
+	rows, err := owner.Query(ctx, `SELECT name FROM public.bb_schema_migrations ORDER BY name`)
+	if err != nil {
+		return err
+	}
+	applied, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, n := range names {
+		known[n] = true
+	}
+	newest := map[string]string{} // hundred-block -> newest applied name
+	for _, a := range applied {
+		if !known[a] {
+			return fmt.Errorf("%w: %s is applied but not embedded in this binary", ErrSchemaNewer, a)
+		}
+		newest[block(a)] = max(newest[block(a)], a)
+	}
 	for _, n := range names {
 		sql, _ := migrations.ReadFile(n)
 		sum := sha256.Sum256(sql)
@@ -61,6 +99,8 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 			return fmt.Errorf("migration %s was modified after being applied", n)
 		case !errors.Is(err, pgx.ErrNoRows):
 			return err
+		case n < newest[block(n)]:
+			return fmt.Errorf("migration %s is pending but sorts before the applied %s of the same block (out of order): refusing", n, newest[block(n)])
 		}
 		err = pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, string(sql)); err != nil {

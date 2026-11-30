@@ -127,3 +127,28 @@ func TestLoadDataPool(t *testing.T) {
 		}
 	}
 }
+
+func TestOpsListenAddr(t *testing.T) {
+	base := map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_LISTEN_ADDR": "127.0.0.1:8080"}
+	for addr, ok := range map[string]bool{
+		"127.0.0.1:9090": true,
+		"0.0.0.0:9090":   false, // dev: loopback only, like the API listener
+		"127.0.0.1:8080": false, // same as the API listener
+		"localhost:9090": false,
+	} {
+		m := map[string]string{"BLACKBOX_OPS_LISTEN_ADDR": addr}
+		for k, v := range base {
+			m[k] = v
+		}
+		c, err := Load(env(m))
+		if (err == nil) != ok {
+			t.Errorf("%s: ok=%v err=%v", addr, ok, err)
+		}
+		if ok && c.OpsListenAddr != addr {
+			t.Errorf("%s: not set", addr)
+		}
+	}
+	if c, err := Load(env(base)); err != nil || c.OpsListenAddr != "" {
+		t.Fatalf("optional: %v %q", err, c.OpsListenAddr)
+	}
+}

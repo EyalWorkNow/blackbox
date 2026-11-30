@@ -473,3 +473,25 @@ func TestDeviceBindingConfig(t *testing.T) {
 		}
 	}
 }
+
+// OPS: outside BBKD_ENV=dev|test every *_DSN read through need() must verify the server (pgtls).
+func TestNeedRequiresVerifiedTLSOutsideDev(t *testing.T) {
+	t.Setenv("BBKD_TEST_DSN", "postgres://u@db.example/x?sslmode=verify-full&sslmode=disable")
+	t.Setenv("BBKD_ENV", "")
+	if _, err := need("BBKD_TEST_DSN"); err == nil {
+		t.Fatal("ambiguous sslmode accepted in production")
+	}
+	t.Setenv("BBKD_TEST_DSN", "postgres://u@db.example/x?sslmode=require")
+	if _, err := need("BBKD_TEST_DSN"); err == nil {
+		t.Fatal("sslmode=require accepted in production")
+	}
+	t.Setenv("BBKD_TEST_DSN", "postgres://u@db.example/x?sslmode=verify-full")
+	if _, err := need("BBKD_TEST_DSN"); err != nil {
+		t.Fatalf("verify-full refused: %v", err)
+	}
+	t.Setenv("BBKD_ENV", "dev")
+	t.Setenv("BBKD_TEST_DSN", "postgres://u@127.0.0.1/x?sslmode=disable")
+	if _, err := need("BBKD_TEST_DSN"); err != nil {
+		t.Fatalf("dev plaintext refused: %v", err)
+	}
+}

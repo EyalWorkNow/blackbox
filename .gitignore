@@ -17,3 +17,5 @@ coverage.out
 services/control/cmd/control/control
 *.test
 /services/control/cmd/*/bbkasdecide
+__pycache__/
+*.pyc

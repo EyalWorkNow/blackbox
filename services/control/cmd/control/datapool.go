@@ -322,3 +322,65 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 		}
 	}
 }
+
+// AnchorStatus is the rollback-anchor health the readiness check consumes
+// (ADR-0010). Status returns nil while a fresh, verified checkpoint covers the
+// ledger head.
+type AnchorStatus interface {
+	Status(ctx context.Context) error
+}
+
+// poolChecks are the readiness checks of a data-pool server: both databases
+// reachable and the authorization state reconciled with the ledger (the same
+// pool.authz_ready() every request checks), plus the rollback anchor (the
+// reader Anchor wired by #30, via checkpoint.Anchor.Status: no WORM or ledger
+// access per probe). With no anchor (nil, i.e. the dev/test opt-out):
+// informational "disabled-dev-only" in dev, a failing check everywhere else.
+func poolChecks(svc *pool.Service, env config.Env, anchor AnchorStatus) []Check {
+	ac := Check{Name: "rollback_anchor", Info: "disabled-dev-only"}
+	switch {
+	case anchor != nil:
+		ac = Check{Name: "rollback_anchor", Run: anchor.Status}
+	case env != config.EnvDev:
+		ac = Check{Name: "rollback_anchor", Run: func(context.Context) error {
+			return errors.New("rollback anchor not wired into control (ADR-0010)")
+		}}
+	}
+	return []Check{
+		{Name: "database", Run: svc.DB.Ping},
+		{Name: "ledger", Run: svc.Life.Ledger.Pool.Ping},
+		{Name: "authz_ready", Run: func(ctx context.Context) error {
+			var ok bool
+			if err := svc.DB.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ok); err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("authorization state not reconciled with the revocation ledger")
+			}
+			return nil
+		}},
+		ac,
+	}
+}
+
+// lifecycleAnchor adapts the Data Pool's reader Anchor (nil when disabled).
+func lifecycleAnchor(l db.Lifecycle) AnchorStatus {
+	if l.Anchor == nil {
+		return nil
+	}
+	return anchorProbe{l.Anchor}
+}
+
+type anchorProbe struct{ a *checkpoint.Anchor }
+
+// Status uses Snapshot, not the passive Anchor.Status(): Snapshot starts the
+// single-flight WORM refresh when one is due (bounded by Anchor.Timeout and the
+// probe's own timeout), so an idle server (no decisions) stays ready while the
+// WORM is healthy instead of aging past MaxAge, and turns not-ready when the
+// WORM or the chain stops verifying. At most one WORM read per Refresh interval.
+func (p anchorProbe) Status(ctx context.Context) error {
+	if _, err := p.a.Snapshot(ctx); err != nil {
+		return fmt.Errorf("rollback anchor not ready: %w", err)
+	}
+	return nil
+}
