@@ -28,7 +28,7 @@ var PoolFunctions = []string{
 	"pool.redeem_invitation(bytea, boolean, text)",
 	"pool.authz_ready()",
 	"pool.rate_take(bytea, integer, integer, boolean)",
-	"pool.set_ingestion_mode(uuid, text)",
+	"pool.set_ingestion_mode(uuid, text, integer)",
 }
 
 func init() {

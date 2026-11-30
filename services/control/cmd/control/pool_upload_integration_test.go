@@ -15,10 +15,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -688,8 +690,12 @@ func TestPoolIngestionModeAPI(t *testing.T) {
 	e.want(t, e.do(t, "acme-admin+mfa", "PUT", "/v1/workspaces/"+gws+"/ingestion-mode", opaque), 404, "NOT_FOUND") // ditto, from acme
 	e.want(t, e.do(t, "acme-admin+mfa", "PUT", path, map[string]any{"mode": "plaintext"}), 400, "INVALID_REQUEST")
 	r := e.do(t, "acme-admin+mfa", "PUT", path, opaque)
-	if r.status != 200 || r.str("ingestion_mode") != "opaque" || r.str("previous") != "scanned" {
+	if r.status != 200 || r.str("ingestion_mode") != "opaque" || r.str("previous") != "scanned" || r.str("result") != "changed" {
 		t.Fatalf("owner enables opaque: %d %s", r.status, r.raw)
+	}
+	// a no-op is answered, not recorded as a change
+	if r := e.do(t, "acme-admin+mfa", "PUT", path, opaque); r.status != 200 || r.str("result") != "unchanged" {
+		t.Fatalf("no-op: %d %s", r.status, r.raw)
 	}
 	if l := e.do(t, "acme-admin", "GET", "/v1/workspaces", nil); l.items()[0]["ingestion_mode"] != "opaque" {
 		t.Fatalf("workspaces %s", l.raw)
@@ -702,20 +708,22 @@ func TestPoolIngestionModeAPI(t *testing.T) {
 		return err
 	})
 	e.want(t, e.do(t, "acme-admin+mfa", "PUT", path, map[string]any{"mode": "scanned"}), 409, "CONFLICT")
+	// a crashed claim (older than the transfer window, as for the upload limit) does not block the switch
 	_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'failed' WHERE version_id = $1`, res.str("upload_id"))
+		_, err := tx.Exec(ctx, `UPDATE pool.uploads SET claimed_at = now() - interval '16 minutes' WHERE version_id = $1`, res.str("upload_id"))
 		return err
 	})
 	e.want(t, e.do(t, "acme-admin+mfa", "PUT", path, map[string]any{"mode": "scanned"}), 200, "")
 	e.want(t, reserve(), 409, "CONFLICT")
-	n := 0
+	var changes []string
 	for _, ev := range e.outboxEvents(t, acme) {
 		if ev["action"] == "workspace.ingestion_mode" && ev["decision"] == "allow" {
-			n++
+			d, _ := ev["details"].(map[string]any)
+			changes = append(changes, fmt.Sprint(d["ingestion_mode_from"], "->", d["ingestion_mode_to"]))
 		}
 	}
-	if n != 2 {
-		t.Fatalf("workspace.ingestion_mode allow events: %d, want 2", n)
+	if !slices.Equal(changes, []string{"scanned->opaque", "opaque->scanned"}) {
+		t.Fatalf("workspace.ingestion_mode events %v, want exactly the two changes with from/to", changes)
 	}
 	// the runtime role still cannot write the column directly (DATA-03 guard)
 	err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {

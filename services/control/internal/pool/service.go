@@ -718,6 +718,11 @@ func audit(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID
 // auditEvent writes an audit.event; a non-empty reason makes it a denial.
 // Payloads hold identifiers and codes only: never tokens, emails or bodies.
 func auditEvent(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID, reason string) error {
+	return auditEventDetails(ctx, tx, a, action, targetType, targetID, reason, nil)
+}
+
+// auditEventDetails: auditEvent with the schema's closed "details" (enumerated values only).
+func auditEventDetails(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID, reason string, details map[string]string) error {
 	var eventID string
 	if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&eventID); err != nil {
 		return err
@@ -735,6 +740,9 @@ func auditEvent(ctx context.Context, tx pgx.Tx, a actor, action, targetType, tar
 	}
 	if reason != "" {
 		ev["decision"], ev["reason_code"] = "deny", reason
+	}
+	if len(details) > 0 {
+		ev["details"] = details
 	}
 	return db.Enqueue(ctx, tx, "audit.event", eventID, ev)
 }

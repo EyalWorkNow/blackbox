@@ -612,12 +612,21 @@ func (s *Service) setIngestionMode(ctx context.Context, tx pgx.Tx, a actor, w ht
 		return err
 	}
 	var old string
-	if err := tx.QueryRow(ctx, `SELECT pool.set_ingestion_mode($1, $2)`, id, in.Mode).Scan(&old); err != nil {
+	window := (&UploadConfig{}).transfer()
+	if s.Uploads != nil {
+		window = s.Uploads.transfer()
+	}
+	if err := tx.QueryRow(ctx, `SELECT pool.set_ingestion_mode($1, $2, $3)`, id, in.Mode, int(window.Seconds())).Scan(&old); err != nil {
 		return err
 	}
-	if err := audit(ctx, tx, a, "workspace.ingestion_mode", "workspace", id); err != nil {
-		return err
+	result := "unchanged" // a no-op is not recorded as a change
+	if old != in.Mode {
+		result = "changed"
+		if err := auditEventDetails(ctx, tx, a, "workspace.ingestion_mode", "workspace", id, "",
+			map[string]string{"ingestion_mode_from": old, "ingestion_mode_to": in.Mode}); err != nil {
+			return err
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "ingestion_mode": in.Mode, "previous": old})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "ingestion_mode": in.Mode, "previous": old, "result": result})
 	return nil
 }
