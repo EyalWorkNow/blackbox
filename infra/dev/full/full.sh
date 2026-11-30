@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# make demo-up | demo-down | demo-status — the WHOLE local system as one stack (DEV ONLY, synthetic data):
+#   one Keycloak realm (web app, desktop app, admin clients; users alice, bob, carol, dave, erin),
+#   one PostgreSQL (main database + revocation ledger), one rollback anchor (RustFS Object Lock WORM),
+#   the KAS gateway + OpenTDF platform/KAS + key-release authority (bbkasdecide) + reconciler
+#   (infra/dev/opentdf/up.sh, unchanged), the control API with the Data Pool web app behind TLS,
+#   Supervisor console roles, a dev OpenBao for the secrets broker and the sandbox prerequisites.
+# Everything binds to 127.0.0.1. Every secret is generated per install into $STATE (git-ignored, 0700).
+#
+#   DEMO_PURGE=1 make demo-down       also delete the generated state (CA, keys, passwords)
+#   DEMO_TRUST_CA=1 make demo-up      add the stack's dev CA to your login keychain (asks for your password)
+#   DEMO_DESKTOP_SETTINGS=1 make demo-up   write the desktop app's settings.json for this stack
+#   DEMO_SEED_HOOK=<script>           synthetic-data seed script (default: infra/dev/full/seed-demo.sh if present)
+#
+# Ports (fixed): gateway/KAS 19000, KAS bypass probe 19001, key-release authority 19002, PostgreSQL 19003,
+# capability issuer 19004, WORM 19005, Keycloak 19080 (mgmt 19081), web app + control API (TLS) 19030,
+# control ops/readiness 19031, control (plain, loopback upstream) 19032, OpenBao 19040.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+ROOT=$(cd "$HERE/../../.." && pwd -P)
+STATE=${DEMO_STATE:-$HERE/.state}
+export BB_ENT_NAME=bb-demo BB_ENT_PORT_BASE=190 BB_ENT_STATE="$STATE/ent" BB_ENT_WAIT_ITER=${BB_ENT_WAIT_ITER:-1800}
+WEB=https://localhost:19030 OPS=http://127.0.0.1:19031 CTL_PLAIN=127.0.0.1:19032 BAO_PORT=19040
+export BB_PORTAL_ORIGIN=$WEB
+BAO_IMAGE=openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+say() { printf '[demo] %s\n' "$*"; }
+alive() { [ -f "$STATE/$1.pid" ] && kill -0 "$(cat "$STATE/$1.pid")" 2>/dev/null; }
+code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
+
+stop_procs() {
+  local p
+  for p in tlsproxy control; do
+    if alive "$p"; then pkill -P "$(cat "$STATE/$p.pid")" 2>/dev/null; kill "$(cat "$STATE/$p.pid")" 2>/dev/null; fi
+    rm -f "$STATE/$p.pid"
+  done
+}
+
+status() {
+  echo "containers:"; docker ps -a --filter "name=^$BB_ENT_NAME-" --format '  {{.Names}}  {{.Status}}'
+  for p in control tlsproxy; do if alive "$p"; then echo "  $p: running (pid $(cat "$STATE/$p.pid"))"; else echo "  $p: stopped"; fi; done
+  local ca="$STATE/ent/tls/ca.pem"
+  [ -f "$ca" ] || { echo "not installed (run make demo-up)"; return 1; }
+  echo "readiness:"
+  echo "  identity provider   $(code --cacert "$ca" https://localhost:19080/auth/realms/blackbox)  https://localhost:19080/auth/realms/blackbox"
+  echo "  key gateway         $(code --cacert "$ca" https://localhost:19000/healthz)  https://localhost:19000"
+  echo "  control /readyz     $(code $OPS/readyz)  $OPS/readyz"
+  echo "  web app + API       $(code --cacert "$ca" $WEB/v1/healthz)  $WEB"
+  echo "  OpenBao (dev)       $(code http://127.0.0.1:$BAO_PORT/v1/sys/health)  http://127.0.0.1:$BAO_PORT"
+  echo "  secrets broker      library only (no service on main): exercised by make e2e"
+  echo "credentials: $STATE/CREDENTIALS.md (local only)"
+}
+
+down() {
+  stop_procs
+  docker rm -f "$BB_ENT_NAME-bao" >/dev/null 2>&1
+  BB_ENT_PURGE=0 bash "$ROOT/infra/dev/opentdf/down.sh" >/dev/null 2>&1
+  if [ "${DEMO_PURGE:-0}" = 1 ]; then rm -rf "$STATE"; say "state deleted"; fi
+  say "demo-down OK"
+}
+
+up() {
+  command -v docker >/dev/null && docker info >/dev/null 2>&1 || { echo "docker is not running" >&2; return 1; }
+  local free; free=$(df -g "$ROOT" 2>/dev/null | awk 'NR==2{print $4}')
+  [ -z "$free" ] || [ "$free" -ge 10 ] || { echo "less than 10 GB free on $(df -h "$ROOT" | awk 'NR==2{print $1}')" >&2; return 1; }
+  if alive control && [ "$(code "$OPS/readyz")" = 200 ]; then say "already running"; status; return 0; fi
+  mkdir -p "$STATE/bin" "$STATE/logs" && chmod 700 "$STATE"
+  umask 077
+  local p
+  for p in 19000 19001 19002 19003 19004 19005 19030 19031 19032 19040 19080 19081; do
+    if lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1 && ! docker ps --format '{{.Ports}}' | grep -q "127.0.0.1:$p->"; then
+      echo "port $p is in use by another program" >&2; return 1
+    fi
+  done
+  stop_procs
+
+  say "1/8 identity provider, database, ledger, rollback anchor, key gateway, KAS, key-release authority (several minutes)"
+  bash "$ROOT/infra/dev/opentdf/up.sh" >"$STATE/logs/stack.log" 2>&1 || { tail -30 "$STATE/logs/stack.log"; say "stack FAILED (log: $STATE/logs/stack.log)"; return 1; }
+  # shellcheck disable=SC1091
+  source "$STATE/ent/env"
+  local T="$STATE/ent/tls" IDP=https://localhost:19080/auth/realms/blackbox
+
+  say "2/8 OpenBao (dev server, for the secrets broker)"
+  if ! docker ps --format '{{.Names}}' | grep -qx "$BB_ENT_NAME-bao"; then
+    [ -f "$STATE/bao.token" ] || openssl rand -hex 24 >"$STATE/bao.token"
+    docker run -d --name "$BB_ENT_NAME-bao" --rm -p "127.0.0.1:$BAO_PORT:8200" -e "BAO_DEV_ROOT_TOKEN_ID=$(cat "$STATE/bao.token")" \
+      "$BAO_IMAGE" server -dev -dev-listen-address=0.0.0.0:8200 >/dev/null || return 1
+  fi
+
+  say "3/8 binaries (control API, TLS front, account set-up, sandbox prerequisites)"
+  local arch; case "$(docker info --format '{{.Architecture}}')" in aarch64|arm64) arch=arm64;; *) arch=amd64;; esac
+  (cd "$ROOT" && go build -trimpath -o "$STATE/bin/control" ./services/control/cmd/control &&
+    go build -trimpath -o "$STATE/bin/tlsproxy" ./infra/dev/full/tlsproxy &&
+    go build -trimpath -o "$STATE/bin/demoprovision" ./services/control/cmd/demoprovision &&
+    CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o "$STATE/bin/linux/bbinit" ./services/sandbox/cmd/bbinit &&
+    CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o "$STATE/bin/linux/bbfwd" ./services/sandbox/cmd/bbfwd) || return 1
+
+  say "4/8 web app"
+  local web="$ROOT/apps/datapool-web" webdir=""
+  if [ -f "$web/dist/index.html" ] && [ -z "$(find "$web/src" "$web/index.html" -newer "$web/dist/index.html" 2>/dev/null | head -1)" ]; then
+    webdir="$web/dist"
+  elif command -v npm >/dev/null; then
+    (cd "$web" && npm ci --no-audit --no-fund >"$STATE/logs/web-build.log" 2>&1 && npm run build >>"$STATE/logs/web-build.log" 2>&1) && webdir="$web/dist" ||
+      say "web app build failed (log: $STATE/logs/web-build.log); serving the API only"
+  else
+    say "npm not found: serving the API only (install Node.js to get the web app)"
+  fi
+
+  say "5/8 accounts: erin (tenant administrator, ledgered memberships), Supervisor console roles"
+  BB_IDP_ISSUER=$IDP "$STATE/bin/demoprovision" >"$STATE/console.env" || return 1
+  set -a; source "$STATE/console.env"; set +a
+
+  say "6/8 control API + web app (DPoP, rollback anchor) behind TLS on $WEB"
+  if [ ! -f "$T/control-api.pem" ]; then
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$T/control-api-key.pem" 2>/dev/null
+    openssl req -new -key "$T/control-api-key.pem" -subj "/CN=localhost" -out "$T/control-api.csr" 2>/dev/null
+    printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' >"$T/control-api.ext"
+    openssl x509 -req -in "$T/control-api.csr" -CA "$T/ca.pem" -CAkey "$T/ca-key.pem" -CAcreateserial -days 30 -sha256 \
+      -extfile "$T/control-api.ext" -out "$T/control-api.pem" 2>/dev/null || return 1
+    rm -f "$T/control-api.csr" "$T/control-api.ext"
+  fi
+  printf '%s' "$BB_SCOPE_KEY" >"$STATE/scope.key"; printf '%s' "$BB_LEDGER_STATE_KEY" >"$STATE/ledger-state.key"
+  local enc_ca; enc_ca=$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$BB_CA_FILE")
+  pg() { printf 'postgres://%s:%s@%s/%s?sslmode=verify-full&sslrootcert=%s' "$1" "$2" "$BB_DB_ADDR" "$3" "$enc_ca"; }
+  local run_env=(BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR=$CTL_PLAIN BLACKBOX_OPS_LISTEN_ADDR=127.0.0.1:19031 BLACKBOX_DATAPOOL=enabled
+    BLACKBOX_PG_DSN="$(pg bb_app "$BB_APP_DB_PASSWORD" blackbox)" BLACKBOX_LEDGER_DSN="$(pg bb_lgw "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)"
+    BLACKBOX_SCOPE_KEY_FILE="$STATE/scope.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$STATE/ledger-state.key"
+    BLACKBOX_OIDC_ISSUER=$IDP BLACKBOX_OIDC_AUDIENCE=bb-control BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop BLACKBOX_OIDC_CA_FILE="$BB_CA_FILE"
+    BLACKBOX_DPOP=required BLACKBOX_PUBLIC_URL=$WEB BLACKBOX_TRUSTED_PROXY_CIDRS=127.0.0.1/32
+    BLACKBOX_REDEEM_STEPUP_AMR=otp BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m
+    BLACKBOX_SUP_KILL_DSN="$(pg bbd_sup_kill "$BB_DEMO_SUP_KILL_PASSWORD" blackbox)" BLACKBOX_SUP_AUDIT_DSN="$(pg bbd_sup_audit "$BB_DEMO_SUP_AUDIT_PASSWORD" blackbox)"
+    BLACKBOX_ROLLBACK_ANCHOR=worm BLACKBOX_LEDGER_ID="$BB_LEDGER_ID" BLACKBOX_ANCHOR_WORM_ENDPOINT="$BB_ANCHOR_WORM_URL" BLACKBOX_ANCHOR_WORM_BUCKET=bb-anchor
+    BLACKBOX_ANCHOR_WORM_PREFIX="ledger/$BB_LEDGER_ID/" BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE="$STATE/ent/worm.cred" BLACKBOX_ANCHOR_PUBLIC_KEY="$BB_ANCHOR_PUBLIC_KEY"
+    BLACKBOX_ANCHOR_MAX_AGE=60s BLACKBOX_ANCHOR_REFRESH=1s)
+  [ -n "$webdir" ] && run_env+=(BLACKBOX_WEB_DIR="$webdir" BLACKBOX_WEB_OIDC_CLIENT_ID=bb-portal)
+  env "${run_env[@]}" "$STATE/bin/control" config check >"$STATE/logs/control-config.log" 2>&1 || { cat "$STATE/logs/control-config.log"; return 1; }
+  ( for attempt in 1 2 3 4 5 6; do # exit 2 = a dependency unreachable at start (loaded host): retry
+      rc=0; env "${run_env[@]}" "$STATE/bin/control" || rc=$?; [ "$rc" = 2 ] || exit "$rc"; sleep 10
+    done ) >"$STATE/logs/control.log" 2>&1 &
+  echo $! >"$STATE/control.pid"
+  "$STATE/bin/tlsproxy" -listen 127.0.0.1:19030 -cert "$T/control-api.pem" -key "$T/control-api-key.pem" -upstream "http://$CTL_PLAIN" \
+    >"$STATE/logs/tlsproxy.log" 2>&1 &
+  echo $! >"$STATE/tlsproxy.pid"
+
+  say "7/8 waiting for readiness"
+  local ok=
+  for _ in $(seq 600); do
+    [ "$(code "$OPS/readyz")" = 200 ] && [ "$(code --cacert "$BB_CA_FILE" "$WEB/v1/healthz")" = 200 ] && ok=1 && break
+    alive control || break
+    sleep 1
+  done
+  [ -n "$ok" ] || { tail -20 "$STATE/logs/control.log"; say "control API not ready (log: $STATE/logs/control.log)"; return 1; }
+
+  say "8/8 local files: credentials, desktop settings, seed"
+  write_env "$IDP"
+  write_credentials
+  python3 -I - "$STATE/desktop-settings.json" "$WEB" "$IDP" "$BB_CA_FILE" <<'PY'
+import json, sys
+out, web, idp, ca = sys.argv[1:]
+json.dump({"control_url": web, "gateway_url": "https://localhost:19000", "auth_endpoint": idp + "/protocol/openid-connect/auth",
+           "token_endpoint": idp + "/protocol/openid-connect/token", "client_id": "bb-desktop", "ca_file": ca}, open(out, "w"), indent=2)
+PY
+  local dsdir="$HOME/Library/Application Support/dev.blackbox.viewer"
+  if [ "${DEMO_DESKTOP_SETTINGS:-0}" = 1 ]; then
+    mkdir -p "$dsdir" && { [ ! -f "$dsdir/settings.json" ] || cp -p "$dsdir/settings.json" "$dsdir/settings.json.bak-$(date +%s)"; } &&
+      install -m 600 "$STATE/desktop-settings.json" "$dsdir/settings.json" && say "desktop settings written: $dsdir/settings.json"
+  fi
+  local hook=${DEMO_SEED_HOOK:-$HERE/seed-demo.sh}
+  if [ -x "$hook" ] && [ ! -f "$STATE/seeded" ]; then
+    DEMO_ENV_FILE="$STATE/demo.env" bash "$hook" >"$STATE/logs/seed.log" 2>&1 && touch "$STATE/seeded" && say "seeded ($hook)" ||
+      say "seed hook FAILED (log: $STATE/logs/seed.log)"
+  elif [ ! -x "$hook" ]; then say "no seed hook ($hook): tenants A/B and their bootstrap assets only"; fi
+  if [ "${DEMO_TRUST_CA:-0}" = 1 ]; then
+    security add-trusted-cert -r trustRoot -k "$HOME/Library/Keychains/login.keychain-db" "$BB_CA_FILE" && say "dev CA trusted in your login keychain"
+  fi
+
+  cat <<EOF
+
+==== BLACKBOX local demo is up (DEV ONLY, synthetic data, loopback only) ====
+ Web app ............ $WEB
+ Desktop app ........ open "BLACKBOX Viewer"; settings file: $STATE/desktop-settings.json
+                      install it:  mkdir -p "$dsdir" && install -m 600 "$STATE/desktop-settings.json" "$dsdir/settings.json"
+ Sign-in (Keycloak) . $IDP
+ Key gateway ........ https://localhost:19000
+ Users + passwords .. $STATE/CREDENTIALS.md  (erin = tenant administrator with an authenticator code)
+ Browser trust ...... the stack uses its own development CA. Either accept the browser warning once per site, or trust it:
+                      security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "$BB_CA_FILE"
+                      (undo: security delete-certificate -c "BLACKBOX ent dev CA (runtime, untrusted elsewhere)")
+ Status / stop ...... make demo-status   |   make demo-down   (DEMO_PURGE=1 also deletes keys and passwords)
+EOF
+}
+
+write_env() { # everything a seed hook may need (local, 0600)
+  cat >"$STATE/demo.env" <<EOF
+DEMO_WEB_URL=$WEB
+DEMO_IDP_ISSUER=$1
+DEMO_CA_FILE='$BB_CA_FILE'
+DEMO_GATEWAY_URL=https://localhost:19000
+DEMO_KC_ADMIN_URL=https://localhost:19080/auth
+DEMO_KC_ADMIN_USER=bb-dev-admin
+DEMO_KC_ADMIN_PASSWORD=$BB_ENT_KC_ADMIN_PASSWORD
+DEMO_TENANT_A=$BB_TENANT_A
+DEMO_TENANT_B=$BB_TENANT_B
+DEMO_DB_ADDR=$BB_DB_ADDR
+DEMO_OWNER_DB_PASSWORD=$BB_OWNER_DB_PASSWORD
+DEMO_LEDGER_WRITER_PASSWORD=$BB_LEDGER_WRITER_PASSWORD
+DEMO_SCOPE_KEY_FILE='$STATE/scope.key'
+DEMO_ENT_ENV='$STATE/ent/env'
+DEMO_CREDENTIALS='$STATE/CREDENTIALS.md'
+EOF
+}
+
+write_credentials() {
+  local uri
+  uri=$(python3 -I -c 'import base64,sys; print("otpauth://totp/BLACKBOX:erin?secret=%s&issuer=BLACKBOX&digits=6&period=30&algorithm=SHA1" % base64.b32encode(sys.argv[1].encode()).decode().rstrip("="))' "$BB_ERIN_OTP_SECRET")
+  cat >"$STATE/CREDENTIALS.md" <<EOF
+# BLACKBOX local demo — users (LOCAL ONLY, synthetic, regenerated per install; never commit or share)
+
+| User | Role | Password | Authenticator |
+|---|---|---|---|
+| erin | administrator of tenants A and B (web app: grants, revocation, security console) | \`$BB_ERIN_PASSWORD\` | $uri |
+| dave | administrator of tenants A and B (approves desktop devices) | \`$BB_DAVE_PASSWORD\` | — |
+| alice | member of tenant A, may view asset A | \`$BB_ALICE_PASSWORD\` | — |
+| bob | member of tenant A, no grant | \`$BB_BOB_PASSWORD\` | — |
+| carol | member of tenant B, may view asset B | \`$BB_CAROL_PASSWORD\` | — |
+
+Tenants: A = $BB_TENANT_A, B = $BB_TENANT_B. Identity provider admin console: https://localhost:19080/auth/admin (user bb-dev-admin, password in $STATE/ent/secrets.env).
+EOF
+}
+
+case ${1:-} in
+up) up ;;
+down) down ;;
+status) status ;;
+*) echo "usage: full.sh up|down|status" >&2; exit 2 ;;
+esac

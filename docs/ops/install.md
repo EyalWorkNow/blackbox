@@ -26,11 +26,14 @@ retries `go mod download`.
 Details and raw output: `docs/work/evidence/OPS.md`.
 
 ## One command: complete development demonstration environment
+`make demo-up` / `make demo-down` / `make demo-status` start the WHOLE system as one local stack (web app + control API,
+desktop-app backend: key gateway, KAS, key-release authority, one identity provider, one database + ledger + rollback anchor):
+see `infra/dev/full/README.md`. The Data Pool-only environment below is `make pool-demo-up`.
 ```
-make demo-up      # stack + ledger + reconciler + control in the background; waits for ops /readyz 200;
+make pool-demo-up # Data Pool only: stack + ledger + reconciler + control in the background; waits for ops /readyz 200;
                   # seeds synthetic tenants acme-demo / globex-demo and test identities (Keycloak users)
-make demo-down    # stops it and removes containers + volumes (DEMO_PURGE=1 also deletes generated dev secrets)
-DEMO_WITH_ENT=1 make demo-up   # also the enterprise slice (make ent-up) — not exercised by workstream E
+make pool-demo-down # stops it and removes containers + volumes (DEMO_PURGE=1 also deletes generated dev secrets)
+DEMO_WITH_ENT=1 make pool-demo-up   # also the enterprise slice (make ent-up) — not exercised by workstream E
 ```
 Not in `make demo-up`: the Secrets Broker + `bbidissuer` (VAULT F1). There is no dev compose stack for
 OpenBao + broker + issuer yet (only the test target `make secrets-broker-it`); the issuer additionally needs a

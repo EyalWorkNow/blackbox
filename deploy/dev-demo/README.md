@@ -16,8 +16,8 @@ Never expose it beyond 127.0.0.1 and never load real data into it.
 
 ## Install / start / stop
 ```
-make demo-up        # one command: background stack, waits for ops /readyz 200, seeds synthetic tenants + users
-make demo-down      # stop and remove containers + volumes (DEMO_PURGE=1: also generated dev secrets)
+make pool-demo-up   # one command: background stack, waits for ops /readyz 200, seeds synthetic tenants + users
+make pool-demo-down # stop and remove containers + volumes (DEMO_PURGE=1: also generated dev secrets)
 infra/dev/datapool/up.sh                 # alternative: foreground; Ctrl-C stops control and the reconciler
 ```
 Provision a tenant: `infra/dev/datapool/provision.sh tenant <slug> acme-admin`.
