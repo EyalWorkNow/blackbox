@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make ent-mutation: mutation checks. Each mutant breaks one security check in the source,
+# make ent-mutation: mutation checks (M1-M12). Each mutant breaks one security check in the source,
 # runs the full demo from a clean state, and is KILLED only if the demo fails at the step
 # that guards that check. Sources are always restored. MUTANTS=M1,M3 runs a subset.
 # Not listed: the gateway's policy-asset == capability-asset check (gateway.go) is masked by two
@@ -11,6 +11,7 @@ GW=services/bbhelper/internal/gateway/gateway.go
 DEC=services/bbhelper/internal/decision/decision.go
 CTL=services/control/cmd/bbkasdecide/main.go
 CAP=services/control/internal/kascap/kascap.go
+ANC=services/control/cmd/bbkasdecide/anchor.go
 # id ^ file ^ exact original ^ replacement ^ step that must fail ^ meaning  ('^' separates: patterns contain '|')
 MUTANTS_TABLE=$(cat <<'T'
 M1^DEC^		return false, ErrPending^		return true, nil^U^gateway execution-time re-check fails OPEN when the DB is not reconciled
@@ -22,6 +23,8 @@ M6^CAP^		jwt.WithKeySet(set, jws.WithInferAlgorithmFromKey(true)),^		jwt.WithKey
 M7^CAP^	if err := a.replay.Use(u.Subject, u.JKT, u.proofJTI, u.proofExp, a.now()); err != nil {^	if err := error(nil); err != nil {^G2^control never records DPoP jtis (no replay protection)
 M8^CAP^	if err1 != nil || err2 != nil || got != want {^	if err1 != nil || err2 != nil || got != want && false {^G4^control does not bind the proof to the requested asset (htu)
 M9^CAP^		return "", time.Time{}, errors.New("DPoP proof iat outside window (expired or future)")^		_ = 0^G6^control accepts expired DPoP proofs
+M11^ANC^Pool: app, Ledger: st, Anchor: an, DisableAnchor: noAnchor}^Pool: app, Ledger: st, Anchor: an, DisableAnchor: noAnchor || an != nil}^R^control decisions ignore the rollback anchor (joint DB+ledger rollback)
+M12^ANC^LedgerID: ledgerID, Anchor: an, DisableAnchor: noAnchor}^LedgerID: ledgerID, Anchor: an, DisableAnchor: noAnchor || an != nil}^R^reconciler ignores the rollback anchor (reconciles a jointly restored DB+ledger)
 M10^CTL^		if clientID(r) != GatewayClient || ca == nil {^		if clientID(r) == "" || ca == nil {^G0^capability endpoint accepts any dev-CA client cert
 T
 )
@@ -31,7 +34,7 @@ while IFS='^' read -r id f orig repl want what; do
   [ -z "$id" ] && continue
   if [ -n "$only" ] && [[ ",$only," != *",$id,"* ]]; then continue; fi
   total=$((total+1))
-  case $f in GW) file=$GW;; DEC) file=$DEC;; CTL) file=$CTL;; CAP) file=$CAP;; esac
+  case $f in GW) file=$GW;; DEC) file=$DEC;; CTL) file=$CTL;; CAP) file=$CAP;; ANC) file=$ANC;; esac
   src="$ROOT/$file"; bak="$HERE/.state-mut.orig"; log="$HERE/.state-mutation-$id.log"
   cp "$src" "$bak"
   trap 'cp "$bak" "$src"' EXIT

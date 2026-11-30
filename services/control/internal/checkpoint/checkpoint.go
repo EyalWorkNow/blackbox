@@ -197,6 +197,10 @@ type Writer struct {
 	Bootstrap     bool
 	BootstrapHead []byte
 	Now           func() time.Time
+	OnWrite       func(Checkpoint) // called by Run after each stored checkpoint (logging)
+	// WriteTimeout bounds one Write in Run (ledger checks, KMS sign, WORM put);
+	// default 30 s, so a hung KMS or WORM cannot stall the writer forever.
+	WriteTimeout time.Duration
 
 	once sync.Once
 	kick chan struct{}
@@ -302,8 +306,17 @@ func (w *Writer) Run(ctx context.Context, every time.Duration, onErr func(error)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		if _, err := w.Write(ctx); err != nil && onErr != nil {
+		wt := w.WriteTimeout
+		if wt <= 0 {
+			wt = 30 * time.Second
+		}
+		wctx, cancel := context.WithTimeout(ctx, wt)
+		c, err := w.Write(wctx)
+		cancel()
+		if err != nil && onErr != nil {
 			onErr(err)
+		} else if err == nil && w.OnWrite != nil {
+			w.OnWrite(c)
 		}
 		select {
 		case <-ctx.Done():
@@ -436,15 +449,19 @@ type Snapshot struct {
 // Refreshes are single-flight and run detached, bounded by Timeout (or
 // ColdStartTimeout before the first success). A warm caller never waits: it
 // uses the cached state, bounded by MaxAge. A caller with nothing verified
-// (cold, or after an integrity failure) waits for the in-flight refresh up to
-// its own ctx deadline, then denies.
+// (cold, after an integrity failure, or with a cached checkpoint already older
+// than MaxAge) waits for the in-flight refresh up to its own ctx deadline,
+// then denies.
 func (a *Anchor) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err := a.validate(); err != nil {
 		return Snapshot{}, err
 	}
 	now := a.now()
 	a.mu.RLock()
-	ready := a.cur != nil && a.bad == nil
+	// A cache whose checkpoint is already older than MaxAge is not "warm": the
+	// caller waits for the refresh (bounded by its ctx) instead of being denied
+	// on the first request after an idle period longer than MaxAge.
+	ready := a.cur != nil && a.bad == nil && now.Sub(time.UnixMicro(a.cur.At)) <= a.MaxAge
 	due := !ready || now.Sub(a.read) >= a.Refresh || now.Before(a.read)
 	a.mu.RUnlock()
 	if due {
@@ -455,6 +472,7 @@ func (a *Anchor) Snapshot(ctx context.Context) (Snapshot, error) {
 			case <-ctx.Done():
 				return Snapshot{}, fmt.Errorf("checkpoint: anchor not ready (refresh in progress): %w", ctx.Err())
 			}
+			now = a.now() // the age check uses the time after the wait
 		}
 	}
 	a.mu.RLock()
@@ -673,4 +691,41 @@ func (s Snapshot) VerifyLedger(ctx context.Context, st ledger.Store, head int64)
 		return fmt.Errorf("%w: ledger head %d < checkpoint seq %d", ErrRolledBack, head, s.Seq)
 	}
 	return VerifyPrefix(ctx, st, s.Seq, s.hash)
+}
+
+// AnchorStatus is a read-only health view of an Anchor for readiness probes
+// and admin consoles. It performs no WORM or ledger access.
+type AnchorStatus struct {
+	Ready        bool          `json:"ready"` // a verified checkpoint younger than MaxAge, no integrity failure
+	Counter      uint64        `json:"counter,omitempty"`
+	Seq          int64         `json:"seq,omitempty"`
+	CheckpointAt time.Time     `json:"checkpoint_at,omitzero"`
+	Age          time.Duration `json:"age_ns,omitempty"`
+	Error        string        `json:"error,omitempty"` // integrity failure, staleness or "not verified yet"
+}
+
+// Status reports the anchor state as of now. Ready=false means decisions deny.
+func (a *Anchor) Status() AnchorStatus {
+	now := a.now()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	var s AnchorStatus
+	if a.cur != nil {
+		s.Counter, s.Seq = a.cur.Counter, a.seq
+		s.CheckpointAt = time.UnixMicro(a.cur.At).UTC()
+		s.Age = now.Sub(s.CheckpointAt)
+	}
+	switch {
+	case a.bad != nil:
+		s.Error = a.bad.Error()
+	case a.cur == nil && a.lastErr != nil:
+		s.Error = a.lastErr.Error()
+	case a.cur == nil:
+		s.Error = ErrNotFound.Error() + ": no checkpoint verified yet"
+	case s.Age > a.MaxAge:
+		s.Error = fmt.Sprintf("%v: %s old (max %s)", ErrStale, s.Age.Round(time.Millisecond), a.MaxAge)
+	default:
+		s.Ready = true
+	}
+	return s
 }
