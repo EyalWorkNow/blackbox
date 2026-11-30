@@ -69,6 +69,7 @@ type e2e struct {
 	errSchema *openapi3.Schema
 	appRole   string
 	tokens    map[string]string
+	minted    map[string]time.Time
 
 	// DATA-04: separate ledger database, writer store and the reconciler.
 	super    *pgx.Conn
@@ -104,7 +105,7 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &e2e{tokens: map[string]string{}, super: super}
+	e := &e2e{tokens: map[string]string{}, minted: map[string]time.Time{}, super: super}
 	ownerRole, appRole, dbName := "bb_mig_"+mustRand(4), "bb_app_"+mustRand(4), "bb_e2e_"+mustRand(6)
 	lgOwner, lgWriter := "bb_lgown_"+mustRand(4), "bb_lgw_"+mustRand(4)
 	ownerPass, appPass, lgOwnerPass, lgWriterPass := mustRand(16), mustRand(16), mustRand(16), mustRand(16)
@@ -258,11 +259,14 @@ func (e *e2e) outboxEvents(t *testing.T, tenant string) []map[string]any {
 }
 
 func (e *e2e) token(t *testing.T, user string) string {
-	if tok, ok := e.tokens[user]; ok {
+	// Cached, but re-minted after 2 minutes: the IdP's tokens live 5 minutes
+	// and on a loaded host the suite outlives them (an expired cached token
+	// then fails a request with 401 that has nothing to do with expiry).
+	if tok, ok := e.tokens[user]; ok && time.Since(e.minted[user]) < 2*time.Minute {
 		return tok
 	}
 	tok := e.idp.Token(t, user)
-	e.tokens[user] = tok
+	e.tokens[user], e.minted[user] = tok, time.Now()
 	return tok
 }
 
