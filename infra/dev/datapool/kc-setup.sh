@@ -12,6 +12,9 @@ set -a; . secrets/kc.env; . secrets/users.env; set +a
 kc() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"; }
 kc config credentials --server http://127.0.0.1:8080 --realm master \
   --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
+# DEV ONLY: admin tokens of the master realm live 60 s by default; on a loaded host the
+# setup below outlasts that (HTTP 401 mid-run). Raise the dev master-realm lifespan.
+kc update realms/master -s accessTokenLifespan=900 >/dev/null
 if ! kc get realms/blackbox >/dev/null 2>&1; then
   kc create realms -f - <keycloak/realm-blackbox.json
 fi
