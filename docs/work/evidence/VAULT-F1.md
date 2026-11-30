@@ -175,3 +175,34 @@ gitleaks v8.30.1 git --redact --log-opts=HEAD .     -> no leaks found (history r
 ### Mutations (round 2; same harness, each reverted, worktree clean)
 Killed: K1 (peer uid check), K2 (key-file mode check), K3 (TTL cap), K4 (lease-admin rate limit), K5b (operator key may equal agent key; first variant did not compile, re-run), K6 (Provision equal keys), K7 (JWTIssuer signs agent-op), KI1 (agent mount trusts the operator key), KI2 (mint ignores resource), KI3 (mint ignores consumer kind), KI4b (agent role without db/kv claim), KI5b (agent role without bound bb_op); KI4/KI5 first variants did not compile and were re-run as b.
 Not mutation-tested: the mint caller-kind check (`identity` binding); the role lacks EXECUTE anyway, so a test needs a RoleIdentity-granted role bound with another kind.
+
+## Independent re-review (PR #31 @ d6d5af3) → fixes (round 2)
+| # | Finding | Fix | Test / mutation |
+|---|---|---|---|
+| 1 Med | Socket 0600 owned by the issuer: a broker under another uid could not connect | `brokerauth.Socket`: directory owned by the issuer with no access for others (checked), socket `0660` with group `BLACKBOX_IDISSUER_SOCKET_GROUP` (issuer and broker are members), peer uid checked per connection | `make brokerauth-two-uid-it` (real users in a Linux container, see below); unit `TestIssuerSocketPeerCheck` (dir 0755 refused, socket mode 0660); Q2, Q7, Q8 |
+| 2 Low | Equal-uid refusal only in production | Refused by default; `BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only` (refused in production); broker uid 0 always refused | `TestCheckBrokerUID`; Q3, Q4 |
+| 3 Low | Client did not authenticate the server; stale socket | `SocketIdentity.IssuerUID` (required, non-root) checked via the same peer-cred API; existing path: replaced only if it is our socket and nobody listens, otherwise refused | `TestIssuerSocketPeerCheck` (client expects another issuer uid; live socket not replaced; regular file not replaced; stale socket replaced); two-uid case "broker expecting another issuer uid refuses the server"; Q1, Q5 |
+| 4 Low | Provision compared PEM strings | Keys parsed (PKIX Ed25519) and compared with `Equal` | `TestProvisionAndRotatorTransport` (same key with different PEM text refused; non-PEM refused); Q6 |
+| 5 Low | Agent roles could carry the other scope claim | Policies split: `agent-db` has only the DB path, `agent-kv` only the KV path (bound claims cannot forbid an extra claim) | `forged_or_misused_identity_tokens_rejected`: agent-db token with an extra kv claim → KV 403; agent-kv token with an extra db claim → DB creds 403; Q9 → `agent-db token with an extra kv claim read KV: 200` |
+| 6 Low | `sup.consume` now refuses empty/>512 resources | Only caller is `Verifier.Verify`, which already refuses those (`checkResource`); searched all `Consume(` / `sup.consume` callers; documented in vault.md §9 and supervisor.md §6.1 | — |
+| 7 Doc | ADR item 15 still listed `bb_device`; lease-admin limiter/log | Removed; limiter is in memory per process and logs to stderr, not the per-tenant Supervisor chain (documented as such) | — |
+
+### Observed output (verbatim, round 2)
+```
+make brokerauth-two-uid-it SB_IT=bb-a2
+=== RUN   TestTwoUID
+    twouid_test.go:107: socket /run/bbid/issuer.sock mode -rw-rw---- uid 1000 gid 1000
+    twouid_test.go:129: broker (in group) gets a JWT and cannot read the key: OK jwt; key: permission denied; dir list: <nil>
+    twouid_test.go:129: broker expecting another issuer uid refuses the server: REFUSED Post "http://bbidissuer/v1/token": secretsbroker: identity socket is not served by the issuer uid
+    twouid_test.go:129: outsider (not in group) cannot connect: REFUSED Post "http://bbidissuer/v1/token": dial unix /run/bbid/issuer.sock: connect: permission denied
+    twouid_test.go:129: outsider in the group is refused by the peer-uid check: REFUSED Post "http://bbidissuer/v1/token": read unix @->/run/bbid/issuer.sock: read: connection reset by peer
+--- PASS: TestTwoUID (1.10s)
+make secrets-broker-it SB_IT=bb-a2 SB_BAO_PORT=57350 SB_PG_PORT=57351
+--- PASS: TestOpenBaoSecretsBroker (39.55s)        ok services/secretsbroker 40.618s
+--- PASS: TestOpenBaoF1CapabilityBoundIdentity (27.93s)   ok services/control/internal/brokerauth 29.065s
+make lint -> clean (also vet -tags twouid GOOS=linux, staticcheck -tags vault); make test -> 15 packages ok
+```
+(The `uid 1000 gid 1000` line: in the container `groupadd bbsock` ran before `useradd bbissuer`, so both got id 1000; the test asserts the socket's gid is the bbsock gid.)
+
+### Mutations (round 3; same harness, each reverted)
+Killed: Q1 client skips the server-uid check → `client expects another issuer uid: err=<nil>`; Q2 dir-permission check removed → `socket in a world-accessible directory`; Q3 root broker allowed; Q4 same uid allowed by default; Q5 live socket replaced → `socket path of a live issuer replaced`; Q6 PEM-text comparison → `same key, different PEM text` accepted; Q7 listener peer-uid check removed → two-uid `outsider in the group … OK jwt`; Q8 socket group not set → two-uid `socket ownership/mode wrong`; Q9 agent-db policy with a KV path → `agent-db token with an extra kv claim read KV: 200`.

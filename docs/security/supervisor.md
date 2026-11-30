@@ -173,12 +173,13 @@ broker, _ := secretsbroker.New(secretsbroker.Config{Authz: authz, Identity: secr
 issuer := &brokerauth.Issuer{Tenants: tenants, Online: supervisor.PGIdentity{Pool: identityPool}, PolicyVersion: pv,
     AgentKey: agentKey, Iss: "blackbox-supervisor", Aud: "openbao", TTL: secretsbroker.MaxJWTTTL,
     Ops: &secretsbroker.JWTIssuer{Key: operatorKey /* different key */, ...} /* optional: lease-admin for Terminate */}
-l, _ := brokerauth.ListenUnix(sock, brokerUID) // peer uid checked per connection
+l, _ := brokerauth.Socket{Path: sock, BrokerUID: brokerUID, GID: sharedGID}.Listen() // dir/socket perms + peer uid
+// broker side: secretsbroker.SocketIdentity{Path: sock, IssuerUID: issuerUID} checks the server's uid
 http.Serve(l, brokerauth.Server(issuer))
 ```
 - Capability: operation `secret.use`; subject = the broker agent id; scope = an exact `secretsbroker.Resource` or a prefix ending in `/` (e.g. `tenant-a/agent-1/db/reporting/`).
 - Binding kinds (migration `0201_supervisor_identity.sql`): `sup.enforcer_bindings.kind` ∈ {`enforcer` (default; all existing bindings), `secrets-broker`, `identity`}, set by the admin path `PGAdmin.BindEnforcerKind` (`sup.bind_enforcer_kind`, RoleAdmin). `PGAdmin.BindEnforcer` is unchanged (kind `enforcer`).
-- `sup.consume` is replaced with the same checks and audit, and additionally records each use in `sup.capability_uses` (capability, use number, exact resource, consuming role).
+- `sup.consume` is replaced with the same checks and audit, and additionally records each use in `sup.capability_uses` (capability, use number, exact resource, consuming role). Behaviour change: it now refuses a missing or > 512-character resource; its only caller, `Verifier.Verify`, already refuses those (`checkResource`), so existing enforcement points are unaffected.
 - `RoleIdentity` (new): EXECUTE on `sup.mint_identity`, `sup.log_deny`, `sup.approver_key` only. `sup.mint_identity` requires its caller to be bound `identity` for the tenant, repeats every online check of `sup.consume`, and then requires an unminted use of that capability consumed by a role bound `secrets-broker` **with exactly the requested resource**; it marks that use minted, increments `identities` (CHECK `identities BETWEEN 0 AND uses`) and appends an `identity` audit event (or `deny` with `"at": "identity"`).
 - Guarantee: at most one workload JWT per use consumed by the broker role, for that use's exact resource; none after a revocation or kill that committed before the mint; a use consumed by another enforcement point backs no JWT. A vault token minted before a revocation is not revoked by it (`vault.md` §3).
 - Stable APIs for other workstreams (web admin console): `Supervisor`, `Verifier`, `PGSupervisor`, `PGEnforcer`, `PGAdmin` (existing methods unchanged), `Grant`. Added: `RoleIdentity`, `PGIdentity`, `PGAdmin.BindEnforcerKind`, `BindEnforcer`/`BindSecretsBroker`/`BindIdentity`.
