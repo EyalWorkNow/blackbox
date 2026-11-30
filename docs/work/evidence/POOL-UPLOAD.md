@@ -42,9 +42,24 @@ P4 other admin's reservation: KILLED (after adding the same-tenant admin case; f
 P8 single use not enforced: SURVIVED — the database refuses a second publication anyway (bb.publish_version BB409): the handler check is defence in depth.
 ```
 
+## Desktop helper against the real server (PR #37 merged into this branch)
+`TestPoolDesktopHelperAgainstControl` (control, integration) starts the control API over **TLS with DPoP required**, real PostgreSQL/ledger/RustFS and the suite's issuer, mints the user's DPoP-bound token (azp bb-desktop, cnf.jkt of a P-256 key) and runs the helper's own test `TestHelperAgainstControl` (`services/bbhelper/datapool_control_test.go`, build tag `poolhelper`): the helper's real `upload()` (GET asset, reserve, upload-URL pinning, PUT with DPoP) and `download()` code. Only the TDF encryption is replaced (no OpenTDF platform/KAS without Keycloak): the writer emits a structurally valid bbx-tdf3-v1 container with the real profile attributes, checked by the server like a real one. Decryption (`open` → KAS rewrap) is NOT exercised here.
+```
+datapool_control_test.go:117: helper upload -> version 1, download 2954 bytes, byte-identical
+--- PASS: TestHelperAgainstControl (0.24s)
+--- PASS: TestPoolDesktopHelperAgainstControl (2.68s)
+```
+Mismatches found: none in product code (#37 untouched); the test key needed `alg: ES256` like the helper's `dpop.NewKey`. Files of #37 touched: only the new test file `services/bbhelper/datapool_control_test.go`.
+
+## Orphan cleanup
+- A PUT that fails after the object was stored (publication refused, COMMIT failure) deletes it best effort (`effects.onFail`). Test: tombstone the asset between reserve and PUT → 409 and no object left.
+- Reaper: at every new reservation of a tenant, its expired never-completed reservations (≤ 50 per call) get their object deleted and their version marked failed (`scan_state = 'quarantined'`, never publishable; shown as `rejected`). Test: orphan object of an expired reservation is gone and the version is `rejected`. No cross-tenant sweep (the runtime role sees one tenant at a time).
+- Mutations: P9 (cleanup not registered) KILLED, P10 (reaper disabled) KILLED.
+- `pool.errCode` now maps BB422 (not publishable) to CONFLICT.
+
 ## Not done / limitations
-- The bbhelper-driven test (real `bbhelper upload` + `open --tenant --asset`) needs PR #37's helper code, which is not on this branch; added once #37 lands (or on request by merging it here).
-- The request transaction is held while the ciphertext is read (≤ cap); control's server ReadTimeout/WriteTimeout (30 s) bound transfer time. A failure after the object was stored leaves an orphan object (no version published); not garbage-collected yet.
-- Reservations that are never completed stay as unpublished `opaque_unscanned` versions (no DELETE for the runtime role).
+- The helper-driven test replaces encryption and does not run `open`'s decryption (needs the OpenTDF stack with Keycloak).
+- The request transaction is held while the ciphertext is read (≤ cap); control's server ReadTimeout/WriteTimeout (30 s) bound transfer time. Cleanup after a failed PUT is best effort (a crash between store and cleanup leaves the object until the tenant's next reservation reaps it, if the reservation has expired).
+- Reaped reservations stay as failed (quarantined) version rows (no DELETE for the runtime role); reaping is lazy (per tenant, at the next reservation).
 - Room grants do not authorize download (POLICY-02). Key release, device approval and clearance are enforced at bbkasdecide/KAS, not here.
 - The bbx-meta `version_id` is the client's own id (it encrypts before reserving) and is not bound to the server version; the key-release policy (tenant, asset) is.
