@@ -14,6 +14,7 @@ The library (`internal/checkpoint`, PR ROLLBACK) was complete, but nothing built
 
 ## 2. What changed
 - `internal/anchorwire`: `Load(lookup, prefix, Reader|Writer)` reads `<P>ENV`, `<P>ROLLBACK_ANCHOR`, `<P>LEDGER_ID`, `<P>ANCHOR_*` (P = `BBKD_` / `BLACKBOX_`, no new prefix). Every missing/malformed/forbidden setting is an error, so the process refuses to start. `CheckWORM`/`WaitWORM` refuse a bucket without Object Lock or an unreachable WORM at start-up. `RunWriter` = interval + ledger-head watch (`max(seq)` poll) so appends from any process are checkpointed. `Bootstrap` requires the inspected head (hex or `empty`) and an empty prefix.
+- WORM credentials come only from `<P>ANCHOR_WORM_CREDENTIALS_FILE`, a file of mode 0600 or stricter (start-up refuses group/other-readable files); never from environment values (gitleaks-safe, orchestrator request). The dev stacks bake it into the local-only control image as 0400 (opentdf) or keep it in `secrets/` (datapool).
 - Environment rules: `disabled-dev-only` only with ENV `dev`/`test` (ERROR log + stderr warning); `dev-ed25519` signer only in dev/test; `http` WORM/OpenBao endpoints only in dev/test; `aws-kms`/`gcp-kms` refuse (not wired); `REFRESH ≤ MAX_AGE/4`, `RETAIN > MAX_AGE`, `INTERVAL < MAX_AGE`.
 - `bbkasdecide serve`: anchor on every decision (`checkpoint.HashChain`: the process keeps holding only the ledger STATE key). `bbkasdecide reconcile`, `control reconcile`: anchor on every reconcile + the writer. New subcommands `bbkasdecide anchor-bootstrap`, `control anchor-bootstrap`.
 - `checkpoint.Writer.OnWrite` (log hook); `checkpoint.Anchor.Status()` read-only health view for `/readyz` and the admin console (requested by the orchestrator).
@@ -29,6 +30,7 @@ make integration IT=bb-f1-it IT_PG_PORT=57432 IT_S3_PORT=57434 IT_BAO_PORT=57436
 BB_ENT_NAME=bb-f1 BB_ENT_PORT_BASE=574 BB_ENT_WAIT_ITER=1500 make ent-demo
 BB_ENT_NAME=bb-f1 BB_ENT_PORT_BASE=574 BB_ENT_WAIT_ITER=1500 MUTANTS=M11,M12 make ent-mutation
 make lint && make test
+go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --log-opts="origin/main..HEAD" .   # no leaks found
 ```
 
 ## 4. Observed output
@@ -39,7 +41,8 @@ Unit (`go test ./services/control/internal/anchorwire/ ./services/control/intern
 --- PASS: TestMisconfigRefused          (26 cases: no env, unknown mode, no bucket/prefix/ledger id/credentials/pinned key,
                                          bad key, bad durations, REFRESH>MAX_AGE/4, RETAIN<=MAX_AGE, INTERVAL>=MAX_AGE,
                                          no/unknown signer, short seed, aws-kms/gcp-kms not wired, dev signer in prod/staging,
-                                         http WORM/OpenBao in prod, OpenBao without token, endpoint not a URL)
+                                         http WORM/OpenBao in prod, OpenBao without token, endpoint not a URL,
+                                         credentials file missing / group-readable / incomplete)
 --- PASS: TestAnchorStatus
 ```
 Integration, against PostgreSQL 18.7 + RustFS 1.0.6 + OpenBao 2.7.3 dev (persistent `bb-f1-it-*` containers, ports 57432/57434/57436, same env as `make integration`), run on commit d67fe9b:
@@ -78,6 +81,19 @@ DB-only and ledger-only restores were already denied by DATA-04 (fingerprint, le
 
 `make integration IT=bb-f1-it … IT_ARGS='-run "TestAnchorWiring|TestRollbackAnchor|…"'` on commit 4649f4a (host load average ~70): all unit/WORM/Bao tests PASS, but `TestAnchorWiring/clock_discrepancies` (a 7 s writer lead was within MaxSkew once the refresh ran seconds later; lead raised to 30 s in d67fe9b) and the pre-existing `TestRollbackAnchor/M1_concurrent` ("not enough concurrent activity to mean anything", a load guard) FAILED. Both pass in the run above. Re-run `make integration` on a quiet host before merge.
 
+**Final `make integration` on commit 70ffbaf (credentials file), raw:**
+```
+--- PASS: TestDisabledOnlyInDevOrTest · TestValidConfig · TestMisconfigRefused · TestAnchor · TestAnchorStatus
+--- PASS: TestS3ObjectLockWORM (2.94s)
+--- PASS: TestBaoTransitSigner (0.60s)
+--- PASS: TestAnchorWiring (134.34s)     12/12 subtests PASS
+--- PASS: TestRollbackAnchor (105.12s)   8/8 subtests PASS
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire   0.085s
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint   3.916s
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/db           239.523s
+make exit=0
+```
+
 `make lint`: clean. `make test` (race): all ok.
 
 ENT_DEMO_PLACEHOLDER
@@ -94,6 +110,7 @@ Each mutant applied with an exact-once text replacement, `git diff --numstat` ch
 | MW5 | pinned public key optional | TestMisconfigRefused/no_pinned_key | KILLED |
 | MW6 | RETAIN ≤ MAX_AGE accepted | TestMisconfigRefused/retain_below_max_age | KILLED |
 | MW7 | aws-kms/gcp-kms accepted | TestMisconfigRefused/aws_kms_not_wired, gcp_kms_not_wired | KILLED |
+| MW8 | group/other-readable credentials file accepted | TestMisconfigRefused/credentials_world-read | KILLED |
 | IM1 | head watch never calls `Notify` | TestAnchorWiring/head_watch: `append not checkpointed within 10 s (writer interval 1h)` | KILLED |
 | IM2 | `CheckWORM` ignores `ObjectLockEnabled` | TestAnchorWiring/start-up | **SURVIVED**: masked, RustFS answers 404 `ObjectLockConfigurationNotFoundError` for an unlocked bucket, which is already refused; the field check is a second layer for stores that answer `Disabled` |
 | IM3 | bootstrap accepts a non-empty prefix | TestAnchorWiring/missing: `second bootstrap on a prefix with a chain: <nil>` | KILLED |
@@ -113,7 +130,7 @@ Each mutant applied with an exact-once text replacement, `git diff --numstat` ch
 - Under the shared host's load (load average ~70) timing-sensitive subtests needed generous bounds (MaxAge 6 s for staleness/partition subtests, 1 h where staleness is not the subject).
 
 ## 7. Shared contracts changed
-- New config (existing prefixes): `BBKD_ENV`, `BBKD_ANCHOR_*`, `BLACKBOX_ANCHOR_*` (list in runbook §1a); `BBKD_LEDGER_ID` now also read by `serve`; `<P>ROLLBACK_ANCHOR` now `worm` | `disabled-dev-only` (dev/test only).
+- New config (existing prefixes): `BBKD_ENV`, `BBKD_ANCHOR_*`, `BLACKBOX_ANCHOR_*` (list in runbook §1a; WORM credentials only via `…_ANCHOR_WORM_CREDENTIALS_FILE`); `BBKD_LEDGER_ID` now also read by `serve`; `<P>ROLLBACK_ANCHOR` now `worm` | `disabled-dev-only` (dev/test only).
 - New subcommands: `bbkasdecide anchor-bootstrap`, `control anchor-bootstrap`.
 - New exported API: `checkpoint.Anchor.Status() AnchorStatus`, `checkpoint.Writer.OnWrite`.
 - No migration.
