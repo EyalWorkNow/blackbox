@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { api, type Membership } from "./api";
+import { api, type Membership, type Workspace } from "./api";
 import { Badge, Button, Dialog, EmptyState, PageHeader, Table, useToast } from "./ds";
 import { ErrorBox, Field, fmtDate, Loading, NotAvailable, Section, useAction, useLoad } from "./ui";
 
@@ -11,6 +11,7 @@ export function Security({ me }: { me: Membership }) {
     <>
       <PageHeader title="Security administration" description="System health, devices, policies, agent controls and audit integrity for this company." />
       <Health />
+      {admin && <EncryptedUploads owner={me.role === "owner"} />}
       {admin && <Devices />}
       {admin && <Policies />}
       {admin && <KillSwitch />}
@@ -104,6 +105,68 @@ function Devices() {
         what="Approving, suspending or revoking a device here"
         why="Device state changes go through the device authority only (BLACKBOX admin tool: mutually authenticated admin client plus your sign-in), which binds the approval to the person and key."
       />
+    </Section>
+  );
+}
+
+function EncryptedUploads({ owner }: { owner: boolean }) {
+  const list = useLoad(() => api.workspaces(), []);
+  const act = useAction();
+  const toast = useToast();
+  const [pending, setPending] = useState<Workspace | null>(null);
+  const next = (w: Workspace) => (w.ingestion_mode === "opaque" ? "scanned" : "opaque");
+  const run = async () => {
+    const w = pending;
+    setPending(null);
+    if (w && (await act.run(() => api.setIngestionMode(w.id, next(w))))) {
+      toast(`${w.name}: ${next(w) === "opaque" ? "encrypted uploads enabled" : "server scanning restored"}.`);
+      list.reload();
+    }
+  };
+  return (
+    <Section title="Encrypted uploads (desktop)">
+      <p className="muted">
+        With encrypted uploads, the BLACKBOX desktop application encrypts each new document version on the user&apos;s computer before upload. The server then
+        stores ciphertext it cannot read, so it can only check the file&apos;s structure, not scan its content. Only an owner can change this, with a recent
+        sign-in using an authenticator.
+      </p>
+      {list.loading && <Loading what="Loading workspaces" />}
+      <ErrorBox error={list.error} onRetry={list.reload} />
+      {list.data && (
+        <Table
+          caption="Workspaces"
+          rows={list.data.items}
+          rowKey={(w) => w.id}
+          columns={[
+            { key: "n", header: "Workspace", cell: (w) => w.name },
+            { key: "m", header: "Uploads", cell: (w) => (w.ingestion_mode === "opaque" ? <Badge tone="ok">encrypted (desktop)</Badge> : <Badge>scanned by the server</Badge>) },
+            ...(owner
+              ? [{
+                  key: "a",
+                  header: "Change",
+                  cell: (w: Workspace) => (
+                    <Button disabled={act.busy} onClick={() => setPending(w)}>
+                      {w.ingestion_mode === "opaque" ? "Return to server scanning" : "Enable encrypted uploads"}
+                    </Button>
+                  ),
+                }]
+              : []),
+          ]}
+        />
+      )}
+      {!owner && <p className="muted">Only an owner can change the upload mode.</p>}
+      <ErrorBox error={act.error} />
+      <Dialog open={pending !== null} title={pending && next(pending) === "opaque" ? "Enable encrypted uploads?" : "Return to server scanning?"} onClose={() => setPending(null)}>
+        {pending && next(pending) === "opaque" ? (
+          <p>New versions in “{pending.name}” can then be uploaded encrypted from the desktop application. The server will not be able to scan their content.</p>
+        ) : (
+          <p>New versions in “{pending?.name}” must be scannable again. Encrypted versions already published stay available; this is refused while an encrypted upload is in progress.</p>
+        )}
+        <div className="actions">
+          <Button onClick={() => void run()}>Confirm</Button>
+          <Button onClick={() => setPending(null)}>Cancel</Button>
+        </div>
+      </Dialog>
     </Section>
   );
 }

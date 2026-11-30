@@ -15,6 +15,10 @@ IT = ["-tags", "integration", "-run", "TestPoolUIPurgeExpiryAndRoles"]
 E2E = ["-tags", "integration", "-run", "TestDataPoolE2E"]
 S = "services/control/internal/pool/security.go"
 D = "services/control/internal/pool/dpop.go"
+UP = "services/control/internal/pool/upload.go"
+CAT = "services/control/internal/pool/catalog.go"
+SV = "services/control/internal/pool/service.go"
+UT = ["-tags", "integration", "-run", "TestPoolProtectedUpload|TestPoolUploadPurge|TestPoolUploadRecheck|TestPoolUploadStepUp"]
 M = "services/control/internal/db/migrations/0202_sup_tenant_roles.sql"
 DT = ["-tags", "integration", "-run", "TestPoolDPoP"]
 MUT = [
@@ -34,6 +38,33 @@ MUT = [
     ("S6 startup check ignores role memberships", S, "\"role membership\": member,", "\"role membership\": false,", [C] + E2E),
     ("S7 startup check allows extra EXECUTE", S, "\t\t\tbad = append(bad, \"EXECUTE on \"+h)", "\t\t\t_ = h", [C] + E2E),
     ("S8 step-up challenge not in the DPoP scheme", "services/control/internal/pool/service.go", "\t\tc = \"DPoP\" + strings.TrimPrefix(c, \"Bearer\")", "\t\t_ = c", [C] + IT),
+    ("P1 upload: policy tenant not checked", UP, "c.Tenant != a.TenantID || ", "", [C] + UT),
+    ("P2 upload: policy asset not checked", UP, " || c.Asset != asset {", " {", [C] + UT),
+    ("P3 upload: KAS allowlist ignored", UP, "tdfcheck.ValidateContainer(f, size, cfg.KASURLs)", "tdfcheck.ValidateContainer(f, size, append(cfg.KASURLs, \"https://evil.example/kas\"))", [C] + UT),
+    ("P4 upload: another admin's reservation accepted", UP, "if uploader != a.MembershipID || !live {", "if !live {", [C] + UT),
+    ("P5 upload: size/hash not checked", UP, "if err != nil || n != u.size || !bytes.Equal(h.Sum(nil), u.sum) {", "if err != nil {", [C] + UT),
+    ("P6 download: no access decision for non-admins", UP, "\tif !a.IsAdmin() {\n\t\tok, err := s.Life.AccessAllowedAsTx", "\tif false {\n\t\tok, err := s.Life.AccessAllowedAsTx", [C] + UT),
+    ("P7 upload: workspace ingestion mode not checked", UP, "if lifecycle != \"active\" || mode != \"opaque\" {", "if lifecycle != \"active\" {", [C] + UT),
+    ("P9 failed upload leaves its stored object", UP, "\ta.fx.onFail = append(a.fx.onFail, func() {", "\t_ = append(a.fx.onFail, func() {", [C] + UT),
+    ("P10 reaper disabled", UP, "\tif err := s.reapUploads(ctx, tx, a, cfg); err != nil {", "\tif err := error(nil); err != nil {", [C] + UT),
+    ("H1 zip must start at offset 0 (polyglot)", UP, "!bytes.Equal(head, []byte(\"PK\\x03\\x04\"))", "false", [C] + UT),
+    ("H2 zip comment allowed", UP, " || zr.Comment != \"\"", "", [C] + UT),
+    ("H3 plaintext-payload heuristics skipped", UP, "\tif err := checkCiphertext(f, size); err != nil {", "\tif false {", [C] + UT),
+    ("H4 any client may reserve", UP, "\tif !cfg.clientAllowed(a.AZP) {\n\t\treturn errDenied // uploads come", "\tif false {\n\t\treturn errDenied // uploads come", [C] + UT),
+    ("H5 second PUT on a claimed reservation", UP, "if state != \"reserved\" || published", "if published", [C] + UT),
+    ("H6 stored key differs from bb.purge_target", UP, "func objectPath(tenant, key string) string { return tenant + \"/\" + key }", "func objectPath(tenant, key string) string { return \"t/\" + tenant + \"/\" + key + \".blackbox\" }", [C] + UT),
+    ("H7 open reservations not capped", UP, "\tif open >= maxOpen {", "\tif false {", [C] + UT),
+    ("H8 one admin may take every upload slot", UP, "busy >= limit || mine >= max(1, limit/2)", "busy >= limit", [C] + UT),
+    ("H9 step-up freshness not re-judged at publish", SV, "\t\t\tstrong = s.actionStepUp().Satisfied(p, time.Now())\n", "", [C] + UT),
+    ("H10 guest catalog without the access decision", CAT, "\t\tif allowed {\n\t\t\tok = append(ok, id)", "\t\tif allowed || true {\n\t\t\tok = append(ok, id)", [C] + UT),
+    ("H11 claim-phase refusals not audited", SV, "\t\t\t\ts.auditDenial(ctx, rt, tid, claimer, r, err)\n", "", [C] + UT),
+    ("H12 upload body failures not audited", SV, "\t\t\t\ts.auditRefusal(context.WithoutCancel(ctx), rt, tid, claimer, r, errCode(err))\n", "", [C] + UT),
+    ("H13 member listing without can_open decision", CAT, "\t\tif open && !a.IsAdmin() {", "\t\tif false {", [C] + UT),
+    ("I1 ingestion mode for any role", CAT, "\tif a.Role != \"owner\" {\n\t\treturn errDenied\n\t}\n\tid, err := pathID(r, \"id\")", "\tid, err := pathID(r, \"id\")", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
+    ("I2 ingestion mode without step-up", CAT, "\tif err := requireStepUp(a); err != nil {\n\t\treturn err\n\t}\n\tvar old string", "\tvar old string", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
+    ("I4 back to scanned during an upload", "services/control/internal/db/migrations/0105_pool_ingestion_mode.sql", "  IF p_mode = 'scanned' AND EXISTS (", "  IF false AND EXISTS (", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
+    ("I5 stale claims block the switch", "services/control/internal/db/migrations/0105_pool_ingestion_mode.sql", "\n          AND u.claimed_at > pg_catalog.now() - pg_catalog.make_interval(secs => p_transfer_secs)) THEN", ") THEN", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
+    ("I6 no-op recorded as a change", CAT, "\tif old != in.Mode {\n\t\tresult = \"changed\"", "\tif true {\n\t\tresult = \"changed\"", [C, "-tags", "integration", "-run", "TestPoolIngestionModeAPI"]),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),

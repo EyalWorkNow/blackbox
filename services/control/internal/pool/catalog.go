@@ -28,8 +28,9 @@ const visibleAsset = `(a.lifecycle <> 'purged' AND ($2::bool OR (a.lifecycle = '
 	  AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'metadata' = ANY (g.actions))))))`
 
 type Workspace struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	IngestionMode string `json:"ingestion_mode"` // scanned | opaque (client-side encrypted uploads)
 }
 
 type Member struct {
@@ -76,6 +77,9 @@ type Asset struct {
 	LegalHold         bool       `json:"legal_hold"`
 	PurgeAfter        *time.Time `json:"purge_after"`
 	CreatedAt         time.Time  `json:"created_at"`
+	// CanOpen (listings only): the caller passes the download decision for this
+	// asset (admins: active assets; others: Lifecycle.AccessAllowedAsTx view).
+	CanOpen *bool `json:"can_open,omitempty"`
 }
 
 type Grant struct {
@@ -105,7 +109,7 @@ func (s *Service) listWorkspaces(ctx context.Context, tx pgx.Tx, a actor, w http
 	if err := requireCatalog(a); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT id::text, name FROM bb.workspaces ORDER BY name, id`)
+	rows, err := tx.Query(ctx, `SELECT id::text, name, ingestion_mode FROM bb.workspaces ORDER BY name, id`)
 	if err != nil {
 		return err
 	}
@@ -404,8 +408,8 @@ func (s *Service) getAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Respo
 // GET /v1/assets?dataset_id=&folder_id=&tag=&q=&limit=&cursor=  (+ total: the
 // number of matching assets this caller may see, same predicate as the items).
 func (s *Service) listAssets(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-	if err := requireCatalog(a); err != nil {
-		return err
+	if !a.catalogUser() {
+		return s.listOpenableAssets(ctx, tx, a, w, r)
 	}
 	q := r.URL.Query()
 	ds, folder, tag, name := q.Get("dataset_id"), q.Get("folder_id"), q.Get("tag"), q.Get("q")
@@ -448,6 +452,18 @@ func (s *Service) listAssets(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 	if len(items) > limit {
 		items = items[:limit]
 		out["next_cursor"] = s.makeCursor(a, kind, items[limit-1].ID)
+	}
+	// visibility is wider than openability for members (metadata grants, own
+	// assets): each item says whether the caller can open it, by the same
+	// decision as the download, so clients grey out the others
+	for i := range items {
+		open := items[i].Lifecycle == "active"
+		if open && !a.IsAdmin() {
+			if open, err = s.Life.AccessAllowedAsTx(ctx, tx, a.TenantID, a.Issuer, a.Subject, items[i].ID, a.MembershipID, "view"); err != nil {
+				return err
+			}
+		}
+		items[i].CanOpen = &open
 	}
 	out["items"] = items
 	writeJSON(w, http.StatusOK, out)
@@ -514,5 +530,103 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 		return err
 	}
 	writeJSON(w, http.StatusCreated, g)
+	return nil
+}
+
+// maxOpenableScan bounds the assets checked per guest/auditor listing.
+// ponytail: one online access decision per candidate (ledger + anchor); a
+// page cursor over candidates if guests ever hold more grants than this.
+const maxOpenableScan = 200
+
+// listOpenableAssets: guests and auditors see exactly the assets they can
+// OPEN (visibility == openability): an active asset grant with "view" that
+// passes the same online decision as the download (Lifecycle.AccessAllowedAsTx
+// view: grant + revocation ledger + anchor). A metadata-only grant is not
+// listed. Filters and cursors are not offered (INVALID_REQUEST).
+func (s *Service) listOpenableAssets(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	for _, k := range []string{"dataset_id", "folder_id", "tag", "q", "cursor"} {
+		if q.Get(k) != "" {
+			return errInvalid
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT g.asset_id::text FROM bb.grants g JOIN bb.assets a ON a.tenant_id = g.tenant_id AND a.id = g.asset_id
+		WHERE g.membership_id = $1::uuid AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL
+		  AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions) AND a.lifecycle = 'active'
+		ORDER BY 1 LIMIT $2`, a.MembershipID, maxOpenableScan)
+	if err != nil {
+		return err
+	}
+	cands, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var ok []string
+	for _, id := range cands {
+		allowed, err := s.Life.AccessAllowedAsTx(ctx, tx, a.TenantID, a.Issuer, a.Subject, id, a.MembershipID, "view")
+		if err != nil {
+			return err
+		}
+		if allowed {
+			ok = append(ok, id)
+		}
+	}
+	items := []Asset{}
+	if len(ok) > 0 {
+		rows, err := tx.Query(ctx, `SELECT `+assetCols+` WHERE a.id = ANY ($1::uuid[]) ORDER BY a.id`, ok)
+		if err != nil {
+			return err
+		}
+		if items, err = pgx.CollectRows(rows, scanAsset); err != nil {
+			return err
+		}
+		for i := range items {
+			items[i].CanOpen = &[]bool{true}[0]
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": len(items), "items": items})
+	return nil
+}
+
+// PUT /v1/workspaces/{id}/ingestion-mode {mode}: owner only, recent MFA.
+// "opaque" lets the BLACKBOX Desktop publish client-side encrypted versions
+// in this workspace: the server can no longer scan their content (it checks
+// structure only). "scanned" restores server-side scanning for new versions
+// (refused while a ciphertext upload is in progress; published ciphertext
+// versions stay). pool.set_ingestion_mode: row lock, tenant-bound (RLS).
+func (s *Service) setIngestionMode(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+	if a.Role != "owner" {
+		return errDenied
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	var in struct {
+		Mode string `json:"mode"`
+	}
+	if err := decode(r, &in); err != nil || (in.Mode != "scanned" && in.Mode != "opaque") {
+		return errInvalid
+	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
+	var old string
+	window := (&UploadConfig{}).transfer()
+	if s.Uploads != nil {
+		window = s.Uploads.transfer()
+	}
+	if err := tx.QueryRow(ctx, `SELECT pool.set_ingestion_mode($1, $2, $3)`, id, in.Mode, int(window.Seconds())).Scan(&old); err != nil {
+		return err
+	}
+	result := "unchanged" // a no-op is not recorded as a change
+	if old != in.Mode {
+		result = "changed"
+		if err := auditEventDetails(ctx, tx, a, "workspace.ingestion_mode", "workspace", id, "",
+			map[string]string{"ingestion_mode_from": old, "ingestion_mode_to": in.Mode}); err != nil {
+			return err
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "ingestion_mode": in.Mode, "previous": old, "result": result})
 	return nil
 }

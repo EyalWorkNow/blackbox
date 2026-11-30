@@ -24,12 +24,12 @@ import (
 )
 
 var (
-	poolTables       = []string{"answers", "asset_meta", "datasets", "folders", "invitation_revocations", "invitation_tokens", "nda_acceptances", "questions", "rate_buckets", "room_folders", "room_items", "room_meta", "room_versions", "subject_tenants"}
+	poolTables       = []string{"answers", "asset_meta", "datasets", "folders", "invitation_revocations", "invitation_tokens", "nda_acceptances", "questions", "rate_buckets", "room_folders", "room_items", "room_meta", "room_versions", "subject_tenants", "uploads"}
 	poolGlobalTables = []string{"invitation_tokens", "rate_buckets", "subject_tenants"}
 	// Every SECURITY DEFINER function of schema pool. The runtime may execute
 	// exactly db.PoolFunctions; the trigger functions run only as triggers.
 	poolDefiners = []string{"pool.authz_ready()", "pool.index_invitation_token()", "pool.index_subject_tenant()", "pool.principal()",
-		"pool.rate_take(bytea,integer,integer,boolean)", "pool.redeem_invitation(bytea,boolean,text)", "pool.subject_tenant_ids()"}
+		"pool.rate_take(bytea,integer,integer,boolean)", "pool.redeem_invitation(bytea,boolean,text)", "pool.set_ingestion_mode(uuid,text,integer)", "pool.subject_tenant_ids()"}
 	poolTriggersOnBB = []string{"bb.invitations/pool_guard_invitation", "bb.invitations/pool_index_token",
 		"bb.memberships/pool_freeze_subject", "bb.memberships/pool_index_subject"}
 )

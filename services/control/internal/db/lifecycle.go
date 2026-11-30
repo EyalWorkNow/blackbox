@@ -734,11 +734,43 @@ func (l Lifecycle) accessAllowed(ctx context.Context, tenant, asset, membership,
 			return false, errors.New("db: ids must be canonical lowercase UUIDs")
 		}
 	}
+	var r accessRows
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		var err error
+		r, err = accessRowsTx(ctx, tx, asset, membership, action, as, tenant)
+		return err
+	})
+	return l.accessVerdict(ctx, tenant, asset, membership, action, r, err)
+}
+
+// AccessAllowedAsTx is AccessAllowedAs with the database part read inside the
+// caller's transaction (scoped to tenant): no second pool connection. The
+// ledger and anchor checks are the same.
+func (l Lifecycle) AccessAllowedAsTx(ctx context.Context, tx pgx.Tx, tenant, issuer, subject, asset, membership, action string) (bool, error) {
+	for _, id := range []string{tenant, asset, membership} {
+		if !uuidRe.MatchString(id) {
+			return false, errors.New("db: ids must be canonical lowercase UUIDs")
+		}
+	}
+	// accessRowsTx pins search_path = pg_catalog, pg_temp for the rest of the
+	// caller's transaction (local set_config); pool SQL is schema-qualified.
+	r, err := accessRowsTx(ctx, tx, asset, membership, action, &[2]string{issuer, subject}, tenant)
+	return l.accessVerdict(ctx, tenant, asset, membership, action, r, err)
+}
+
+type accessRows struct {
+	dbOK         bool
+	cands        []grantCandidate
+	dbNow        time.Time
+	memberDigest string
+}
+
+func accessRowsTx(ctx context.Context, tx pgx.Tx, asset, membership, action string, as *[2]string, tenant string) (accessRows, error) {
 	var dbOK bool
 	var cands []grantCandidate
 	var dbNow time.Time
 	var memberDigest string
-	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+	err := func() error {
 		// Every name below is schema-qualified, and the search path is pinned
 		// anyway: a role-level search_path cannot shadow now() or operators.
 		if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)`); err != nil {
@@ -777,7 +809,12 @@ func (l Lifecycle) accessAllowed(ctx context.Context, tenant, asset, membership,
 			cands = append(cands, c)
 		}
 		return err
-	})
+	}()
+	return accessRows{dbOK, cands, dbNow, memberDigest}, err
+}
+
+func (l Lifecycle) accessVerdict(ctx context.Context, tenant, asset, membership, action string, r accessRows, err error) (bool, error) {
+	dbOK, cands, dbNow, memberDigest := r.dbOK, r.cands, r.dbNow, r.memberDigest
 	if err != nil || !dbOK {
 		return false, mapLifecycleErr(err)
 	}

@@ -329,9 +329,9 @@ function AssetDetail({ me, id }: { me: Membership; id: string }) {
               <dd>{fmtDate(a.created_at)}</dd>
             </dl>
             <NotAvailable what="Editing metadata" why="Document metadata is write-once in this release." />
-            <NotAvailable what="Document versions" why="Versions need the upload path (POOL-02); data-room versions are on each room's page." />
-            <NotAvailable what="Open or download" why="Secure viewing (ROOM-03) and the upload path (POOL-02) are not built." />
+            <NotAvailable what="Opening the document in the browser" why="Protected files open only in the BLACKBOX Desktop app (keys are released to approved devices); here you can download the encrypted file." />
           </Section>
+          <ProtectedFile assetId={id} />
           {admin && (
             <Section title="Deletion, retention and legal hold">
               <p className="muted">
@@ -399,7 +399,7 @@ function Grants({ assetId }: { assetId: string }) {
   const [view, setView] = useState(true);
   const [expires, setExpires] = useState("");
   const names = new Map((members.data?.items ?? []).map((m) => [m.membership_id, m.display_name || m.membership_id.slice(0, 8)]));
-  const grantees = (members.data?.items ?? []).filter((m) => m.status === "active" && m.role === "member");
+  const grantees = (members.data?.items ?? []).filter((m) => m.status === "active" && (m.role === "member" || m.role === "guest"));
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const r = await act.run(
@@ -464,7 +464,7 @@ function Grants({ assetId }: { assetId: string }) {
               <option value="">Choose a member…</option>
               {grantees.map((m) => (
                 <option key={m.membership_id} value={m.membership_id}>
-                  {m.display_name || m.membership_id.slice(0, 8)}
+                  {(m.display_name || m.membership_id.slice(0, 8)) + (m.role === "guest" ? " (investor)" : "")}
                 </option>
               ))}
             </select>
@@ -477,6 +477,70 @@ function Grants({ assetId }: { assetId: string }) {
         </button>
       </form>
       {grantees.length === 0 && members.data && <Empty>There are no members to grant access to. Add one on the Team page.</Empty>}
+      <ErrorBox error={act.error} />
+      {act.notice && <Notice text={act.notice} />}
+    </Section>
+  );
+}
+
+export function downloadBlob(name: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function ProtectedFile({ assetId }: { assetId: string }) {
+  const versions = useLoad(() => api.versions(assetId), [assetId]);
+  const act = useAction();
+  const latest = versions.data?.items.find((v) => v.state === "available");
+  return (
+    <Section title="Protected file">
+      <p className="muted">
+        Files are encrypted on the uploader's computer by the BLACKBOX Desktop app before they leave it; the server stores and checks only the encrypted container
+        (it cannot see the contents). Upload from the Desktop app with this document selected.
+      </p>
+      {versions.loading && <Loading what="Loading versions" />}
+      <ErrorBox error={versions.error} onRetry={versions.reload} />
+      {versions.data && versions.data.items.length === 0 && <Empty>Awaiting protected upload from the BLACKBOX Desktop app.</Empty>}
+      {versions.data && versions.data.items.length > 0 && (
+        <table>
+          <caption className="sr-only">Versions</caption>
+          <thead>
+            <tr>
+              <th scope="col">Version</th>
+              <th scope="col">State</th>
+              <th scope="col">Size</th>
+              <th scope="col">Uploaded</th>
+            </tr>
+          </thead>
+          <tbody>
+            {versions.data.items.map((v) => (
+              <tr key={v.seq}>
+                <td>{v.seq}</td>
+                <td>{v.state === "available" ? "available" : v.state === "rejected" ? "rejected" : "awaiting upload"}</td>
+                <td>{(v.size_bytes / 1024).toFixed(1)} KiB</td>
+                <td>{fmtDate(v.uploaded_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <button
+        type="button"
+        disabled={act.busy || !latest}
+        title={latest ? undefined : "No uploaded version yet"}
+        onClick={async () => {
+          const b = await act.run(() => api.protectedFile(assetId), "Protected file downloaded. Open it with the BLACKBOX Desktop app.");
+          if (b) downloadBlob(`${assetId}.blackbox`, b);
+        }}
+      >
+        Download protected file
+      </button>
       <ErrorBox error={act.error} />
       {act.notice && <Notice text={act.notice} />}
     </Section>

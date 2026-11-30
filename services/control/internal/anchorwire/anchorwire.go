@@ -255,6 +255,10 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 	return c, nil
 }
 
+// ReadCredentials reads an S3 credentials file in the same format (used by
+// control's protected-upload object store).
+func ReadCredentials(path string) (id, secret string, err error) { return readCredentials(path) }
+
 // readCredentials reads the WORM credentials from a file that only its owner
 // can read (mode 0600 or stricter): two lines "access_key_id=…" and
 // "secret_access_key=…". Credentials are never taken from environment values.

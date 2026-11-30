@@ -65,8 +65,10 @@ type Service struct {
 	DPoP *DPoP
 	// DevicePage: devices per GET /v1/devices page (0 = db.MaxDevicePage).
 	DevicePage int
-	Life       db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
-	StepUp     auth.StepUp  // required for invitation redemption (must be Valid)
+	// Uploads enables the protected-upload routes (nil: DEPENDENCY_UNAVAILABLE).
+	Uploads *UploadConfig
+	Life    db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
+	StepUp  auth.StepUp  // required for invitation redemption (must be Valid)
 	// ActionStepUp: required (via requireStepUp) for destructive or
 	// privilege-granting actions; a shorter max age than StepUp. Zero = StepUp.
 	ActionStepUp auth.StepUp
@@ -121,6 +123,7 @@ type route struct {
 func (s *Service) routes() []route {
 	return []route{
 		{"GET /v1/workspaces", s.listWorkspaces, "", "", ""},
+		{"PUT /v1/workspaces/{id}/ingestion-mode", s.setIngestionMode, "workspace.ingestion_mode", "workspace", "id"},
 		{"GET /v1/members", s.listMembers, "", "", ""},
 		{"POST /v1/members", s.addMember, "membership.add", "tenant", ""},
 		{"POST /v1/members/{id}/remove", s.removeMember, "membership.remove", "membership", "id"},
@@ -138,6 +141,10 @@ func (s *Service) routes() []route {
 		{"POST /v1/assets/{id}/retention", s.extendRetention, "asset.retention", "asset", "id"},
 		{"POST /v1/assets/{id}/purge", s.purgeAsset, "asset.purge", "asset", "id"},
 		{"GET /v1/assets/{id}/grants", s.listAssetGrants, "", "", ""},
+		{"POST /v1/assets/{id}/uploads", s.startUpload, "asset.version_upload_start", "asset", "id"},
+		{"PUT /v1/uploads/{id}", s.putUpload, "asset.version_upload", "asset_version", "id"},
+		{"GET /v1/assets/{id}/versions", s.listVersions, "", "", ""},
+		{"GET /v1/assets/{id}/versions/{seq}/content", s.downloadContent, "asset.download", "asset", "id"},
 		{"POST /v1/assets/{id}/grants", s.createGrant, "grant.create", "asset", "id"},
 		{"POST /v1/grants/{id}/revoke", s.revokeGrant, "grant.revoke", "grant", "id"},
 		{"POST /v1/rooms", s.createRoom, "room.create", "tenant", ""},
@@ -262,11 +269,11 @@ func errCode(err error) apierr.Code {
 		return apierr.DependencyUnavailable
 	case errors.As(err, &pe):
 		switch pe.Code {
-		case "23503": // reference to a row that is not in this tenant (RLS) or does not exist
+		case "23503", "BB404": // reference to a row that is not in this tenant (RLS) or does not exist
 			return apierr.NotFound
-		case "23505", "BB409", "40001", "40P01":
+		case "23505", "BB409", "BB422", "40001", "40P01":
 			return apierr.Conflict
-		case "23514", "22P02", "22001", "22007", "22008":
+		case "23514", "22P02", "22001", "22007", "22008", "BB400":
 			return apierr.InvalidRequest
 		case "BB503":
 			return apierr.DependencyUnavailable
@@ -316,7 +323,10 @@ type actor struct {
 	auth.Membership
 	SubjectID string
 	Corr      string
-	stepUp    bool // recent strong authentication (ActionStepUp) for this request
+	stepUp    bool   // recent strong authentication (ActionStepUp) for this request
+	Issuer    string // the authenticated identity (IdP issuer, subject)
+	Subject   string
+	AZP       string // the client the token was issued to
 	fx        *effects
 }
 
@@ -329,6 +339,13 @@ type effects struct {
 	then    tenantHandler
 	created []string // grants created with Lifecycle.CreateGrantTx: abandoned if the transaction fails
 	members []string // memberships created with Lifecycle.CreateMembershipTx: abandoned likewise
+	// after streams a body AFTER the buffered response (status, headers) was
+	// flushed, i.e. after COMMIT and with the database connection released
+	// (downloads). It must not touch the database.
+	after func(w http.ResponseWriter)
+	// onFail runs (best effort) when the request transaction did not commit:
+	// it undoes side effects outside the database (a stored upload object).
+	onFail []func()
 }
 
 type trackedOp struct{ kind, target, detail string }
@@ -448,6 +465,52 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		if guest && s.limited(w, r, "guest|"+tid+"|"+sub+"|"+rt.pattern, s.GuestPerSubject, true) {
 			return
 		}
+		// Routes with a large request body (ciphertext upload): claim the
+		// operation in a short transaction, then read the body OUTSIDE any
+		// transaction (no connection or row lock held during the transfer),
+		// then run the handler in the request transaction as usual.
+		if newPhase := s.preBody(rt.pattern); newPhase != nil {
+			pre := newPhase()
+			var claimer *actor
+			err := s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
+				a, err := s.loadActor(ctx, tx, tid, sub, p, corrID(w), &effects{}, strong)
+				if err != nil {
+					return err
+				}
+				claimer = &a
+				return pre.claim(ctx, tx, a, r)
+			})
+			if err != nil {
+				// The body was not read: close the connection deliberately rather
+				// than draining up to 80 MiB (the client sees the answer, then
+				// a closed connection; it must not retry the same transfer blindly).
+				w.Header().Set("Connection", "close")
+				if errors.Is(err, errStepUp) {
+					w.Header().Set("WWW-Authenticate", s.challenge(s.actionStepUp()))
+					apierr.Write(w, apierr.AuthRequired, corrID(w))
+					return
+				}
+				s.auditDenial(ctx, rt, tid, claimer, r, err)
+				s.writeErr(w, r, err)
+				return
+			}
+			nr, release, err := pre.spool(w, r)
+			if err != nil {
+				// a body that is truncated, too long, timed out or not the declared
+				// ciphertext is audited too (the claim was authorized)
+				s.auditRefusal(context.WithoutCancel(ctx), rt, tid, claimer, r, errCode(err))
+				pre.release(context.WithoutCancel(ctx), tid)
+				w.Header().Set("Connection", "close")
+				s.writeErr(w, r, err)
+				return
+			}
+			defer release()
+			r = nr
+			defer pre.release(context.WithoutCancel(ctx), tid) // no-op once the upload completed
+			// The transfer may have taken minutes: step-up freshness is judged
+			// again at publish time (role and client are re-read by the handler).
+			strong = s.actionStepUp().Satisfied(p, time.Now())
+		}
 		var resp *buffered
 		var who *actor
 		fx := &effects{}
@@ -464,31 +527,12 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		// (AbandonGrant) if anything after its creation fails, so a failed
 		// request can never leave an effective grant behind.
 		err = s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
-			var ready bool
-			if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
-				return err
-			}
-			if !ready {
-				return db.ErrAuthzPending
-			}
-			m, err := auth.Load(ctx, tx, tid, sub)
-			if errors.Is(err, auth.ErrNoMembership) {
-				return errDenied
-			}
+			a, err := s.loadActor(ctx, tx, tid, sub, p, corrID(w), fx, strong)
 			if err != nil {
 				return err
 			}
-			// DATA-06 review R1: the acting membership must be backed by the
-			// revocation ledger, bound to the token's identity and its role;
-			// the main database alone (a DBA) can forge, leave pending or
-			// escalate a row. Checked online for every tenant request.
-			if err := s.Life.VerifyActorTx(ctx, tx, tid, p.Issuer, p.Subject, m.MembershipID); errors.Is(err, db.ErrActorNotLedgered) {
-				return errDenied
-			} else if err != nil {
-				return err
-			}
 			resp = &buffered{h: http.Header{}}
-			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx, stepUp: strong}
+			who = &a
 			if err := fn(ctx, tx, *who, resp, r); err != nil {
 				return err
 			}
@@ -510,6 +554,9 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			return nil
 		})
 		if err != nil {
+			for _, f := range fx.onFail {
+				f()
+			}
 			s.abandon(ctx, tid, fx.created, corrID(w))
 			for _, m := range fx.members {
 				if aerr := s.Life.AbandonMembership(context.WithoutCancel(ctx), tid, m); aerr != nil {
@@ -532,7 +579,39 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			return
 		}
 		resp.flush(w) // only after COMMIT: a failed commit never leaks a success body
+		if fx.after != nil {
+			fx.after(w)
+		}
 	}
+}
+
+// loadActor: authorization state ready, the active membership (share-locked)
+// and its ledger backing (VerifyActorTx), in tx.
+func (s *Service) loadActor(ctx context.Context, tx pgx.Tx, tid, sub string, p auth.Principal, corr string, fx *effects, strong bool) (actor, error) {
+	var ready bool
+	if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
+		return actor{}, err
+	}
+	if !ready {
+		return actor{}, db.ErrAuthzPending
+	}
+	m, err := auth.Load(ctx, tx, tid, sub)
+	if errors.Is(err, auth.ErrNoMembership) {
+		return actor{}, errDenied
+	}
+	if err != nil {
+		return actor{}, err
+	}
+	// DATA-06 review R1: the acting membership must be backed by the
+	// revocation ledger, bound to the token's identity and its role;
+	// the main database alone (a DBA) can forge, leave pending or
+	// escalate a row. Checked online for every tenant request.
+	if err := s.Life.VerifyActorTx(ctx, tx, tid, p.Issuer, p.Subject, m.MembershipID); errors.Is(err, db.ErrActorNotLedgered) {
+		return actor{}, errDenied
+	} else if err != nil {
+		return actor{}, err
+	}
+	return actor{Membership: m, SubjectID: sub, Corr: corr, fx: fx, stepUp: strong, Issuer: p.Issuer, Subject: p.Subject, AZP: p.AZP}, nil
 }
 
 // abandon records in the ledger that grants created in a transaction that did
@@ -549,7 +628,15 @@ func (s *Service) abandon(ctx context.Context, tenant string, grants []string, c
 // known actor. Best effort: a failure is logged, never shown to the caller.
 func (s *Service) auditDenial(ctx context.Context, rt route, tid string, who *actor, r *http.Request, cause error) {
 	code := errCode(cause)
-	if rt.action == "" || who == nil || (code != apierr.AccessDenied && code != apierr.NotFound) {
+	if code != apierr.AccessDenied && code != apierr.NotFound {
+		return
+	}
+	s.auditRefusal(ctx, rt, tid, who, r, code)
+}
+
+// auditRefusal records a refused request with its error code (any code).
+func (s *Service) auditRefusal(ctx context.Context, rt route, tid string, who *actor, r *http.Request, code apierr.Code) {
+	if rt.action == "" || who == nil {
 		return
 	}
 	ttype, target := "tenant", tid
@@ -617,6 +704,11 @@ func audit(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID
 // auditEvent writes an audit.event; a non-empty reason makes it a denial.
 // Payloads hold identifiers and codes only: never tokens, emails or bodies.
 func auditEvent(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID, reason string) error {
+	return auditEventDetails(ctx, tx, a, action, targetType, targetID, reason, nil)
+}
+
+// auditEventDetails: auditEvent with the schema's closed "details" (enumerated values only).
+func auditEventDetails(ctx context.Context, tx pgx.Tx, a actor, action, targetType, targetID, reason string, details map[string]string) error {
 	var eventID string
 	if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&eventID); err != nil {
 		return err
@@ -634,6 +726,9 @@ func auditEvent(ctx context.Context, tx pgx.Tx, a actor, action, targetType, tar
 	}
 	if reason != "" {
 		ev["decision"], ev["reason_code"] = "deny", reason
+	}
+	if len(details) > 0 {
+		ev["details"] = details
 	}
 	return db.Enqueue(ctx, tx, "audit.event", eventID, ev)
 }

@@ -26,11 +26,14 @@ function routes(role: string, lifecycle = "active"): (url: string, method: strin
   return (url, method) => {
     if (url === "/v1/me") return { memberships: [{ tenant_id: T, tenant_slug: "acme", membership_id: ME_ID, role }], account_code: "bbu1.code" };
     if (url === "/v1/healthz") return { status: "ok" };
-    if (url === "/v1/workspaces") return { items: [{ id: "w", name: "main" }] };
+    if (url === "/v1/workspaces") return { items: [{ id: "w", name: "main", ingestion_mode: "scanned" }] };
+    if (url === "/v1/workspaces/w/ingestion-mode") return { id: "w", ingestion_mode: "opaque", previous: "scanned" };
     if (url === "/v1/datasets") return method === "POST" ? { id: "d2" } : { items: [{ id: "d", workspace_id: "w", name: "Series A", description: "", created_at: "", asset_count: 1 }] };
     if (url.startsWith("/v1/datasets/")) return { items: [{ id: "f", dataset_id: "d", parent_id: null, name: "Fin", asset_count: 1 }] };
     if (url.startsWith("/v1/assets?")) return { items: [asset("active")], total: 1 };
     if (url === `/v1/assets/${ASSET}/grants`) return method === "POST" ? {} : { items: [{ id: "g", asset_id: ASSET, membership_id: M2, actions: ["metadata"], expires_at: null, revoked_at: null }] };
+    if (url === `/v1/assets/${ASSET}/versions`) return { items: [{ seq: 1, size_bytes: 2048, sha256: "a".repeat(64), state: "available", uploaded_at: "2026-11-30T00:00:00Z" }] };
+    if (url.endsWith("/versions/latest/content")) return "ciphertext";
     if (url.startsWith(`/v1/assets/${ASSET}`)) return asset(lifecycle);
     if (url === "/v1/members") return { items: [{ membership_id: ME_ID, role, display_name: "Me", status: "active" }, { membership_id: M2, role: "member", display_name: "Ann", status: "active" }] };
     if (url.startsWith("/v1/members/")) return {};

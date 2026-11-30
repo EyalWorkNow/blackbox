@@ -9,6 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/storage"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"log/slog"
 	"net/http"
 	"os"
@@ -167,12 +172,38 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 	if d.DPoPRequired {
 		dp = &pool.DPoP{PublicURL: d.PublicURL, Replay: kascap.NewReplay(), MaxAge: 60 * time.Second, Skew: 5 * time.Second}
 	}
-	return &pool.Service{Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
+	var up *pool.UploadConfig
+	if d.ObjectStoreBucket != "" {
+		id, secret, err := anchorwire.ReadCredentials(d.ObjectStoreCredentialsFile)
+		if err != nil {
+			closeSup()
+			p.Close()
+			lp.Close()
+			return nil, nil, fmt.Errorf("BLACKBOX_OBJECT_STORE_CREDENTIALS_FILE: %w", err)
+		}
+		region := d.ObjectStoreRegion
+		if region == "" {
+			region = "us-east-1"
+		}
+		o := s3.Options{Region: region, Credentials: credentials.NewStaticCredentialsProvider(id, secret, "")}
+		if d.ObjectStoreEndpoint != "" {
+			o.BaseEndpoint, o.UsePathStyle = aws.String(d.ObjectStoreEndpoint), true
+		}
+		up = &pool.UploadConfig{Objects: storage.Objects{Client: s3.New(o), Bucket: d.ObjectStoreBucket}, MaxBytes: d.UploadMaxBytes, KASURLs: d.TDFKASURLs,
+			Clients: d.UploadClients, TempDir: d.UploadTempDir}
+		if up.TempDir, err = pool.PrepareTempDir(d.UploadTempDir); err != nil {
+			return nil, nil, err
+		}
+	}
+	return &pool.Service{Uploads: up, Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, Anchor: an, DisableAnchor: off}},
 		func() {
 			p.Close()
 			lp.Close()
 			closeSup()
+			if up != nil && d.UploadTempDir == "" {
+				_ = os.RemoveAll(up.TempDir) // the private default spool dir of this process
+			}
 		}, nil
 }
 

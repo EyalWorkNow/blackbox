@@ -55,6 +55,39 @@ paths:
               schema: { $ref: "#/components/schemas/WorkspaceList" }
         default:
           $ref: "#/components/responses/Error"
+  /workspaces/{id}/ingestion-mode:
+    put:
+      operationId: setIngestionMode
+      summary: "Owner only, recent MFA (401 + RFC 9470 challenge otherwise). opaque: the BLACKBOX Desktop can publish client-side encrypted versions in this workspace; the server cannot scan their content (structure checks only). scanned: server-side scanning for new versions; refused (CONFLICT) while a ciphertext upload is in progress; published ciphertext versions stay. Audited workspace.ingestion_mode with details ingestion_mode_from/_to (changes only)."
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [scanned, opaque] }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, ingestion_mode, previous, result]
+                properties:
+                  id: { type: string, format: uuid }
+                  ingestion_mode: { type: string, enum: [scanned, opaque] }
+                  previous: { type: string, enum: [scanned, opaque] }
+                  result: { type: string, enum: [changed, unchanged], description: "unchanged: the workspace already had this mode (no audit event)." }
+        default:
+          $ref: "#/components/responses/Error"
   /members:
     get:
       operationId: listMembers
@@ -189,7 +222,7 @@ paths:
           $ref: "#/components/responses/Error"
     get:
       operationId: listAssets
-      summary: "POOL-01 caller-visible assets; total uses the same authorization predicate."
+      summary: "POOL-01 caller-visible assets; total uses the same authorization predicate. Guests and auditors: exactly the assets they can open (asset grant with view passing the online access decision), no filters or cursor (400), at most 200 checked."
       parameters:
         - { name: dataset_id, in: query, schema: { type: string, format: uuid } }
         - { name: folder_id, in: query, schema: { type: string, format: uuid } }
@@ -870,6 +903,117 @@ paths:
                         actor: { type: string, description: "Membership id of the user who engaged a kill from this API, else empty." }
         default:
           $ref: "#/components/responses/Error"
+  /assets/{id}/uploads:
+    post:
+      operationId: startUpload
+      summary: "Reserve the next ciphertext version of an ACTIVE asset in an opaque-ingestion workspace (owner/admin). The BLACKBOX Desktop (token azp in BLACKBOX_UPLOAD_CLIENTS) encrypts on the client; the server never handles keys and checks structure only (it cannot prove encryption). At most 3 open reservations per admin and asset. CONFLICT if the asset is not active or the workspace is not in opaque ingestion mode."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [size_bytes, sha256, format]
+              properties:
+                size_bytes: { type: integer, minimum: 1, description: "Ciphertext size; at most max_bytes (default 80 MiB)." }
+                sha256: { type: string, pattern: "^[0-9a-f]{64}$", description: "SHA-256 of the ciphertext (hex)." }
+                format: { type: string, enum: [tdf3-zip] }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [upload_id, version_seq, max_bytes, expires_at, upload_url]
+                properties:
+                  upload_id: { type: string, format: uuid, description: "The reserved version id." }
+                  version_seq: { type: integer, minimum: 1 }
+                  max_bytes: { type: integer }
+                  expires_at: { type: string, format: date-time }
+                  upload_url: { type: string, description: "Always /v1/uploads/{upload_id} on this origin." }
+        default:
+          $ref: "#/components/responses/Error"
+  /uploads/{id}:
+    put:
+      operationId: putUpload
+      summary: "The ciphertext (.blackbox, profile bbx-tdf3-v1) of a reserved version: same membership, before expiry, once, recent MFA (401 + insufficient_user_authentication otherwise). Size and SHA-256 must equal the reservation; the container's key-release policy must name exactly this tenant and asset, and its key access an allowed KAS (the bbx-meta version id is the client's, informational). Structure-only checks (zip from offset 0, no comment, payload not a known plaintext format; best effort). A second PUT while one is in flight is CONFLICT; too many concurrent uploads in the tenant is QUOTA_EXCEEDED. Publishes the version."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/vnd.blackbox+tdf:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [version_seq, size_bytes, sha256, state]
+                properties:
+                  version_seq: { type: integer }
+                  size_bytes: { type: integer }
+                  sha256: { type: string }
+                  state: { type: string, enum: [available] }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/versions:
+    get:
+      operationId: listVersions
+      summary: "Versions of an asset the caller may see (catalog users)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [seq, size_bytes, sha256, state, uploaded_at]
+                      properties:
+                        seq: { type: integer }
+                        size_bytes: { type: integer }
+                        sha256: { type: string }
+                        state: { type: string, enum: [awaiting_upload, available, rejected] }
+                        uploaded_at: { type: string, format: date-time, nullable: true }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/versions/{seq}/content:
+    get:
+      operationId: downloadContent
+      summary: "The stored ciphertext of a published version (seq or 'latest'). Owners/admins, or any member/guest passing the online access decision for 'view' on this asset (asset grant + revocation ledger + anchor). Room grants do not count (POLICY-02). Never decrypted here; key release happens at the KAS (device check included)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - { name: seq, in: path, required: true, schema: { type: string, pattern: "^(latest|[1-9][0-9]{0,8})$" } }
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/vnd.blackbox+tdf:
+              schema: { type: string, format: binary }
+        default:
+          $ref: "#/components/responses/Error"
 components:
   parameters:
     Tenant:
@@ -961,10 +1105,11 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [id, name]
+            required: [id, name, ingestion_mode]
             properties:
               id: { type: string, format: uuid }
               name: { type: string }
+              ingestion_mode: { type: string, enum: [scanned, opaque], description: "opaque: client-side encrypted (Desktop) versions can be published; the server cannot scan their content." }
     MemberList:
       type: object
       additionalProperties: false
@@ -1153,6 +1298,7 @@ components:
         legal_hold: { type: boolean }
         purge_after: { type: string, format: date-time, nullable: true, description: "Tombstoned assets: earliest purge." }
         created_at: { type: string, format: date-time }
+        can_open: { type: boolean, description: "Listings only: whether the caller passes the download decision for this asset (members see metadata-only assets with false)." }
     AssetList:
       type: object
       additionalProperties: false

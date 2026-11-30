@@ -5,7 +5,7 @@ import { authHeaders, refresh } from "./auth";
 export type Role = "owner" | "admin" | "member" | "auditor" | "guest";
 export type Membership = { tenant_id: string; tenant_slug: string; membership_id: string; role: Role };
 export type Me = { memberships: Membership[]; account_code?: string };
-export type Workspace = { id: string; name: string };
+export type Workspace = { id: string; name: string; ingestion_mode: "scanned" | "opaque" };
 export type Member = { membership_id: string; role: Role; display_name: string; status: "active" | "suspended" | "removed" };
 export type Dataset = { id: string; workspace_id: string; name: string; description: string; created_at: string; asset_count: number };
 export type Folder = { id: string; dataset_id: string; parent_id: string | null; name: string; asset_count: number };
@@ -24,6 +24,7 @@ export type Asset = {
   legal_hold: boolean;
   purge_after: string | null;
   created_at: string;
+  can_open?: boolean;
 };
 export type Grant = { id: string; asset_id: string; membership_id: string; actions: string[]; expires_at: string | null; revoked_at: string | null };
 export type RoomVersion = { id: string; seq: number; published_at: string | null };
@@ -89,7 +90,7 @@ export function currentTenant() {
   return tenant;
 }
 
-type Opts = { method?: string; body?: unknown; raw?: boolean; signal?: AbortSignal };
+type Opts = { method?: string; body?: unknown; raw?: boolean; blob?: boolean; signal?: AbortSignal };
 
 export async function call<T>(path: string, opts: Opts = {}, retried = false): Promise<T> {
   const method = opts.method ?? (opts.body !== undefined ? "POST" : "GET");
@@ -129,6 +130,7 @@ export async function call<T>(path: string, opts: Opts = {}, retried = false): P
     }
     throw new ApiError(code, r.status, corr);
   }
+  if (opts.blob) return (await r.blob()) as T;
   if (opts.raw) return (await r.text()) as T;
   return (await r.json()) as T;
 }
@@ -151,9 +153,13 @@ export type SecurityOverview = {
 };
 export type AgentAudit = { entries: number; verified: boolean; head: { seq: number; hash: string } | null; error: string | null; recent: { seq: number; kind: string; subject: string; at: string }[] };
 
+export type AssetVersion = { seq: number; size_bytes: number; sha256: string; state: "awaiting_upload" | "available" | "rejected"; uploaded_at: string | null };
+
 export const api = {
   me: () => call<Me>("/v1/me"),
   workspaces: () => call<{ items: Workspace[] }>("/v1/workspaces"),
+  setIngestionMode: (id: string, mode: Workspace["ingestion_mode"]) =>
+    call<{ id: string; ingestion_mode: string; previous: string }>(`/v1/workspaces/${id}/ingestion-mode`, { method: "PUT", body: { mode } }),
   members: () => call<{ items: Member[] }>("/v1/members"),
   addMember: (account_code: string, role: string, display_name: string) => call<Member>("/v1/members", { body: { account_code, role, display_name } }),
   removeMember: (id: string) => call<Member>(`/v1/members/${id}/remove`, { method: "POST" }),
@@ -200,6 +206,8 @@ export const api = {
   policies: () => call<{ items: { id: string; name: string; version: number }[] }>("/v1/policies"),
   kill: (subject: string) => call<{ killed: boolean }>("/v1/security/kill", { body: subject ? { subject } : {} }),
   agentAudit: () => call<AgentAudit>("/v1/security/agent-audit"),
+  versions: (id: string) => call<{ items: AssetVersion[] }>(`/v1/assets/${id}/versions`),
+  protectedFile: (id: string) => call<Blob>(`/v1/assets/${id}/versions/latest/content`, { blob: true }),
   audit: (limit = 200) => call<{ items: AuditEvent[] }>(`/v1/audit/events?limit=${limit}`),
   auditExport: (format: "csv" | "json") => call<string>(`/v1/audit/events?format=${format}&limit=5000`, { raw: true }),
 };
