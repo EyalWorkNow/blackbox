@@ -8,6 +8,12 @@ fn main() {
             "pick_file",
             "sign_out",
             "enroll_device",
+            "load_catalog",
+            "upload_document",
+            "open_remote",
+            "get_settings",
+            "pick_ca_file",
+            "save_settings",
         ]))
         // tauri-build embeds the Windows app manifest (Common Controls v6)
         // into the main binary only; test and example executables that link

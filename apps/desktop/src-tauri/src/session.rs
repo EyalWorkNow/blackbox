@@ -417,7 +417,10 @@ const REQUIRED: [&str; 7] = [
     "code_challenge",
     "code_challenge_method",
 ];
-const OPTIONAL: [&str; 1] = ["nonce"];
+/// `prompt`, `max_age` and `acr_values` appear only in a step-up login (RFC 9470) that the
+/// helper starts when an upload demands a fresh strong authentication; their values are
+/// pinned below.
+const OPTIONAL: [&str; 4] = ["nonce", "prompt", "max_age", "acr_values"];
 /// The exact scope values bbhelper requests (idp.PKCELogin: `openid`). Anything wider
 /// (e.g. `offline_access`) is refused.
 const ALLOWED_SCOPES: [&str; 1] = ["openid"];
@@ -495,6 +498,14 @@ pub fn valid_login_url(candidate: &str, policy: &LoginPolicy) -> bool {
         && get
             .get("nonce")
             .is_none_or(|n| !n.is_empty() && n.len() <= 512 && token_chars(n, b""))
+        && get.get("prompt").is_none_or(|v| v == "login")
+        && get.get("max_age").is_none_or(|v| v == "0")
+        && get.get("acr_values").is_none_or(|v| {
+            (1..=128).contains(&v.len())
+                && v.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b' ' | b'-')
+                })
+        })
         && loopback_redirect(g("redirect_uri"))
 }
 
@@ -571,6 +582,21 @@ mod tests {
         let mut http = policy();
         http.auth_endpoint = "http://idp.example.test:8443/auth".into();
         assert!(!valid_login_url(&good(), &http));
+        // Step-up parameters: pinned values only.
+        let ok = format!("{}&prompt=login&max_age=0&acr_values=mfa", good());
+        assert!(valid_login_url(&ok, &policy()), "step-up login refused");
+        for bad in [
+            "&prompt=none",
+            "&prompt=consent",
+            "&max_age=3600",
+            "&acr_values=%3Cx%3E",
+            "&prompt=login&prompt=login",
+        ] {
+            assert!(
+                !valid_login_url(&format!("{}{bad}", good()), &policy()),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -38,6 +38,9 @@ const PDF: &[u8] = b"%PDF-1.4\n%BBPLAINTEXTMARKER-6c1f0e2a9d\n1 0 obj<</Type/Cat
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if data_pool(&args) {
+        return;
+    }
     let session_stdin = args.len() == 5 && args[4] == "--session-stdin";
     if !(args.len() == 4 || session_stdin)
         || !(args[1] == "open" || args[1] == "enroll")
@@ -190,4 +193,46 @@ fn allow(out: &mut impl Write, extra: &str) {
         out,
         r#"{{"decision":"allow","mime":"application/pdf","content_b64":"{b}"{extra}}}"#
     );
+}
+
+/// Data Pool commands (DESK protected upload):
+///   catalog [--session-stdin]             -> one admin tenant with one valid asset, plus
+///                                            entries the viewer must drop
+///   upload --tenant T --asset A --file F  -> uploaded version 7 if F starts with %PDF-
+///   open --tenant T --asset A             -> allow (the tiny PDF)
+fn data_pool(args: &[String]) -> bool {
+    let a: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|x| *x != "--session-stdin")
+        .collect();
+    let mut out = std::io::stdout().lock();
+    match a.as_slice() {
+        ["catalog"] => {
+            let _ = write!(
+                out,
+                r#"{{"result":"ok","tenants":[{{"tenant_id":"a1a1a1a1-0000-4000-8000-00000000000a","tenant_slug":"acme","role":"admin","assets":[{{"id":"c3c3c3c3-0000-4000-8000-00000000000c","name":"Board deck","classification":"confidential"}},{{"id":"../etc","name":"x","classification":"confidential"}},{{"id":"d4d4d4d4-0000-4000-8000-00000000000d","name":"y","classification":"topsecret"}}]}},{{"tenant_id":"b2b2b2b2-0000-4000-8000-00000000000b","tenant_slug":"other","role":"member","assets":[]}}]}}"#
+            );
+        }
+        ["upload", "--tenant", _, "--asset", _, "--file", f] => {
+            let ok = std::fs::read(f)
+                .map(|b| b.starts_with(b"%PDF-"))
+                .unwrap_or(false);
+            let _ = if ok {
+                write!(
+                    out,
+                    r#"{{"result":"uploaded","asset_id":"c3c3c3c3-0000-4000-8000-00000000000c","version_seq":7}}"#
+                )
+            } else {
+                write!(
+                    out,
+                    r#"{{"result":"deny","reason_code":"UNSUPPORTED_FORMAT"}}"#
+                )
+            };
+        }
+        ["open", "--tenant", _, "--asset", _] => allow(&mut out, ""),
+        _ => return false,
+    }
+    true
 }

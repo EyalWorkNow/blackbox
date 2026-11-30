@@ -28,7 +28,13 @@ fn capability_is_minimal() {
             "allow-take-document",
             "allow-pick-file",
             "allow-sign-out",
-            "allow-enroll-device"
+            "allow-enroll-device",
+            "allow-load-catalog",
+            "allow-upload-document",
+            "allow-open-remote",
+            "allow-get-settings",
+            "allow-pick-ca-file",
+            "allow-save-settings"
         ]
     );
     assert_eq!(c["windows"], serde_json::json!(["main"]));
@@ -101,10 +107,16 @@ fn only_one_capability_file_and_it_is_the_enabled_one() {
         autogen,
         [
             "enroll_device.toml",
+            "get_settings.toml",
             "get_state.toml",
+            "load_catalog.toml",
+            "open_remote.toml",
+            "pick_ca_file.toml",
             "pick_file.toml",
+            "save_settings.toml",
             "sign_out.toml",
-            "take_document.toml"
+            "take_document.toml",
+            "upload_document.toml"
         ]
     );
 }

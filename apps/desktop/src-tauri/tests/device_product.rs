@@ -269,3 +269,40 @@ fn unavailable_keystore_refuses_and_enrollment_records_the_tenant() {
     std::fs::remove_dir_all(&d).unwrap();
     std::fs::remove_dir_all(&d2).unwrap();
 }
+
+/// Data Pool: the catalog is re-validated natively (bad ids, unknown classifications and
+/// non-admin tenants are dropped), uploads pass tenant/asset/file to the helper and report
+/// the version, and a Data Pool open goes through the same allow/deny pipeline.
+#[test]
+fn data_pool_catalog_upload_and_remote_open() {
+    let c = cfg(Arc::default(), Arc::default());
+    let tenants = helper::catalog_with_helper(&c).unwrap();
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].tenant_slug, "acme");
+    assert_eq!(tenants[0].assets.len(), 1);
+    assert_eq!(
+        tenants[0].assets[0].id,
+        "c3c3c3c3-0000-4000-8000-00000000000c"
+    );
+    let (d, f) = container("%PDF-1.4");
+    let (t, a) = (
+        "a1a1a1a1-0000-4000-8000-00000000000a",
+        "c3c3c3c3-0000-4000-8000-00000000000c",
+    );
+    assert_eq!(helper::upload_with_helper(&c, t, a, &f), Ok(7));
+    let (d2, f2) = container("MZ");
+    assert_eq!(
+        helper::upload_with_helper(&c, t, a, &f2),
+        Err("UNSUPPORTED_FORMAT".to_string())
+    );
+    assert!(
+        helper::upload_with_helper(&c, "x", a, &f).is_err(),
+        "ids are checked before the helper runs"
+    );
+    assert!(matches!(
+        helper::open_remote_with_helper(&c, t, a),
+        Outcome::Allow { .. }
+    ));
+    std::fs::remove_dir_all(&d).unwrap();
+    std::fs::remove_dir_all(&d2).unwrap();
+}

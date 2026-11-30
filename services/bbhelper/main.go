@@ -130,6 +130,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdOpen(ctx, args[1:], stdout)
 	case "enroll":
 		err = cmdEnroll(ctx, args[1:], os.Stdin, stdout)
+	case "catalog":
+		err = cmdCatalog(ctx, args[1:], stdout)
+	case "upload":
+		err = cmdUpload(ctx, args[1:], stdout)
 	default:
 		err = usageError{"unknown command " + args[0]}
 	}
@@ -384,13 +388,19 @@ type openResult struct {
 func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	file := fs.String("file", "", ".blackbox file")
+	rTenant := fs.String("tenant", "", "Data Pool: tenant UUID (with --asset)")
+	rAsset := fs.String("asset", "", "Data Pool: open the latest version of this asset")
 	sessIn := fs.Bool("session-stdin", false, "exchange the login session with the caller (stdin in, result field out)")
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		return usageError{err.Error()}
 	}
-	if *file == "" {
-		return usageError{"--file is required"}
+	remote := *rAsset != ""
+	if remote == (*file != "") {
+		return usageError{"exactly one of --file or --tenant/--asset is required"}
+	}
+	if remote && (!uuidRe.MatchString(*rTenant) || !uuidRe.MatchString(*rAsset)) {
+		return usageError{"--tenant and --asset must be lowercase UUIDs"}
 	}
 	c, err := config()
 	if err != nil {
@@ -401,14 +411,29 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		return usageError{err.Error()}
 	}
 	corr := audit.NewCorrelationID()
-	f, err := os.Open(*file) // read-only; the input is never modified
-	if err != nil {
-		return usageError{"cannot read file"}
+	// The container: a local file (read-only; never modified) or, for --asset, the latest
+	// version downloaded from the Data Pool into memory after authentication.
+	var f interface {
+		io.ReaderAt
+		io.ReadSeeker
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		return usageError{"file must be a regular file"}
+	var size int64
+	var base string
+	if remote {
+		if base, err = controlAPI(); err != nil {
+			return err
+		}
+	} else {
+		lf, err := os.Open(*file)
+		if err != nil {
+			return usageError{"cannot read file"}
+		}
+		defer lf.Close()
+		st, err := lf.Stat()
+		if err != nil || !st.Mode().IsRegular() {
+			return usageError{"file must be a regular file"}
+		}
+		f, size = lf, st.Size()
 	}
 
 	var actor audit.Actor
@@ -423,17 +448,26 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		return json.NewEncoder(stdout).Encode(openResult{Decision: "deny", ReasonCode: code, Message: errs.Message(code), Session: out, SessionRejected: rejected})
 	}
 
-	// 1. Profile validation BEFORE any network call.
-	cont, err = profile.ValidateContainer(f, st.Size(), c.kasAllowlist)
-	if err != nil {
-		actor = audit.Actor{Type: "user"}
-		if errors.Is(err, profile.ErrPolicy) {
-			return deny(errs.AccessDenied)
+	// 1. Profile validation BEFORE any network call (local files; a Data Pool container is
+	// validated the same way right after its download, before any key request).
+	validate := func() string {
+		cont, err = profile.ValidateContainer(f, size, c.kasAllowlist)
+		if err != nil {
+			if errors.Is(err, profile.ErrPolicy) {
+				return errs.AccessDenied
+			}
+			return errs.UnsupportedFormat
 		}
-		return deny(errs.UnsupportedFormat)
+		if !mimeRe.MatchString(cont.MimeType) {
+			return errs.UnsupportedFormat
+		}
+		return ""
 	}
-	if !mimeRe.MatchString(cont.MimeType) {
-		return deny(errs.UnsupportedFormat)
+	if !remote {
+		if code := validate(); code != "" {
+			actor = audit.Actor{Type: "user"}
+			return deny(code)
+		}
 	}
 
 	// 2. Authenticate: reuse the caller's session if it is still valid, else log in.
@@ -461,6 +495,31 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		actor = audit.Actor{Type: "user", ID: subject(tok)}
 	} else if code := fresh(); code != "" {
 		return deny(code)
+	}
+	if remote {
+		fetch := func() string {
+			b, code := download(ctx, &apiClient{base: base, key: key, tok: tok, hc: &http.Client{Timeout: 60 * time.Second}}, *rTenant, *rAsset)
+			if code == "" {
+				f, size = bytes.NewReader(b), int64(len(b))
+			}
+			return code
+		}
+		code := fetch()
+		if code == errs.AuthRequired && reused {
+			rejected, reused = true, false
+			if code = fresh(); code == "" {
+				code = fetch()
+			}
+		}
+		if code == "" {
+			code = validate()
+		}
+		if code == "" && (cont.Tenant != *rTenant || cont.Asset != *rAsset) {
+			code = errs.AccessDenied // the server handed out another tenant's or asset's container
+		}
+		if code != "" {
+			return deny(code)
+		}
 	}
 
 	// 3. Capability + key release (KAS rewrap via the BLACKBOX gateway) and authenticated decrypt.

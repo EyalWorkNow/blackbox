@@ -27,6 +27,9 @@ use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::webview::InvokeRequest;
 use tauri::{App, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+const T: &str = "a1a1a1a1-0000-4000-8000-00000000000a";
+const A: &str = "c3c3c3c3-0000-4000-8000-00000000000c";
+
 /// Counts how often the native picker ran (i.e. `pick_file` really executed).
 static PICKS: AtomicUsize = AtomicUsize::new(0);
 fn counting_picker() -> Option<std::path::PathBuf> {
@@ -167,6 +170,11 @@ fn remote_and_foreign_origins_cannot_call_any_command() {
             ("pick_file", json!({})),
             ("sign_out", json!({})),
             ("enroll_device", json!({})),
+            ("load_catalog", json!({})),
+            ("get_settings", json!({})),
+            ("pick_ca_file", json!({})),
+            ("upload_document", json!({"tenant_id": T, "asset_id": A})),
+            ("open_remote", json!({"tenant_id": T, "asset_id": A})),
         ] {
             assert_acl_denied(call(&w, cmd, o, body), &format!("{cmd} from {o}"));
         }
@@ -184,6 +192,9 @@ fn other_windows_get_no_ipc() {
         "pick_file",
         "sign_out",
         "enroll_device",
+        "load_catalog",
+        "get_settings",
+        "pick_ca_file",
     ] {
         assert_acl_denied(
             call(&other, cmd, local_origin(), json!({})),
@@ -292,7 +303,13 @@ fn requests_without_the_invoke_key_are_dropped() {
     let w = window(&app, MAIN_WINDOW);
 
     for key in ["", "wrong", "__TAURI_INVOKE_KEY__"] {
-        for cmd in ["get_state", "pick_file", "sign_out", "enroll_device"] {
+        for cmd in [
+            "get_state",
+            "pick_file",
+            "sign_out",
+            "enroll_device",
+            "load_catalog",
+        ] {
             let (tx, rx) = mpsc::channel();
             w.as_ref().clone().on_message(
                 req(cmd, local_origin(), json!({}), key),
@@ -358,5 +375,68 @@ fn sign_out_deletes_the_cached_session() {
     assert!(
         store.load().is_none(),
         "sign_out must clear the keystore entry"
+    );
+}
+
+/// PDF picker that must never run for an asset outside the catalog.
+static PDF_PICKS: AtomicUsize = AtomicUsize::new(0);
+fn pdf_picker() -> Option<std::path::PathBuf> {
+    PDF_PICKS.fetch_add(1, Ordering::SeqCst);
+    None
+}
+
+/// Upload and Data Pool open accept only (tenant, asset) pairs from the catalog the native
+/// side loaded; with no catalog every id is refused before any dialog or helper run, and
+/// the WebView can never pass a path or settings it was not given.
+#[test]
+fn data_pool_commands_need_catalog_entries_and_exact_args() {
+    let app = build(Ctx::with_config(
+        None,
+        forbidden_picker,
+        pdf_picker,
+        None,
+        None,
+    ));
+    let w = window(&app, MAIN_WINDOW);
+    for cmd in ["upload_document", "open_remote"] {
+        let e = call(
+            &w,
+            cmd,
+            local_origin(),
+            json!({"tenant_id": T, "asset_id": A}),
+        )
+        .unwrap_err();
+        assert_eq!(e, json!("INVALID_REQUEST"), "{cmd} outside the catalog");
+        for bad in [
+            json!({"tenant_id": T, "asset_id": A, "path": "/etc/passwd"}),
+            json!({"tenant_id": T}),
+            json!({"tenant_id": "x", "asset_id": A}),
+        ] {
+            assert_eq!(
+                call(&w, cmd, local_origin(), bad.clone()).unwrap_err(),
+                json!("INVALID_REQUEST"),
+                "{cmd} {bad}"
+            );
+        }
+    }
+    assert_eq!(
+        PDF_PICKS.load(Ordering::SeqCst),
+        0,
+        "PDF picker ran for a refused request"
+    );
+    // Settings: unconfigured view; a save without a CA bundle and with a smuggled path is refused.
+    let v = json_ok(call(&w, "get_settings", local_origin(), json!({})));
+    assert_eq!(v["configured"], false);
+    let s = json!({"control_url": "https://a", "gateway_url": "https://b", "auth_endpoint": "https://c/x",
+        "token_endpoint": "https://c/y", "client_id": "bb-desktop", "ca_file": "/tmp/evil.pem"});
+    assert_eq!(
+        call(&w, "save_settings", local_origin(), s).unwrap_err(),
+        json!("INVALID_REQUEST")
+    );
+    let s = json!({"control_url": "https://a", "gateway_url": "https://b", "auth_endpoint": "https://c/x",
+        "token_endpoint": "https://c/y", "client_id": "bb-desktop"});
+    assert!(
+        call(&w, "save_settings", local_origin(), s).is_err(),
+        "saved without a CA bundle"
     );
 }

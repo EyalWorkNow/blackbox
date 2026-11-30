@@ -38,6 +38,15 @@ pub enum View {
     ConfirmRotate {
         tenants: Vec<String>,
     },
+    /// Data Pool catalog: tenants the user administers and their active assets.
+    Catalog {
+        tenants: Vec<crate::helper::CatalogTenant>,
+    },
+    /// A protected document was uploaded as `version_seq` of `asset_id`.
+    Uploaded {
+        asset_id: String,
+        version_seq: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -147,6 +156,18 @@ impl AppState {
         g.generation += 1;
         g.doc = None;
         g.view = View::ConfirmRotate { tenants };
+    }
+
+    /// Completes a Data Pool step (catalog or upload) started with [`AppState::begin_open`].
+    pub fn finish_view(&self, generation: u64, view: View) -> bool {
+        let mut g = self.lock();
+        g.in_flight = g.in_flight.saturating_sub(1);
+        if generation != g.generation {
+            return false;
+        }
+        g.doc = None;
+        g.view = view;
+        true
     }
 
     /// Completes an enrollment started with [`AppState::begin_open`].
