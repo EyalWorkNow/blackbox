@@ -24,6 +24,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -65,7 +67,9 @@ type Config struct {
 	Retain   time.Duration
 	Interval time.Duration // periodic checkpoint
 	Watch    time.Duration // ledger head poll: a checkpoint soon after any append, from any process
-	BaoAddr  string
+	// WriteTimeout bounds one checkpoint write (ledger scan + sign + put).
+	WriteTimeout time.Duration
+	BaoAddr      string
 }
 
 func isDev(env string) bool { return env == "dev" || env == "test" }
@@ -76,6 +80,11 @@ const (
 	MaxMaxAge    = 15 * time.Minute
 	MaxMaxSkew   = 2 * time.Minute
 	MaxColdStart = 30 * time.Minute
+)
+
+var (
+	uuidRe   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	cpNameRe = regexp.MustCompile(`^[0-9]{20}$`) // checkpoint object names (checkpoint.nameFor)
 )
 
 func or(err, def error) error {
@@ -137,6 +146,9 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 		}
 	}
 	c.LedgerID = req("LEDGER_ID")
+	if c.LedgerID != "" && !uuidRe.MatchString(c.LedgerID) {
+		errs = append(errs, fmt.Errorf("%sLEDGER_ID must be a canonical lowercase UUID", p))
+	}
 	// The prefix is bound to the (signed) ledger identity: <base>/<ledger id>/.
 	if c.Prefix != "" && c.LedgerID != "" && (!strings.HasSuffix(c.Prefix, "/"+c.LedgerID+"/") || len(c.Prefix) == len(c.LedgerID)+2) {
 		errs = append(errs, fmt.Errorf("%sANCHOR_WORM_PREFIX must be <base>/<%sLEDGER_ID>/ (got %q)", p, p, c.Prefix))
@@ -169,7 +181,8 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 		for _, b := range []struct {
 			k        string
 			v, limit time.Duration
-		}{{"ANCHOR_MAX_AGE", c.MaxAge, MaxMaxAge}, {"ANCHOR_MAX_SKEW", c.MaxSkew, MaxMaxSkew}, {"ANCHOR_COLD_START_TIMEOUT", c.ColdStart, MaxColdStart}} {
+		}{{"ANCHOR_MAX_AGE", c.MaxAge, MaxMaxAge}, {"ANCHOR_MAX_SKEW", c.MaxSkew, MaxMaxSkew}, {"ANCHOR_COLD_START_TIMEOUT", c.ColdStart, MaxColdStart},
+			{"ANCHOR_TIMEOUT", c.Timeout, c.MaxAge / 4}} {
 			if b.v > b.limit {
 				errs = append(errs, fmt.Errorf("%s%s=%s exceeds the production ceiling %s", p, b.k, b.v, b.limit))
 			}
@@ -179,6 +192,16 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 		c.Retain = dur("ANCHOR_RETAIN", 30*24*time.Hour)
 		c.Interval = dur("ANCHOR_INTERVAL", 10*time.Second)
 		c.Watch = dur("ANCHOR_WATCH", time.Second)
+		c.WriteTimeout = dur("ANCHOR_WRITE_TIMEOUT", 30*time.Second)
+		if c.Watch > c.Interval {
+			errs = append(errs, fmt.Errorf("%sANCHOR_WATCH must be <= ANCHOR_INTERVAL", p))
+		}
+		// One write runs VerifyPrefix, an O(ledger entries) scan: large ledgers
+		// need more than the default, but a write may never outlast the reader's
+		// staleness bound (production: half of it).
+		if limit := c.MaxAge / 2; !isDev(c.Env) && c.WriteTimeout > limit || c.WriteTimeout >= c.MaxAge {
+			errs = append(errs, fmt.Errorf("%sANCHOR_WRITE_TIMEOUT=%s must be below ANCHOR_MAX_AGE (production: <= ANCHOR_MAX_AGE/2)", p, c.WriteTimeout))
+		}
 		if c.Retain <= c.MaxAge {
 			errs = append(errs, fmt.Errorf("%sANCHOR_RETAIN must exceed ANCHOR_MAX_AGE", p))
 		}
@@ -345,7 +368,7 @@ func (c Config) Writer(st ledger.Store) (*checkpoint.Writer, error) {
 		return nil, errors.New("anchor: no signer configured (Writer role)")
 	}
 	return &checkpoint.Writer{WORM: c.WORM(), Signer: c.signer, Pub: c.Pub, Ledger: st, LedgerID: c.LedgerID, Prefix: c.Prefix,
-		Retain: c.Retain, ReaderMaxAge: c.MaxAge}, nil
+		Retain: c.Retain, ReaderMaxAge: c.MaxAge, WriteTimeout: c.WriteTimeout}, nil
 }
 
 // RunWriter writes a checkpoint every Interval and whenever the ledger head
@@ -394,19 +417,21 @@ func (c Config) Bootstrap(ctx context.Context, st ledger.Store, head string) (ch
 			return checkpoint.Checkpoint{}, errors.New("anchor bootstrap: head must be a 32-byte hex hash")
 		}
 	}
-	// Trust on first use: refuse unless nothing exists under the parent base
-	// prefix and no checkpoint of this ledger id exists anywhere in the bucket
-	// (a wrong prefix or a moved chain must not start a second, empty chain).
-	base := strings.TrimSuffix(c.Prefix, c.LedgerID+"/")
+	// Trust on first use: refuse if the target prefix holds anything, or if a
+	// checkpoint-named object of THIS ledger exists under any base (a wrong
+	// prefix or a moved chain must not start a second, empty chain). Other
+	// ledgers' prefixes may share the bucket. Needs bucket-wide
+	// ListBucketVersions: run it with a separate bootstrap identity.
 	keys, err := c.listKeys(ctx, "")
 	if err != nil {
 		return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: bucket not listable: %w", err)
 	}
 	for _, k := range keys {
+		dir, leaf := path.Split(k)
 		switch {
-		case strings.HasPrefix(k, base):
-			return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: %s already holds objects (%s)", base, k)
-		case strings.Contains(k, "/"+c.LedgerID+"/") || strings.HasPrefix(k, c.LedgerID+"/"):
+		case strings.HasPrefix(k, c.Prefix):
+			return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: prefix %s is not empty (%s)", c.Prefix, k)
+		case (dir == c.LedgerID+"/" || strings.HasSuffix(dir, "/"+c.LedgerID+"/")) && cpNameRe.MatchString(leaf):
 			return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: checkpoints of ledger %s exist under another prefix (%s)", c.LedgerID, k)
 		}
 	}

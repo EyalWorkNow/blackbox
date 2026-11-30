@@ -43,4 +43,19 @@ func TestSecretFileOwner(t *testing.T) {
 	if b, err := readSecretFile(p); err != nil || string(b) != "x" {
 		t.Fatalf("regular file: %q %v", b, err)
 	}
+	// A FIFO planted at the path is refused at once, not waited on.
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := readSecretFile(fifo); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO accepted")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("open of a FIFO hung")
+	}
 }

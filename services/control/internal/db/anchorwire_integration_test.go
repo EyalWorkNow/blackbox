@@ -358,23 +358,30 @@ func TestAnchorWiring(t *testing.T) {
 			}
 			t.Logf("%s: refused (%v)", name, err)
 		}
+		put := func(key string) {
+			t.Helper()
+			if err := cfg("x/").WORM().PutOnce(ctx, key, []byte("{}"), time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Other ledgers' chains and unrelated objects may share the bucket and the base.
+		put("ok/" + "0b5f4c8e-0000-4000-8000-0000000000aa/" + strings.Repeat("1", 20))
+		put("ok/unrelated")
 		_, err := cfg("ok/").Bootstrap(ctx, l.ledger, strings.Repeat("00", 32))
 		expect("head that is not the ledger head", err, "bootstrap refused: ledger head")
 		_, err = cfg("ok/").Bootstrap(ctx, l.ledger, "empty")
 		expect("'empty' on a ledger with entries", err, "bootstrap refused: ledger head")
 		if _, err := cfg("ok/").Bootstrap(ctx, l.ledger, headHex()); err != nil {
-			t.Fatalf("first bootstrap: %v", err)
+			t.Fatalf("first bootstrap next to another ledger's chain: %v", err)
 		}
+		t.Log("first bootstrap accepted next to another ledger's chain and unrelated objects")
 		_, err = cfg("ok/").Bootstrap(ctx, l.ledger, headHex())
-		expect("second bootstrap of the same chain", err, "already holds objects")
+		expect("second bootstrap of the same chain", err, "is not empty")
 		_, err = cfg("moved/").Bootstrap(ctx, l.ledger, headHex())
 		expect("new chain for the same ledger under another base", err, "exist under another prefix")
-		junk := cfg("x/").WORM()
-		if err := junk.PutOnce(ctx, "busy/someone-else", []byte("{}"), time.Now().Add(time.Hour)); err != nil {
-			t.Fatal(err)
-		}
-		_, err = load("BLACKBOX_ANCHOR_WORM_BUCKET", b2, "BLACKBOX_ANCHOR_WORM_PREFIX", "busy/"+l.ledgerID+"/").Bootstrap(ctx, l.ledger, headHex())
-		expect("base prefix already in use", err, "already holds objects")
+		put("busy/" + l.ledgerID + "/leftover.json") // not checkpoint-named, but inside the target prefix
+		_, err = cfg("busy/").Bootstrap(ctx, l.ledger, headHex())
+		expect("target prefix not empty", err, "is not empty")
 	})
 
 	t.Run("invalid or forged checkpoint injected into WORM denies (sticky)", func(t *testing.T) {
