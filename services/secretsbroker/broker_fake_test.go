@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -35,7 +37,7 @@ func newFakeBao(t *testing.T) *fakeBao {
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/v1/")
 		switch {
-		case p == "auth/jwt/login":
+		case p == "auth/jwt/login", p == "auth/jwt-agent/login":
 			n := f.n.Add(1)
 			fmt.Fprintf(w, `{"auth":{"client_token":"faketok-%d-xxxxxxxxxxxxxxxx","accessor":"acc-%d"}}`, n, n)
 		case p == "auth/token/revoke-self", strings.HasPrefix(p, "sys/leases/revoke-prefix/"):
@@ -71,7 +73,7 @@ func fakeBroker(t *testing.T, f *fakeBao, upstreamURL string) (*Broker, *grantAu
 	g := newGrants()
 	b, err := New(Config{
 		BaoAddr: f.srv.URL, JWTMountAccessor: "acc-jwt", AllowInsecureTransport: true, Authz: g,
-		Identity: &JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute},
+		Identity: testIssuer{&JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute}, priv},
 		Agents: map[string]Agent{"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true},
 			HTTP: map[string]bool{"billing": true, "slow": true}}},
 		DBs: map[string]DBTarget{"tenant-a/reporting": {DSN: "postgres://127.0.0.1:1/x", Queries: map[string]string{"q": "SELECT 1"}}},
@@ -87,7 +89,7 @@ func fakeBroker(t *testing.T, f *fakeBao, upstreamURL string) (*Broker, *grantAu
 }
 
 func grantFor(g *grantAuthorizer, r Request) Request {
-	r.Cap = g.Grant(r.Op, Resource("tenant-a", "agent-1", r))
+	r.Cap = g.Grant(r.Op, resOf("tenant-a", "agent-1", r))
 	return r
 }
 
@@ -234,7 +236,7 @@ func TestBrokerValidatesNamesBeforeVault(t *testing.T) {
 	b.cfg.Agents["agent-x"] = Agent{Tenant: "tenant-a/../tenant-b", DBs: map[string]bool{"reporting": true}}
 	b.cfg.DBs["tenant-a/../tenant-b/reporting"] = DBTarget{Queries: map[string]string{"q": "SELECT 1"}}
 	r := Request{Op: OpDBQuery, Target: "reporting", Query: "q"}
-	r.Cap = g.Grant(OpDBQuery, Resource("tenant-a/../tenant-b", "agent-x", r))
+	r.Cap = g.Grant(OpDBQuery, resOf("tenant-a/../tenant-b", "agent-x", r))
 	if _, err := b.Do(context.Background(), "agent-x", r); !errors.Is(err, ErrBackend) {
 		t.Fatalf("Do: %v", err)
 	}
@@ -274,7 +276,22 @@ func TestProvisionAndRotatorTransport(t *testing.T) {
 	}
 	// A caller-supplied client is wrapped: the provisioning token is never
 	// re-sent to a redirect target.
-	if _, err := (Provision{Addr: redir.URL, Token: "provisioning-token-xxxxxxxx", HTTP: &http.Client{}, AllowInsecureTransport: true}).Run(ctx); err == nil {
+	// F1: agent and operator JWT keys must differ (checked before any request).
+	opsPEM, agentPEM := testPubPEM(), testPubPEM()
+	// The same key in a different PEM text (extra whitespace) is still the same key.
+	samePEM := "\n" + strings.ReplaceAll(opsPEM, "\n", "\r\n")
+	for name, keys := range map[string][2]string{
+		"one key for agent and operator JWTs": {opsPEM, opsPEM},
+		"same key, different PEM text":        {opsPEM, samePEM},
+		"no agent key":                        {opsPEM, ""},
+		"agent key not a PEM public key":      {opsPEM, "agent"},
+	} {
+		if _, err := (Provision{Addr: "https://bao.internal", IssuerKeyPEM: keys[0], AgentKeyPEM: keys[1]}).Run(ctx); !errors.Is(err, ErrConfig) {
+			t.Errorf("Provision with %s: %v", name, err)
+		}
+	}
+	if _, err := (Provision{Addr: redir.URL, Token: "provisioning-token-xxxxxxxx", HTTP: &http.Client{}, AllowInsecureTransport: true,
+		IssuerKeyPEM: opsPEM, AgentKeyPEM: agentPEM}).Run(ctx); err == nil {
 		t.Error("Provision succeeded against a redirecting server")
 	}
 	if err := (Rotator{BaoAddr: redir.URL, Identity: id, HTTPClient: &http.Client{}, AllowInsecureTransport: true}).RotateDBRoot(ctx, "tenant-a"); err == nil {
@@ -293,4 +310,10 @@ func TestRotatorPolicyIsPerSecret(t *testing.T) {
 		!strings.Contains(got, `"kv/data/tenant-b/crm-key"`) || strings.ContainsAny(got, "+*") {
 		t.Fatalf("rotator KV paths not exact per registry secret:\n%s", got)
 	}
+}
+
+func testPubPEM() string {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(pub)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }

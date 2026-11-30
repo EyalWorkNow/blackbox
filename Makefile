@@ -1,5 +1,5 @@
 # Single entry point. Every target works from a clean checkout (FOUND-02).
-.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it e2e e2e-mutation
+.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it secrets-broker-it-one brokerauth-two-uid-it e2e e2e-mutation
 GO ?= go
 EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 BIN := bin/control$(EXE)
@@ -64,12 +64,21 @@ vault-it:
 # on a private docker network, published on loopback only. Root token and DB
 # owner password are generated per run and live only in this shell and the
 # throwaway --rm containers. Override SB_IT / SB_BAO_PORT / SB_PG_PORT to avoid
-# collisions; IT_ARGS is passed to go test.
+# collisions; IT_ARGS is passed to go test. SB_PKGS lists the packages; each
+# runs against fresh containers (each provisions the same OpenBao mounts and
+# refuses unexpected pre-existing state). brokerauth is the VAULT F1 binding of
+# the broker to the Security Supervisor.
 SB_IT ?= bb-f
 SB_BAO_PORT ?= 56600
 SB_PG_PORT ?= 56601
+SB_PKGS ?= ./services/secretsbroker/ ./services/control/internal/brokerauth/
+SB_PKG ?= ./services/secretsbroker/
 secrets-broker-it:
+	@rc=0; for p in $(SB_PKGS); do $(MAKE) --no-print-directory secrets-broker-it-one SB_PKG=$$p || rc=1; done; exit $$rc
+
+secrets-broker-it-one:
 	@docker stop $(SB_IT)-bao $(SB_IT)-pg >/dev/null 2>&1 || true
+	@for i in $$(seq 60); do [ -z "$$(docker ps -aq --filter name=^$(SB_IT)-bao$$ --filter name=^$(SB_IT)-pg$$)" ] && break; sleep 1; done # --rm removal is asynchronous
 	@docker network rm $(SB_IT)-net >/dev/null 2>&1 || true
 	@docker network create $(SB_IT)-net >/dev/null
 	@tok=$$(openssl rand -hex 24); pgpw=$$(openssl rand -hex 16); \
@@ -78,15 +87,25 @@ secrets-broker-it:
 	for i in $$(seq 60); do docker exec $(SB_IT)-pg pg_isready -h 127.0.0.1 -U bb_owner -d blackbox >/dev/null 2>&1 && curl -sf http://127.0.0.1:$(SB_BAO_PORT)/v1/sys/health >/dev/null && break; sleep 1; done; \
 	BLACKBOX_TEST_BAO_ADDR=http://127.0.0.1:$(SB_BAO_PORT) BLACKBOX_TEST_BAO_ROOT_TOKEN=$$tok \
 	BLACKBOX_TEST_PG_OWNER_DSN="postgres://bb_owner:$$pgpw@127.0.0.1:$(SB_PG_PORT)/blackbox?sslmode=disable" BLACKBOX_TEST_PG_NET_ADDR=$(SB_IT)-pg:5432 \
-	$(GO) test -count=1 -race -timeout 300s -tags vault -v -run TestOpenBaoSecretsBroker ./services/secretsbroker/ $(IT_ARGS); rc=$$?; \
+	$(GO) test -count=1 -race -timeout 600s -tags vault -v -run TestOpenBao $(SB_PKG) $(IT_ARGS); rc=$$?; \
 	docker stop $(SB_IT)-bao $(SB_IT)-pg >/dev/null 2>&1; docker network rm $(SB_IT)-net >/dev/null 2>&1; exit $$rc
+
+# VAULT F1 deployment check: issuer and broker as different OS users. Builds
+# the brokerauth test binary for Linux into bin/ and runs it as root in a
+# throwaway container (the test creates the users and re-executes itself as each).
+brokerauth-two-uid-it:
+	GOOS=linux GOARCH=$$($(GO) env GOARCH) CGO_ENABLED=0 $(GO) test -c -tags twouid -o bin/brokerauth-twouid.test ./services/control/internal/brokerauth
+	@docker create --rm --name $(SB_IT)-twouid --network none --entrypoint /usr/local/bin/brokerauth-twouid.test postgres:18.7-bookworm \
+	  -test.run '^TestTwoUID$$' -test.v $(IT_ARGS) >/dev/null
+	@docker cp bin/brokerauth-twouid.test $(SB_IT)-twouid:/usr/local/bin/brokerauth-twouid.test
+	docker start -a $(SB_IT)-twouid
 
 # ONE end-to-end run of steps 1-13 against real local components (infra/dev/e2e/run.sh).
 # BB_E2E_NAME / BB_E2E_PORT_BASE override names and ports (default bb-x, 571xx).
 e2e:
 	bash infra/dev/e2e/run.sh
 
-# Mutations that the e2e run must catch (infra/dev/e2e/mutation.sh); MUTANTS=E1,E2 runs a subset.
+# Mutations that the e2e run must catch (infra/dev/e2e/mutation.sh); MUTANTS=E1,E4 runs a subset.
 e2e-mutation:
 	bash infra/dev/e2e/mutation.sh
 

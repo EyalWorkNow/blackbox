@@ -536,7 +536,8 @@ func classify(err error) string {
 		return errs.DependencyUnavailable // untrusted or mismatched certificate: never proceed
 	case strings.Contains(s, "unauthenticated"):
 		return errs.AuthRequired
-	case strings.Contains(s, "connection refused"), strings.Contains(s, "unavailable"), strings.Contains(s, "bad gateway"),
+	case errors.Is(err, syscall.ECONNREFUSED), strings.Contains(s, "actively refused"), // Windows: WSAECONNREFUSED
+		strings.Contains(s, "connection refused"), strings.Contains(s, "unavailable"), strings.Contains(s, "bad gateway"),
 		strings.Contains(s, "deadline exceeded"), strings.Contains(s, "no such host"), strings.Contains(s, "eof"):
 		return errs.DependencyUnavailable
 	default:
