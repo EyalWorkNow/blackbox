@@ -30,7 +30,9 @@ type lc struct {
 	*fixture
 	ledgerDB   string
 	ledgerDSN  string // writer credentials
-	ledgerKey  []byte
+	ledgerOwn  string // ledger owner DSN (tests that simulate a skewed ledger clock)
+	ledgerKey  []byte // receipt key (the main DB holds it too)
+	stateKey   []byte // state key: ledger DB + decision process only
 	ledgerID   string
 	ledger     ledger.Store
 	appPool    *pgxpool.Pool
@@ -59,8 +61,8 @@ func setupLifecycle(t *testing.T) *lc {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.ledgerKey = []byte(randHex(32))
-	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, l.ledgerKey), ledger.GrantWriter(ctx, c, writer)); err != nil {
+	l.ledgerKey, l.stateKey = []byte(randHex(32)), []byte(randHex(32))
+	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, l.ledgerKey), ledger.SetStateKey(ctx, c, l.stateKey), ledger.GrantWriter(ctx, c, writer)); err != nil {
 		t.Fatal(err)
 	}
 	c.Close(ctx)
@@ -73,12 +75,13 @@ func setupLifecycle(t *testing.T) *lc {
 	}
 	oc.Release()
 	l.ledgerDSN = withUser(t, f.dsn, l.ledgerDB, writer, wpass, "")
+	l.ledgerOwn = withUser(t, f.dsn, l.ledgerDB, owner, opass, "")
 	lp, err := pgxpool.New(ctx, l.ledgerDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(lp.Close)
-	l.ledger = ledger.Store{Pool: lp, Key: l.ledgerKey}
+	l.ledger = ledger.Store{Pool: lp, Key: l.ledgerKey, StateKey: l.stateKey}
 	if l.ledgerID, err = l.ledger.ID(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -86,9 +89,20 @@ func setupLifecycle(t *testing.T) *lc {
 		t.Fatal(err)
 	}
 	t.Cleanup(l.appPool.Close)
-	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger}
-	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger}
-	l.rec = Reconciler{Owner: f.owner, Sc: f.sc, Ledger: l.ledger, LedgerID: l.ledgerID}
+	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger, DisableAnchor: true}
+	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger, DisableAnchor: true}
+	// The seed inserted one grant per tenant as the owner, after the migrations:
+	// a pending, non-legacy row. Mark it legacy as if it predated 0006
+	// (superuser, triggers off) and adopt it, i.e. ledger its creation (DATA-05).
+	for _, tn := range []tenantRows{f.a, f.b} {
+		var g string
+		l.query(t, tn.id, []any{&g}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, tn.asset)
+		l.markLegacy(t, g)
+		if _, err := l.owner.AdoptGrant(ctx, tn.id, g); err != nil {
+			t.Fatalf("adopt seeded grant: %v", err)
+		}
+	}
+	l.rec = Reconciler{Owner: f.owner, Sc: f.sc, Ledger: l.ledger, LedgerID: l.ledgerID, DisableAnchor: true}
 	l.s3 = newBucket(t)
 	return l
 }
@@ -182,7 +196,9 @@ func (l *lc) newAsset(t *testing.T, tenant tenantRows, n int) (asset string, ver
 		}
 		versions, keys = append(versions, v), append(keys, key)
 	}
-	l.asOwner(t, tenant.id, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, tenant.id, asset, tenant.mem)
+	if _, err := l.app.CreateGrant(ctx, tenant.id, GrantSpec{Asset: asset, Membership: tenant.mem, Actions: []string{"view"}}); err != nil {
+		t.Fatalf("create grant: %v", err)
+	}
 	return
 }
 
@@ -554,7 +570,9 @@ func TestRestoreReconciliation(t *testing.T) {
 	}
 	l.query(t, a.id, []any{&mem2}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, a.id, subj)
 	other, _, _ := l.newAsset(t, a, 1) // never revoked: positive control
-	l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, a.id, other, mem2)
+	if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: other, Membership: mem2, Actions: []string{"view"}}); err != nil {
+		t.Fatal(err)
+	}
 	gone, _, _ := l.newAsset(t, a, 1)
 	purged, pVersions, pKeys := l.newAsset(t, a, 1)
 	hold, _, _ := l.newAsset(t, a, 0)
@@ -651,7 +669,7 @@ func TestRestoreReconciliation(t *testing.T) {
 		return ledger.Store{Pool: p, Key: l.ledgerKey}
 	}
 	down := ledgerAt("no_such_ledger_db")
-	expectClosed("ledger unreachable", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: down, LedgerID: l.ledgerID}, nil)
+	expectClosed("ledger unreachable", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: down, LedgerID: l.ledgerID, DisableAnchor: true}, nil)
 
 	mustExec(t, l.super, fmt.Sprintf(`CREATE DATABASE %s_other OWNER %s`, l.ledgerDB, l.ownerRole))
 	oc, err := pgx.Connect(ctx, withUser(t, l.dsn, l.ledgerDB+"_other", l.ownerRole, l.ownerPass, ""))
@@ -670,7 +688,7 @@ func TestRestoreReconciliation(t *testing.T) {
 		t.Cleanup(p.Close)
 		return p
 	}(), Key: l.ledgerKey}
-	expectClosed("different ledger", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: otherLedger, LedgerID: l.ledgerID}, ErrWrongLedger)
+	expectClosed("different ledger", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: otherLedger, LedgerID: l.ledgerID, DisableAnchor: true}, ErrWrongLedger)
 
 	snapshot(l.ledgerDB, l.ledgerDB+"_tampered")
 	tc, err := pgx.Connect(ctx, onDB(t, l.dsn, l.ledgerDB+"_tampered")) // superuser: can disable triggers
@@ -684,7 +702,7 @@ func TestRestoreReconciliation(t *testing.T) {
 		}
 	}
 	tc.Close(ctx)
-	expectClosed("tampered ledger (superuser edited an entry)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(l.ledgerDB + "_tampered"), LedgerID: l.ledgerID}, ledger.ErrTampered)
+	expectClosed("tampered ledger (superuser edited an entry)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(l.ledgerDB + "_tampered"), LedgerID: l.ledgerID, DisableAnchor: true}, ledger.ErrTampered)
 
 	// ---- reconcile against the authoritative ledger ----
 	rep, err := l.rec.Run(ctx)
@@ -715,17 +733,19 @@ func TestRestoreReconciliation(t *testing.T) {
 	if n := storedVersions(t, l.s3, pKeys[0]); n != 0 {
 		t.Errorf("purged object still stored: %d", n)
 	}
-	// Positive control: a grant created before the backup and never revoked still works.
-	l.asOwner(t, a.id, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, a.id, other, a.mem)
-	if !allowedFor(other, a.mem) {
-		t.Error("unrevoked access must work after reconciliation")
-	}
 	if rep2, err := l.rec.Run(ctx); err != nil || rep2.Entries != 0 {
 		t.Errorf("second reconcile must be a no-op: %+v %v", rep2, err)
 	}
+	// Positive control: a grant created (through the ledger) after reconciliation works.
+	if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: other, Membership: a.mem, Actions: []string{"view"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !allowedFor(other, a.mem) {
+		t.Error("unrevoked access must work after reconciliation")
+	}
 
 	// Ledger restored from an older backup than the database → gap → closed.
-	expectClosed("ledger rolled back (older than the database)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(ledgerAtBackup), LedgerID: l.ledgerID}, ledger.ErrGap)
+	expectClosed("ledger rolled back (older than the database)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(ledgerAtBackup), LedgerID: l.ledgerID, DisableAnchor: true}, ledger.ErrGap)
 	if _, err := l.rec.Run(ctx); err != nil {
 		t.Fatal(err)
 	}

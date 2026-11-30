@@ -23,6 +23,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/audit"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/devtls"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/dpop"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/errs"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/idp"
 	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/profile"
@@ -298,6 +300,9 @@ func newSDK(c cfg, key jwk.Key, tok *oauth2.Token) (*sdk.SDK, error) {
 		sdk.WithInsecurePlaintextConn(),
 		sdk.WithDPoPJWK(key),
 		sdk.WithOAuthAccessTokenSource(oauth2.StaticTokenSource(tok)),
+		// The token source is static; naming the IdP token endpoint stops the SDK from running
+		// OIDC discovery on platform_issuer (the control plane, not reachable from clients).
+		sdk.WithTokenEndpoint(c.tokenEndpoint),
 	)
 }
 
@@ -416,8 +421,8 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		return deny(code)
 	}
 
-	// 3. Key release (KAS rewrap via the BLACKBOX gateway) and authenticated decrypt.
-	plain, code := decrypt(ctx, c, key, tok, f)
+	// 3. Capability + key release (KAS rewrap via the BLACKBOX gateway) and authenticated decrypt.
+	plain, code := decrypt(ctx, c, key, tok, cont, f)
 	if code == errs.AuthRequired && reused {
 		// The server no longer accepts the cached session: log in once and retry.
 		rejected = true
@@ -425,7 +430,7 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 			if _, err := f.Seek(0, io.SeekStart); err != nil {
 				return deny(errs.Internal)
 			}
-			plain, code = decrypt(ctx, c, key, tok, f)
+			plain, code = decrypt(ctx, c, key, tok, cont, f)
 		}
 	}
 	if code != "" {
@@ -440,13 +445,22 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 	return json.NewEncoder(stdout).Encode(res)
 }
 
-// decrypt releases the key through KAS and returns the plaintext, or a contract code.
-func decrypt(ctx context.Context, c cfg, key jwk.Key, tok *oauth2.Token, f io.ReadSeeker) ([]byte, string) {
-	s, err := newSDK(c, key, tok)
+// decrypt obtains the key-release capability and releases the key through KAS, returning the
+// plaintext or a contract code.
+func decrypt(ctx context.Context, c cfg, key jwk.Key, tok *oauth2.Token, cont profile.Container, f io.ReadSeeker) ([]byte, string) {
+	// Key-release capability (ADR-0011): the control plane verifies this user's own token
+	// and DPoP proof for exactly this tenant and asset, then mints a KAS capability bound to
+	// this process's DPoP key. The gateway only relays it.
+	capTok, code := requestCapability(ctx, c.kasURL, cont.Tenant, cont.Asset, key, tok)
+	if code != "" {
+		return nil, code
+	}
+	s, err := newSDK(c, key, capTok)
 	if err != nil {
 		return nil, classify(err)
 	}
 	defer s.Close()
+	// Key release (KAS rewrap via the BLACKBOX gateway) and authenticated decrypt.
 	r, err := s.LoadTDF(f,
 		sdk.WithKasAllowlist(c.kasAllowlist),
 		sdk.WithIgnoreAllowlist(false),
@@ -468,6 +482,43 @@ func decrypt(ctx context.Context, c cfg, key jwk.Key, tok *oauth2.Token, f io.Re
 		return nil, classify(err)
 	}
 	return buf.Bytes(), ""
+}
+
+// requestCapability POSTs {kasURL}/bb/v1/kas-capability/{tenant}/{asset} with the IdP token
+// and a DPoP proof (htu names the asset, ath binds the token). It returns the capability or a
+// contract reason code.
+func requestCapability(ctx context.Context, kasURL, tenant, asset string, key jwk.Key, tok *oauth2.Token) (*oauth2.Token, string) {
+	u := kasURL + "/bb/v1/kas-capability/" + tenant + "/" + asset
+	proof, err := dpop.Proof(key, http.MethodPost, u, tok.AccessToken)
+	if err != nil {
+		return nil, errs.Internal
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
+	if err != nil {
+		return nil, errs.Internal
+	}
+	req.Header.Set("Authorization", "DPoP "+tok.AccessToken)
+	req.Header.Set("DPoP", proof)
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out)
+	switch {
+	case resp.StatusCode == http.StatusOK && out.AccessToken != "":
+		return &oauth2.Token{AccessToken: out.AccessToken, TokenType: "DPoP", Expiry: time.Now().Add(time.Duration(out.ExpiresIn) * time.Second)}, ""
+	case resp.StatusCode == http.StatusUnauthorized:
+		return nil, errs.AuthRequired
+	case resp.StatusCode == http.StatusForbidden:
+		return nil, errs.AccessDenied
+	default:
+		return nil, errs.DependencyUnavailable
+	}
 }
 
 // classify maps SDK/transport errors to contract codes. Unknown errors fail closed.

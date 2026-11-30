@@ -2,11 +2,16 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base32"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -51,9 +56,15 @@ func mapLifecycleErr(err error) error {
 type Lifecycle struct {
 	Sc     Scoper
 	Pool   *pgxpool.Pool
-	Ledger ledger.Store // writer credentials; Key not needed
+	Ledger ledger.Store       // writer credentials; Key not needed (AccessAllowed needs it)
+	Anchor *checkpoint.Anchor // checked on every decision; required unless DisableAnchor
+	Notify func()             // called after every successful ledger append (checkpoint.Writer.Notify)
+	// DisableAnchor runs decisions WITHOUT joint DB+ledger rollback detection
+	// (DATA-04 behaviour). Tests and dev tools only.
+	DisableAnchor bool
 
-	afterAppend func() error // test hook: simulate a failure between ledger append and commit
+	afterAppend   func() error // test hook: simulate a failure between ledger append and commit
+	afterHeadRead func()       // test hook: runs between reading the ledger head and the anchor check
 }
 
 // Op applies one tracked change in its own tenant transaction.
@@ -94,7 +105,13 @@ func (l Lifecycle) opTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, de
 	}
 	e, err := l.Ledger.Append(ctx, tenant, kind, target, detail)
 	if err != nil {
-		return "", false, fmt.Errorf("ledger append: %w", err)
+		// The append may have committed in the ledger even though we got an
+		// error (lost reply). For a creation that is an orphan create entry, so
+		// treat it as appended: the caller abandons the id (review F5).
+		return "", kind == ledger.GrantCreate, fmt.Errorf("ledger append: %w", err)
+	}
+	if l.Notify != nil {
+		l.Notify()
 	}
 	if l.afterAppend != nil {
 		if err := l.afterAppend(); err != nil {
@@ -136,6 +153,8 @@ func (l Lifecycle) SetRetention(ctx context.Context, tenant, asset string, until
 	return l.Op(ctx, tenant, ledger.AssetRetention, asset, micros(until))
 }
 
+// RevokeGrant, ShortenGrant: the grant must exist in the main database. For a
+// grant whose creation outcome is unknown, use AbandonGrant.
 func (l Lifecycle) RevokeGrant(ctx context.Context, tenant, grant string) (string, error) {
 	return l.Op(ctx, tenant, ledger.GrantRevoke, grant, "")
 }
@@ -183,19 +202,230 @@ func (l Lifecycle) DeleteObject(ctx context.Context, tenant, version string, sto
 	return l.Op(ctx, tenant, ledger.ObjectDeleted, version, "")
 }
 
-// AccessAllowed is the decision for the KAS path (POLICY-02 extends it). It
-// allows only if BOTH hold:
-//  1. the main database allows (bb.access_allowed: reconciled, same database,
-//     fresh; active tenant, asset, membership, unrevoked unexpired grant), and
-//  2. the revocation ledger — queried online, nonce-bound and MACed — records
-//     no revocation of that tenant, asset, membership or of every candidate grant.
+// DATA-05: grant creation goes through the ledger like every other tracked
+// change. bb_app cannot INSERT into bb.grants; bb.stage_grant writes a PENDING
+// row and bb.apply_entry('grant.create') makes it effective. The ledger entry's
+// detail is grantDigest of the row's material (tenant, id, target, member,
+// actions, initial expiry, policy), so AccessAllowed can tell a ledgered grant
+// from a row written or edited directly in the database.
+
+// GrantSpec is the material of a new grant. Exactly one of Asset and Room.
+type GrantSpec struct {
+	Asset, Room string    // target: an asset or a room
+	Membership  string    // grantee
+	Actions     []string  // subset of metadata, view, download, share, write
+	ExpiresAt   time.Time // zero: no expiry; otherwise it must be later than the DATABASE clock
+	Policy      string    // optional
+}
+
+// CreateGrant creates a grant in its own tenant transaction and returns its id.
+// The asset (if any) and the membership must be active.
 //
-// (2) is what makes a rolled-back main database harmless: a same-disk
-// snapshot, pg_restore into the same database, a partial restore or a clone
-// can resurrect rows, but not the ledger's entries. Ledger unreachable or
-// answer not authentic → ErrAuthzPending (deny). Not covered: a rollback of
-// the main database AND the ledger together (docs/security/revocation-recovery.md).
+// On ErrOutcomeUnknown (the create entry is in the ledger, the commit is not
+// confirmed) the id is abandoned: a grant.revoke is appended for it, so it can
+// never become effective, even if the row did commit. Create a new grant.
+func (l Lifecycle) CreateGrant(ctx context.Context, tenant string, s GrantSpec) (string, error) {
+	var id string
+	appended := false
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) (err error) {
+		id, appended, err = l.createGrantTx(ctx, tx, tenant, s)
+		return err
+	})
+	if err != nil && appended {
+		return "", l.abandon(ctx, tenant, id, err)
+	}
+	return id, mapLifecycleErr(err)
+}
+
+// CreateGrantTx is CreateGrant inside the caller's transaction, which must be
+// scoped to tenant (Scoper.InTenant). Same rule as OpTx: every check before,
+// nothing fallible after. If the caller's transaction then does not commit,
+// call AbandonGrant with the returned id.
+func (l Lifecycle) CreateGrantTx(ctx context.Context, tx pgx.Tx, tenant string, s GrantSpec) (string, error) {
+	id, appended, err := l.createGrantTx(ctx, tx, tenant, s)
+	if err != nil && appended {
+		return "", l.abandon(ctx, tenant, id, err)
+	}
+	return id, mapLifecycleErr(err)
+}
+
+func (l Lifecycle) createGrantTx(ctx context.Context, tx pgx.Tx, tenant string, s GrantSpec) (id string, appended bool, err error) {
+	var exp *time.Time
+	if !s.ExpiresAt.IsZero() {
+		exp = &s.ExpiresAt
+	}
+	var digest string
+	if err = tx.QueryRow(ctx, `SELECT grant_id::text, digest FROM bb.stage_grant($1, $2, $3, $4, $5, $6)`,
+		nullable(s.Asset), nullable(s.Room), s.Membership, s.Actions, exp, nullable(s.Policy)).Scan(&id, &digest); err != nil {
+		return "", false, err
+	}
+	// The decision recomputes the digest in Go: refuse, before the ledger, a
+	// creation the decision would never recognise (SQL and Go disagree).
+	g, err := scanGrant(tx.QueryRow(ctx, grantCols+` WHERE g.id = $1`, id))
+	if err != nil {
+		return "", false, err
+	}
+	if grantDigest(tenant, g) != digest {
+		return "", false, errors.New("db: SQL and Go grant digests disagree; creation refused")
+	}
+	_, appended, err = l.opTx(ctx, tx, tenant, ledger.GrantCreate, id, digest)
+	return id, appended, err
+}
+
+func nullable(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// AbandonGrant records in the ledger that grant must never become effective: a
+// grant.revoke appended directly, without the database step (the row may not
+// exist). Use it after CreateGrantTx when the caller's transaction did not
+// commit. Reconciliation revokes the row if it exists, else reports a conflict.
+func (l Lifecycle) AbandonGrant(ctx context.Context, tenant, grant string) error {
+	_, err := l.Ledger.Append(ctx, tenant, ledger.GrantRevoke, grant, "")
+	return err
+}
+
+func (l Lifecycle) abandon(ctx context.Context, tenant, id string, cause error) error {
+	if err := l.AbandonGrant(context.WithoutCancel(ctx), tenant, id); err != nil {
+		return fmt.Errorf("%w: %v; abandoning grant %s FAILED (%v): its create entry stays in the ledger", ErrOutcomeUnknown, cause, id, err)
+	}
+	return fmt.Errorf("%w: %v; grant %s abandoned (revocation recorded in the ledger)", ErrOutcomeUnknown, cause, id)
+}
+
+// AdoptGrant ledgers (grant.adopt) a LEGACY row: one listed in
+// bb.grant_legacy_ids, which migration 0006 filled once with the rows that
+// existed then. The database refuses any other row, a closed adoption window
+// (CloseAdoption), and a legacy row whose tenant, membership or asset is not
+// active or whose expiry passed. Owner-side SQL must create grants with
+// bb.stage_grant + CreateGrantTx in one transaction instead. It trusts the
+// legacy row as it is now: run it at upgrade, then CloseAdoption.
+//
+// Idempotent across an ambiguous failure: if the ledger already holds an
+// adoption of this row with the same digest (an earlier attempt whose commit
+// was lost), that entry is applied instead of appending a second one.
+func (l Lifecycle) AdoptGrant(ctx context.Context, tenant, grant string) (string, error) {
+	var res string
+	appended := false
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		g, err := scanGrant(tx.QueryRow(ctx, grantCols+` WHERE g.id = $1`, grant))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		d := grantDigest(tenant, g)
+		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, ledger.GrantAdopt, grant, d).Scan(&res); err != nil {
+			return err // locks the row: concurrent adoptions serialize here
+		}
+		prior, err := l.Ledger.Find(ctx, tenant, ledger.GrantAdopt, grant)
+		if err != nil {
+			return fmt.Errorf("ledger: %w", err)
+		}
+		var e ledger.Entry
+		switch {
+		case len(prior) > 1:
+			return errors.New("db: several adoption entries for this grant; it can never be effective")
+		case len(prior) == 1 && prior[0].Detail != d:
+			return errors.New("db: the recorded adoption has other material; the row changed")
+		case len(prior) == 1:
+			e = prior[0] // an earlier attempt's entry: apply it, never append a second one
+		default:
+			if e, err = l.Ledger.Append(ctx, tenant, ledger.GrantAdopt, grant, d); err != nil {
+				return fmt.Errorf("ledger append: %w", err)
+			}
+			appended = true
+			if l.afterAppend != nil {
+				if err := l.afterAppend(); err != nil {
+					return err
+				}
+			}
+		}
+		return tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`, e.Seq, ledger.GrantAdopt, grant, d, e.At, e.MAC).Scan(new(string))
+	})
+	if err != nil && appended {
+		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
+	}
+	return res, mapLifecycleErr(err)
+}
+
+// CloseAdoption permanently ends grant.adopt for tenant (owner pool only). It
+// is a ledger entry: adoptions recorded after it never authorize, whatever the
+// main database says.
+func (l Lifecycle) CloseAdoption(ctx context.Context, tenant string) (string, error) {
+	return l.Op(ctx, tenant, ledger.AdoptionClose, tenant, "")
+}
+
+type grantRow struct {
+	ID, Asset, Room, Membership, Policy string
+	Issuer, Subject                     string // the grantee's resolved identity
+	Actions                             []string
+	Expires                             *time.Time // initial expiry (expires_at_initial)
+}
+
+// grantCols reads a grant and its grantee's identity (rows without a visible
+// membership drop out).
+const grantCols = `SELECT g.id::text, coalesce(g.asset_id::text, ''), coalesce(g.room_id::text, ''), g.membership_id::text,
+	g.actions, g.expires_at_initial, coalesce(g.policy_id::text, ''), i.issuer, i.subject
+	FROM bb.grants g CROSS JOIN LATERAL bb.grantee(g.membership_id) i`
+
+func scanGrant(r pgx.Row) (g grantRow, err error) {
+	err = r.Scan(&g.ID, &g.Asset, &g.Room, &g.Membership, &g.Actions, &g.Expires, &g.Policy, &g.Issuer, &g.Subject)
+	return
+}
+
+// grantDigest is the detail of a grant.create entry: SHA-256 over the canonical
+// material, truncated to 160 bits, base32 lower case without padding (32 chars,
+// within the ledger's detail alphabet). Must equal bb.grant_digest (SQL).
+func grantDigest(tenant string, g grantRow) string {
+	acts := slices.Clone(g.Actions)
+	slices.Sort(acts)
+	acts = slices.Compact(acts)
+	exp := ""
+	if g.Expires != nil {
+		exp = strconv.FormatInt(g.Expires.UnixMicro(), 10)
+	}
+	framed := func(s string) string { return strconv.Itoa(len(s)) + ":" + s } // issuer/subject are free text
+	h := sha256.Sum256([]byte(strings.Join([]string{"grant.v2", tenant, g.ID, g.Asset, g.Room, g.Membership,
+		framed(g.Issuer), framed(g.Subject), strings.Join(acts, ","), exp, g.Policy}, "|")))
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h[:20]))
+}
+
+// AccessAllowed is the decision (POLICY-02 extends it), with the grantee
+// identity as the main database reports it. It allows only if BOTH hold:
+//  1. the main database allows (bb.access_allowed: reconciled, same database,
+//     fresh; active tenant, asset, membership, created unrevoked unexpired grant), and
+//  2. the revocation ledger — queried online, nonce-bound and MACed — records
+//     the creation of a candidate grant with exactly its current material, and
+//     no revocation of that tenant, asset, membership or grant (DATA-05).
+//
+// (2) is what makes a rolled-back or edited main database harmless: a restore
+// or a DBA can resurrect or forge rows, but not the ledger's entries. Expiry is
+// judged by the later of the database and host clocks. Ledger unreachable or answer not authentic
+// → ErrAuthzPending (deny). A rollback of the main database AND the ledger
+// together is caught only with the Anchor, and only back to before its newest
+// checkpoint (docs/security/rollback-resistance.md).
+//
+// NOT FOR KEY RELEASE: AccessAllowed binds the grantee identity the main
+// database reports for the membership. A key-release path that holds the
+// verified token must call AccessAllowedAs.
 func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership, action string) (bool, error) {
+	return l.accessAllowed(ctx, tenant, asset, membership, action, nil)
+}
+
+// AccessAllowedAs is AccessAllowed for a caller that holds the AUTHENTICATED
+// identity (issuer, subject from a verified token): the grant digest is
+// computed with that identity instead of the one the database reports for the
+// membership, so a membership re-pointed or a subject edited in the database
+// never serves another person.
+func (l Lifecycle) AccessAllowedAs(ctx context.Context, tenant, issuer, subject, asset, membership, action string) (bool, error) {
+	return l.accessAllowed(ctx, tenant, asset, membership, action, &[2]string{issuer, subject})
+}
+
+func (l Lifecycle) accessAllowed(ctx context.Context, tenant, asset, membership, action string, as *[2]string) (bool, error) {
 	// Facts are matched by string: only the canonical lowercase form is accepted
 	// (PostgreSQL would also accept upper-case, braced or hyphen-less ids, which
 	// would silently never match the ledger's canonical ids).
@@ -205,34 +435,93 @@ func (l Lifecycle) AccessAllowed(ctx context.Context, tenant, asset, membership,
 		}
 	}
 	var dbOK bool
-	var grants []string
+	var cands []grantCandidate
 	var dbNow time.Time
 	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3), now()`, asset, membership, action).Scan(&dbOK, &dbNow); err != nil || !dbOK {
+		// Every name below is schema-qualified, and the search path is pinned
+		// anyway: a role-level search_path cannot shadow now() or operators.
+		if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true)`); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT id::text FROM bb.grants WHERE asset_id = $1 AND membership_id = $2
-			AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND $3 = ANY (actions)`, asset, membership, action)
-		if err == nil {
-			grants, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		if err := tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3), pg_catalog.now()`, asset, membership, action).Scan(&dbOK, &dbNow); err != nil || !dbOK {
+			return err
+		}
+		rows, err := tx.Query(ctx, grantCols+` WHERE g.asset_id = $1 AND g.membership_id = $2 AND g.created_seq IS NOT NULL
+			AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > pg_catalog.now()) AND $3 = ANY (g.actions)`, asset, membership, action)
+		if err != nil {
+			return err
+		}
+		gs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (grantRow, error) { return scanGrant(r) })
+		for _, g := range gs {
+			// The digest covers what the row says; check the row says what is being decided.
+			if g.Asset != asset || g.Membership != membership || !slices.Contains(g.Actions, action) {
+				continue
+			}
+			if as != nil {
+				g.Issuer, g.Subject = as[0], as[1]
+			}
+			c := grantCandidate{ID: g.ID, Digest: grantDigest(tenant, g)}
+			if g.Expires != nil {
+				c.Expiry = g.Expires.UnixMicro()
+			}
+			cands = append(cands, c)
 		}
 		return err
 	})
 	if err != nil || !dbOK {
 		return false, mapLifecycleErr(err)
 	}
-	_, facts, err := l.Ledger.TargetState(ctx, append([]string{tenant, asset, membership}, grants...))
+	// The anchor snapshot is taken BEFORE the ledger head is read: a checkpoint
+	// written in between can then never be newer than that head.
+	var snap checkpoint.Snapshot
+	if !l.DisableAnchor {
+		if l.Anchor == nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, errNoAnchor)
+		}
+		if snap, err = l.Anchor.Snapshot(ctx); err != nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
+	}
+	targets := []string{tenant, asset, membership}
+	for _, c := range cands {
+		targets = append(targets, c.ID)
+	}
+	head, facts, err := l.Ledger.TargetState(ctx, targets)
 	if err != nil {
 		return false, fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
 	}
-	return ledgerPermits(facts, tenant, asset, membership, grants, dbNow), nil // the DB clock, same as its own expiry check
+	if l.afterHeadRead != nil {
+		l.afterHeadRead()
+	}
+	if !l.DisableAnchor {
+		if err := snap.Verify(head, targets, facts); err != nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
+	}
+	// Expired by EITHER clock denies: the later of the host and DB clocks. A
+	// DBA cannot keep a grant alive by setting the DB clock back, nor a skewed
+	// host by being behind. Cost: a host clock running ahead denies early.
+	now := dbNow
+	if h := hostClock(); h.After(now) {
+		now = h
+	}
+	return ledgerPermits(facts, tenant, asset, membership, cands, now), nil
+}
+
+// grantCandidate is a grant row the main database offers for a decision.
+type grantCandidate struct {
+	ID, Digest string // Digest: grantDigest of the row as read now
+	Expiry     int64  // initial expiry from the row (covered by Digest), unix µs; 0 = none
 }
 
 // ledgerPermits evaluates the ledger's facts (in seq order) for one decision.
 // Anything unexpected denies.
-func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants []string, now time.Time) bool {
+func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants []grantCandidate, now time.Time) bool {
 	revoked := map[string]bool{}
 	expiry := map[string]int64{}
+	created := map[string][]string{} // grant → details (digests) of its create/adopt entries
+	lateAdopt := map[string]bool{}   // adopted after the tenant closed adoption
+	adoptionClosed := false
 	assetGone, purged, offboarded, removed := false, false, false, false
 	member := ""
 	for _, f := range facts {
@@ -257,6 +546,13 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 				member = f.Detail
 				removed = removed || f.Detail == "removed" // permanent, whatever follows
 			}
+		case ledger.GrantCreate:
+			created[f.TargetID] = append(created[f.TargetID], f.Detail)
+		case ledger.GrantAdopt:
+			created[f.TargetID] = append(created[f.TargetID], f.Detail)
+			lateAdopt[f.TargetID] = lateAdopt[f.TargetID] || adoptionClosed
+		case ledger.AdoptionClose:
+			adoptionClosed = adoptionClosed || f.TargetID == tenant
 		case ledger.GrantRevoke:
 			revoked[f.TargetID] = true
 		case ledger.GrantExpiry:
@@ -277,7 +573,16 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 		return false
 	}
 	for _, g := range grants {
-		if e, ok := expiry[g]; !revoked[g] && (!ok || e > now.UnixMicro()) {
+		// Exactly one create entry, for exactly this material: a row inserted or
+		// edited outside the ledger, or a duplicated creation, never authorizes.
+		if c := created[g.ID]; len(c) != 1 || c[0] != g.Digest || revoked[g.ID] || lateAdopt[g.ID] {
+			continue
+		}
+		e, ok := expiry[g.ID]
+		if g.Expiry != 0 && (!ok || g.Expiry < e) {
+			e, ok = g.Expiry, true
+		}
+		if !ok || e > now.UnixMicro() {
 			return true
 		}
 	}

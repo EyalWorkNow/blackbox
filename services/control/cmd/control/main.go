@@ -19,14 +19,53 @@ import (
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if len(os.Args) == 2 {
+		ctx := context.Background()
+		var err error
+		switch os.Args[1] {
+		case "migrate":
+			if err = migrate(ctx, os.LookupEnv); err == nil {
+				log.Info("migrations applied, runtime grants refreshed")
+			}
+		case "ledger-init":
+			var id string
+			if id, err = ledgerInit(ctx, os.LookupEnv); err == nil {
+				log.Info("ledger ready", "ledger_id", id)
+			}
+		case "reconcile":
+			sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			err = reconcileLoop(sctx, os.LookupEnv, log)
+			stop()
+			if errors.Is(err, context.Canceled) {
+				err = nil
+			}
+		default:
+			err = errors.New("unknown command (migrate | ledger-init | reconcile)")
+		}
+		if err != nil {
+			log.Error(os.Args[1]+" failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	cfg, err := config.Load(os.LookupEnv)
 	if err != nil {
 		log.Error("invalid configuration", "err", err)
 		os.Exit(2)
 	}
+	var extra []func(*http.ServeMux)
+	if cfg.DataPool != nil {
+		svc, closeFn, err := dataPool(context.Background(), cfg, log)
+		if err != nil {
+			log.Error("data pool unavailable", "err", err)
+			os.Exit(2)
+		}
+		defer closeFn()
+		extra = append(extra, svc.Register)
+	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           Routes(log),
+		Handler:           Routes(log, extra...),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -56,12 +95,15 @@ func main() {
 // Routes is the full public surface. Anything not registered exactly is NOT_FOUND
 // in the standard error shape: no ServeMux redirects, no 405 (avoids route
 // enumeration; revisit when CORS preflight is needed), no default HTML.
-func Routes(log *slog.Logger) http.Handler {
+func Routes(log *slog.Logger, extra ...func(*http.ServeMux)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+	for _, register := range extra {
+		register(mux)
+	}
 	return guard(mux, log)
 }
 

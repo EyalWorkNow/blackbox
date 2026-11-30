@@ -266,7 +266,7 @@ func TestTenantIsolation(t *testing.T) {
 				t.Errorf("%s: app role has DELETE", name)
 			}
 			switch name {
-			case "subjects", "scope_key", "authz_state", "ledger_key", "ledger_applied":
+			case "subjects", "scope_key", "authz_state", "ledger_key", "ledger_applied", "grant_legacy_ids":
 				if sel {
 					t.Errorf("%s: app role can SELECT", name)
 				}
@@ -277,8 +277,8 @@ func TestTenantIsolation(t *testing.T) {
 				}
 			}
 		}
-		if seen != len(tenantTables)+8 {
-			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+8, seen)
+		if seen != len(tenantTables)+9 {
+			t.Fatalf("expected %d tables in schema bb, found %d (new table needs RLS review)", len(tenantTables)+9, seen)
 		}
 	})
 
@@ -363,8 +363,11 @@ func TestTenantIsolation(t *testing.T) {
 			{"insert row labelled B", `INSERT INTO bb.workspaces(tenant_id,name) VALUES($1,'x')`, []any{f.b.id}, []string{"42501"}},
 			{"A asset in B workspace", `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id) VALUES($1,$2,$3)`, []any{f.a.id, f.b.ws, f.a.mem}, []string{"23503"}},
 			{"A version of B asset", `INSERT INTO bb.asset_versions(tenant_id,asset_id,seq,object_key,sha256,size_bytes,scan_state) VALUES($1,$2,9,$3,decode(repeat('00',32),'hex'),0,'opaque_unscanned')`, []any{f.a.id, f.b.asset, randHex(32)}, []string{"23503", "42501"}}, // FK, or scan guard: B's workspace invisible
-			{"A grant to B member", `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.a.asset, f.b.mem}, []string{"23503"}},
-			{"A grant on B room", `INSERT INTO bb.grants(tenant_id,room_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.b.room, f.a.mem}, []string{"23503"}},
+			// DATA-05: grants are created only via bb.stage_grant (+ ledger); direct INSERT is not a privilege of the app.
+			{"direct grant insert", `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}')`, []any{f.a.id, f.a.asset, f.a.mem}, []string{"42501"}},
+			{"A grant to B member", `SELECT bb.stage_grant($1,NULL,$2,'{view}',NULL,NULL)`, []any{f.a.asset, f.b.mem}, []string{"BB404"}},
+			{"A grant on B asset", `SELECT bb.stage_grant($1,NULL,$2,'{view}',NULL,NULL)`, []any{f.b.asset, f.a.mem}, []string{"BB404"}},
+			{"A grant on B room", `SELECT bb.stage_grant(NULL,$1,$2,'{view}',NULL,NULL)`, []any{f.b.room, f.a.mem}, []string{"23503"}},
 			{"relabel own row to B", `UPDATE bb.assets SET tenant_id=$1, version=version+1 WHERE id=$2`, []any{f.b.id, f.a.asset}, []string{"42501"}},
 			{"create tenant", `INSERT INTO bb.tenants(id,slug,product) VALUES(gen_random_uuid(),'rogue','enterprise')`, nil, []string{"42501"}},
 			{"change own tenant", `UPDATE bb.tenants SET product='enterprise'`, nil, []string{"42501"}},
@@ -408,6 +411,28 @@ func TestTenantIsolation(t *testing.T) {
 		_ = f.app.QueryRow(ctx, `SELECT bb.resolve_subject('https://idp.test','new-user')`).Scan(&id2)
 		if id1 == "" || id1 != id2 {
 			t.Fatalf("resolve_subject not stable: %q %q", id1, id2)
+		}
+	})
+
+	t.Run("lookup_subject is read-only: unknown subjects are never created (TDF-GW)", func(t *testing.T) {
+		count := func() (n int) {
+			if err := f.owner.QueryRow(ctx, `SELECT count(*) FROM bb.subjects`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		before := count()
+		var id *string
+		if err := f.app.QueryRow(ctx, `SELECT bb.lookup_subject('https://idp.test','never-seen-by-the-idp')::text`).Scan(&id); err != nil || id != nil {
+			t.Fatalf("lookup of an unknown subject: id=%v err=%v", id, err)
+		}
+		if after := count(); after != before {
+			t.Fatalf("lookup_subject created rows: %d -> %d", before, after)
+		}
+		var known, want string
+		_ = f.app.QueryRow(ctx, `SELECT bb.resolve_subject('https://idp.test','new-user')::text`).Scan(&want)
+		if err := f.app.QueryRow(ctx, `SELECT bb.lookup_subject('https://idp.test','new-user')::text`).Scan(&known); err != nil || known != want {
+			t.Fatalf("lookup of a known subject: %q want %q err=%v", known, want, err)
 		}
 	})
 

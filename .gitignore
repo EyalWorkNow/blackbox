@@ -12,3 +12,8 @@ node_modules/
 target/
 .DS_Store
 coverage.out
+
+# Go build outputs: build with -o into bin/ (ignored) or a scratch directory
+services/control/cmd/control/control
+*.test
+/services/control/cmd/*/bbkasdecide
