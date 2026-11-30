@@ -196,7 +196,7 @@ export const api = {
   approve: (answer: string) => call<Answer>(`/v1/answers/${answer}/approve`, { method: "POST" }),
   health: () => call<{ status: string }>("/v1/healthz"),
   overview: () => call<SecurityOverview>("/v1/security/overview"),
-  devices: () => call<{ items: Device[] }>("/v1/devices"),
+  devices: (after?: string) => call<{ items: Device[]; next_after?: string }>(`/v1/devices${after ? `?after=${after}` : ""}`),
   policies: () => call<{ items: { id: string; name: string; version: number }[] }>("/v1/policies"),
   kill: (subject: string) => call<{ killed: boolean }>("/v1/security/kill", { body: subject ? { subject } : {} }),
   agentAudit: () => call<AgentAudit>("/v1/security/agent-audit"),

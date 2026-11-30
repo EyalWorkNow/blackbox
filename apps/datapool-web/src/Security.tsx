@@ -40,7 +40,13 @@ function Health() {
           <dd>{o.authz_ready ? <Badge tone="ok">reconciled with the revocation ledger</Badge> : <Badge tone="bad">not reconciled — requests fail closed</Badge>}</dd>
           <dt>Rollback anchor</dt>
           <dd>
-            <Badge tone="warn">not wired in this deployment</Badge>
+            {o.rollback_anchor === "ok" ? (
+              <Badge tone="ok">verified checkpoint</Badge>
+            ) : o.rollback_anchor === "disabled-dev-only" || o.rollback_anchor === "not_configured" ? (
+              <Badge tone="warn">{o.rollback_anchor === "disabled-dev-only" ? "disabled (development only)" : "not configured"}</Badge>
+            ) : (
+              <Badge tone="bad">{o.rollback_anchor} — decisions deny</Badge>
+            )}
           </dd>
           <dt>Company</dt>
           <dd>
@@ -67,7 +73,8 @@ function Health() {
 }
 
 function Devices() {
-  const list = useLoad(() => api.devices(), []);
+  const [after, setAfter] = useState<string | undefined>(undefined);
+  const list = useLoad(() => api.devices(after), [after]);
   return (
     <Section title="Devices">
       <p className="muted">Devices are enrolled from the desktop application. The state shown is the effective one (database and revocation ledger agree).</p>
@@ -86,6 +93,13 @@ function Devices() {
           ]}
         />
       )}
+      {list.data?.next_after && (
+        <p className="muted">
+          The list is truncated: more devices may exist.{" "}
+          <Button onClick={() => setAfter(list.data!.next_after)}>Show next page</Button>
+        </p>
+      )}
+      {after && <Button onClick={() => setAfter(undefined)}>Back to the first page</Button>}
       <NotAvailable
         what="Approving, suspending or revoking a device here"
         why="Device state changes go through the device authority only (BLACKBOX admin tool: mutually authenticated admin client plus your sign-in), which binds the approval to the person and key."

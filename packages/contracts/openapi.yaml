@@ -756,7 +756,7 @@ paths:
                       kill_switch: { type: boolean }
                       audit_chain: { type: boolean }
                   checked_at: { type: string, format: date-time }
-                  rollback_anchor: { type: string, enum: [not_wired] }
+                  rollback_anchor: { type: string, enum: [ok, stale, denied, disabled-dev-only, not_configured], description: "Rollback anchor (ADR-0010) as the API's decisions see it; stale/denied mean decisions deny." }
         default:
           $ref: "#/components/responses/Error"
   /devices:
@@ -764,6 +764,7 @@ paths:
       operationId: listDevices
       summary: "Devices of the tenant with their EFFECTIVE state (row and revocation ledger agree; Lifecycle.ListDevices), read only (owner/admin). State changes: the device authority (bbkasdecide /v1/admin/devices/...), not this API."
       parameters:
+        - { name: after, in: query, schema: { type: string, format: uuid }, description: "Continue after this device id (next_after of the previous page)." }
         - $ref: "#/components/parameters/Tenant"
       responses:
         "200":
@@ -776,6 +777,7 @@ paths:
                 required: [items]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Device" } }
+                  next_after: { type: string, format: uuid, description: "Present when the page is full: more devices may exist (the list is truncated)." }
         default:
           $ref: "#/components/responses/Error"
   /policies:

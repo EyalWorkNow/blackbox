@@ -62,9 +62,11 @@ type Service struct {
 	Sup *SupervisorAccess
 	// DPoP: when set, every request needs a DPoP-bound token and a valid proof
 	// (RFC 9449); nil accepts bearer tokens (the API's earlier behaviour).
-	DPoP   *DPoP
-	Life   db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
-	StepUp auth.StepUp  // required for invitation redemption (must be Valid)
+	DPoP *DPoP
+	// DevicePage: devices per GET /v1/devices page (0 = db.MaxDevicePage).
+	DevicePage int
+	Life       db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
+	StepUp     auth.StepUp  // required for invitation redemption (must be Valid)
 	// ActionStepUp: required (via requireStepUp) for destructive or
 	// privilege-granting actions; a shorter max age than StepUp. Zero = StepUp.
 	ActionStepUp auth.StepUp
