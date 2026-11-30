@@ -183,6 +183,19 @@ make exit=0
 ```
 `make lint` clean, `make test` (race) ok. The enterprise demo was NOT re-run after the review fixes (last clean pass: e25c8b5); the dev compose values satisfy the new rules (prefix `ledger/<id>/`, INTERVAL 10 s < MAX_AGE/2 = 30 s).
 
+## 5d. Re-review of f7e6bd7 (orchestrator) and fixes
+No new fail-open; M2, L1, L2, L4, L5 confirmed fixed. Remaining items:
+
+| # | Finding | Fix | Mutation |
+|---|---|---|---|
+| N1 | no ceiling for TIMEOUT / WATCH | outside dev/test `TIMEOUT` ≤ `MAX_AGE`/4; `WATCH` ≤ `INTERVAL` everywhere | MW18, MW19 KILLED |
+| N2 | a FIFO at a secret path could hang start-up | open with `O_NOFOLLOW\|O_NONBLOCK`, then refuse non-regular files | MW22 KILLED (`open of a FIFO hung`) |
+| N3 | Kubernetes projected Secret volumes | not followed/accepted; supported pattern documented: init container copies into an in-memory `emptyDir` as the service user, mode 0600 (runbook §1a) | doc only |
+| N4 | bootstrap allowed one ledger per bucket | refuse only if the exact target prefix holds any object, or checkpoint-named objects (`^[0-9]{20}$`) of THIS ledger exist under any `<base>/<LEDGER_ID>/`; other ledgers and unrelated objects may share bucket and base | IM7 KILLED (message changes: the other check still refuses), IM8 KILLED (`want "exist under another prefix", got <nil>`), IM9 (over-broad check) KILLED: first bootstrap next to another ledger's chain fails |
+| N5 | bootstrap's list rights | documented: bucket-wide `s3:ListBucketVersions` for a separate short-lived bootstrap identity; runtime writer keeps prefix-scoped rights | doc only |
+| N6 | fixed write timeout | `…_ANCHOR_WRITE_TIMEOUT` (default 30 s) < `MAX_AGE`, production ≤ `MAX_AGE`/2; runbook explains the O(ledger entries) `VerifyPrefix` cost | MW20 KILLED |
+| M3 | ledger id format | `…_LEDGER_ID` must be a canonical lowercase UUID | MW21 KILLED |
+
 ## 6. Open findings and limitations
 - **LOCAL only.** RustFS and the DEV signer are run by the same person who could roll back the databases; the dev stacks prove code behaviour, not operator separation (rollback-resistance.md §5–6).
 - **Dev stacks share one WORM credential** (RustFS root) between writer and readers, and the DEV seed sits in an env var. Production needs separate Put/Get/List vs Get/List identities and a non-exportable KMS key.
