@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -73,4 +74,27 @@ func (s S3) versions(ctx context.Context, key string) (ids []types.ObjectIdentif
 		}
 	}
 	return ids, nil
+}
+
+// Objects stores and serves opaque objects (protected-upload ciphertext) in one
+// bucket. Keys are chosen by the caller (tenant-namespaced).
+type Objects struct {
+	Client *s3.Client
+	Bucket string
+}
+
+// Put stores size bytes from body under key (overwrites an unpublished upload).
+func (o Objects) Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
+	_, err := o.Client.PutObject(ctx, &s3.PutObjectInput{Bucket: &o.Bucket, Key: &key, Body: body, ContentLength: aws.Int64(size),
+		ContentType: aws.String(contentType)})
+	return err
+}
+
+// Get opens the object for reading; the caller closes it.
+func (o Objects) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	out, err := o.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: &o.Bucket, Key: &key})
+	if err != nil {
+		return nil, 0, err
+	}
+	return out.Body, aws.ToInt64(out.ContentLength), nil
 }
