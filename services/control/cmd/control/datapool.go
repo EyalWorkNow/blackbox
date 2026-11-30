@@ -164,7 +164,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		}
 		up = &pool.UploadConfig{Objects: storage.Objects{Client: s3.New(o), Bucket: d.ObjectStoreBucket}, MaxBytes: d.UploadMaxBytes, KASURLs: d.TDFKASURLs,
 			Clients: d.UploadClients, TempDir: d.UploadTempDir}
-		if err := pool.PrepareTempDir(d.UploadTempDir); err != nil {
+		if up.TempDir, err = pool.PrepareTempDir(d.UploadTempDir); err != nil {
 			return nil, nil, err
 		}
 	}

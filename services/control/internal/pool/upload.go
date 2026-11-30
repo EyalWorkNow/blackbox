@@ -86,20 +86,29 @@ func (u *UploadConfig) acquireDownload(tenant string) (func(), bool) {
 	}, true
 }
 
-// PrepareTempDir checks BLACKBOX_UPLOAD_TMP_DIR (when set: an existing
-// directory, mode 0700: not group/world accessible) and removes the spool
-// files a previous run left behind. One directory per control process.
-func PrepareTempDir(dir string) error {
-	if dir != "" {
-		fi, err := os.Stat(dir)
-		if err != nil {
-			return fmt.Errorf("BLACKBOX_UPLOAD_TMP_DIR: %w", err)
-		}
-		if !fi.IsDir() || fi.Mode().Perm()&0o077 != 0 {
-			return errors.New("BLACKBOX_UPLOAD_TMP_DIR must be a directory with mode 0700")
-		}
-	} else {
-		dir = os.TempDir()
+// ExtendTransferDeadlines sets the connection's read AND write deadlines for
+// the whole of one large transfer (the server's own timeouts are short); an
+// error means the writer cannot reach the connection.
+func ExtendTransferDeadlines(w http.ResponseWriter, d time.Duration) error {
+	rc, until := http.NewResponseController(w), time.Now().Add(d)
+	return errors.Join(rc.SetReadDeadline(until), rc.SetWriteDeadline(until))
+}
+
+// PrepareTempDir returns the spool directory. Configured
+// (BLACKBOX_UPLOAD_TMP_DIR): it must exist, be a directory with mode 0700, and
+// the spool files a previous run left in it are removed (one directory per
+// control process). Not configured: a fresh private 0700 directory under the
+// OS temp dir (never swept: it is new).
+func PrepareTempDir(dir string) (string, error) {
+	if dir == "" {
+		return os.MkdirTemp("", "bb-control-spool-")
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("BLACKBOX_UPLOAD_TMP_DIR: %w", err)
+	}
+	if !fi.IsDir() || fi.Mode().Perm()&0o077 != 0 {
+		return "", errors.New("BLACKBOX_UPLOAD_TMP_DIR must be a directory with mode 0700")
 	}
 	for _, pat := range []string{"bb-upload-*", "bb-download-*"} {
 		old, _ := filepath.Glob(filepath.Join(dir, pat))
@@ -107,7 +116,7 @@ func PrepareTempDir(dir string) error {
 			_ = os.Remove(f)
 		}
 	}
-	return nil
+	return dir, nil
 }
 
 // DefaultUploadMaxBytes matches the desktop client's download cap.
@@ -334,8 +343,8 @@ func (u *uploadPhase) claim(ctx context.Context, tx pgx.Tx, a actor, r *http.Req
 }
 
 func (u *uploadPhase) spool(w http.ResponseWriter, r *http.Request) (*http.Request, func(), error) {
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(u.cfg.transfer())); err != nil {
-		return nil, nil, err // the server's 30 s ReadTimeout would cut the transfer: refuse instead
+	if err := ExtendTransferDeadlines(w, u.cfg.transfer()); err != nil {
+		return nil, nil, err // the server's 30 s Read/WriteTimeout would cut the transfer: refuse instead
 	}
 	f, err := os.CreateTemp(u.cfg.TempDir, "bb-upload-*")
 	if err != nil {
@@ -611,7 +620,7 @@ func (s *Service) downloadContent(ctx context.Context, tx pgx.Tx, a actor, w htt
 	key, tenant := objectPath(a.TenantID, objectKey), a.TenantID
 	a.fx.after = func(w http.ResponseWriter) {
 		defer release()
-		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(cfg.transfer())); err != nil {
+		if err := ExtendTransferDeadlines(w, cfg.transfer()); err != nil {
 			s.Log.Error("protected download: write deadline not supported", "correlation_id", a.Corr, "err", err)
 			panic(http.ErrAbortHandler)
 		}

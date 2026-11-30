@@ -66,6 +66,8 @@ P8 single use not enforced: SURVIVED — the database refuses a second publicati
 
 Mutations: H1–H11 KILLED (H8 per-admin sub-cap, H9 step-up re-judged at publish, H10 guest catalog decision incl. a DBA-rewound revocation, H11 claim-phase denial audit).
 
+Round 3 (@c9752fc): the transfer helper `pool.ExtendTransferDeadlines` sets the READ and WRITE deadline for the whole PUT/download (the server's 30 s WriteTimeout no longer kills a long upload's response); `TestDeadlineExtensionThroughOpsCount` runs it behind `ops.Count` over TLS with HTTP/1.1 and HTTP/2, body slower than both server timeouts (fails with only the read deadline: "bad record MAC"). Without `BLACKBOX_UPLOAD_TMP_DIR` each process spools into its own new 0700 directory (the shared OS temp dir is never swept). Member listings carry `can_open` (the download decision per item; metadata-only grants → false). A rejected upload body (truncated, too long, timeout, hash mismatch) is audited (deny, INVALID_REQUEST). Mutations H12, H13.
+
 **Purge in a running deployment: NOT_IMPLEMENTED.** The stored key equals `bb.purge_target` and `Lifecycle.DeleteObject` deletes it (tested), but no storage worker in the running services calls `DeleteObject` yet: a purged asset's ciphertext stays in the bucket until that worker exists (tracked in `docs/work/status.md`).
 
 ## Desktop helper against the real server (PR #37 merged into this branch)
