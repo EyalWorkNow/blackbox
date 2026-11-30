@@ -18,7 +18,7 @@ D = "services/control/internal/pool/dpop.go"
 UP = "services/control/internal/pool/upload.go"
 CAT = "services/control/internal/pool/catalog.go"
 SV = "services/control/internal/pool/service.go"
-UT = ["-tags", "integration", "-run", "TestPoolProtectedUpload|TestPoolUploadPurge|TestPoolUploadRecheck"]
+UT = ["-tags", "integration", "-run", "TestPoolProtectedUpload|TestPoolUploadPurge|TestPoolUploadRecheck|TestPoolUploadStepUp"]
 M = "services/control/internal/db/migrations/0202_sup_tenant_roles.sql"
 DT = ["-tags", "integration", "-run", "TestPoolDPoP"]
 MUT = [
@@ -55,7 +55,7 @@ MUT = [
     ("H6 stored key differs from bb.purge_target", UP, "func objectPath(tenant, key string) string { return tenant + \"/\" + key }", "func objectPath(tenant, key string) string { return \"t/\" + tenant + \"/\" + key + \".blackbox\" }", [C] + UT),
     ("H7 open reservations not capped", UP, "\tif open >= maxOpen {", "\tif false {", [C] + UT),
     ("H8 one admin may take every upload slot", UP, "busy >= limit || mine >= max(1, limit/2)", "busy >= limit", [C] + UT),
-    ("H9 publish does not re-check the actor", UP, "\t// Re-checked at publish time (the claim may be minutes old): the CURRENT\n\t// role, the desktop client and a step-up that is still fresh.\n\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}", "\tif false {\n\t}", [C] + UT),
+    ("H9 step-up freshness not re-judged at publish", SV, "\t\t\tstrong = s.actionStepUp().Satisfied(p, time.Now())\n", "", [C] + UT),
     ("H10 guest catalog without the access decision", CAT, "\t\tif allowed {\n\t\t\tok = append(ok, id)", "\t\tif allowed || true {\n\t\t\tok = append(ok, id)", [C] + UT),
     ("H11 claim-phase refusals not audited", SV, "\t\t\t\ts.auditDenial(ctx, rt, tid, claimer, r, err)\n", "", [C] + UT),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),

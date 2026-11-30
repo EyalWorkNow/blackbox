@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/storage"
 )
@@ -471,6 +473,27 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if ids := listed(); len(ids) != 0 {
 			t.Fatalf("guest catalog after revocation: %v", ids)
 		}
+		// a DBA rewinds the revocation in the main database: the ledger still says revoked,
+		// so the catalog (same online decision as the download) does not list it
+		su, _ := url.Parse(os.Getenv("BLACKBOX_TEST_PG_OWNER_DSN"))
+		su.Path = "/" + e.dbName
+		dba, err := pgx.Connect(ctx, su.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{`ALTER TABLE bb.grants DISABLE TRIGGER USER`, `UPDATE bb.grants SET revoked_at = NULL WHERE id = '` + gg.str("id") + `'`,
+			`ALTER TABLE bb.grants ENABLE TRIGGER USER`} {
+			if _, err := dba.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dba.Close(ctx)
+		if ids := listed(); len(ids) != 0 {
+			t.Fatalf("guest catalog follows a rewound DB row: %v", ids)
+		}
+		if res, _ := get("investor-one"); res.StatusCode != 404 {
+			t.Fatalf("download after a rewound revocation: %d", res.StatusCode)
+		}
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/tombstone", nil), 200, "")
 		if res, _ := get("acme-analyst"); res.StatusCode != 404 {
 			t.Fatalf("tombstoned asset: %d", res.StatusCode)
@@ -571,5 +594,43 @@ func TestPoolUploadRecheckAtPublish(t *testing.T) {
 	k := acme + "/" + key
 	if _, err := cl.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: &k}); published || err == nil {
 		t.Fatalf("published=%v, object stored=%v", published, err == nil)
+	}
+}
+
+// Step-up freshness is judged again at publish time: a transfer that outlasts
+// the step-up window publishes nothing.
+func TestPoolUploadStepUpExpiresDuringTransfer(t *testing.T) {
+	e := setupE2E(t)
+	e.setupUploads(t)
+	acme, ws := e.provision(t, "acme", "acme-admin")
+	e.opaque(t, acme)
+	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
+	asset := e.newAsset(t, "acme-admin", ds, "x.pdf", nil)["id"].(string)
+	c := container(t, acme, asset, randUUID(), testKAS, nil)
+	sum := sha256.Sum256(c)
+	old := e.svc.ActionStepUp
+	e.svc.ActionStepUp = auth.StepUp{AMR: []string{"otp"}, MaxAge: 3 * time.Second}
+	defer func() { e.svc.ActionStepUp = old }()
+	tok := e.token(t, "acme-admin+desktop") // auth_time now
+	r := e.do(t, "raw:"+tok, "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(c), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
+	e.want(t, r, 201, "")
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write(c[:100])
+		time.Sleep(4 * time.Second) // the step-up window ends mid-transfer
+		_, _ = pw.Write(c[100:])
+		_ = pw.Close()
+	}()
+	req, _ := http.NewRequest("PUT", e.srv.URL+r.str("upload_url"), pr)
+	req.ContentLength = int64(len(c))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/vnd.blackbox+tdf")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 401 {
+		t.Fatalf("PUT whose step-up expired during the transfer: %d", res.StatusCode)
 	}
 }
