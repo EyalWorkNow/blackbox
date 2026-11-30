@@ -356,15 +356,32 @@ func TestDeviceBinding(t *testing.T) {
 }
 
 func TestDeviceBindingConfig(t *testing.T) {
-	if o, err := deviceBinding("required"); err != nil || o.DeviceBindingDisabled {
-		t.Error("required")
+	for _, env := range []string{"dev", "test", "production"} {
+		if o, err := deviceBinding("required", env); err != nil || o.DeviceBindingDisabled {
+			t.Errorf("required in %s", env)
+		}
+		for _, v := range []string{"", "off", "false", "disabled", "REQUIRED"} {
+			if _, err := deviceBinding(v, env); err == nil {
+				t.Errorf("%q accepted in %s", v, env)
+			}
+		}
 	}
-	if o, err := deviceBinding("disabled-dev-only"); err != nil || !o.DeviceBindingDisabled {
-		t.Error("disabled-dev-only")
+	for _, env := range []string{"dev", "test"} {
+		if o, err := deviceBinding("disabled-dev-only", env); err != nil || !o.DeviceBindingDisabled {
+			t.Errorf("disabled-dev-only in %s", env)
+		}
 	}
-	for _, v := range []string{"", "off", "false", "disabled", "REQUIRED"} {
-		if _, err := deviceBinding(v); err == nil {
-			t.Errorf("%q accepted", v)
+	// The escape hatch is refused in production, and an unset BBKD_ENV means production.
+	env, err := deployEnv("")
+	if err != nil || env != "production" {
+		t.Fatalf("unset BBKD_ENV = %q %v", env, err)
+	}
+	if _, err := deviceBinding("disabled-dev-only", env); err == nil {
+		t.Error("disabled-dev-only accepted in production")
+	}
+	for _, bad := range []string{"prod", "DEV", "development", " "} {
+		if _, err := deployEnv(bad); err == nil {
+			t.Errorf("BBKD_ENV %q accepted", bad)
 		}
 	}
 }

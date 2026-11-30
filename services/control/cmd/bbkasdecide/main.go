@@ -23,6 +23,9 @@
 // allows, only when the DPoP key it is bound to is an APPROVED device of the user's
 // membership (row and ledger agree; db.Lifecycle.DeviceState). Denials carry
 // DEVICE_NOT_ENROLLED, DEVICE_UNAPPROVED (pending/suspended) or DEVICE_REVOKED.
+// BBKD_ENV (dev | test | production; unset = production) gates dev-only escape hatches:
+// BBKD_DEVICE_BINDING=disabled-dev-only is refused in production.
+// Contract: packages/contracts/kas-openapi.yaml.
 //
 //	GET  /v1/healthz             any verified client
 //
@@ -627,7 +630,11 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	opt, err := deviceBinding(os.Getenv("BBKD_DEVICE_BINDING"))
+	env, err := deployEnv(os.Getenv("BBKD_ENV"))
+	if err != nil {
+		return err
+	}
+	opt, err := deviceBinding(os.Getenv("BBKD_DEVICE_BINDING"), env)
 	if err != nil {
 		return err
 	}
@@ -704,13 +711,29 @@ func newAuthority(ctx context.Context, e map[string]string) (*kascap.Authority, 
 	})
 }
 
-// deviceBinding parses BBKD_DEVICE_BINDING: "required" or the explicit dev-only opt-out.
-// Anything else (including unset) refuses to start.
-func deviceBinding(v string) (Options, error) {
+// deployEnv parses BBKD_ENV: dev | test | production. Unset means production (fail-safe:
+// dev escape hatches are refused unless the operator says this is not production).
+func deployEnv(v string) (string, error) {
+	switch v {
+	case "":
+		return "production", nil
+	case "dev", "test", "production":
+		return v, nil
+	}
+	return "", errors.New("BBKD_ENV must be dev, test or production")
+}
+
+// deviceBinding parses BBKD_DEVICE_BINDING: "required" or the explicit dev-only opt-out,
+// which is accepted only when BBKD_ENV is dev or test. Anything else (including unset)
+// refuses to start.
+func deviceBinding(v, env string) (Options, error) {
 	switch v {
 	case "required":
 		return Options{}, nil
 	case "disabled-dev-only":
+		if env != "dev" && env != "test" {
+			return Options{}, errors.New("BBKD_DEVICE_BINDING=disabled-dev-only is refused unless BBKD_ENV is dev or test")
+		}
 		return Options{DeviceBindingDisabled: true}, nil
 	}
 	return Options{}, errors.New("BBKD_DEVICE_BINDING must be required or disabled-dev-only")

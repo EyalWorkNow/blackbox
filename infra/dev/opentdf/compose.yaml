@@ -97,6 +97,7 @@ services:
       # Key release needs an APPROVED device (the DPoP key the capability binds). Only the
       # explicit dev-only opt-out disables it (bbkasdecide refuses to start otherwise).
       BBKD_DEVICE_BINDING: ${BB_ENT_DEVICE_BINDING:-required}
+      BBKD_ENV: dev # dev stack: dev-only escape hatches are accepted (unset = production = refused)
     depends_on:
       db:
         condition: service_healthy
