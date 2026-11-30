@@ -87,13 +87,13 @@ up() {
   if alive control && [ "$(code "$OPS/readyz")" = 200 ]; then say "already running"; status; return 0; fi
   mkdir -p "$STATE/bin" "$STATE/logs" && chmod 700 "$STATE"
   umask 077
+  stop_procs # our own fronts/control from an earlier, failed run must not count as "another program"
   local p
   for p in 19000 19001 19002 19003 19004 19005 19006 19030 19031 19032 19040 19080 19081 19082; do
     if lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1 && ! docker ps --format '{{.Ports}}' | grep -q "127.0.0.1:$p->"; then
       echo "port $p is in use by another program" >&2; return 1
     fi
   done
-  stop_procs
 
   (cd "$ROOT" && go build -trimpath -o "$STATE/bin/tlsproxy" ./infra/dev/full/tlsproxy) || return 1
   say "1/8 identity provider, database, ledger, rollback anchor, key gateway, KAS, key-release authority (several minutes)"
