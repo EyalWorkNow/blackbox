@@ -78,6 +78,7 @@ secrets-broker-it:
 
 secrets-broker-it-one:
 	@docker stop $(SB_IT)-bao $(SB_IT)-pg >/dev/null 2>&1 || true
+	@for i in $$(seq 60); do [ -z "$$(docker ps -aq --filter name=^$(SB_IT)-bao$$ --filter name=^$(SB_IT)-pg$$)" ] && break; sleep 1; done # --rm removal is asynchronous
 	@docker network rm $(SB_IT)-net >/dev/null 2>&1 || true
 	@docker network create $(SB_IT)-net >/dev/null
 	@tok=$$(openssl rand -hex 24); pgpw=$$(openssl rand -hex 16); \
