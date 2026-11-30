@@ -144,3 +144,12 @@ ok  …/cmd/control 73.214s (incl. TestDataPoolE2E) · ok …/internal/db 55.232
 **For D (web app):** the API shape is unchanged. Behaviour changes:
 - a membership that is not ledgered gets `403 ACCESS_DENIED` on every tenant route;
 - the control server needs `BLACKBOX_LEDGER_STATE_KEY_FILE`, and the ledger needs the state key (`control ledger-init` now requires it).
+
+Full runs at 36a95d8 (review round 1):
+```
+make lint → clean (staticcheck also with -tags integration) · make test → 14 packages ok
+make integration IT=bb-a1-it IT_PG_PORT=57301 IT_S3_PORT=57302 IT_BAO_PORT=57303 IT_ARGS='-timeout 120m'
+ok cmd/bbkasdecide · ok cmd/control 326.8s · ok internal/db 540.1s · ok internal/supervisor 138.2s · ok services/sandbox 592.7s · ok (all others)
+rc=0
+```
+`make ent-demo` (`BB_ENT_NAME=bb-a1 BB_ENT_PORT_BASE=573 BB_ENT_WAIT_ITER=600`) did **not** pass again. Keycloak never came up (`curl: (35) … SSL_ERROR_SYSCALL in connection to localhost:57380` → `ent-demo: stack failed to start`; load average 25–33). That makes three Keycloak-side failures, and no demo step has run. It still needs a run on a quieter host.
