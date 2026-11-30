@@ -198,6 +198,9 @@ type Writer struct {
 	BootstrapHead []byte
 	Now           func() time.Time
 	OnWrite       func(Checkpoint) // called by Run after each stored checkpoint (logging)
+	// WriteTimeout bounds one Write in Run (ledger checks, KMS sign, WORM put);
+	// default 30 s, so a hung KMS or WORM cannot stall the writer forever.
+	WriteTimeout time.Duration
 
 	once sync.Once
 	kick chan struct{}
@@ -303,7 +306,14 @@ func (w *Writer) Run(ctx context.Context, every time.Duration, onErr func(error)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		if c, err := w.Write(ctx); err != nil && onErr != nil {
+		wt := w.WriteTimeout
+		if wt <= 0 {
+			wt = 30 * time.Second
+		}
+		wctx, cancel := context.WithTimeout(ctx, wt)
+		c, err := w.Write(wctx)
+		cancel()
+		if err != nil && onErr != nil {
 			onErr(err)
 		} else if err == nil && w.OnWrite != nil {
 			w.OnWrite(c)
@@ -462,6 +472,7 @@ func (a *Anchor) Snapshot(ctx context.Context) (Snapshot, error) {
 			case <-ctx.Done():
 				return Snapshot{}, fmt.Errorf("checkpoint: anchor not ready (refresh in progress): %w", ctx.Err())
 			}
+			now = a.now() // the age check uses the time after the wait
 		}
 	}
 	a.mu.RLock()

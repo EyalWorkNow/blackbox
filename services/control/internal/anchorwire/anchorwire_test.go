@@ -26,11 +26,13 @@ func devKey(t *testing.T) (seedHex, pubB64, pubPEM string) {
 	return hex.EncodeToString(seed), base64.StdEncoding.EncodeToString(der), string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }
 
+const lid = "4b1f6c2e-0000-4000-8000-000000000001"
+
 func base(t *testing.T, env string) map[string]string {
 	seed, pub, _ := devKey(t)
 	return map[string]string{
-		"X_ENV": env, "X_ROLLBACK_ANCHOR": "worm", "X_LEDGER_ID": "4b1f6c2e-0000-4000-8000-000000000001",
-		"X_ANCHOR_WORM_ENDPOINT": "http://worm:9000", "X_ANCHOR_WORM_BUCKET": "bb-anchor", "X_ANCHOR_WORM_PREFIX": "ledger/x/",
+		"X_ENV": env, "X_ROLLBACK_ANCHOR": "worm", "X_LEDGER_ID": lid,
+		"X_ANCHOR_WORM_ENDPOINT": "http://worm:9000", "X_ANCHOR_WORM_BUCKET": "bb-anchor", "X_ANCHOR_WORM_PREFIX": "ledger/" + lid + "/",
 		"X_ANCHOR_WORM_CREDENTIALS_FILE": credFile(t, 0o600), "X_ANCHOR_PUBLIC_KEY": pub,
 		"X_ANCHOR_SIGNER": "dev-ed25519", "X_ANCHOR_SIGNER_KEY_REF": seed,
 	}
@@ -48,6 +50,15 @@ func credFileBody(t *testing.T, mode os.FileMode, body string) string {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(p, mode); err != nil { // umask-independent
+		t.Fatal(err)
+	}
+	return p
+}
+
+func symlinkTo(t *testing.T, target string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "link.cred")
+	if err := os.Symlink(target, p); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -105,8 +116,12 @@ func TestValidConfig(t *testing.T) {
 			t.Fatalf("%+v", c)
 		}
 	}
+	// Production bounds do not apply in dev/test; raising the retention floor works.
+	if _, err := load(with(base(t, "test"), "X_ANCHOR_MAX_AGE", "2h", "X_ANCHOR_RETAIN", "3h"), Writer); err != nil {
+		t.Fatalf("test env with lax bounds: %v", err)
+	}
 	prod := with(base(t, "production"), "X_ANCHOR_WORM_ENDPOINT", "https://s3.example", "X_ANCHOR_SIGNER", "openbao-transit",
-		"X_ANCHOR_SIGNER_KEY_REF", "bb-checkpoint", "X_ANCHOR_BAO_ADDR", "https://bao.example", "X_ANCHOR_BAO_TOKEN", "t")
+		"X_ANCHOR_SIGNER_KEY_REF", "bb-checkpoint", "X_ANCHOR_BAO_ADDR", "https://bao.example", "X_ANCHOR_BAO_TOKEN_FILE", credFileBody(t, 0o600, "tok\n"))
 	c, err := load(prod, Writer)
 	if err != nil || c.Env != "prod" {
 		t.Fatalf("prod config refused: %v %q", err, c.Env)
@@ -117,31 +132,43 @@ func TestValidConfig(t *testing.T) {
 func TestMisconfigRefused(t *testing.T) {
 	_, _, pemKey := devKey(t)
 	prod := with(base(t, "prod"), "X_ANCHOR_WORM_ENDPOINT", "https://s3.example", "X_ANCHOR_SIGNER", "openbao-transit",
-		"X_ANCHOR_SIGNER_KEY_REF", "k", "X_ANCHOR_BAO_ADDR", "https://bao.example", "X_ANCHOR_BAO_TOKEN", "t")
+		"X_ANCHOR_SIGNER_KEY_REF", "k", "X_ANCHOR_BAO_ADDR", "https://bao.example", "X_ANCHOR_BAO_TOKEN_FILE", credFileBody(t, 0o600, "tok\n"))
 	cases := map[string]struct {
 		m    map[string]string
 		role Role
 		want string
 	}{
-		"typo env is production":  {with(base(t, "dev"), "X_ENV", "devel"), Writer, "refused outside dev/test"},
-		"Dev env is production":   {with(base(t, "dev"), "X_ENV", "Dev"), Writer, "refused outside dev/test"},
-		"unset env is production": {with(base(t, "dev"), "X_ENV", "<unset>"), Writer, "refused outside dev/test"},
-		"unknown mode":            {with(base(t, "dev"), "X_ROLLBACK_ANCHOR", "on"), Reader, "ROLLBACK_ANCHOR must be"},
-		"no bucket":               {with(base(t, "dev"), "X_ANCHOR_WORM_BUCKET", ""), Reader, "BUCKET is required"},
-		"no prefix":               {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "<unset>"), Reader, "PREFIX is required"},
-		"prefix without slash":    {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "ledger/x"), Reader, "must end with '/'"},
-		"no ledger id":            {with(base(t, "dev"), "X_LEDGER_ID", ""), Reader, "LEDGER_ID is required"},
-		"no credentials":          {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", ""), Reader, "CREDENTIALS_FILE is required"},
-		"credentials world-read":  {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", credFile(t, 0o644)), Reader, "readable by group/others"},
-		"credentials missing":     {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", "/nonexistent/worm.cred"), Reader, "CREDENTIALS_FILE"},
-		"credentials incomplete":  {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", credFileBody(t, 0o600, "access_key_id=a\n")), Reader, "needs access_key_id"},
-		"no pinned key":           {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", ""), Reader, "PUBLIC_KEY is required"},
-		"garbage pinned key":      {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", "bm90IGEga2V5"), Reader, "PUBLIC_KEY"},
-		"rsa-ish pem":             {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", strings.Replace(pemKey, "MCow", "MCox", 1)), Reader, "PUBLIC_KEY"},
-		"bad max age":             {with(base(t, "dev"), "X_ANCHOR_MAX_AGE", "-1s"), Reader, "positive duration"},
-		"refresh too slow":        {with(base(t, "dev"), "X_ANCHOR_REFRESH", "20s"), Reader, "REFRESH must be"},
-		"retain below max age":    {with(base(t, "dev"), "X_ANCHOR_RETAIN", "30s"), Writer, "RETAIN must exceed"},
-		"interval above max age":  {with(base(t, "dev"), "X_ANCHOR_INTERVAL", "2m"), Writer, "INTERVAL must be below"},
+		"typo env is production":    {with(base(t, "dev"), "X_ENV", "devel"), Writer, "refused outside dev/test"},
+		"Dev env is production":     {with(base(t, "dev"), "X_ENV", "Dev"), Writer, "refused outside dev/test"},
+		"unset env is production":   {with(base(t, "dev"), "X_ENV", "<unset>"), Writer, "refused outside dev/test"},
+		"unknown mode":              {with(base(t, "dev"), "X_ROLLBACK_ANCHOR", "on"), Reader, "ROLLBACK_ANCHOR must be"},
+		"no bucket":                 {with(base(t, "dev"), "X_ANCHOR_WORM_BUCKET", ""), Reader, "BUCKET is required"},
+		"no prefix":                 {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "<unset>"), Reader, "PREFIX is required"},
+		"prefix without slash":      {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "ledger/"+lid), Reader, "must be <base>/<X_LEDGER_ID>/"},
+		"prefix of another ledger":  {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "ledger/x/"), Reader, "must be <base>/<X_LEDGER_ID>/"},
+		"prefix without base":       {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", lid+"/"), Reader, "must be <base>/<X_LEDGER_ID>/"},
+		"credentials symlink":       {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", symlinkTo(t, credFile(t, 0o600))), Reader, "CREDENTIALS_FILE"},
+		"credentials directory":     {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", t.TempDir()), Reader, "not a regular file"},
+		"prod max age ceiling":      {with(prod, "X_ANCHOR_MAX_AGE", "16m"), Reader, "ANCHOR_MAX_AGE=16m0s exceeds the production ceiling"},
+		"prod skew ceiling":         {with(prod, "X_ANCHOR_MAX_SKEW", "3m"), Reader, "ANCHOR_MAX_SKEW=3m0s exceeds"},
+		"prod cold start ceiling":   {with(prod, "X_ANCHOR_COLD_START_TIMEOUT", "31m"), Reader, "ANCHOR_COLD_START_TIMEOUT=31m0s exceeds"},
+		"prod retain floor":         {with(prod, "X_ANCHOR_RETAIN", "719h"), Writer, "below the production floor 720h0m0s"},
+		"prod raised retain floor":  {with(prod, "X_ANCHOR_RETAIN_MIN", "2000h"), Writer, "below the production floor 2000h0m0s"},
+		"interval above max age/2":  {with(base(t, "dev"), "X_ANCHOR_INTERVAL", "30s"), Writer, "INTERVAL must be below ANCHOR_MAX_AGE/2"},
+		"bao token file world-read": {with(prod, "X_ANCHOR_BAO_TOKEN_FILE", credFileBody(t, 0o644, "tok\n")), Writer, "BAO_TOKEN_FILE"},
+		"bao token file empty":      {with(prod, "X_ANCHOR_BAO_TOKEN_FILE", credFileBody(t, 0o600, "\n")), Writer, "BAO_TOKEN_FILE: empty"},
+		"no ledger id":              {with(base(t, "dev"), "X_LEDGER_ID", ""), Reader, "LEDGER_ID is required"},
+		"no credentials":            {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", ""), Reader, "CREDENTIALS_FILE is required"},
+		"credentials world-read":    {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", credFile(t, 0o644)), Reader, "readable by group/others"},
+		"credentials missing":       {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", "/nonexistent/worm.cred"), Reader, "CREDENTIALS_FILE"},
+		"credentials incomplete":    {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", credFileBody(t, 0o600, "access_key_id=a\n")), Reader, "needs access_key_id"},
+		"no pinned key":             {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", ""), Reader, "PUBLIC_KEY is required"},
+		"garbage pinned key":        {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", "bm90IGEga2V5"), Reader, "PUBLIC_KEY"},
+		"rsa-ish pem":               {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", strings.Replace(pemKey, "MCow", "MCox", 1)), Reader, "PUBLIC_KEY"},
+		"bad max age":               {with(base(t, "dev"), "X_ANCHOR_MAX_AGE", "-1s"), Reader, "positive duration"},
+		"refresh too slow":          {with(base(t, "dev"), "X_ANCHOR_REFRESH", "20s"), Reader, "REFRESH must be"},
+		"retain below max age":      {with(base(t, "dev"), "X_ANCHOR_RETAIN", "30s"), Writer, "RETAIN must exceed"},
+
 		"no signer":               {with(base(t, "dev"), "X_ANCHOR_SIGNER", ""), Writer, "SIGNER is required"},
 		"unknown signer":          {with(base(t, "dev"), "X_ANCHOR_SIGNER", "hsm"), Writer, "SIGNER must be"},
 		"short dev seed":          {with(base(t, "dev"), "X_ANCHOR_SIGNER_KEY_REF", "abcd"), Writer, "32-byte hex seed"},
@@ -151,7 +178,7 @@ func TestMisconfigRefused(t *testing.T) {
 		"staging dev signer":      {with(prod, "X_ENV", "staging", "X_ANCHOR_SIGNER", "dev-ed25519", "X_ANCHOR_SIGNER_KEY_REF", strings.Repeat("ab", 32)), Writer, "refused outside dev/test"},
 		"prod http worm":          {with(prod, "X_ANCHOR_WORM_ENDPOINT", "http://s3.example"), Reader, "must be https"},
 		"prod http bao":           {with(prod, "X_ANCHOR_BAO_ADDR", "http://bao.example"), Writer, "ANCHOR_BAO_ADDR must be"},
-		"prod bao without token":  {with(prod, "X_ANCHOR_BAO_TOKEN", ""), Writer, "BAO_TOKEN is required"},
+		"prod bao without token":  {with(prod, "X_ANCHOR_BAO_TOKEN_FILE", ""), Writer, "BAO_TOKEN_FILE is required"},
 		"endpoint not a url":      {with(base(t, "dev"), "X_ANCHOR_WORM_ENDPOINT", "worm:9000"), Reader, "not a URL"},
 		"prod no anchor mode set": {with(prod, "X_ROLLBACK_ANCHOR", "<unset>"), Reader, "ROLLBACK_ANCHOR must be"},
 	}

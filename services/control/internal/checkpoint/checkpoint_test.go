@@ -602,3 +602,23 @@ func TestAnchorFirstDecisionAfterIdle(t *testing.T) {
 		t.Fatalf("no fresh checkpoint: %v", err)
 	}
 }
+
+// L3: a caller that waited for a refresh checks the age against the time
+// AFTER the wait, not the time it arrived.
+func TestAnchorAgeAfterWait(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 10})
+	var clock atomic.Pointer[time.Time]
+	start := e.now
+	clock.Store(&start)
+	e.a.Now = func() time.Time { return *clock.Load() }
+	e.w.block = make(chan struct{})
+	go func() {
+		later := start.Add(2 * time.Minute) // > MaxAge passes while the refresh hangs
+		clock.Store(&later)
+		close(e.w.block)
+	}()
+	if _, err := e.a.Snapshot(context.Background()); !errors.Is(err, ErrStale) {
+		t.Fatalf("age measured before the wait: %v", err)
+	}
+}

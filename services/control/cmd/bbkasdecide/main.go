@@ -129,8 +129,14 @@ type dbDecider struct {
 	lc db.Lifecycle
 }
 
+// decisionTimeout bounds one key-release decision, including a wait for the
+// rollback anchor's refresh: past it the decision fails closed.
+const decisionTimeout = 10 * time.Second
+
 // Allowed looks up (read-only) the membership of (issuer, subject) in tenant and asks bb.access_allowed.
 func (d dbDecider) Allowed(ctx context.Context, issuer, subject, tenant, asset, action string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, decisionTimeout)
+	defer cancel()
 	var mem string
 	err := d.lc.Sc.InTenant(ctx, d.lc.Pool, tenant, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `SELECT m.id::text FROM bb.memberships m WHERE m.tenant_id = $1 AND m.subject_id = bb.lookup_subject($2, $3)`,
@@ -409,8 +415,11 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, StateKey: lsk}, Anchor: an, DisableAnchor: noAnchor}
-	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: Handler(dbDecider{lc: lc}, ca, e["BBKD_IDP_ISSUER"], log), TLSConfig: tc,
+	lc := decisionLifecycle(sk, app, ledger.Store{Pool: lp, StateKey: lsk}, an, noAnchor)
+	mux := http.NewServeMux()
+	mux.Handle("/", Handler(dbDecider{lc: lc}, ca, e["BBKD_IDP_ISSUER"], log))
+	mux.Handle("GET /v1/readyz", Readyz(anchorStatus(an))) // any verified client (mTLS), no hashes
+	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: mux, TLSConfig: tc,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	pc := tc.Clone()
 	pc.ClientAuth, pc.ClientCAs = tls.NoClientCert, nil
@@ -513,7 +522,7 @@ func reconcileLoop(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	rec := db.Reconciler{Owner: owner, Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Ledger: st, LedgerID: e["BBKD_LEDGER_ID"], Anchor: an, DisableAnchor: noAnchor}
+	rec := anchoredReconciler(owner, sk, st, e["BBKD_LEDGER_ID"], an, noAnchor)
 	t := time.NewTicker(time.Duration(every) * time.Second)
 	defer t.Stop()
 	for {

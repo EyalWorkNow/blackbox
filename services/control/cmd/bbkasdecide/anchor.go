@@ -5,11 +5,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -19,6 +22,50 @@ import (
 // disabled-dev-only escape hatch is accepted only with BBKD_ENV=dev|test.
 
 const disabledWarning = "ROLLBACK ANCHOR DISABLED (BBKD_ROLLBACK_ANCHOR=disabled-dev-only, dev/test only): a joint DB+ledger rollback is NOT detected"
+
+// decisionLifecycle is the key-release decision path of `serve`: the anchor is
+// checked on every decision unless explicitly disabled (dev/test only).
+func decisionLifecycle(sk []byte, app *pgxpool.Pool, st ledger.Store, an *checkpoint.Anchor, noAnchor bool) db.Lifecycle {
+	return db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: st, Anchor: an, DisableAnchor: noAnchor}
+}
+
+// anchoredReconciler is the reconciler of `reconcile`: every replay is checked
+// against the anchor unless explicitly disabled (dev/test only).
+func anchoredReconciler(owner *pgxpool.Pool, sk []byte, st ledger.Store, ledgerID string, an *checkpoint.Anchor, noAnchor bool) db.Reconciler {
+	return db.Reconciler{Owner: owner, Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Ledger: st, LedgerID: ledgerID, Anchor: an, DisableAnchor: noAnchor}
+}
+
+// AnchorStatus is what readiness needs from the anchor (checkpoint.Anchor implements it).
+type AnchorStatus interface {
+	Status() checkpoint.AnchorStatus
+}
+
+// anchorStatus returns nil when the anchor is disabled (dev/test).
+func anchorStatus(an *checkpoint.Anchor) AnchorStatus {
+	if an == nil {
+		return nil
+	}
+	return an
+}
+
+// Readyz reports only ok | stale | denied | disabled (no hashes or counters):
+// 200 when key releases can pass the anchor, 503 otherwise.
+func Readyz(a AnchorStatus) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state, code := "disabled", http.StatusOK
+		if a != nil {
+			switch s := a.Status(); {
+			case s.Ready:
+				state = "ok"
+			case strings.Contains(s.Error, checkpoint.ErrStale.Error()):
+				state, code = "stale", http.StatusServiceUnavailable
+			default:
+				state, code = "denied", http.StatusServiceUnavailable
+			}
+		}
+		writeJSON(w, code, map[string]string{"anchor": state})
+	})
+}
 
 // startAnchor loads the configuration and refuses a bucket without Object Lock.
 func startAnchor(ctx context.Context, log *slog.Logger, role anchorwire.Role) (anchorwire.Config, error) {

@@ -21,9 +21,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -69,6 +69,21 @@ type Config struct {
 }
 
 func isDev(env string) bool { return env == "dev" || env == "test" }
+
+// Production bounds (outside dev/test).
+const (
+	MinRetain    = 30 * 24 * time.Hour
+	MaxMaxAge    = 15 * time.Minute
+	MaxMaxSkew   = 2 * time.Minute
+	MaxColdStart = 30 * time.Minute
+)
+
+func or(err, def error) error {
+	if err != nil {
+		return err
+	}
+	return def
+}
 
 // Load reads <p>ENV, <p>ROLLBACK_ANCHOR, <p>LEDGER_ID and <p>ANCHOR_* (p is
 // "BBKD_" or "BLACKBOX_"). It returns an error for every setting that is
@@ -122,8 +137,9 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 		}
 	}
 	c.LedgerID = req("LEDGER_ID")
-	if c.Prefix != "" && !strings.HasSuffix(c.Prefix, "/") {
-		errs = append(errs, fmt.Errorf("%sANCHOR_WORM_PREFIX must end with '/'", p))
+	// The prefix is bound to the (signed) ledger identity: <base>/<ledger id>/.
+	if c.Prefix != "" && c.LedgerID != "" && (!strings.HasSuffix(c.Prefix, "/"+c.LedgerID+"/") || len(c.Prefix) == len(c.LedgerID)+2) {
+		errs = append(errs, fmt.Errorf("%sANCHOR_WORM_PREFIX must be <base>/<%sLEDGER_ID>/ (got %q)", p, p, c.Prefix))
 	}
 	if c.Endpoint != "" {
 		u, err := url.Parse(c.Endpoint)
@@ -149,6 +165,16 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 	if c.Refresh > c.MaxAge/4 {
 		errs = append(errs, fmt.Errorf("%sANCHOR_REFRESH must be <= ANCHOR_MAX_AGE/4", p))
 	}
+	if !isDev(c.Env) { // production bounds: a lax value silently widens the rollback window
+		for _, b := range []struct {
+			k        string
+			v, limit time.Duration
+		}{{"ANCHOR_MAX_AGE", c.MaxAge, MaxMaxAge}, {"ANCHOR_MAX_SKEW", c.MaxSkew, MaxMaxSkew}, {"ANCHOR_COLD_START_TIMEOUT", c.ColdStart, MaxColdStart}} {
+			if b.v > b.limit {
+				errs = append(errs, fmt.Errorf("%s%s=%s exceeds the production ceiling %s", p, b.k, b.v, b.limit))
+			}
+		}
+	}
 	if role == Writer {
 		c.Retain = dur("ANCHOR_RETAIN", 30*24*time.Hour)
 		c.Interval = dur("ANCHOR_INTERVAL", 10*time.Second)
@@ -156,8 +182,16 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 		if c.Retain <= c.MaxAge {
 			errs = append(errs, fmt.Errorf("%sANCHOR_RETAIN must exceed ANCHOR_MAX_AGE", p))
 		}
-		if c.Interval >= c.MaxAge {
-			errs = append(errs, fmt.Errorf("%sANCHOR_INTERVAL must be below ANCHOR_MAX_AGE (or decisions go stale between checkpoints)", p))
+		if !isDev(c.Env) {
+			// Retention must outlive the DB/ledger backups an operator could restore.
+			// ANCHOR_RETAIN_MIN can raise the floor (e.g. to the backup retention), never lower it.
+			floor := max(dur("ANCHOR_RETAIN_MIN", MinRetain), MinRetain)
+			if c.Retain < floor {
+				errs = append(errs, fmt.Errorf("%sANCHOR_RETAIN=%s is below the production floor %s", p, c.Retain, floor))
+			}
+		}
+		if c.Interval >= c.MaxAge/2 {
+			errs = append(errs, fmt.Errorf("%sANCHOR_INTERVAL must be below ANCHOR_MAX_AGE/2 (one missed checkpoint must not stall decisions)", p))
 		}
 		c.Signer = req("ANCHOR_SIGNER")
 		ref := req("ANCHOR_SIGNER_KEY_REF")
@@ -175,7 +209,13 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 			c.signer = d
 		case "openbao-transit":
 			c.BaoAddr = req("ANCHOR_BAO_ADDR")
-			tok := req("ANCHOR_BAO_TOKEN")
+			var tok string
+			if f := req("ANCHOR_BAO_TOKEN_FILE"); f != "" {
+				b, err := readSecretFile(f)
+				if tok = strings.TrimSpace(string(b)); err != nil || tok == "" {
+					errs = append(errs, fmt.Errorf("%sANCHOR_BAO_TOKEN_FILE: %v", p, or(err, errors.New("empty"))))
+				}
+			}
 			if u, err := url.Parse(c.BaoAddr); c.BaoAddr != "" && (err != nil || u.Host == "" || (u.Scheme != "https" && !(isDev(c.Env) && u.Scheme == "http"))) {
 				errs = append(errs, fmt.Errorf("%sANCHOR_BAO_ADDR must be an https URL outside dev/test", p))
 			}
@@ -197,14 +237,7 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 // can read (mode 0600 or stricter): two lines "access_key_id=…" and
 // "secret_access_key=…". Credentials are never taken from environment values.
 func readCredentials(path string) (id, secret string, err error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return "", "", err
-	}
-	if st.Mode().Perm()&0o077 != 0 {
-		return "", "", fmt.Errorf("%s is readable by group/others (mode %o); chmod 600", path, st.Mode().Perm())
-	}
-	b, err := os.ReadFile(path)
+	b, err := readSecretFile(path)
 	if err != nil {
 		return "", "", err
 	}
@@ -221,6 +254,30 @@ func readCredentials(path string) (id, secret string, err error) {
 		return "", "", errors.New("needs access_key_id=… and secret_access_key=… lines")
 	}
 	return id, secret, nil
+}
+
+// readSecretFile reads a secret file opened once without following symlinks;
+// the opened file must be a regular file owned by this process's user with no
+// group/other permission bits.
+func readSecretFile(path string) ([]byte, error) {
+	f, err := openNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case !st.Mode().IsRegular():
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	case st.Mode().Perm()&0o077 != 0:
+		return nil, fmt.Errorf("%s is readable by group/others (mode %o); chmod 600", path, st.Mode().Perm())
+	case !ownedBySelf(st):
+		return nil, fmt.Errorf("%s is not owned by this process's user", path)
+	}
+	return io.ReadAll(io.LimitReader(f, 64<<10))
 }
 
 // parsePub accepts a PEM block or the base64 of a DER SubjectPublicKeyInfo
@@ -337,10 +394,42 @@ func (c Config) Bootstrap(ctx context.Context, st ledger.Store, head string) (ch
 			return checkpoint.Checkpoint{}, errors.New("anchor bootstrap: head must be a 32-byte hex hash")
 		}
 	}
-	if _, _, err := w.WORM.First(ctx, c.Prefix); !errors.Is(err, checkpoint.ErrNotFound) {
-		return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: prefix %s is not empty or not readable (%v)", c.Prefix, err)
+	// Trust on first use: refuse unless nothing exists under the parent base
+	// prefix and no checkpoint of this ledger id exists anywhere in the bucket
+	// (a wrong prefix or a moved chain must not start a second, empty chain).
+	base := strings.TrimSuffix(c.Prefix, c.LedgerID+"/")
+	keys, err := c.listKeys(ctx, "")
+	if err != nil {
+		return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: bucket not listable: %w", err)
+	}
+	for _, k := range keys {
+		switch {
+		case strings.HasPrefix(k, base):
+			return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: %s already holds objects (%s)", base, k)
+		case strings.Contains(k, "/"+c.LedgerID+"/") || strings.HasPrefix(k, c.LedgerID+"/"):
+			return checkpoint.Checkpoint{}, fmt.Errorf("anchor bootstrap refused: checkpoints of ledger %s exist under another prefix (%s)", c.LedgerID, k)
+		}
 	}
 	return w.Write(ctx)
+}
+
+// listKeys lists every object version key under prefix (delete markers included).
+func (c Config) listKeys(ctx context.Context, prefix string) ([]string, error) {
+	var out []string
+	pg := s3.NewListObjectVersionsPaginator(c.WORM().Client, &s3.ListObjectVersionsInput{Bucket: &c.Bucket, Prefix: &prefix})
+	for pg.HasMorePages() {
+		page, err := pg.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range page.Versions {
+			out = append(out, aws.ToString(v.Key))
+		}
+		for _, m := range page.DeleteMarkers {
+			out = append(out, aws.ToString(m.Key))
+		}
+	}
+	return out, nil
 }
 
 // CreateDevBucket creates an Object Lock bucket. DEV/TEST ONLY (the dev

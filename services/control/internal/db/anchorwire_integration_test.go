@@ -84,7 +84,7 @@ func TestAnchorWiring(t *testing.T) {
 		}
 		return c
 	}
-	if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/").CreateDevBucket(ctx); err != nil {
+	if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/"+l.ledgerID+"/").CreateDevBucket(ctx); err != nil {
 		t.Fatal(err)
 	}
 	headHex := func() string {
@@ -115,15 +115,23 @@ func TestAnchorWiring(t *testing.T) {
 	}
 	// mk builds the process wiring for one WORM prefix. boot writes the first
 	// checkpoint (the one-time bootstrap); run starts the writer loop.
+	// The prefix must be <base>/<ledger id>/; a bare base gets the ledger id appended.
+	// Many chains share this bucket, so mk bootstraps through the Writer directly;
+	// the operator command (Config.Bootstrap) is tested on its own bucket below.
 	mk := func(t *testing.T, prefix string, boot, run bool, kv ...string) *wired {
 		t.Helper()
+		if !strings.HasSuffix(prefix, l.ledgerID+"/") {
+			prefix += l.ledgerID + "/"
+		}
 		x := &wired{c: load(append([]string{"BLACKBOX_ANCHOR_WORM_PREFIX", prefix}, kv...)...), stop: func() {}}
 		var err error
 		if x.w, err = x.c.Writer(l.ledger); err != nil {
 			t.Fatal(err)
 		}
 		if boot {
-			if _, err := x.c.Bootstrap(ctx, l.ledger, headHex()); err != nil {
+			b, _ := x.c.Writer(l.ledger)
+			b.Bootstrap, b.BootstrapHead = true, mustHex(t, headHex())
+			if _, err := b.Write(ctx); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -185,7 +193,7 @@ func TestAnchorWiring(t *testing.T) {
 	cpName := func(prefix string, counter uint64) string {
 		return fmt.Sprintf("%s%020d", prefix, math.MaxUint64-counter)
 	}
-	worm := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/").WORM()
+	worm := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/"+l.ledgerID+"/").WORM()
 	readCP := func(name string) checkpoint.Checkpoint {
 		g, err := worm.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &name})
 		if err != nil {
@@ -227,7 +235,7 @@ func TestAnchorWiring(t *testing.T) {
 
 	t.Run("head watch: an append by ANOTHER process is checkpointed without Notify", func(t *testing.T) {
 		// Interval 1h: only the ledger-head watch can produce the second checkpoint.
-		x := mk(t, "watch/", true, true, "BLACKBOX_ANCHOR_MAX_AGE", "2h", "BLACKBOX_ANCHOR_INTERVAL", "1h", "BLACKBOX_ANCHOR_RETAIN", "3h")
+		x := mk(t, "watch/", true, true, "BLACKBOX_ANCHOR_MAX_AGE", "3h", "BLACKBOX_ANCHOR_INTERVAL", "1h", "BLACKBOX_ANCHOR_RETAIN", "4h")
 		asset, _, _ := l.newAsset(t, a, 0)
 		before := head()
 		if _, err := l.app.RevokeGrant(ctx, a.id, grantOf(asset)); err != nil { // l.app has no Notify: another process
@@ -332,22 +340,46 @@ func TestAnchorWiring(t *testing.T) {
 		if _, err := x.w.Write(ctx); !errors.Is(err, checkpoint.ErrNotFound) {
 			t.Fatalf("writer without bootstrap: %v", err)
 		}
-		if _, err := x.c.Bootstrap(ctx, l.ledger, strings.Repeat("00", 32)); err == nil {
-			t.Fatal("bootstrap accepted a head hash that is not the ledger head")
+		t.Log("empty prefix: DENY; writer without bootstrap: refuses")
+	})
+
+	t.Run("operator bootstrap (TOFU) refuses wrong heads, re-bootstrap and a moved chain", func(t *testing.T) {
+		b2 := "bb-boot-" + randHex(5)
+		cfg := func(base string) anchorwire.Config {
+			return load("BLACKBOX_ANCHOR_WORM_BUCKET", b2, "BLACKBOX_ANCHOR_WORM_PREFIX", base+l.ledgerID+"/")
 		}
-		if _, err := x.c.Bootstrap(ctx, l.ledger, "empty"); err == nil {
-			t.Fatal("bootstrap as empty accepted a ledger with entries")
+		if err := cfg("ok/").CreateDevBucket(ctx); err != nil {
+			t.Fatal(err)
 		}
-		y := mk(t, "boot2-"+randHex(3)+"/", true, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
-		if _, err := y.c.Bootstrap(ctx, l.ledger, headHex()); err == nil || !strings.Contains(err.Error(), "not empty") {
-			t.Fatalf("second bootstrap on a prefix with a chain: %v", err)
+		expect := func(name string, err error, want string) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: want %q, got %v", name, want, err)
+			}
+			t.Logf("%s: refused (%v)", name, err)
 		}
-		t.Log("empty prefix: DENY; writer: refuses; wrong bootstrap heads: refused; re-bootstrap of an existing chain: refused")
+		_, err := cfg("ok/").Bootstrap(ctx, l.ledger, strings.Repeat("00", 32))
+		expect("head that is not the ledger head", err, "bootstrap refused: ledger head")
+		_, err = cfg("ok/").Bootstrap(ctx, l.ledger, "empty")
+		expect("'empty' on a ledger with entries", err, "bootstrap refused: ledger head")
+		if _, err := cfg("ok/").Bootstrap(ctx, l.ledger, headHex()); err != nil {
+			t.Fatalf("first bootstrap: %v", err)
+		}
+		_, err = cfg("ok/").Bootstrap(ctx, l.ledger, headHex())
+		expect("second bootstrap of the same chain", err, "already holds objects")
+		_, err = cfg("moved/").Bootstrap(ctx, l.ledger, headHex())
+		expect("new chain for the same ledger under another base", err, "exist under another prefix")
+		junk := cfg("x/").WORM()
+		if err := junk.PutOnce(ctx, "busy/someone-else", []byte("{}"), time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		_, err = load("BLACKBOX_ANCHOR_WORM_BUCKET", b2, "BLACKBOX_ANCHOR_WORM_PREFIX", "busy/"+l.ledgerID+"/").Bootstrap(ctx, l.ledger, headHex())
+		expect("base prefix already in use", err, "already holds objects")
 	})
 
 	t.Run("invalid or forged checkpoint injected into WORM denies (sticky)", func(t *testing.T) {
 		for _, kind := range []string{"forged", "malformed", "wrong-ledger", "renamed"} {
-			prefix := "inj-" + kind + "/"
+			prefix := "inj-" + kind + "/" + l.ledgerID + "/"
 			x := mk(t, prefix, true, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 			if ok, err := allowed(x, a.asset); !ok {
 				t.Fatalf("%s baseline: %v", kind, err)
@@ -430,8 +462,8 @@ func TestAnchorWiring(t *testing.T) {
 	})
 
 	t.Run("substitution of an older valid checkpoint", func(t *testing.T) {
-		prefix := "sub/"
-		const subAge = 20 * time.Second
+		prefix := "sub/" + l.ledgerID + "/"
+		const subAge = 25 * time.Second // ANCHOR_INTERVAL (10 s default) must stay below MaxAge/2
 		x := mk(t, prefix, true, false, "BLACKBOX_ANCHOR_MAX_AGE", subAge.String())
 		sw := &swWORM{}
 		sw.set(worm)
@@ -561,16 +593,16 @@ func TestAnchorWiring(t *testing.T) {
 		t.Log("after the lead passed: writer resumes, reader recovers (sticky cleared by a newer verified checkpoint)")
 
 		// Writer behind by more than MaxAge: its checkpoints look stale.
-		y := mk(t, "clk-behind/", false, false, "BLACKBOX_ANCHOR_MAX_AGE", "20s")
+		y := mk(t, "clk-behind/", false, false, "BLACKBOX_ANCHOR_MAX_AGE", "25s")
 		y.w.Now = func() time.Time { return time.Now().Add(-30 * time.Second) }
 		y.w.Bootstrap, y.w.BootstrapHead = true, mustHex(t, headHex())
 		if _, err := y.w.Write(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if ok, err := allowed(y, a.asset); ok || !errors.Is(err, checkpoint.ErrStale) {
-			t.Fatalf("writer 30 s behind (MaxAge 20 s): %v %v", ok, err)
+			t.Fatalf("writer 30 s behind (MaxAge 25 s): %v %v", ok, err)
 		} else {
-			t.Logf("writer 30 s behind (MaxAge 20 s): DENY (%v)", err)
+			t.Logf("writer 30 s behind (MaxAge 25 s): DENY (%v)", err)
 		}
 		// Within tolerance both ways: allowed.
 		z := mk(t, "clk-ok/", false, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
@@ -585,7 +617,7 @@ func TestAnchorWiring(t *testing.T) {
 	})
 
 	t.Run("two writers race on the same prefix", func(t *testing.T) {
-		prefix := "race/"
+		prefix := "race/" + l.ledgerID + "/"
 		x := mk(t, prefix, true, false)
 		w2, _ := x.c.Writer(l.ledger)
 		var ok, exists, other atomic.Int64
@@ -656,7 +688,7 @@ func TestAnchorWiring(t *testing.T) {
 	})
 
 	t.Run("interrupted checkpoint write, then writer restart", func(t *testing.T) {
-		prefix := "intr/"
+		prefix := "intr/" + l.ledgerID + "/"
 		x := mk(t, prefix, true, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 		cur, _ := x.an.Latest(ctx)
 		// (a) the put never reaches WORM.
@@ -669,6 +701,27 @@ func TestAnchorWiring(t *testing.T) {
 		if _, err := x.w.Write(ctx); err == nil {
 			t.Fatal("setup: lost reply should surface as an error")
 		}
+		// (b2) a WORM that hangs: each Write in Run is bounded by WriteTimeout (L4).
+		hw := &checkpoint.Writer{WORM: hangWORM{worm}, Signer: x.w.Signer, Pub: x.w.Pub, Ledger: l.ledger, LedgerID: l.ledgerID, Prefix: x.w.Prefix,
+			Retain: x.w.Retain, ReaderMaxAge: x.w.ReaderMaxAge, WriteTimeout: 200 * time.Millisecond}
+		hctx, hcancel := context.WithCancel(ctx)
+		herr := make(chan error, 1)
+		go hw.Run(hctx, time.Hour, func(err error) {
+			select {
+			case herr <- err:
+			default:
+			}
+		})
+		select {
+		case err := <-herr:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("hung WORM: %v", err)
+			}
+			t.Logf("hung WORM: write bounded (%v)", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("writer stalled on a hung WORM")
+		}
+		hcancel()
 		// (c) the connection is cut in the middle of the request body (no SDK retry).
 		px := newProxy(t, strings.TrimPrefix(ep, "http://"))
 		px.cutMidPut.Store(true)
@@ -742,17 +795,17 @@ func TestAnchorWiring(t *testing.T) {
 		if _, err := worm.Client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &plain}); err != nil {
 			t.Fatal(err)
 		}
-		if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/", "BLACKBOX_ANCHOR_WORM_BUCKET", plain).CheckWORM(ctx); err == nil {
+		if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/"+l.ledgerID+"/", "BLACKBOX_ANCHOR_WORM_BUCKET", plain).CheckWORM(ctx); err == nil {
 			t.Fatal("bucket without Object Lock accepted")
 		} else {
 			t.Logf("no Object Lock: %v", err)
 		}
-		if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/").CheckWORM(ctx); err != nil {
+		if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/"+l.ledgerID+"/").CheckWORM(ctx); err != nil {
 			t.Fatalf("locked bucket refused: %v", err)
 		}
 		wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/", "BLACKBOX_ANCHOR_WORM_ENDPOINT", "http://127.0.0.1:1").WaitWORM(wctx); err == nil {
+		if err := load("BLACKBOX_ANCHOR_WORM_PREFIX", "x/"+l.ledgerID+"/", "BLACKBOX_ANCHOR_WORM_ENDPOINT", "http://127.0.0.1:1").WaitWORM(wctx); err == nil {
 			t.Fatal("unreachable WORM accepted at start-up")
 		}
 	})
@@ -785,6 +838,14 @@ func (o oldWORM) First(ctx context.Context, _ string) (string, []byte, error) {
 	defer g.Body.Close()
 	b, err := io.ReadAll(g.Body)
 	return o.name, b, err
+}
+
+// hangWORM never answers First until the caller's ctx ends.
+type hangWORM struct{ checkpoint.S3 }
+
+func (hangWORM) First(ctx context.Context, _ string) (string, []byte, error) {
+	<-ctx.Done()
+	return "", nil, ctx.Err()
 }
 
 // lostReply stores the object, then reports a failure (the response was lost).

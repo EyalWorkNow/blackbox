@@ -21,6 +21,33 @@ import (
 
 const disabledWarning = "ROLLBACK ANCHOR DISABLED (BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only, dev/test only): a joint DB+ledger rollback is NOT detected"
 
+// readerAnchor builds the decision-side anchor of `control` (Data Pool API):
+// no writer, chain verified by hash links (the API holds no ledger MAC key).
+func readerAnchor(ctx context.Context, lookup func(string) (string, bool), log *slog.Logger, src checkpoint.ChainSource) (*checkpoint.Anchor, bool, error) {
+	c, err := anchorwire.Load(lookup, "BLACKBOX_", anchorwire.Reader)
+	if err != nil {
+		return nil, false, fmt.Errorf("rollback anchor: %w", err)
+	}
+	if c.Disabled {
+		log.Error(disabledWarning, "env", c.Env)
+		fmt.Fprintln(os.Stderr, "WARNING: "+disabledWarning)
+		return nil, true, nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := c.WaitWORM(wctx); err != nil {
+		return nil, false, fmt.Errorf("rollback anchor: %w", err)
+	}
+	an := c.Anchor(src)
+	go func() {
+		if err := an.Sync(context.Background()); err != nil {
+			log.Error("rollback anchor not ready: anchored decisions deny until a checkpoint verifies", "err", err)
+		}
+	}()
+	log.Info("rollback anchor enabled (reader)", "env", c.Env, "bucket", c.Bucket, "prefix", c.Prefix)
+	return an, false, nil
+}
+
 func writerAnchor(ctx context.Context, lookup func(string) (string, bool), log *slog.Logger, st ledger.Store) (*checkpoint.Anchor, bool, error) {
 	c, err := anchorwire.Load(lookup, "BLACKBOX_", anchorwire.Writer)
 	if err != nil {

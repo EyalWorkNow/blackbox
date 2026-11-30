@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/config"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
@@ -88,8 +89,16 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, err
 	}
+	// ROLLBACK anchor (ADR-0010) for the Data Pool decisions that consult the
+	// Lifecycle (see readerAnchor). Mandatory unless BLACKBOX_ENV=dev|test opts out.
+	an, off, err := readerAnchor(ctx, os.LookupEnv, log, checkpoint.HashChain{Pool: lp})
+	if err != nil {
+		p.Close()
+		lp.Close()
+		return nil, nil, err
+	}
 	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
-			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
+			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}, Anchor: an, DisableAnchor: off}},
 		func() { p.Close(); lp.Close() }, nil
 }
 

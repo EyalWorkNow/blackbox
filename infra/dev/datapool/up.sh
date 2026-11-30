@@ -40,10 +40,10 @@ BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_APP
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" "$root/bin/control" migrate
 # Rollback anchor: Object Lock bucket + FIRST checkpoint (one-time; in production a human approves the
 # inspected ledger head, here the dev script approves the head it sees).
-anchor_env=(BLACKBOX_ENV=dev BLACKBOX_ROLLBACK_ANCHOR=worm BLACKBOX_LEDGER_ID="$ledger_id"
+anchor_read=(BLACKBOX_ENV=dev BLACKBOX_ROLLBACK_ANCHOR=worm BLACKBOX_LEDGER_ID="$ledger_id"
   BLACKBOX_ANCHOR_WORM_ENDPOINT="http://127.0.0.1:${P}40" BLACKBOX_ANCHOR_WORM_BUCKET=bb-anchor BLACKBOX_ANCHOR_WORM_PREFIX="ledger/$ledger_id/"
-  BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE="$here/secrets/worm.cred"
-  BLACKBOX_ANCHOR_PUBLIC_KEY="$BB_ANCHOR_PUBLIC_KEY" BLACKBOX_ANCHOR_SIGNER=dev-ed25519 BLACKBOX_ANCHOR_SIGNER_KEY_REF="$BB_ANCHOR_DEV_SEED"
+  BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE="$here/secrets/worm.cred" BLACKBOX_ANCHOR_PUBLIC_KEY="$BB_ANCHOR_PUBLIC_KEY")
+anchor_env=("${anchor_read[@]}" BLACKBOX_ANCHOR_SIGNER=dev-ed25519 BLACKBOX_ANCHOR_SIGNER_KEY_REF="$BB_ANCHOR_DEV_SEED"
   BLACKBOX_ANCHOR_RETAIN=24h BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key"
   BLACKBOX_LEDGER_READER_DSN="$(pg bb_ledger_reader "$BB_LEDGER_READER_PASSWORD" bb_ledger)" BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key")
 for _ in $(seq 60); do curl -s -o /dev/null "http://127.0.0.1:${P}40/" && break; sleep 1; done
@@ -58,7 +58,7 @@ fi
 env "${anchor_env[@]}" BLACKBOX_RECONCILE_EVERY=20s "$root/bin/control" reconcile >"$here/secrets/reconcile.log" 2>&1 &
 trap 'kill $! 2>/dev/null' EXIT
 echo "provision a tenant with ./provision.sh <slug> <keycloak-username>, then call http://127.0.0.1:${P}30/v1/..."
-env BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR=127.0.0.1:${P}30 BLACKBOX_DATAPOOL=enabled \
+env "${anchor_read[@]}" BLACKBOX_LISTEN_ADDR=127.0.0.1:${P}30 BLACKBOX_DATAPOOL=enabled \
   BLACKBOX_PG_DSN="$(pg bb_app "$BB_APP_PASSWORD" bb_pool)" \
   BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" \
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" \
