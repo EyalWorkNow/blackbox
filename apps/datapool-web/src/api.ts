@@ -2,6 +2,7 @@
 // in-memory access token and, when the user has chosen one, X-BB-Tenant.
 import { authHeaders, refresh } from "./auth";
 
+export type DeviceState = "approved" | "suspended" | "revoked";
 export type Role = "owner" | "admin" | "member" | "auditor" | "guest";
 export type Membership = { tenant_id: string; tenant_slug: string; membership_id: string; role: Role };
 export type Me = { memberships: Membership[]; account_code?: string };
@@ -200,7 +201,9 @@ export const api = {
   approve: (answer: string) => call<Answer>(`/v1/answers/${answer}/approve`, { method: "POST" }),
   health: () => call<{ status: string }>("/v1/healthz"),
   overview: () => call<SecurityOverview>("/v1/security/overview"),
-  devices: (after?: string) => call<{ items: Device[]; next_after?: string }>(`/v1/devices${after ? `?after=${after}` : ""}`),
+  devices: (after?: string) => call<{ items: Device[]; next_after?: string; admin_htu: string | null }>(`/v1/devices${after ? `?after=${after}` : ""}`),
+  setDeviceState: (id: string, state: DeviceState, gatewayProof: string) =>
+    call<{ device_id: string; state: DeviceState; result: string }>(`/v1/devices/${id}/state/${state}`, { body: { gateway_proof: gatewayProof } }),
   policies: () => call<{ items: { id: string; name: string; version: number }[] }>("/v1/policies"),
   kill: (subject: string) => call<{ killed: boolean }>("/v1/security/kill", { body: subject ? { subject } : {} }),
   agentAudit: () => call<AgentAudit>("/v1/security/agent-audit"),

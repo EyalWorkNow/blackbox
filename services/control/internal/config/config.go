@@ -84,6 +84,9 @@ type DataPool struct {
 	TDFKASURLs                                                                            []string
 	UploadClients                                                                         []string // BLACKBOX_UPLOAD_CLIENTS (default bb-desktop)
 	UploadTempDir                                                                         string   // BLACKBOX_UPLOAD_TMP_DIR (default the OS temp dir)
+	// Device state relay to bbkasdecide (optional; all or none): BLACKBOX_DEVICE_ADMIN_URL (https),
+	// _HTU_BASE (gateway URL of the administrator's proof), _CA_FILE, _CERT_FILE, _KEY_FILE (mTLS bb-ent-admin).
+	DeviceAdminURL, DeviceAdminHTUBase, DeviceAdminCA, DeviceAdminCert, DeviceAdminKey string
 	DPoPRequired                                                                          bool
 	PublicURL                                                                             string
 }
@@ -195,6 +198,17 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			d.UploadClients = list(v)
 		}
 		d.UploadTempDir = opt("BLACKBOX_UPLOAD_TMP_DIR")
+		d.DeviceAdminURL, d.DeviceAdminHTUBase = opt("BLACKBOX_DEVICE_ADMIN_URL"), opt("BLACKBOX_DEVICE_ADMIN_HTU_BASE")
+		d.DeviceAdminCA, d.DeviceAdminCert, d.DeviceAdminKey = opt("BLACKBOX_DEVICE_ADMIN_CA_FILE"), opt("BLACKBOX_DEVICE_ADMIN_CERT_FILE"), opt("BLACKBOX_DEVICE_ADMIN_KEY_FILE")
+		set := 0
+		for _, v := range []string{d.DeviceAdminURL, d.DeviceAdminHTUBase, d.DeviceAdminCA, d.DeviceAdminCert, d.DeviceAdminKey} {
+			if v != "" {
+				set++
+			}
+		}
+		if set != 0 && (set != 5 || !strings.HasPrefix(d.DeviceAdminURL, "https://") || !strings.HasPrefix(d.DeviceAdminHTUBase, "https://")) {
+			errs = append(errs, errors.New("BLACKBOX_DEVICE_ADMIN_*: set all five (https URLs, CA, client cert and key) or none"))
+		}
 		if v := opt("BLACKBOX_TDF_KAS_URLS"); v != "" {
 			d.TDFKASURLs = list(v)
 		}

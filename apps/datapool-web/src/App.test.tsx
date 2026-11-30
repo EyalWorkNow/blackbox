@@ -134,6 +134,34 @@ describe("App", () => {
     await noAxeViolations(container);
   });
 
+  it("device approval: the browser signs a proof for the gateway htu of exactly this device and state; the API relays it", async () => {
+    _setTokensForTest("header.e30.sig");
+    let sent: { url: string; body: { gateway_proof?: string } } | null = null;
+    const D = "33333333-3333-4333-8333-333333333333";
+    const htu = "https://gw.test/bb/v1/admin/devices/" + T;
+    mockApi((url, init) => {
+      if (url === "/v1/me") return { status: 200, body: me("admin") };
+      if (url === "/v1/devices") return { status: 200, body: { items: [{ id: D, membership_id: T, key_thumbprint: "thumb-abcdef", state: "pending" }], admin_htu: htu } };
+      if (url === `/v1/devices/${D}/state/approved`) {
+        sent = { url, body: JSON.parse(String(init?.body)) };
+        return { status: 200, body: { device_id: D, state: "approved", result: "approved" } };
+      }
+      if (url === "/v1/security/agent-audit") return { status: 200, body: { configured: false, entries: 0, verified: false, head: null, error: null, recent: [] } };
+      if (url === "/v1/security/overview")
+        return { status: 200, body: { tenant: { id: T, slug: "acme", state: "active", tombstone_retention_seconds: 0 }, authz_ready: true, counts: {}, supervisor: { kill_switch: false, audit_chain: false }, checked_at: "2026-11-30T00:00:00Z", rollback_anchor: "not_wired" } };
+      if (url.startsWith("/v1/")) return { status: 200, body: { items: [] } };
+    });
+    window.history.replaceState(null, "", "/#/security");
+    const { container } = render(<App />);
+    expect(await screen.findByText("thumb-abcdef")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await vi.waitFor(() => expect(sent).not.toBeNull());
+    const payload = JSON.parse(atob(sent!.body.gateway_proof!.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    expect(payload).toMatchObject({ htm: "POST", htu: `${htu}/${D}/state/approved` });
+    await noAxeViolations(container);
+  });
+
   it("guest whose access ended sees an explanation, not an error dump", async () => {
     _setTokensForTest("header.e30.sig");
     mockApi((url) => {

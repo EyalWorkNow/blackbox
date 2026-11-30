@@ -196,7 +196,13 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 			return nil, nil, err
 		}
 	}
-	return &pool.Service{Uploads: up, Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
+	var devAdmin *pool.DeviceAdmin
+	if d.DeviceAdminURL != "" {
+		if devAdmin, err = deviceAdminClient(d); err != nil {
+			return nil, nil, err
+		}
+	}
+	return &pool.Service{DeviceAdmin: devAdmin, Uploads: up, Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, Anchor: an, DisableAnchor: off}},
 		func() {
 			p.Close()
@@ -463,4 +469,23 @@ func supGrant(ctx context.Context, lookup func(string) (string, bool)) error {
 	}
 	defer c.Close(ctx)
 	return supervisor.Grant(ctx, c, k, role)
+}
+
+// deviceAdminClient: mTLS client of the device state relay (client cert
+// bb-ent-admin), trusting only the configured CA.
+func deviceAdminClient(d *config.DataPool) (*pool.DeviceAdmin, error) {
+	ca, err := os.ReadFile(d.DeviceAdminCA)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return nil, errors.New("BLACKBOX_DEVICE_ADMIN_CA_FILE: no certificate")
+	}
+	cert, err := tls.LoadX509KeyPair(d.DeviceAdminCert, d.DeviceAdminKey)
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
+	return &pool.DeviceAdmin{URL: d.DeviceAdminURL, HTUBase: d.DeviceAdminHTUBase, Client: &http.Client{Timeout: 20 * time.Second, Transport: tr}}, nil
 }
