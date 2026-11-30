@@ -184,6 +184,11 @@ func TestConfigCheck(t *testing.T) {
 			}{"dev world-readable key tolerated", with(pool("dev"), "BLACKBOX_SCOPE_KEY_FILE", loose), ""})
 	}
 	for _, c := range cases {
+		if runtime.GOOS == "windows" && c.want == "" && c.env["BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE"] != "" {
+			// anchorwire supports rollback-anchor secret files on Linux/macOS only: there the
+			// production configuration must be refused, not accepted.
+			c.want = "unsupported on this OS"
+		}
 		t.Run(c.name, func(t *testing.T) {
 			msg, err := configCheck(env(c.env))
 			if c.want == "" {
