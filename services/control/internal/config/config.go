@@ -53,6 +53,11 @@ type DataPool struct {
 	// (BLACKBOX_SUP_ADMIN_DSN, BLACKBOX_SUP_AUDITOR_DSN) for the admin console's
 	// kill switch and audit-chain verification. Unset: those routes are unavailable.
 	SupAdminDSN, SupAuditorDSN string
+	// DPoP (RFC 9449) sender-constrained tokens: BLACKBOX_DPOP=required with
+	// BLACKBOX_PUBLIC_URL (the origin clients call, for htu). Only dev may set
+	// BLACKBOX_DPOP=disabled-dev-only (bearer tokens accepted).
+	DPoPRequired bool
+	PublicURL    string
 }
 
 func list(v string) (out []string) {
@@ -124,6 +129,14 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		d.SupAdminDSN, _ = lookup("BLACKBOX_SUP_ADMIN_DSN")
 		d.SupAuditorDSN, _ = lookup("BLACKBOX_SUP_AUDITOR_DSN")
 		d.SupAdminDSN, d.SupAuditorDSN = strings.TrimSpace(d.SupAdminDSN), strings.TrimSpace(d.SupAuditorDSN)
+		switch v := strings.TrimSpace(req("BLACKBOX_DPOP")); v {
+		case "required":
+			d.DPoPRequired = true
+			d.PublicURL = req("BLACKBOX_PUBLIC_URL")
+		case "disabled-dev-only", "":
+		default:
+			errs = append(errs, errors.New("BLACKBOX_DPOP must be required|disabled-dev-only"))
+		}
 		errs = append(errs, checkDataPool(c.Env, d))
 		c.DataPool = d
 	default:
@@ -181,6 +194,15 @@ func checkDataPool(env Env, d *DataPool) error {
 	for k, v := range map[string]string{"BLACKBOX_SUP_ADMIN_DSN": d.SupAdminDSN, "BLACKBOX_SUP_AUDITOR_DSN": d.SupAuditorDSN} {
 		if v != "" && env != EnvDev && !strings.Contains(v, "sslmode=verify-full") {
 			errs = append(errs, errors.New(k+" must use sslmode=verify-full outside dev"))
+		}
+	}
+	if !d.DPoPRequired && env != EnvDev {
+		errs = append(errs, errors.New("BLACKBOX_DPOP=required outside dev (sender-constrained tokens)"))
+	}
+	if d.PublicURL != "" {
+		u, err := url.Parse(d.PublicURL)
+		if err != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || (u.Scheme != "https" && !(env == EnvDev && u.Scheme == "http")) {
+			errs = append(errs, errors.New("BLACKBOX_PUBLIC_URL must be an origin (https outside dev), no path"))
 		}
 	}
 	if (d.WebDir == "") != (d.WebClientID == "") {

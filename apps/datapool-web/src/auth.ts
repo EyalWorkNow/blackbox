@@ -11,7 +11,7 @@
 
 export type WebConfig = { issuer: string; client_id: string };
 
-type Tokens = { access: string; refresh?: string; idToken?: string; expiresAt: number };
+type Tokens = { access: string; refresh?: string; idToken?: string; expiresAt: number; dpop: boolean };
 
 const PENDING = "bb.oidc.pending";
 const SIGNED_IN = "bb.oidc.signed_in"; // a flag ("1"), never a token: lets a reload try silent re-auth
@@ -19,6 +19,37 @@ const SIGNED_IN = "bb.oidc.signed_in"; // a flag ("1"), never a token: lets a re
 let tokens: Tokens | null = null;
 let cfg: WebConfig | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+
+// DPoP (RFC 9449): one ECDSA P-256 key per page load, generated NON-extractable
+// by WebCrypto and held only in memory. Tokens are bound to it (cnf.jkt), so a
+// copied access token is useless without the key; a reload makes a new key and
+// silently signs in again. Signing uses WebCrypto (raw r||s = the JOSE ES256 form).
+let dpopKey: Promise<CryptoKeyPair> | null = null;
+function keyPair(): Promise<CryptoKeyPair> {
+  dpopKey ??= crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) as Promise<CryptoKeyPair>;
+  return dpopKey;
+}
+
+const b64json = (v: unknown) => b64url(enc.encode(JSON.stringify(v)));
+
+export async function dpopProof(method: string, url: string, accessToken?: string): Promise<string> {
+  const kp = await keyPair();
+  const pub = (await crypto.subtle.exportKey("jwk", kp.publicKey)) as JsonWebKey;
+  const u = new URL(url, window.location.origin);
+  const payload: Record<string, unknown> = { jti: randomString(16), htm: method, htu: u.origin + u.pathname, iat: Math.floor(Date.now() / 1000) };
+  if (accessToken) payload.ath = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(accessToken))));
+  const input = b64json({ typ: "dpop+jwt", alg: "ES256", jwk: { kty: pub.kty, crv: pub.crv, x: pub.x, y: pub.y } }) + "." + b64json(payload);
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, enc.encode(input));
+  return input + "." + b64url(new Uint8Array(sig));
+}
+
+// authHeaders: the Authorization (and DPoP proof) headers for one API request.
+export async function authHeaders(method: string, url: string): Promise<Record<string, string>> {
+  const t = tokens && tokens.expiresAt > Date.now() ? tokens : null;
+  if (!t) return {};
+  if (!t.dpop) return { Authorization: `Bearer ${t.access}` };
+  return { Authorization: `DPoP ${t.access}`, DPoP: await dpopProof(method, url, t.access) };
+}
 
 const enc = new TextEncoder();
 
@@ -116,13 +147,24 @@ async function tokenRequest(params: Record<string, string>): Promise<boolean> {
   const body = new URLSearchParams({ client_id: cfg!.client_id, ...params });
   let r: Response;
   try {
-    r = await fetch(endpoint("token"), { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body, credentials: "omit" });
+    r = await fetch(endpoint("token"), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", DPoP: await dpopProof("POST", endpoint("token")) },
+      body,
+      credentials: "omit",
+    });
   } catch {
     return false;
   }
   if (!r.ok) return false;
-  const t = (await r.json()) as { access_token: string; refresh_token?: string; id_token?: string; expires_in: number };
-  tokens = { access: t.access_token, refresh: t.refresh_token, idToken: t.id_token ?? tokens?.idToken, expiresAt: Date.now() + t.expires_in * 1000 };
+  const t = (await r.json()) as { access_token: string; token_type?: string; refresh_token?: string; id_token?: string; expires_in: number };
+  tokens = {
+    access: t.access_token,
+    refresh: t.refresh_token,
+    idToken: t.id_token ?? tokens?.idToken,
+    expiresAt: Date.now() + t.expires_in * 1000,
+    dpop: (t.token_type ?? "").toLowerCase() === "dpop",
+  };
   scheduleRefresh();
   return true;
 }
@@ -174,5 +216,5 @@ export function logout() {
 
 // test hook
 export function _setTokensForTest(access: string | null) {
-  tokens = access ? { access, expiresAt: Date.now() + 300_000 } : null;
+  tokens = access ? { access, expiresAt: Date.now() + 300_000, dpop: false } : null;
 }

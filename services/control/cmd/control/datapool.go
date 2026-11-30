@@ -17,6 +17,7 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/config"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -106,7 +107,11 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 			}
 		}
 	}
-	return &pool.Service{Sup: sup, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
+	var dp *pool.DPoP
+	if d.DPoPRequired {
+		dp = &pool.DPoP{PublicURL: d.PublicURL, Replay: kascap.NewReplay(), MaxAge: 60 * time.Second, Skew: 5 * time.Second}
+	}
+	return &pool.Service{Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
 		func() {
 			p.Close()

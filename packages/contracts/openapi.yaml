@@ -1368,6 +1368,10 @@ components:
       properties:
         items: { type: array, items: { $ref: "#/components/schemas/Question" } }
   securitySchemes:
+    # With BLACKBOX_DPOP=required (mandatory outside dev) every request sends
+    # "Authorization: DPoP <token>" (token with cnf.jkt) plus a "DPoP" proof header
+    # for this method and URL (RFC 9449); a bearer token alone is AUTH_REQUIRED with
+    # WWW-Authenticate: DPoP error="invalid_dpop_proof".
     oidc:
       type: openIdConnect
       openIdConnectUrl: https://idp.invalid/.well-known/openid-configuration

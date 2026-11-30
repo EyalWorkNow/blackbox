@@ -246,6 +246,14 @@ func (a *Authority) verifyProof(proof, method, target, accessToken, wantJKT stri
 }
 
 func (a *Authority) checkProof(proof, method, target, accessToken, wantJKT string) (string, time.Time, error) {
+	return CheckProof(proof, method, target, accessToken, wantJKT, a.now(), a.cfg.ProofMaxAge, a.cfg.Skew)
+}
+
+// CheckProof verifies an RFC 9449 DPoP proof for (method, target) bound to
+// accessToken (ath) and to the key thumbprint wantJKT (the token's cnf.jkt).
+// It returns the proof's jti and the time until which it must be remembered
+// for replay detection. It does NOT check replay (callers use Replay).
+func CheckProof(proof, method, target, accessToken, wantJKT string, now time.Time, maxAge, skew time.Duration) (string, time.Time, error) {
 	if proof == "" {
 		return "", time.Time{}, errors.New("missing DPoP proof")
 	}
@@ -282,8 +290,8 @@ func (a *Authority) checkProof(proof, method, target, accessToken, wantJKT strin
 	if err1 != nil || err2 != nil || got != want {
 		return "", time.Time{}, errors.New("DPoP proof htu mismatch (proof is for another request or asset)")
 	}
-	iat, now := tok.IssuedAt(), a.now()
-	if iat.IsZero() || now.Sub(iat) > a.cfg.ProofMaxAge || iat.Sub(now) > a.cfg.Skew {
+	iat := tok.IssuedAt()
+	if iat.IsZero() || now.Sub(iat) > maxAge || iat.Sub(now) > skew {
 		return "", time.Time{}, errors.New("DPoP proof iat outside window (expired or future)")
 	}
 	if v, _ := tok.Get("ath"); v != ath(accessToken) {
@@ -296,7 +304,7 @@ func (a *Authority) checkProof(proof, method, target, accessToken, wantJKT strin
 	if tok.JwtID() == "" {
 		return "", time.Time{}, errors.New("DPoP proof jti missing")
 	}
-	return tok.JwtID(), iat.Add(a.cfg.ProofMaxAge + a.cfg.Skew), nil
+	return tok.JwtID(), iat.Add(maxAge + skew), nil
 }
 
 // MintKAS returns a capability for u on (tenant, asset), bound to u's DPoP key, and its jti.

@@ -1,6 +1,6 @@
 // Thin client for the control API (same origin). Every call carries the
 // in-memory access token and, when the user has chosen one, X-BB-Tenant.
-import { accessToken, refresh } from "./auth";
+import { authHeaders, refresh } from "./auth";
 
 export type Role = "owner" | "admin" | "member" | "auditor" | "guest";
 export type Membership = { tenant_id: string; tenant_slug: string; membership_id: string; role: Role };
@@ -92,15 +92,14 @@ export function currentTenant() {
 type Opts = { method?: string; body?: unknown; raw?: boolean; signal?: AbortSignal };
 
 export async function call<T>(path: string, opts: Opts = {}, retried = false): Promise<T> {
-  const headers: Record<string, string> = {};
-  const tok = accessToken();
-  if (tok) headers.Authorization = `Bearer ${tok}`;
+  const method = opts.method ?? (opts.body !== undefined ? "POST" : "GET");
+  const headers: Record<string, string> = await authHeaders(method, path);
   if (tenant) headers["X-BB-Tenant"] = tenant;
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   let r: Response;
   try {
     r = await fetch(path, {
-      method: opts.method ?? (opts.body !== undefined ? "POST" : "GET"),
+      method,
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       credentials: "omit",

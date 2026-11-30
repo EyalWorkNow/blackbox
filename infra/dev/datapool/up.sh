@@ -2,6 +2,7 @@
 # DEV-ONLY: brings up the Data Pool stack and a control server on 127.0.0.1:$BB_POOL_API_PORT.
 #   ./up.sh            # stack + migrations + users, then runs control in the foreground
 #   BLACKBOX_WEB_DIR=<apps/datapool-web/dist> ./up.sh   # also serves the web app on the API origin
+# BB_POOL_DPOP=required: DPoP-bound tokens (Keycloak bb-portal + control).
 # Names/ports: env.sh (BB_POOL_PREFIX, BB_POOL_PG_PORT, BB_POOL_KC_PORT, BB_POOL_API_PORT).
 # Roles: bb_super (container superuser, provisioning only), bb_owner (non-superuser
 # schema owner, migrations + reconciler), bb_app (NOSUPERUSER NOBYPASSRLS runtime
@@ -53,4 +54,5 @@ env BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR=127.0.0.1:$BB_POOL_API_PORT BLACKBOX_D
   BLACKBOX_OIDC_ISSUER="$BB_POOL_ISSUER" BLACKBOX_OIDC_AUDIENCE=bb-control \
   BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop \
   BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m \
+  BLACKBOX_DPOP="$BB_POOL_DPOP" BLACKBOX_PUBLIC_URL="http://127.0.0.1:$BB_POOL_API_PORT" \
   ${webenv[@]+"${webenv[@]}"} "$root/bin/control"

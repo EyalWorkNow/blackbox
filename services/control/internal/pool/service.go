@@ -59,7 +59,10 @@ type Service struct {
 	AccountKey []byte
 	// Sup: the agent Supervisor's admin/auditor database roles for the kill
 	// switch and the audit chain (nil: those routes are DEPENDENCY_UNAVAILABLE).
-	Sup    *SupervisorAccess
+	Sup *SupervisorAccess
+	// DPoP: when set, every request needs a DPoP-bound token and a valid proof
+	// (RFC 9449); nil accepts bearer tokens (the API's earlier behaviour).
+	DPoP   *DPoP
 	Life   db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
 	StepUp auth.StepUp  // required for invitation redemption (must be Valid)
 	Log    *slog.Logger
@@ -318,7 +321,16 @@ func (a actor) auditType() string {
 // of 401.
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, string, bool) {
 	s.limiter() // installs the default limits before they are read below
-	p, err := s.Verifier.Verify(r.Context(), auth.BearerToken(r))
+	raw, scheme := auth.AccessToken(r)
+	if s.DPoP == nil && scheme != "Bearer" {
+		raw = ""
+	}
+	p, err := s.Verifier.Verify(r.Context(), raw)
+	if err == nil && s.DPoP != nil {
+		if err = s.DPoP.check(r, raw, scheme, p); err != nil {
+			w.Header().Set("WWW-Authenticate", dpopChallenge)
+		}
+	}
 	if err != nil {
 		if s.limited(w, r, "authfail|"+s.clientAddr(r), s.AuthFailPerAddr, true) {
 			return p, "", false

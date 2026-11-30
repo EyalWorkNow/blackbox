@@ -14,6 +14,11 @@ set -a; . secrets/kc.env; . secrets/users.env; set +a
 kc() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"; }
 kc config credentials --server http://127.0.0.1:8080 --realm master \
   --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
+# The admin CLI token lives 60 s by default: too short for this script on a loaded
+# host (HTTP 401 halfway). DEV-ONLY: 15 min for the master realm, then log in again.
+kc update realms/master -s accessTokenLifespan=900 >/dev/null
+kc config credentials --server http://127.0.0.1:8080 --realm master \
+  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
 if ! kc get realms/blackbox >/dev/null 2>&1; then
   kc create realms -f - <keycloak/realm-blackbox.json
 fi
@@ -77,5 +82,8 @@ if [ -n "$web" ]; then
   cid=$(kc get clients -r blackbox -q clientId=bb-portal --fields id --format csv --noquotes | head -1)
   kc update "clients/$cid" -r blackbox -s "redirectUris=[\"http://127.0.0.1:18350/*\",\"$web/*\"]" \
     -s "webOrigins=[\"http://127.0.0.1:18350\",\"$web\"]" -s "attributes.\"post.logout.redirect.uris\"=http://127.0.0.1:18350/*##$web/*"
+  # BB_POOL_DPOP=required: bb-portal access tokens are DPoP-bound (cnf.jkt, RFC 9449).
+  dpop=false; [ "${BB_POOL_DPOP:-}" = required ] && dpop=true
+  kc update "clients/$cid" -r blackbox -s "attributes.\"dpop.bound.access.tokens\"=$dpop"
 fi
 echo "keycloak realm 'blackbox' ready"
