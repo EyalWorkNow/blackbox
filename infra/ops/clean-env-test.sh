@@ -39,7 +39,7 @@ want=$(curl -fsSL "https://go.dev/dl/?mode=json&include=all" | python3 -I -c "im
 curl -fsSL -o /tmp/go.tgz "https://go.dev/dl/$f"
 echo "$want  /tmp/go.tgz" | sha256sum -c -
 tar -C /usr/local -xzf /tmp/go.tgz && export PATH=/usr/local/go/bin:$PATH
-go version; pg_dump --version; python3 --version; make --version | head -1
+go version; pg_dump --version; python3 --version; make --version | sed -n 1p
 cd /src
 step "go mod download (retried: network only)"
 for i in 1 2 3 4 5; do go mod download && (cd services/bbhelper && go mod download) && break; echo "download attempt $i failed; retrying"; sleep 10; done
