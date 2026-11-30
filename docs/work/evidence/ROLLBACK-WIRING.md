@@ -32,10 +32,74 @@ make lint && make test
 ```
 
 ## 4. Observed output
-RESULTS_PLACEHOLDER
+Unit (`go test ./services/control/internal/anchorwire/ ./services/control/internal/checkpoint/`), all PASS:
+```
+--- PASS: TestDisabledOnlyInDevOrTest   (env "prod"/"production"/"staging"/""/"Dev"/"devel" + disabled-dev-only: refused)
+--- PASS: TestValidConfig
+--- PASS: TestMisconfigRefused          (26 cases: no env, unknown mode, no bucket/prefix/ledger id/credentials/pinned key,
+                                         bad key, bad durations, REFRESH>MAX_AGE/4, RETAIN<=MAX_AGE, INTERVAL>=MAX_AGE,
+                                         no/unknown signer, short seed, aws-kms/gcp-kms not wired, dev signer in prod/staging,
+                                         http WORM/OpenBao in prod, OpenBao without token, endpoint not a URL)
+--- PASS: TestAnchorStatus
+```
+Integration, against PostgreSQL 18.7 + RustFS 1.0.6 + OpenBao 2.7.3 dev (persistent `bb-f1-it-*` containers, ports 57432/57434/57436, same env as `make integration`), run on commit d67fe9b:
+```
+anchorwire_integration_test.go:239: append seq 4 checkpointed (counter 5) after 320ms by the head watch
+anchorwire_integration_test.go:265: revocation seq 6 anchored by counter 16
+anchorwire_integration_test.go:273: main DB restored alone: allowed=false err=db: authorization state not reconciled — failing closed: ...
+anchorwire_integration_test.go:281: ledger restored alone: allowed=false err=db: authorization state not reconciled — ... (DATA-04 already refuses a ledger older than the DB)
+anchorwire_integration_test.go:288: anchored reconcile: refused (db: rollback anchor check failed — failing closed: checkpoint: ... (rollback detected): ledger head 5 < checkpoint seq 6 ...
+anchorwire_integration_test.go:304: DB+ledger restored together: without anchor ALLOW; with env-wired anchor allowed=false err=... rollback anchor check failed ... (rollback detected) ...
+anchorwire_integration_test.go:340: empty prefix: DENY; writer: refuses; wrong bootstrap heads: refused; re-bootstrap of an existing chain: refused
+anchorwire_integration_test.go:381: forged: DENY (... not authentic, malformed or out of order: bad signature on inj-forged/...)
+anchorwire_integration_test.go:381: malformed: DENY (... unexpected EOF)
+anchorwire_integration_test.go:381: wrong-ledger: DENY (... checkpoint for ledger 00000000-...)
+anchorwire_integration_test.go:381: renamed: DENY (... name inj-renamed/18446744073709551609 does not match counter 1)
+anchorwire_integration_test.go:452: warm reader shown counter 2 after 4: DENY (... not authentic, malformed or out of order: WORM returned counter 2 ...)
+anchorwire_integration_test.go:460: RESIDUAL reproduced: cold reader accepts an older checkpoint younger than MaxAge
+anchorwire_integration_test.go:468: cold reader shown an older checkpoint beyond MaxAge: DENY (stale)
+anchorwire_integration_test.go:488: partition: served from cache, DENY after 5s (... newest verified checkpoint is too old ...)
+anchorwire_integration_test.go:503: cold reader during partition: DENY (... ListObjectVersions, exceeded maximum number of attempts ...)
+anchorwire_integration_test.go:507: partition healed: ALLOW again
+anchorwire_integration_test.go:551: after the lead passed: writer resumes, reader recovers (sticky cleared by a newer verified checkpoint)
+anchorwire_integration_test.go:620: 30 writes: 15 stored, 15 lost the put-once race (ErrExists), 0 other errors
+anchorwire_integration_test.go:668: PUT cut mid-body: operation error S3: PutObject, exceeded maximum number of attempts, 1, ... request send failed ...
+anchorwire_integration_test.go:676: objects after the three interrupted writes: 2 (bootstrap + the landed one)
+anchorwire_integration_test.go:690: restarted writer stored counter 3; readers allow
+anchorwire_integration_test.go:727: checkpoint counter 1 signed by OpenBao transit ecdsa-p256 (least-privilege token), verified with the pinned key
+anchorwire_integration_test.go:738: no Object Lock: anchor WORM bucket bb-plain-...: ... GetObjectLockConfiguration ... 404 ... ObjectLockConfigurationNotFoundError
+--- PASS: TestAnchorWiring (153.20s)   (12/12 subtests PASS)
+--- PASS: TestRollbackAnchor (161.08s) (8/8 subtests PASS; "13 appends, 28 checkpoints, 137 allowed decisions, 37 reconciles, 0 false alarms")
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/db  314.325s
+```
+Test matrix (task item 4) → subtest: missing checkpoints → `missing_checkpoints`; invalid/forged → `invalid_or_forged…` (4 kinds, sticky); stale → `stale…`; substitution → `substitution…`; DB / ledger / combined rollback → `rollback_of_the_DB…`; WORM partition → `network_partition…` (real TCP proxy cut); clocks → `clock_discrepancies…` (writer +30 s, −30 s, +2 s); concurrent writers → `two_writers_race…`; interrupted write + restart → `interrupted_checkpoint_write…` (put refused, put landed/reply lost, connection cut mid-body).
+
+DB-only and ledger-only restores were already denied by DATA-04 (fingerprint, ledger older than DB); the anchor adds the joint case. Both are asserted.
+
+`make integration IT=bb-f1-it … IT_ARGS='-run "TestAnchorWiring|TestRollbackAnchor|…"'` on commit 4649f4a (host load average ~70): all unit/WORM/Bao tests PASS, but `TestAnchorWiring/clock_discrepancies` (a 7 s writer lead was within MaxSkew once the refresh ran seconds later; lead raised to 30 s in d67fe9b) and the pre-existing `TestRollbackAnchor/M1_concurrent` ("not enough concurrent activity to mean anything", a load guard) FAILED. Both pass in the run above. Re-run `make integration` on a quiet host before merge.
+
+`make lint`: clean. `make test` (race): all ok.
+
+ENT_DEMO_PLACEHOLDER
 
 ## 5. Mutations
-MUTATIONS_PLACEHOLDER
+Each mutant applied with an exact-once text replacement, `git diff --numstat` checked non-empty, suite run, file restored (`git diff` clean afterwards).
+
+| # | Mutation (file) | Guarding test | Result |
+|---|---|---|---|
+| MW1 | disabled-dev-only accepted in any ENV (anchorwire.go) | TestDisabledOnlyInDevOrTest | KILLED |
+| MW2 | dev Ed25519 signer accepted outside dev/test | TestMisconfigRefused/prod_dev_signer, staging_dev_signer | KILLED |
+| MW3 | http WORM endpoint accepted outside dev/test | TestMisconfigRefused/prod_http_worm | KILLED |
+| MW4 | ENV whitelist removed | TestDisabledOnlyInDevOrTest, TestValidConfig, TestMisconfigRefused | KILLED |
+| MW5 | pinned public key optional | TestMisconfigRefused/no_pinned_key | KILLED |
+| MW6 | RETAIN ≤ MAX_AGE accepted | TestMisconfigRefused/retain_below_max_age | KILLED |
+| MW7 | aws-kms/gcp-kms accepted | TestMisconfigRefused/aws_kms_not_wired, gcp_kms_not_wired | KILLED |
+| IM1 | head watch never calls `Notify` | TestAnchorWiring/head_watch: `append not checkpointed within 10 s (writer interval 1h)` | KILLED |
+| IM2 | `CheckWORM` ignores `ObjectLockEnabled` | TestAnchorWiring/start-up | **SURVIVED**: masked, RustFS answers 404 `ObjectLockConfigurationNotFoundError` for an unlocked bucket, which is already refused; the field check is a second layer for stores that answer `Disabled` |
+| IM3 | bootstrap accepts a non-empty prefix | TestAnchorWiring/missing: `second bootstrap on a prefix with a chain: <nil>` | KILLED |
+| M11 | `bbkasdecide serve` disables the anchor (ent) | demo step R | ENT_M11 |
+| M12 | `bbkasdecide reconcile` disables the anchor (ent) | demo step R | ENT_M12 |
+
 
 ## 6. Open findings and limitations
 - **LOCAL only.** RustFS and the DEV signer are run by the same person who could roll back the databases; the dev stacks prove code behaviour, not operator separation (rollback-resistance.md §5–6).
