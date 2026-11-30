@@ -11,7 +11,7 @@ cmd=$1 arg=$2 user=$3 role=${4:-owner}
 set -a; . secrets/kc.env; . secrets/app.env; set +a
 kc() { # fresh admin login before every call: a stored 60 s session expires between calls on slow hosts
   docker exec -i "$name-kc" /opt/keycloak/bin/kcadm.sh config credentials --server http://127.0.0.1:8080 --realm master \
-    --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null 2>&1
+    --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" </dev/null >/dev/null 2>&1
   docker exec -i "$name-kc" /opt/keycloak/bin/kcadm.sh "$@"; }
 sub=$(kc get users -r blackbox -q "username=$user" -q exact=true --fields id --format csv --noquotes | head -1)
 [ -n "$sub" ] || { echo "no keycloak user $user" >&2; exit 1; }
