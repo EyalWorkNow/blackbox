@@ -10,7 +10,7 @@
 //
 // and prints the console DSN passwords as shell assignments. Every input comes from the stack's
 // generated state (environment); nothing is hard-coded. Not a production tool: it refuses to run
-// unless BLACKBOX_ENV is dev or test and BB_DB_ADDR is a loopback IP.
+// unless BLACKBOX_ENV is dev or test and BB_DB_ADDR is localhost or a loopback IP.
 package main
 
 import (
@@ -58,8 +58,8 @@ func devLoopback(env, addr string) error {
 		return errors.New("BLACKBOX_ENV must be dev or test (this is a demo-only tool)")
 	}
 	h, _, err := net.SplitHostPort(addr)
-	if ip := net.ParseIP(h); err != nil || ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("BB_DB_ADDR %q must be a loopback IP:port (this is a demo-only tool)", addr)
+	if ip := net.ParseIP(h); err != nil || (h != "localhost" && (ip == nil || !ip.IsLoopback())) {
+		return fmt.Errorf("BB_DB_ADDR %q must be localhost or a loopback IP, with a port (this is a demo-only tool)", addr)
 	}
 	return nil
 }
