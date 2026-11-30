@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/storage"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -408,4 +409,28 @@ func (p anchorProbe) Status(ctx context.Context) error {
 		return fmt.Errorf("rollback anchor not ready: %w", err)
 	}
 	return nil
+}
+
+// supGrant (operator): gives an existing NOSUPERUSER NOBYPASSRLS login role
+// exactly one Supervisor role's privileges (supervisor.Grant: revoke all, then
+// grant that role's functions). BLACKBOX_PG_OWNER_DSN, BLACKBOX_SUP_ROLE,
+// BLACKBOX_SUP_ROLE_KIND (tenant_kill | tenant_audit | admin | auditor).
+func supGrant(ctx context.Context, lookup func(string) (string, bool)) error {
+	get := envGetter(lookup)
+	dsn, err1 := get("BLACKBOX_PG_OWNER_DSN")
+	role, err2 := get("BLACKBOX_SUP_ROLE")
+	kind, err3 := get("BLACKBOX_SUP_ROLE_KIND")
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return err
+	}
+	k := supervisor.Role(kind)
+	if k != supervisor.RoleTenantKill && k != supervisor.RoleTenantAudit && k != supervisor.RoleAdmin && k != supervisor.RoleAuditor {
+		return errors.New("BLACKBOX_SUP_ROLE_KIND must be tenant_kill | tenant_audit | admin | auditor")
+	}
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer c.Close(ctx)
+	return supervisor.Grant(ctx, c, k, role)
 }

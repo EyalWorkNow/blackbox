@@ -64,7 +64,8 @@ type Service struct {
 	// (RFC 9449); nil accepts bearer tokens (the API's earlier behaviour).
 	DPoP *DPoP
 	// DevicePage: devices per GET /v1/devices page (0 = db.MaxDevicePage).
-	DevicePage int
+	DeviceAdmin *DeviceAdmin // device state relay to bbkasdecide (nil: DEPENDENCY_UNAVAILABLE)
+	DevicePage  int
 	// Uploads enables the protected-upload routes (nil: DEPENDENCY_UNAVAILABLE).
 	Uploads *UploadConfig
 	Life    db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
@@ -162,6 +163,7 @@ func (s *Service) routes() []route {
 		{"GET /v1/audit/events", s.listAudit, "", "", ""},
 		{"GET /v1/security/overview", s.securityOverview, "", "", ""},
 		{"GET /v1/devices", s.listDevices, "", "", ""},
+		{"POST /v1/devices/{id}/state/{state}", s.setDeviceState, "device.state_change", "device", "id"},
 		{"GET /v1/policies", s.listPolicies, "", "", ""},
 		{"POST /v1/security/kill", s.killSwitch, "agent.kill", "tenant", ""},
 		{"GET /v1/security/agent-audit", s.agentAudit, "", "", ""},
@@ -326,6 +328,7 @@ type actor struct {
 	Issuer    string // the authenticated identity (IdP issuer, subject)
 	Subject   string
 	AZP       string // the client the token was issued to
+	JKT       string // DPoP key thumbprint the token is bound to ("" unbound)
 	fx        *effects
 }
 
@@ -596,7 +599,7 @@ func (s *Service) loadActor(ctx context.Context, tx pgx.Tx, tid, sub string, p a
 	} else if err != nil {
 		return actor{}, err
 	}
-	return actor{Membership: m, SubjectID: sub, Corr: corr, fx: fx, stepUp: strong, Issuer: p.Issuer, Subject: p.Subject, AZP: p.AZP}, nil
+	return actor{Membership: m, SubjectID: sub, Corr: corr, fx: fx, stepUp: strong, Issuer: p.Issuer, Subject: p.Subject, AZP: p.AZP, JKT: p.JKT}, nil
 }
 
 // abandon records in the ledger that grants created in a transaction that did

@@ -21,7 +21,8 @@ done
 chmod 600 secrets/*.env
 [ -f secrets/app.env ] || printf 'BB_OWNER_PASSWORD=%s\nBB_APP_PASSWORD=%s\n' "$(r)" "$(r)" >secrets/app.env
 # DATA-04 revocation ledger (separate database): owner, writer (API), reader (reconciler).
-for k in BB_LEDGER_OWNER_PASSWORD BB_LEDGER_WRITER_PASSWORD BB_LEDGER_READER_PASSWORD; do
+# + the Supervisor console's tenant-bound kill/audit roles and the (dev) Supervisor admin that binds tenants.
+for k in BB_LEDGER_OWNER_PASSWORD BB_LEDGER_WRITER_PASSWORD BB_LEDGER_READER_PASSWORD BB_SUP_KILL_PASSWORD BB_SUP_AUDIT_PASSWORD BB_SUP_ADMIN_PASSWORD; do
   grep -q "^$k=" secrets/app.env || printf '%s=%s\n' "$k" "$(r)" >>secrets/app.env
 done
 # Rollback anchor (ADR-0010), DEV ONLY: WORM credentials and a DEV Ed25519 checkpoint key

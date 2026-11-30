@@ -7,12 +7,10 @@
 # The membership itself is created by `control member-create` (ledgered, DATA-06).
 # BB_TOMBSTONE_RETENTION (e.g. "0 seconds") sets a new tenant's bin period
 # (default 30 days): the web-app e2e journey uses 0 to show a purge.
-# Supervisor console (optional): a new tenant must also be bound to the API's
-# tenant-bound Supervisor roles by the SUPERVISOR ADMIN (not this script, which
-# never holds that role), e.g. with the admin role:
-#   SELECT sup.bind_tenant_role('<kill role>', '<tenant id>', 'kill');
-#   SELECT sup.bind_tenant_role('<audit role>', '<tenant id>', 'audit');
-# Until then POST /v1/security/kill answers DEPENDENCY_UNAVAILABLE for it.
+# Supervisor console: a new tenant is bound to control's tenant-bound Supervisor
+# roles (bb_sup_kill, bb_sup_audit; up.sh) with the DEV Supervisor admin role
+# (sup.bind_tenant_role). In production that is the Supervisor admin's step, not
+# provisioning's. Unbound, POST /v1/security/kill answers DEPENDENCY_UNAVAILABLE.
 set -euo pipefail
 cd "$(dirname "$0")"
 cmd=$1 arg=$2 user=$3 role=${4:-owner}
@@ -56,4 +54,8 @@ if [ -n "$slug" ]; then
       BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" \
       "$root/bin/control" close-adoption -kind "$k" -tenant "$tid"
   done
+fi
+if [ -n "$slug" ]; then
+  docker exec -i -e PGPASSWORD="$BB_SUP_ADMIN_PASSWORD" "${BB_POOL_NAME:-bb-pool}-pg" psql -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U bb_sup_admin -d bb_pool \
+    -c "SELECT sup.bind_tenant_role('bb_sup_kill', '$tid', 'kill'), sup.bind_tenant_role('bb_sup_audit', '$tid', 'audit')" >/dev/null
 fi

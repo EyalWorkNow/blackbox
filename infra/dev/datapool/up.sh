@@ -25,10 +25,12 @@ BB_POOL_DPOP=${BB_POOL_DPOP:-disabled-dev-only} ./kc-setup.sh "$N-kc" "http://12
 set -a; . secrets/pg.env; . secrets/app.env; . secrets/anchor.env; set +a
 docker exec -i "$N-pg" psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
   -v owner_pw="$BB_OWNER_PASSWORD" -v app_pw="$BB_APP_PASSWORD" -v lo_pw="$BB_LEDGER_OWNER_PASSWORD" \
-  -v lw_pw="$BB_LEDGER_WRITER_PASSWORD" -v lr_pw="$BB_LEDGER_READER_PASSWORD" <<'SQL'
+  -v lw_pw="$BB_LEDGER_WRITER_PASSWORD" -v lr_pw="$BB_LEDGER_READER_PASSWORD" \
+  -v sk_pw="$BB_SUP_KILL_PASSWORD" -v sa_pw="$BB_SUP_AUDIT_PASSWORD" -v sd_pw="$BB_SUP_ADMIN_PASSWORD" <<'SQL'
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE', r, pw)
   FROM (VALUES ('bb_owner', :'owner_pw'), ('bb_app', :'app_pw'), ('bb_ledger_owner', :'lo_pw'),
-               ('bb_ledger_writer', :'lw_pw'), ('bb_ledger_reader', :'lr_pw')) v(r, pw)
+               ('bb_ledger_writer', :'lw_pw'), ('bb_ledger_reader', :'lr_pw'),
+               ('bb_sup_kill', :'sk_pw'), ('bb_sup_audit', :'sa_pw'), ('bb_sup_admin', :'sd_pw')) v(r, pw)
  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) \gexec
 SELECT 'CREATE DATABASE bb_pool OWNER bb_owner' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'bb_pool') \gexec
 SELECT 'CREATE DATABASE bb_ledger OWNER bb_ledger_owner' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'bb_ledger') \gexec
@@ -43,6 +45,12 @@ docker exec -i -e PGPASSWORD="$BB_LEDGER_OWNER_PASSWORD" "$N-pg" psql -q -v ON_E
   -U bb_ledger_owner -d bb_ledger -c 'GRANT SELECT ON entries, ledger_meta TO bb_ledger_reader'
 BLACKBOX_ENV=dev BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_APP_ROLE=bb_app \
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" "$root/bin/control" migrate
+# Supervisor console roles (migration 0202): tenant_kill / tenant_audit for control, admin to bind
+# tenants (provision.sh). Each gets exactly its role's privileges (control sup-grant).
+for rk in bb_sup_kill:tenant_kill bb_sup_audit:tenant_audit bb_sup_admin:admin; do
+  BLACKBOX_ENV=dev BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_SUP_ROLE="${rk%%:*}" \
+    BLACKBOX_SUP_ROLE_KIND="${rk#*:}" "$root/bin/control" sup-grant
+done
 # Rollback anchor: Object Lock bucket + FIRST checkpoint (one-time; in production a human approves the
 # inspected ledger head, here the dev script approves the head it sees).
 anchor_read=(BLACKBOX_ENV=dev BLACKBOX_ROLLBACK_ANCHOR=worm BLACKBOX_LEDGER_ID="$ledger_id"
@@ -66,6 +74,7 @@ echo "provision a tenant with ./provision.sh tenant <slug> <keycloak-username>, 
 run_env=("${anchor_read[@]}" BLACKBOX_LISTEN_ADDR=127.0.0.1:${P}30 BLACKBOX_OPS_LISTEN_ADDR=127.0.0.1:${P}31 BLACKBOX_DATAPOOL=enabled
   BLACKBOX_PG_DSN="$(pg bb_app "$BB_APP_PASSWORD" bb_pool)"
   BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)"
+  BLACKBOX_SUP_KILL_DSN="$(pg bb_sup_kill "$BB_SUP_KILL_PASSWORD" bb_pool)" BLACKBOX_SUP_AUDIT_DSN="$(pg bb_sup_audit "$BB_SUP_AUDIT_PASSWORD" bb_pool)"
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key"
   BLACKBOX_OIDC_ISSUER=http://127.0.0.1:${P}20/realms/blackbox BLACKBOX_OIDC_AUDIENCE=bb-control
   BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop

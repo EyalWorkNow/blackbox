@@ -176,10 +176,9 @@ func (s *Service) anchorState() string {
 
 // GET /v1/devices (owner/admin): read only. The EFFECTIVE state (row and
 // revocation ledger agree, identity- and key-bound digest, #34) comes from
-// Lifecycle.ListDevices. Approving, suspending or revoking a device is NOT
-// offered here: the one authoritative path is the device authority
-// (bbkasdecide POST /v1/admin/devices/{tenant}/{device}/state/{state}: mTLS
-// admin client + administrator token + DPoP).
+// Lifecycle.ListDevices. State changes stay at the device authority
+// (bbkasdecide); the console reaches it through the relay (devices_relay.go),
+// whose browser proof htu is returned here as "admin_htu" (null: no relay).
 func (s *Service) listDevices(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireAdmin(a); err != nil {
 		return err
@@ -212,6 +211,10 @@ func (s *Service) listDevices(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 		out = append(out, device{d.ID, d.Membership, d.KeyID, d.State})
 	}
 	resp["items"] = out
+	resp["admin_htu"] = nil
+	if s.DeviceAdmin != nil {
+		resp["admin_htu"] = s.DeviceAdmin.adminHTU(a.TenantID)
+	}
 	writeJSON(w, http.StatusOK, resp)
 	return nil
 }

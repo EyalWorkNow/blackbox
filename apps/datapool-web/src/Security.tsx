@@ -172,7 +172,10 @@ function AgentAudit() {
       {a.loading && <Loading what="Verifying the audit chain" />}
       <ErrorBox error={a.error} onRetry={a.reload} />
       {a.data && !a.data.configured && (
-        <NotAvailable what="Agent audit chain" why="This deployment has no Supervisor audit role configured (operator setting BLACKBOX_SUP_AUDIT_DSN)." />
+        <p>
+          <Badge tone="warn">not configured</Badge> This deployment has no Supervisor audit role (operator setting BLACKBOX_SUP_AUDIT_DSN), so there is
+          no agent audit chain to verify. This is a configuration state, not an outage.
+        </p>
       )}
       {a.data && a.data.configured && (
         <>

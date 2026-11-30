@@ -117,6 +117,23 @@ describe("App", () => {
     expect(urls).toContain("/v1/assets?q=board+50%25&limit=50");
   });
 
+  it("agent audit without a Supervisor audit role shows 'not configured', not an outage (regression)", async () => {
+    _setTokensForTest("header.e30.sig");
+    mockApi((url) => {
+      if (url === "/v1/me") return { status: 200, body: me("owner") };
+      if (url === "/v1/security/agent-audit") return { status: 200, body: { configured: false, entries: 0, verified: false, head: null, error: null, recent: [] } };
+      if (url === "/v1/security/overview")
+        return { status: 200, body: { tenant: { id: T, slug: "acme", state: "active", tombstone_retention_seconds: 0 }, authz_ready: true, counts: {}, supervisor: { kill_switch: false, audit_chain: false }, checked_at: "2026-11-30T00:00:00Z", rollback_anchor: "not_wired" } };
+      if (url.startsWith("/v1/")) return { status: 200, body: { items: [] } };
+    });
+    window.history.replaceState(null, "", "/#/security");
+    const { container } = render(<App />);
+    expect(await screen.findByText(/no agent audit chain to verify/)).toBeTruthy();
+    expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+    expect(screen.queryByText(/verification FAILED/)).toBeNull();
+    await noAxeViolations(container);
+  });
+
   it("guest whose access ended sees an explanation, not an error dump", async () => {
     _setTokensForTest("header.e30.sig");
     mockApi((url) => {

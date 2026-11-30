@@ -514,6 +514,14 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 		t.Fatalf("agent audit exposes payloads: %s", au.raw)
 	}
 	e.want(t, e.do(t, "acme-analyst", "GET", "/v1/security/agent-audit", nil), 403, "ACCESS_DENIED")
+	// regression: no Supervisor audit role configured is a state (200, configured=false), not an outage
+	sup := e.svc.Sup
+	e.svc.Sup = nil
+	nc := e.do(t, "acme-admin", "GET", "/v1/security/agent-audit", nil)
+	e.svc.Sup = sup
+	if nc.status != 200 || nc.body["configured"] != false {
+		t.Fatalf("agent audit without a Supervisor audit role: %d %s", nc.status, nc.raw)
+	}
 
 	// The API's roles have exactly their one function: nothing broader, no other tenant.
 	killP, auditP := e.supPools[0], e.supPools[1]
