@@ -1,5 +1,5 @@
 import catSvg from "./assets/cat.svg?raw";
-import { reasonCopy } from "./reasons";
+import { ENROLLABLE, ROTATABLE, reasonCopy } from "./reasons";
 import { startWatermark } from "./watermark";
 
 export type CaptureStatus = "active" | "unsupported" | "failed";
@@ -9,11 +9,29 @@ export type ViewState =
   | { status: "idle"; generation: number; capture: CaptureStatus }
   | { status: "opening"; generation: number; capture: CaptureStatus }
   | { status: "denied"; generation: number; capture: CaptureStatus; reason_code: string }
-  | { status: "allowed"; generation: number; capture: CaptureStatus; session_id: string; token: string };
+  | {
+      status: "allowed";
+      generation: number;
+      capture: CaptureStatus;
+      session_id: string;
+      token: string;
+      user: string;
+      device: string;
+    }
+  | { status: "confirm_rotate"; generation: number; capture: CaptureStatus; tenants: string[] }
+  | {
+      status: "enrolled";
+      generation: number;
+      capture: CaptureStatus;
+      device_state: string;
+      device: string;
+      device_id: string;
+    };
 
 export interface ViewActions {
   pickFile: () => void;
   signOut: () => void;
+  enrollDevice: () => void;
 }
 
 /** Renders the PDF into `target`; returns a cleanup function. */
@@ -115,14 +133,87 @@ export function renderDenied(
   msg.setAttribute("role", "alert");
   const code = el("p", "bb-code", `Reason code: ${state.reason_code}`);
   wrap.setAttribute("aria-labelledby", h.id);
-  wrap.append(art, h, msg, code, el("p", "bb-note", "The file was not changed."), openButton(actions, "Open another file…"), signOutButton(actions));
+  wrap.append(art, h, msg, code, el("p", "bb-note", "The file was not changed."));
+  if (ENROLLABLE.includes(state.reason_code) || ROTATABLE.includes(state.reason_code)) {
+    const rotate = ROTATABLE.includes(state.reason_code);
+    const b = el("button", "bb-button", rotate ? "Generate a new device key and enroll" : "Enroll this device");
+    b.type = "button";
+    b.dataset.testid = rotate ? "rotate" : "enroll";
+    b.addEventListener("click", () => actions.enrollDevice());
+    wrap.append(b);
+  }
+  wrap.append(openButton(actions, "Open another file…"), signOutButton(actions));
+  root.appendChild(wrap);
+  h.focus();
+}
+
+export function renderConfirmRotate(
+  root: HTMLElement,
+  state: { tenants: string[]; capture: CaptureStatus },
+  actions: ViewActions,
+): void {
+  reset(root);
+  const wrap = el("section", "bb-center");
+  wrap.dataset.testid = "confirm-rotate";
+  const h = el("h1", undefined, "Replace this device key?");
+  h.tabIndex = -1;
+  const msg = el(
+    "p",
+    "bb-reason",
+    `This device's key is enrolled in ${state.tenants.length} organization(s). A new key replaces it everywhere and has to be approved again by an administrator of each:`,
+  );
+  msg.setAttribute("role", "alert");
+  const list = el("ul", "bb-code");
+  for (const t of state.tenants) list.appendChild(el("li", undefined, t));
+  const ok = el("button", "bb-button", "Replace the key and enroll");
+  ok.type = "button";
+  ok.dataset.testid = "confirm-rotate-button";
+  ok.addEventListener("click", () => actions.enrollDevice());
+  wrap.append(h, msg, list, ok, openButton(actions, "Cancel: open another file…"));
+  root.appendChild(wrap);
+  h.focus();
+}
+
+export function renderEnrolled(
+  root: HTMLElement,
+  state: { device_state: string; device: string; device_id: string; capture: CaptureStatus },
+  actions: ViewActions,
+): void {
+  reset(root);
+  const wrap = el("section", "bb-center");
+  wrap.dataset.testid = "enrolled";
+  wrap.dataset.state = state.device_state;
+  const approved = state.device_state === "approved";
+  const h = el("h1", undefined, approved ? "This device is approved" : "Device enrollment requested");
+  h.tabIndex = -1;
+  const msg = el(
+    "p",
+    "bb-reason",
+    approved
+      ? "You can open protected files on this device."
+      : "Ask your administrator to approve this device, then open the file again.",
+  );
+  msg.setAttribute("role", "status");
+  const id = el("p", "bb-code bb-device-id", `Device ID: ${state.device_id || "unknown"}`);
+  id.dataset.testid = "device-id";
+  const key = el("p", "bb-code bb-key-id", `Key thumbprint: ${state.device || "unknown"}`);
+  key.dataset.testid = "key-thumbprint";
+  wrap.append(
+    h,
+    msg,
+    id,
+    key,
+    el("p", "bb-note", "Your administrator sees the same key thumbprint; compare it with them (by phone or in person) before they approve."),
+    el("p", "bb-code", `State: ${state.device_state}`),
+  );
+  wrap.append(openButton(actions, "Open file…"), signOutButton(actions));
   root.appendChild(wrap);
   h.focus();
 }
 
 export async function renderAllowed(
   root: HTMLElement,
-  state: { session_id: string; capture: CaptureStatus },
+  state: { session_id: string; capture: CaptureStatus; user?: string; device?: string },
   bytes: Uint8Array,
   renderPdf: PdfRenderer,
   watermarkIntervalMs?: number,
@@ -137,6 +228,8 @@ export async function renderAllowed(
   root.appendChild(frame);
   const stopWatermark = startWatermark(frame, {
     sessionId: state.session_id,
+    user: state.user ?? "",
+    device: state.device ?? "",
     ...(watermarkIntervalMs !== undefined ? { intervalMs: watermarkIntervalMs } : {}),
   });
   let stopPdf: () => void = () => undefined;
@@ -166,6 +259,12 @@ export function render(
       return;
     case "denied":
       renderDenied(root, state, actions);
+      return;
+    case "enrolled":
+      renderEnrolled(root, state, actions);
+      return;
+    case "confirm_rotate":
+      renderConfirmRotate(root, state, actions);
       return;
     case "allowed":
       // handled by main.ts (needs bytes from the native side)

@@ -7,7 +7,10 @@
 // one line "BB_LOGIN_URL <url>" on stderr and waits for the browser to come back. Every
 // network hop is https and trusts only BB_CA_FILE.
 //
-//	bbhelper open --file <file.blackbox>
+//	bbhelper open --file <file.blackbox> [--session-stdin]
+//	bbhelper enroll (--tenant <uuid> | --file <file.blackbox>) [--session-stdin]
+//	        registers this device's DPoP key with the control plane (state pending until an
+//	        administrator approves it); prints one JSON object, exit 0 for success and denial.
 //
 // open prints exactly one JSON object on stdout and exits 0 for allow and deny; exit 2 is a
 // usage or configuration error. bbhelper never writes plaintext to disk and never modifies
@@ -125,6 +128,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdProtect(ctx, args[1:], stdout)
 	case "open":
 		err = cmdOpen(ctx, args[1:], stdout)
+	case "enroll":
+		err = cmdEnroll(ctx, args[1:], os.Stdin, stdout)
 	default:
 		err = usageError{"unknown command " + args[0]}
 	}
@@ -203,7 +208,7 @@ func cmdProtect(ctx context.Context, args []string, stdout io.Writer) error {
 		return usageError{"output exists; refusing to overwrite"}
 	}
 
-	key, tok, err := login(ctx, c)
+	key, tok, err := login(ctx, c, nil)
 	if err != nil {
 		return err
 	}
@@ -266,10 +271,13 @@ func cmdProtect(ctx context.Context, args []string, stdout io.Writer) error {
 	return json.NewEncoder(stdout).Encode(map[string]string{"result": "protected", "asset_id": *assetID, "version_id": *versionID})
 }
 
-func login(ctx context.Context, c cfg) (jwk.Key, *oauth2.Token, error) {
-	key, err := idp.NewDPoPKey()
-	if err != nil {
-		return nil, nil, err
+// login runs the PKCE login with key as the DPoP key (the device key); nil generates one.
+func login(ctx context.Context, c cfg, key jwk.Key) (jwk.Key, *oauth2.Token, error) {
+	if key == nil {
+		var err error
+		if key, err = idp.NewDPoPKey(); err != nil {
+			return nil, nil, err
+		}
 	}
 	tok, err := idp.PKCELogin(ctx, c.authEndpoint, c.tokenEndpoint, c.clientID, key, func(_ context.Context, u string) error {
 		_, err := fmt.Fprintln(os.Stderr, loginLine(os.Getenv("BB_LOGIN_NONCE"), u))
@@ -309,22 +317,54 @@ func newSDK(c cfg, key jwk.Key, tok *oauth2.Token) (*sdk.SDK, error) {
 // subject returns the token's sub claim. Used only to label audit events; KAS
 // validates the token itself.
 func subject(tok *oauth2.Token) string {
+	sub, _ := claimsOf(tok)
+	return sub
+}
+
+// claimsOf returns the (unverified) sub and preferred_username claims. Labels only.
+func claimsOf(tok *oauth2.Token) (sub, user string) {
 	if tok == nil {
-		return ""
+		return "", ""
 	}
 	parts := strings.Split(tok.AccessToken, ".")
 	if len(parts) != 3 {
-		return ""
+		return "", ""
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	var cl struct {
-		Sub string `json:"sub"`
+		Sub  string `json:"sub"`
+		User string `json:"preferred_username"`
 	}
 	_ = json.Unmarshal(raw, &cl)
-	return cl.Sub
+	return cl.Sub, cl.User
+}
+
+var labelRe = regexp.MustCompile(`^[A-Za-z0-9._@+-]{1,64}$`)
+
+// viewerLabel is what the desktop viewer stamps into its visible watermark: the signed-in
+// user (preferred_username, else sub) and a short device id (the DPoP key thumbprint
+// prefix, i.e. the enrolled device key). Values outside a small charset are dropped.
+type viewerLabel struct {
+	User   string `json:"user,omitempty"`
+	Device string `json:"device,omitempty"`
+}
+
+func labelFor(key jwk.Key, tok *oauth2.Token) *viewerLabel {
+	sub, user := claimsOf(tok)
+	if !labelRe.MatchString(user) {
+		user = sub
+	}
+	l := &viewerLabel{}
+	if labelRe.MatchString(user) {
+		l.User = user
+	}
+	if tp, err := dpop.Thumbprint(key); err == nil && len(tp) >= 16 {
+		l.Device = tp[:16]
+	}
+	return l
 }
 
 type openResult struct {
@@ -334,6 +374,8 @@ type openResult struct {
 	ReasonCode string   `json:"reason_code,omitempty"`
 	Message    string   `json:"message,omitempty"`
 	Session    *session `json:"session,omitempty"`
+	// Viewer: watermark labels (allow only).
+	Viewer *viewerLabel `json:"viewer,omitempty"`
 	// SessionRejected: the caller's session was used and the server rejected it; the
 	// caller must delete it whatever the final outcome.
 	SessionRejected bool `json:"session_rejected,omitempty"`
@@ -402,7 +444,7 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		key, tok, reused = readSession(os.Stdin, time.Now())
 	}
 	fresh := func() string {
-		k, t, err := login(ctx, c)
+		k, t, err := login(ctx, c, key)
 		actor = audit.Actor{Type: "user", ID: subject(t)}
 		if errors.Is(err, idp.ErrRejected) {
 			return errs.AuthRequired
@@ -440,7 +482,7 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 		wipe(plain)
 		return fmt.Errorf("audit unavailable: %w", err)
 	}
-	res := openResult{Decision: "allow", Mime: cont.MimeType, ContentB64: base64.StdEncoding.EncodeToString(plain), Session: out, SessionRejected: rejected}
+	res := openResult{Decision: "allow", Mime: cont.MimeType, ContentB64: base64.StdEncoding.EncodeToString(plain), Session: out, SessionRejected: rejected, Viewer: labelFor(key, tok)}
 	wipe(plain)
 	return json.NewEncoder(stdout).Encode(res)
 }
@@ -501,12 +543,13 @@ func requestCapability(ctx context.Context, kasURL, tenant, asset string, key jw
 	req.Header.Set("DPoP", proof)
 	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
 	if err != nil {
-		return nil, classify(err)
+		return nil, transportCode(err)
 	}
 	defer resp.Body.Close()
 	var out struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
+		Reason      string `json:"reason"`
 	}
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out)
 	switch {
@@ -515,10 +558,30 @@ func requestCapability(ctx context.Context, kasURL, tenant, asset string, key jw
 	case resp.StatusCode == http.StatusUnauthorized:
 		return nil, errs.AuthRequired
 	case resp.StatusCode == http.StatusForbidden:
-		return nil, errs.AccessDenied
+		return nil, denyReason(out.Reason)
 	default:
 		return nil, errs.DependencyUnavailable
 	}
+}
+
+// denyReason passes the control plane's bounded denial codes through; anything else is
+// ACCESS_DENIED.
+func denyReason(r string) string {
+	switch r {
+	case errs.AccessRevoked, errs.PolicyExpired, errs.DeviceNotEnrolled, errs.DeviceUnapproved, errs.DeviceRevoked:
+		return r
+	}
+	return errs.AccessDenied
+}
+
+// transportCode maps an HTTP transport error (no response at all) to OFFLINE, except
+// certificate problems, which are never treated as a mere network outage.
+func transportCode(err error) string {
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "x509:") || strings.Contains(s, "tls:") || strings.Contains(s, "certificate") {
+		return errs.DependencyUnavailable
+	}
+	return errs.Offline
 }
 
 // classify maps SDK/transport errors to contract codes. Unknown errors fail closed.

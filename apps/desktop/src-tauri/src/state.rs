@@ -6,7 +6,7 @@
 //! slot and handed out once, only for the matching random token.
 
 use crate::capture::CaptureStatus;
-use crate::helper::Outcome;
+use crate::helper::{Enrollment, Outcome};
 use serde::Serialize;
 use std::sync::Mutex;
 
@@ -17,8 +17,27 @@ pub const MAX_IN_FLIGHT: usize = 4;
 pub enum View {
     Idle,
     Opening,
-    Denied { reason_code: String },
-    Allowed { session_id: String, token: String },
+    Denied {
+        reason_code: String,
+    },
+    /// Plaintext is waiting in the one-shot slot for `token`. `user`/`device` are the
+    /// watermark labels (may be empty).
+    Allowed {
+        session_id: String,
+        token: String,
+        user: String,
+        device: String,
+    },
+    /// Device enrollment result (`device_state`: the control plane's state, e.g. pending).
+    Enrolled {
+        device_state: String,
+        device: String,
+        device_id: String,
+    },
+    /// Rotation would replace a key enrolled in these tenants: ask before doing it.
+    ConfirmRotate {
+        tenants: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -108,15 +127,49 @@ impl AppState {
                 g.doc = None;
                 g.view = View::Denied { reason_code };
             }
-            Outcome::Allow { content, .. } => {
+            Outcome::Allow { content, label, .. } => {
                 let token = random_hex(16);
                 g.doc = Some((token.clone(), content));
                 g.view = View::Allowed {
                     session_id: random_hex(16),
                     token,
+                    user: label.user,
+                    device: label.device,
                 };
             }
         }
+        true
+    }
+
+    /// Shows the rotation confirmation (bumps the generation; drops any document).
+    pub fn confirm_rotate(&self, tenants: Vec<String>) {
+        let mut g = self.lock();
+        g.generation += 1;
+        g.doc = None;
+        g.view = View::ConfirmRotate { tenants };
+    }
+
+    /// Completes an enrollment started with [`AppState::begin_open`].
+    pub fn finish_enroll(&self, generation: u64, e: Enrollment) -> bool {
+        let mut g = self.lock();
+        g.in_flight = g.in_flight.saturating_sub(1);
+        if generation != g.generation {
+            return false;
+        }
+        g.doc = None;
+        g.view = match e {
+            Enrollment::Enrolled {
+                state,
+                device,
+                device_id,
+                ..
+            } => View::Enrolled {
+                device_state: state,
+                device,
+                device_id,
+            },
+            Enrollment::Deny { reason_code } => View::Denied { reason_code },
+        };
         true
     }
 
@@ -153,6 +206,10 @@ mod tests {
         Outcome::Allow {
             mime: "application/pdf".into(),
             content: b"%PDF-1".to_vec(),
+            label: crate::helper::Label {
+                user: "alice".into(),
+                device: "dev1".into(),
+            },
         }
     }
 
@@ -187,7 +244,10 @@ mod tests {
         let s = AppState::default();
         let g = s.begin_open().unwrap();
         assert!(s.finish_open(g, allow()));
-        let View::Allowed { token, session_id } = s.snapshot().view else {
+        let View::Allowed {
+            token, session_id, ..
+        } = s.snapshot().view
+        else {
             panic!()
         };
         assert!(valid_token(&token) && valid_token(&session_id));
@@ -221,5 +281,28 @@ mod tests {
         assert_eq!(j["reason_code"], "POLICY_EXPIRED");
         assert_eq!(j["capture"], "unsupported");
         assert_eq!(j["generation"], 1);
+    }
+
+    #[test]
+    fn allowed_carries_watermark_labels_and_enrollment_state() {
+        let s = AppState::default();
+        let g = s.begin_open().unwrap();
+        s.finish_open(g, allow());
+        let j = serde_json::to_value(s.snapshot()).unwrap();
+        assert_eq!(j["user"], "alice");
+        assert_eq!(j["device"], "dev1");
+        let g = s.begin_open().unwrap();
+        assert!(s.finish_enroll(
+            g,
+            Enrollment::Enrolled {
+                state: "pending".into(),
+                device: "dev1".into(),
+                device_id: "d4d4d4d4-0000-4000-8000-00000000000d".into(),
+                tenant: String::new(),
+            }
+        ));
+        let j = serde_json::to_value(s.snapshot()).unwrap();
+        assert_eq!(j["status"], "enrolled");
+        assert_eq!(j["device_state"], "pending");
     }
 }

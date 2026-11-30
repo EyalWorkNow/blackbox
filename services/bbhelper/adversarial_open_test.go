@@ -349,7 +349,9 @@ func TestAuthorizationOrKeyServiceUnavailableFailsClosed(t *testing.T) {
 	configure(t, "https://"+addr, pemFile(t, p.srv.Certificate().Raw))
 	r, rc, _ := openAs(t, zipOf(t, entry{"0.manifest.json", advManifest("https://"+addr, nil)}, entry{"0.payload", []byte("ct")}), validSession(t))
 	t.Logf("%-48s -> rc=%d decision=%s reason=%s", "capability endpoint unreachable", rc, r.Decision, r.ReasonCode)
-	if rc != 0 || r.Decision != "deny" || r.ReasonCode != "DEPENDENCY_UNAVAILABLE" {
+	// DESKTOP-PRODUCT: a transport failure on the capability request is the distinct, still
+	// fail-closed code OFFLINE (no response at all), not DEPENDENCY_UNAVAILABLE.
+	if rc != 0 || r.Decision != "deny" || r.ReasonCode != "OFFLINE" {
 		t.Errorf("unreachable: rc=%d decision=%q reason=%q", rc, r.Decision, r.ReasonCode)
 	}
 

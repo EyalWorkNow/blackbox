@@ -36,6 +36,9 @@ IT ?= bb-it
 IT_PG_PORT ?= 55432
 IT_S3_PORT ?= 55434
 IT_BAO_PORT ?= 55436
+# go test's default -timeout (10m) is per package binary; internal/db alone can
+# exceed it on a loaded host. A hung test still fails, with a goroutine dump.
+IT_TIMEOUT ?= 60m
 integration:
 	@docker rm -f $(IT)-pg $(IT)-s3 $(IT)-bao >/dev/null 2>&1 || true
 	docker run -d --name $(IT)-pg --rm -p 127.0.0.1:$(IT_PG_PORT):5432 -e POSTGRES_USER=bb_owner -e POSTGRES_PASSWORD=local-test-only -e POSTGRES_DB=blackbox $(PG_IMAGE) >/dev/null
@@ -47,7 +50,7 @@ integration:
 	BLACKBOX_TEST_PG_OWNER_DSN='postgres://bb_owner:local-test-only@127.0.0.1:$(IT_PG_PORT)/blackbox?sslmode=disable' \
 	BLACKBOX_TEST_PG_EXEC='docker exec -i $(IT)-pg' BLACKBOX_TEST_S3_ENDPOINT=http://127.0.0.1:$(IT_S3_PORT) BLACKBOX_TEST_S3_ACCESS_KEY=bb-it-access BLACKBOX_TEST_S3_SECRET_KEY=local-test-only-secret \
 	BLACKBOX_TEST_BAO_ADDR=http://127.0.0.1:$(IT_BAO_PORT) BLACKBOX_TEST_BAO_TOKEN=local-test-only-root \
-	$(GO) test -count=1 -tags integration $(IT_ARGS) ./... ; rc=$$?; docker rm -f $(IT)-pg $(IT)-s3 $(IT)-bao >/dev/null; exit $$rc
+	$(GO) test -count=1 -timeout $(IT_TIMEOUT) -tags integration $(IT_ARGS) ./... ; rc=$$?; docker rm -f $(IT)-pg $(IT)-s3 $(IT)-bao >/dev/null; exit $$rc
 
 # VAULT prototype: real OpenBao dev server (pinned by digest) on loopback 18300.
 # The root token is generated per run and lives only in this shell and the

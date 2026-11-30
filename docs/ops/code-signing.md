@@ -111,3 +111,27 @@ RFC 3161 timestamps from `http://timestamp.acs.microsoft.com`, SHA-256 file and 
 - Configure the `desktop-release` environment and tag protection (above).
 - Apple Developer Program (organisation) and custody of the Developer ID key.
 - Azure Trusted Signing (and the pinned client install step) vs. an OV certificate.
+
+## Updates (DESKTOP-PRODUCT) — NOT_IMPLEMENTED, deliberately
+
+There is **no update mechanism** in the viewer: `tauri-plugin-updater` is not linked, `tauri.conf.json` has
+no `plugins.updater` and no `bundle.createUpdaterArtifacts`, and `tests/capabilities.rs::no_unsigned_update_path`
+fails if any of that appears. Users update by installing a new signed MSI / app bundle. Reason: an updater is
+only safe with a signing key that does not exist yet; shipping one "disabled" would still put an update code
+path and endpoint configuration into the binary.
+
+When release signing exists, the plan is:
+
+1. Generate a minisign key pair for Tauri's updater (`tauri signer generate`) offline; the private key goes
+   into the `desktop-release` environment only (same isolation rules as above: never in PR CI, never in a
+   job that runs build code).
+2. Add `tauri-plugin-updater` (pinned, ≥ 14 days old), `plugins.updater.pubkey` = the public key (embedded at
+   build time, verified before install; Tauri refuses an update whose `.sig` does not verify), endpoints over
+   HTTPS only, and no `dangerousInsecureTransportProtocol`.
+3. Update artifacts are signed in a `sign-*` job (updater signature) **in addition to** Authenticode /
+   Developer ID; the installer inside the update must still pass the payload verifier.
+4. Change `no_unsigned_update_path` into a test that requires a non-empty `pubkey`, HTTPS endpoints and no
+   insecure-transport flag, and add a mutation (empty pubkey) to the evidence.
+
+Never: unsigned updates, a pubkey fetched at runtime, or an update channel configurable by the user's
+environment.
