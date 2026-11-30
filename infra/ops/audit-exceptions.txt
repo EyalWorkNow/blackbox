@@ -1,0 +1,5 @@
+# Time-boxed RustSec exceptions (owner decision 2026-11-30). Format, one per line:
+#   <crate dir> <advisory id> <expires YYYY-MM-DD, inclusive> <justification file>
+# Allowed ONLY for non-shipped prototype crates listed in cargo-audit-scoped.sh (EXCEPTION_DIRS).
+# Production / demo artifacts (apps/desktop/src-tauri) can never carry an exception.
+crates/e2ee-proto RUSTSEC-2026-0620 2026-12-13 docs/security/e2ee-proto-advisories.md

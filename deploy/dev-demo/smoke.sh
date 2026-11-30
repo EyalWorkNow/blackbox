@@ -9,14 +9,13 @@
 #   A5 unauthenticated GET /v1/me -> 401 in the standard error shape
 #   A6 backup.sh of bb_pool + bb_ledger, restore.sh into a new database, MANIFEST verified
 #   A7 teardown leaves no containers or volumes of this stack
-# Override: BB_POOL_NAME (bb-demo) BB_POOL_PG_PORT/KC_PORT/API_PORT/OPS_PORT (18210/18220/18230/18231)
+# Override: BB_POOL_NAME (bb-demo) BB_POOL_PORT_BASE (182 → 18210/18220/18230/18231/18240)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 pool="$root/infra/dev/datapool"
-export BB_POOL_NAME=${BB_POOL_NAME:-bb-demo} BB_POOL_PG_PORT=${BB_POOL_PG_PORT:-18210} BB_POOL_KC_PORT=${BB_POOL_KC_PORT:-18220}
-export BB_POOL_API_PORT=${BB_POOL_API_PORT:-18230} BB_POOL_OPS_PORT=${BB_POOL_OPS_PORT:-18231}
-api=http://127.0.0.1:$BB_POOL_API_PORT ops=http://127.0.0.1:$BB_POOL_OPS_PORT
+export BB_POOL_NAME=${BB_POOL_NAME:-bb-demo} BB_POOL_PORT_BASE=${BB_POOL_PORT_BASE:-182}
+api=http://127.0.0.1:${BB_POOL_PORT_BASE}30 ops=http://127.0.0.1:${BB_POOL_PORT_BASE}31
 work=${BB_DEMO_WORK:-$(mktemp -d)}   # BB_DEMO_WORK: keep logs there
 mkdir -p "$work" && rm -rf "$work/backup"
 state="$pool/secrets/demo-$BB_POOL_NAME"

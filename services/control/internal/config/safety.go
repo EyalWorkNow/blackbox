@@ -12,15 +12,18 @@ import (
 
 // Safety enforces the production-unsafe settings for EVERY control command
 // (serve, migrate, ledger-init, reconcile, config check), at startup. It looks
-// only at variables that are set. Strict unless BLACKBOX_ENV=dev: an unset or
-// unknown environment is treated like production (fail-safe).
+// only at variables that are set. Shared environment rule (anchorwire #30,
+// bbidissuer #35): only exactly "dev" or "test" is development; anything else
+// (unset, prod, staging, typos) is production (fail-safe).
 func Safety(lookup func(string) (string, bool)) error {
 	get := func(k string) string { v, _ := lookup(k); return strings.TrimSpace(v) }
-	strict := Env(get("BLACKBOX_ENV")) != EnvDev
+	e := get("BLACKBOX_ENV")
+	strict := e != "dev" && e != "test"
 	var errs []error
 	// Secret files: must exist; outside dev not readable by group/other
 	// (POSIX; Windows ACLs are not inspected).
-	for _, k := range []string{"BLACKBOX_SCOPE_KEY_FILE", "BLACKBOX_LEDGER_KEY_FILE", "BLACKBOX_IDISSUER_AGENT_KEY_FILE",
+	for _, k := range []string{"BLACKBOX_SCOPE_KEY_FILE", "BLACKBOX_LEDGER_KEY_FILE", "BLACKBOX_LEDGER_STATE_KEY_FILE",
+		"BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE", "BLACKBOX_IDISSUER_AGENT_KEY_FILE",
 		"BLACKBOX_IDISSUER_OPS_KEY_FILE", "BLACKBOX_IDISSUER_TENANTS_FILE"} {
 		p := get(k)
 		if p == "" {
@@ -43,13 +46,14 @@ func Safety(lookup func(string) (string, bool)) error {
 			}
 		}
 	}
-	// The rollback anchor is not wired into control: the only accepted value is
-	// the explicit dev opt-out, and only in dev (same rule as BBKD_* in PR #30).
-	if v, set := lookup("BLACKBOX_ROLLBACK_ANCHOR"); set && (strings.TrimSpace(v) != "disabled-dev-only" || strict) {
-		errs = append(errs, errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only is accepted only with BLACKBOX_ENV=dev (the anchor is not wired into `control`; joint DB+ledger rollback is NOT detected)"))
+	// The rollback-anchor opt-out (anchorwire, #30) is dev/test only. Every other
+	// anchor setting is validated by anchorwire.Load at start-up of the process
+	// that uses it; this check only makes `config check` and every command agree.
+	if v, _ := lookup("BLACKBOX_ROLLBACK_ANCHOR"); strings.TrimSpace(v) == "disabled-dev-only" && strict {
+		errs = append(errs, errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only is accepted only with BLACKBOX_ENV=dev or test (joint DB+ledger rollback is NOT detected without the anchor)"))
 	}
 	// bbidissuer's escape hatch (broker uid == issuer uid); bbidissuer itself is
-	// made dev/test-only fail-safe in PR #35. control refuses it outside dev.
+	// dev/test-only fail-safe since #35. control refuses it under the same rule.
 	if _, set := lookup("BLACKBOX_IDISSUER_ALLOW_SAME_UID"); set && strict {
 		errs = append(errs, errors.New("BLACKBOX_IDISSUER_ALLOW_SAME_UID is a dev-only escape hatch: refused outside BLACKBOX_ENV=dev"))
 	}

@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -103,19 +106,39 @@ func TestConfigCheck(t *testing.T) {
 	if err := os.WriteFile(loose, []byte(strings.Repeat("cd", 32)), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	state := filepath.Join(dir, "state.key")
+	if err := os.WriteFile(state, []byte(strings.Repeat("ef", 32)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	short := filepath.Join(dir, "short.key")
 	if err := os.WriteFile(short, []byte("abcd"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	cred := filepath.Join(dir, "worm.cred")
+	if err := os.WriteFile(cred, []byte("access_key_id="+strings.Repeat("a", 8)+"\nsecret_access_key="+strings.Repeat("b", 16)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(ed25519.NewKeyFromSeed(make([]byte, 32)).Public())
+	const lid = "4b1f6c2e-0000-4000-8000-000000000001"
 	pool := func(env string) map[string]string {
 		ssl := "sslmode=verify-full"
+		anchor := map[string]string{"BLACKBOX_ROLLBACK_ANCHOR": "worm", "BLACKBOX_LEDGER_ID": lid,
+			"BLACKBOX_ANCHOR_WORM_ENDPOINT": "https://s3.example", "BLACKBOX_ANCHOR_WORM_BUCKET": "bb-anchor",
+			"BLACKBOX_ANCHOR_WORM_PREFIX": "ledger/" + lid + "/", "BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE": cred,
+			"BLACKBOX_ANCHOR_PUBLIC_KEY": base64.StdEncoding.EncodeToString(der)}
 		if env == "dev" {
 			ssl = "sslmode=disable"
+			anchor = map[string]string{"BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}
 		}
-		return map[string]string{"BLACKBOX_ENV": env, "BLACKBOX_LISTEN_ADDR": "127.0.0.1:8080", "BLACKBOX_DATAPOOL": "enabled",
-			"BLACKBOX_PG_DSN": "postgres://app@db/bb?" + ssl, "BLACKBOX_LEDGER_DSN": "postgres://lw@db/ledger?" + ssl,
+		m := map[string]string{"BLACKBOX_ENV": env, "BLACKBOX_LISTEN_ADDR": "127.0.0.1:8080", "BLACKBOX_DATAPOOL": "enabled",
+			"BLACKBOX_LEDGER_STATE_KEY_FILE": state,
+			"BLACKBOX_PG_DSN":                "postgres://app@db/bb?" + ssl, "BLACKBOX_LEDGER_DSN": "postgres://lw@db/ledger?" + ssl,
 			"BLACKBOX_SCOPE_KEY_FILE": key, "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/bb", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
 			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal", "BLACKBOX_REDEEM_STEPUP_AMR": "otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m"}
+		for k, v := range anchor {
+			m[k] = v
+		}
+		return m
 	}
 	with := func(m map[string]string, kv ...string) map[string]string {
 		for i := 0; i < len(kv); i += 2 {
@@ -133,6 +156,8 @@ func TestConfigCheck(t *testing.T) {
 		{"dev anchor opt-out ok", with(pool("dev"), "BLACKBOX_ROLLBACK_ANCHOR", "disabled-dev-only"), ""},
 		{"prod anchor opt-out refused", with(pool("prod"), "BLACKBOX_ROLLBACK_ANCHOR", "disabled-dev-only"), "BLACKBOX_ROLLBACK_ANCHOR"},
 		{"unknown anchor value refused", with(pool("dev"), "BLACKBOX_ROLLBACK_ANCHOR", "off"), "BLACKBOX_ROLLBACK_ANCHOR"},
+		{"prod anchor http WORM refused (anchorwire)", with(pool("prod"), "BLACKBOX_ANCHOR_WORM_ENDPOINT", "http://s3.example"), "WORM_ENDPOINT"},
+		{"prod anchor missing ledger id (anchorwire)", with(pool("prod"), "BLACKBOX_LEDGER_ID", ""), "LEDGER_ID"},
 		{"prod plaintext DB refused", with(pool("prod"), "BLACKBOX_PG_DSN", "postgres://app@db/bb?sslmode=require"), "verify-full"},
 		{"prod owner DSN plaintext refused", with(pool("prod"), "BLACKBOX_PG_OWNER_DSN", "postgres://o@db/bb?sslmode=disable"), "BLACKBOX_PG_OWNER_DSN"},
 		{"prod http issuer refused", with(pool("prod"), "BLACKBOX_OIDC_ISSUER", "http://idp.example/realms/bb"), "https"},
@@ -187,7 +212,7 @@ func TestReconcileRefusesAnchorOptOutOutsideDev(t *testing.T) {
 	}
 	m["BLACKBOX_SCOPE_KEY_FILE"], m["BLACKBOX_LEDGER_KEY_FILE"] = k, k
 	err := reconcileLoop(context.Background(), env(m), quiet)
-	if err == nil || !strings.Contains(err.Error(), "only with BLACKBOX_ENV=dev") {
+	if err == nil || !strings.Contains(err.Error(), "dev or test") {
 		t.Fatalf("prod reconcile with the anchor opt-out: %v", err)
 	}
 }

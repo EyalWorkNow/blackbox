@@ -18,6 +18,7 @@ cloud environment. No item is HUMAN_REVIEWED or RELEASE_APPROVED.
 | [offboarding-decommission.md](offboarding-decommission.md) | Tenant offboarding (`Lifecycle.Offboard`), secure decommissioning | — | Offboard INTEGRATION_TESTED (DATA-04); decommission documented only |
 | [spof.md](spof.md) | Single points of failure and their operational consequences | — | DOCUMENTED |
 | [supply-chain.md](supply-chain.md) | Pinning, SBOM, licenses, vulnerability scans, provenance, reproducible builds, required human settings | `infra/ops/workflow-audit.rb`, `license-check.py`, `repro-build.sh` | IMPLEMENTED (CI job runs on the PR) |
+| [github-owner-setup.md](github-owner-setup.md) | Branch protection, required checks, CODEOWNERS, tag ruleset, release environment, signing secrets, secret scanning (owner steps, not applied by agents) | `gh api` commands | DOCUMENTED |
 | [rollback-anchor.md](rollback-anchor.md) | WORM + KMS checkpoints (ROLLBACK track) | — | DESIGNED (existing) |
 | [code-signing.md](code-signing.md) | Desktop release signing (DESKTOP track) | — | existing |
 

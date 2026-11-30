@@ -29,7 +29,11 @@ func TestSafety(t *testing.T) {
 		{"dev plaintext ok", map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_PG_OWNER_DSN": "postgres://u@db/x?sslmode=disable"}, ""},
 		{"anchor opt-out prod", map[string]string{"BLACKBOX_ENV": "prod", "BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}, "BLACKBOX_ROLLBACK_ANCHOR"},
 		{"anchor opt-out unset env", map[string]string{"BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}, "BLACKBOX_ROLLBACK_ANCHOR"},
-		{"anchor other value dev", map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_ROLLBACK_ANCHOR": "off"}, "BLACKBOX_ROLLBACK_ANCHOR"},
+		{"anchor worm prod (validated by anchorwire)", map[string]string{"BLACKBOX_ENV": "prod", "BLACKBOX_ROLLBACK_ANCHOR": "worm"}, ""},
+		{"anchor opt-out test env", map[string]string{"BLACKBOX_ENV": "test", "BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}, ""},
+		{"anchor opt-out staging", map[string]string{"BLACKBOX_ENV": "staging", "BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}, "BLACKBOX_ROLLBACK_ANCHOR"},
+		{"anchor opt-out typo env", map[string]string{"BLACKBOX_ENV": "Dev", "BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}, "BLACKBOX_ROLLBACK_ANCHOR"},
+		{"loose-or-missing state key", map[string]string{"BLACKBOX_ENV": "prod", "BLACKBOX_LEDGER_STATE_KEY_FILE": filepath.Join(dir, "none")}, "BLACKBOX_LEDGER_STATE_KEY_FILE"},
 		{"anchor opt-out dev", map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}, ""},
 		{"same-uid prod", map[string]string{"BLACKBOX_ENV": "prod", "BLACKBOX_IDISSUER_ALLOW_SAME_UID": "dev-only"}, "ALLOW_SAME_UID"},
 		{"missing key file", map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_SCOPE_KEY_FILE": filepath.Join(dir, "none")}, "BLACKBOX_SCOPE_KEY_FILE"},
@@ -60,7 +64,7 @@ func TestProxiesAndOpsBreadth(t *testing.T) {
 	base := func(e string, kv ...string) map[string]string {
 		m := map[string]string{"BLACKBOX_ENV": e, "BLACKBOX_LISTEN_ADDR": "10.0.0.5:8443", "BLACKBOX_DATAPOOL": "enabled",
 			"BLACKBOX_PG_DSN": "postgres://a@db.example/x?sslmode=verify-full", "BLACKBOX_LEDGER_DSN": "postgres://l@db.example/l?sslmode=verify-full",
-			"BLACKBOX_SCOPE_KEY_FILE": "/k", "BLACKBOX_OIDC_ISSUER": "https://idp.example/r", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
+			"BLACKBOX_SCOPE_KEY_FILE": "/k", "BLACKBOX_LEDGER_STATE_KEY_FILE": "/s", "BLACKBOX_OIDC_ISSUER": "https://idp.example/r", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
 			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal", "BLACKBOX_REDEEM_STEPUP_AMR": "otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m"}
 		if e == "dev" {
 			m["BLACKBOX_LISTEN_ADDR"] = "127.0.0.1:8443"

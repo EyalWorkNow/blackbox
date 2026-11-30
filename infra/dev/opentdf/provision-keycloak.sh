@@ -28,9 +28,11 @@ tok() {
     --data-urlencode grant_type=password --data-urlencode client_id=admin-cli \
     --data-urlencode "username=$KC_ADMIN_USER" --data-urlencode "password=$KC_ADMIN_PASSWORD" | jq -r .access_token
 }
-TOKEN=$(tok)
+TOKEN=$(tok); TOKEN_AT=$SECONDS
 api() { # method path [json]
   local m=$1 p=$2 d=${3:-}
+  # admin-cli tokens live 60 s; on a loaded host provisioning takes longer (seen: HTTP 401)
+  if (( SECONDS - TOKEN_AT > 30 )); then TOKEN=$(tok); TOKEN_AT=$SECONDS; fi
   if [ -n "$d" ]; then
     curl -sS -o /dev/null -w '%{http_code}' -X "$m" "$KC_URL/admin$p" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$d"
   else

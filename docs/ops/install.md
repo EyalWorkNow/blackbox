@@ -45,7 +45,7 @@ Synthetic data only; passwords/TOTP secrets are random per install (`infra/dev/d
 git clone https://github.com/EyalWorkNow/blackbox && cd blackbox
 make build && make smoke                     # binary refuses unsafe config, serves /v1/healthz
 infra/dev/datapool/up.sh                     # stack + roles + ledger-init + migrate + reconciler + control
-#   (side by side with another stack: BB_POOL_NAME=… BB_POOL_PG_PORT=… BB_POOL_KC_PORT=… BB_POOL_API_PORT=… BB_POOL_OPS_PORT=…)
+#   (side by side with another stack: BB_POOL_NAME=… BB_POOL_PORT_BASE=… → ports <base>10/20/30/31/40)
 deploy/dev-demo/smoke.sh                     # acceptance run A1–A7 (brings the stack up and down itself)
 ```
 What `up.sh` does, in order: generate dev secrets (`gen-secrets.sh`, git-ignored) → `docker compose up`

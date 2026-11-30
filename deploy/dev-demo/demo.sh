@@ -8,15 +8,15 @@
 # Synthetic only: tenants "acme-demo" and "globex-demo", Keycloak users acme-admin, acme-analyst, globex-admin,
 # investor-one, investor-two (TOTP), outsider; passwords/TOTP secrets are random per install in
 # infra/dev/datapool/secrets/users.env (git-ignored). No production credentials, no customer data. DEV ONLY.
-# Name/ports: BB_POOL_NAME and BB_POOL_*_PORT as in infra/dev/datapool/up.sh.
+# Name/ports: BB_POOL_NAME and BB_POOL_PORT_BASE (default 182 → PG 18210, IdP 18220, API 18230, ops 18231, WORM 18240), as in up.sh.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 pool="$root/infra/dev/datapool"
-export BB_POOL_NAME=${BB_POOL_NAME:-bb-pool} BB_POOL_PG_PORT=${BB_POOL_PG_PORT:-18210} BB_POOL_KC_PORT=${BB_POOL_KC_PORT:-18220}
-export BB_POOL_API_PORT=${BB_POOL_API_PORT:-18230} BB_POOL_OPS_PORT=${BB_POOL_OPS_PORT:-18231}
+export BB_POOL_NAME=${BB_POOL_NAME:-bb-pool} BB_POOL_PORT_BASE=${BB_POOL_PORT_BASE:-182}
+P=$BB_POOL_PORT_BASE
 state="$pool/secrets/demo-$BB_POOL_NAME"
-api=http://127.0.0.1:$BB_POOL_API_PORT
+api=http://127.0.0.1:${P}30
 case ${1:-} in
 up)
   mkdir -p "$state" && chmod 700 "$state"
@@ -26,10 +26,10 @@ up)
   echo "starting (log: $state/up.log); Keycloak can take minutes on a loaded host"
   for _ in $(seq "${DEMO_WAIT:-2400}"); do
     kill -0 "$(cat "$state/up.pid")" 2>/dev/null || { tail -20 "$state/up.log"; echo "demo-up FAILED"; exit 1; }
-    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$BB_POOL_OPS_PORT/readyz")" = 200 ] && break
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${P}31/readyz")" = 200 ] && break
     sleep 1
   done
-  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$BB_POOL_OPS_PORT/readyz")" = 200 ] || { echo "demo-up: not ready in time"; exit 1; }
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${P}31/readyz")" = 200 ] || { echo "demo-up: not ready in time"; exit 1; }
   if [ ! -f "$state/seeded" ]; then
     (cd "$pool" && ./provision.sh tenant acme-demo acme-admin && ./provision.sh tenant globex-demo globex-admin) | tee "$state/tenants.txt"
     acme=$(sed -n 's/^tenant \([0-9a-f-]*\) .*/\1/p' "$state/tenants.txt" | head -1)
@@ -37,7 +37,7 @@ up)
     touch "$state/seeded"
   fi
   [ "${DEMO_WITH_ENT:-0}" = 1 ] && make -C "$root" ent-up
-  echo "demo-up OK: API $api  metrics http://127.0.0.1:$BB_POOL_OPS_PORT/metrics  IdP http://127.0.0.1:$BB_POOL_KC_PORT/realms/blackbox"
+  echo "demo-up OK: API $api  metrics http://127.0.0.1:${P}31/metrics  IdP http://127.0.0.1:${P}20/realms/blackbox"
   echo "tenants: $(tr '\n' ' ' <"$state/tenants.txt")"
   echo "users + passwords: $pool/secrets/users.env (dev only)"
   ;;

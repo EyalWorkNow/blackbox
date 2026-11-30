@@ -109,7 +109,7 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	defer lw.Close()
-	life := db.Lifecycle{Sc: sc, Pool: owner, Ledger: ledger.Store{Pool: lw}} // grants are created through the ledger (DATA-05)
+	life := db.Lifecycle{Sc: sc, Pool: owner, Ledger: ledger.Store{Pool: lw}} // memberships and grants are created through the ledger (DATA-05, DATA-06)
 	iss := e["BBKD_IDP_ISSUER"]
 	type seeded struct{ ws, owner, member, asset, grant string }
 	seed := func(tenant, slug, ownerSub, memberSub string) (s seeded, err error) {
@@ -120,23 +120,19 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 				}
 				return nil
 			}
-			var x, so, sm string
+			var x string
 			if err := q(&x, `INSERT INTO bb.tenants(id,slug,product) VALUES($1,$2,'enterprise') RETURNING id::text`, tenant, slug); err != nil {
 				return err
 			}
-			if err := errors.Join(
-				q(&so, `SELECT bb.resolve_subject($1,$2)::text`, iss, ownerSub),
-				q(&s.ws, `INSERT INTO bb.workspaces(tenant_id,name) VALUES($1,'main') RETURNING id::text`, tenant)); err != nil {
+			if err := q(&s.ws, `INSERT INTO bb.workspaces(tenant_id,name) VALUES($1,'main') RETURNING id::text`, tenant); err != nil {
 				return err
 			}
-			if err := q(&s.owner, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, tenant, so); err != nil {
+			// Memberships are created through the ledger, bound to their person (DATA-06).
+			if s.owner, err = life.CreateMembershipTx(ctx, tx, tenant, db.MembershipSpec{Issuer: iss, Subject: ownerSub, Role: "member"}); err != nil {
 				return err
 			}
 			if memberSub != "" { // a member of the tenant WITHOUT any grant
-				if err := q(&sm, `SELECT bb.resolve_subject($1,$2)::text`, iss, memberSub); err != nil {
-					return err
-				}
-				if err := q(&s.member, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, tenant, sm); err != nil {
+				if s.member, err = life.CreateMembershipTx(ctx, tx, tenant, db.MembershipSpec{Issuer: iss, Subject: memberSub, Role: "member"}); err != nil {
 					return err
 				}
 			}
@@ -146,6 +142,13 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 			s.grant, err = life.CreateGrantTx(ctx, tx, tenant, db.GrantSpec{Asset: s.asset, Membership: s.owner, Actions: []string{"view"}})
 			return err
 		})
+		if err != nil {
+			return
+		}
+		// A new tenant has no legacy rows: close both adoption windows (owner pool).
+		if _, err = life.CloseAdoption(ctx, tenant); err == nil {
+			_, err = life.CloseMembershipAdoption(ctx, tenant)
+		}
 		return
 	}
 	a, err := seed(e["BB_TENANT_A"], "ent-tenant-a", e["BB_ALICE_SUB"], e["BB_BOB_SUB"])

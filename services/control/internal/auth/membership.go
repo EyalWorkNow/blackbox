@@ -59,7 +59,8 @@ func (r Resolver) CandidateTenants(ctx context.Context, subjectID string) (out [
 	return out, err
 }
 
-// Load reads the subject's active membership inside an already tenant-scoped
+// Load reads the subject's active, ledger-created (DATA-06: created_seq set;
+// pending rows are not memberships yet) membership inside an already tenant-scoped
 // transaction and holds a share lock on it until that transaction ends. A
 // concurrent suspension or removal of this membership (bb.apply_entry locks it
 // FOR UPDATE) therefore waits for the request to finish, or — if it came first —
@@ -69,7 +70,7 @@ func Load(ctx context.Context, tx pgx.Tx, tenantID, subjectID string) (Membershi
 	m := Membership{TenantID: tenantID}
 	err := tx.QueryRow(ctx, `SELECT m.id::text, m.role, t.slug
 		FROM bb.memberships m JOIN bb.tenants t ON t.id = m.tenant_id
-		WHERE m.subject_id = $1 AND m.status = 'active' FOR SHARE OF m`, subjectID).Scan(&m.MembershipID, &m.Role, &m.TenantSlug)
+		WHERE m.subject_id = $1 AND m.status = 'active' AND m.created_seq IS NOT NULL FOR SHARE OF m`, subjectID).Scan(&m.MembershipID, &m.Role, &m.TenantSlug)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNoMembership
 	}

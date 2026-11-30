@@ -12,7 +12,7 @@ set -a; . secrets/kc.env; . secrets/users.env; set +a
 # DEV ONLY: master-realm admin tokens live 60 s; on a loaded host kcadm's JVM start alone can exceed
 # that (HTTP 401 mid-setup). Raise the dev master-realm token lifespan once via the REST API (curl is
 # fast), then log kcadm in once.
-kc_url=http://127.0.0.1:${BB_POOL_KC_PORT:-18220}
+kc_url=http://127.0.0.1:${BB_POOL_PORT_BASE:-182}20
 tok=$(printf %s "$KC_BOOTSTRAP_ADMIN_PASSWORD" | curl -fsS -m 600 --retry 5 --retry-all-errors "$kc_url/realms/master/protocol/openid-connect/token" \
   --data-urlencode grant_type=password --data-urlencode client_id=admin-cli --data-urlencode "username=$KC_BOOTSTRAP_ADMIN_USERNAME" \
   --data-urlencode password@- | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')

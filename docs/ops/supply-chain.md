@@ -43,7 +43,8 @@ OpenTDF patents and BSL notes: `docs/legal/`. This is an aid, not legal clearanc
 |---|---|---|
 | Go (root module) | `govulncheck` (`make vuln`) | CI `go` job (existing) |
 | Desktop Rust | `cargo audit` 0.22.2 | CI `desktop-linux` (existing) |
-| `crates/e2ee-proto` | `cargo audit` 0.22.2 | **added**: CI `supply-chain`. First run failed (OPS-S5): RUSTSEC-2026-0387 `crypto-bigint` 0.5.5 → **fixed** (p256 0.14.0, crypto-bigint 0.7.11, all changed crates ≥ 14 days old); RUSTSEC-2026-0620 `curve25519-dalek` 4.1.3 → **accepted, tracked, not ignored** (unreachable: stable toolchain, x-only X25519; fix 5.1.0 eligible 2026-12-13 and blocked on snow). Triage: `docs/security/e2ee-proto-advisories.md`. The job stays red on 0620 until a human decides; it is not in `ci-ok` |
+| `crates/e2ee-proto` (non-shipped prototype) | `cargo audit` 0.22.2 via `infra/ops/cargo-audit-scoped.sh` | RUSTSEC-2026-0387 fixed (p256 0.14.0). RUSTSEC-2026-0620 (curve25519-dalek 4.1.3): unreachable, **time-boxed exception** in `infra/ops/audit-exceptions.txt`, expires 2026-12-13, CI fails from 2026-12-14; isolation re-checked every run. Triage: `docs/security/e2ee-proto-advisories.md` |
+| Desktop app (shipped) | `cargo audit` 0.22.2, **no exceptions** (desktop-linux job + `cargo-audit-scoped.sh apps/desktop/src-tauri`) | exception entries for it are refused |
 | Desktop npm | `npm audit --package-lock-only --audit-level=high` | **added**: CI `supply-chain` (local: 0 vulnerabilities) |
 | `services/bbhelper` Go module (desktop helper + KAS gateway) | `govulncheck` v1.9.0 (v1.10.0 eligible 2026-12-01) | **added**: CI `supply-chain`. It found 5 reachable `golang.org/x/net` v0.58.0 HTTP/2 advisories (GO-2026-6617, -6612, -6611, -6610, -6603; fixed in v0.60.0, released 2026-10-08). **Fixed here** by bumping `golang.org/x/net` to v0.60.0 (+ `x/crypto` v0.57.0, `x/sys` v0.48.0, `x/text` v0.42.0, all ≥ 14 days old); rescan: "Your code is affected by 0 vulnerabilities" |
 | Container images | no image scanner (Trivy/Grype) | gap OPS-S2 |
@@ -72,6 +73,7 @@ Every checkout uses `persist-credentials: false`. `pull_request` CI references n
 (`apps/desktop/scripts/check-release-workflow.rb`).
 
 ## Required HUMAN settings (not changed by this workstream; to be configured by a repository admin)
+Step-by-step click-paths and `gh api` commands: `docs/ops/github-owner-setup.md`.
 1. **Branch protection on `main`** (or a ruleset): require PR, ≥ 1 approving review from someone other than
    the author, dismiss stale approvals, require status check `ci-ok`, require branches up to date, block force
    pushes and deletions, include administrators. Decide whether `supply-chain` becomes required (it is not in
