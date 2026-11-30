@@ -16,6 +16,11 @@ expect_exit2 env BLACKBOX_ENV=bogus BLACKBOX_LISTEN_ADDR="127.0.0.1:$port" "$bin
 expect_exit2 env BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR="localhost:$port" "$bin"
 expect_exit2 env BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR="127.0.0.1:abc" "$bin"
 
+# Production-unsafe settings are refused at startup by EVERY command (config.Safety), exit 2.
+expect_exit2 env BLACKBOX_ENV=prod BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only "$bin" migrate
+expect_exit2 env -u BLACKBOX_ENV BLACKBOX_PG_OWNER_DSN='postgres://u@db.example/x?sslmode=verify-full&sslmode=disable' "$bin" reconcile
+expect_exit2 env BLACKBOX_ENV=prod BLACKBOX_LEDGER_OWNER_DSN='host=db.example application_name=sslmode=verify-full' "$bin" ledger-init
+
 BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR="127.0.0.1:$port" "$bin" &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT

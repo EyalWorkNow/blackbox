@@ -39,4 +39,4 @@ fi
 [ -f secrets/scope.key ] || openssl rand -hex 32 >secrets/scope.key
 [ -f secrets/ledger.key ] || openssl rand -hex 32 >secrets/ledger.key
 [ -f secrets/ledger-state.key ] || openssl rand -hex 32 >secrets/ledger-state.key # ledger answers (DATA-06); not in the main DB
-chmod 600 secrets/*
+find secrets -maxdepth 1 -type f -exec chmod 600 {} +   # files only (demo state dirs live here too)

@@ -46,7 +46,7 @@ impl DeviceKeys {
     }
 
     pub fn identity_public(&self) -> [u8; IDENTITY_PUB_LEN] {
-        let ep = self.identity.verifying_key().to_encoded_point(true);
+        let ep = self.identity.verifying_key().to_sec1_point(true);
         ep.as_bytes().try_into().expect("compressed point is 33 bytes")
     }
 

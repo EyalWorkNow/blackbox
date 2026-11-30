@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/EyalWorkNow/blackbox/services/internal/pgtls"
 )
 
 type Env string
@@ -25,7 +27,10 @@ const (
 type Config struct {
 	Env        Env
 	ListenAddr string
-	DataPool   *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
+	// OpsListenAddr (BLACKBOX_OPS_LISTEN_ADDR, optional): a second listener
+	// that serves only GET /metrics, so metrics are never on the public port.
+	OpsListenAddr string
+	DataPool      *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
 }
 
 // DataPool configures the Data Pool / data room API (workstream D). When
@@ -98,6 +103,18 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if c.ListenAddr != "" {
 		errs = append(errs, checkAddr(c.Env, c.ListenAddr))
 	}
+	if v, _ := lookup("BLACKBOX_OPS_LISTEN_ADDR"); strings.TrimSpace(v) != "" {
+		c.OpsListenAddr = strings.TrimSpace(v)
+		if err := checkAddr(c.Env, c.OpsListenAddr); err != nil {
+			errs = append(errs, fmt.Errorf("BLACKBOX_OPS_LISTEN_ADDR: %w", err))
+		} else if c.OpsListenAddr == c.ListenAddr {
+			errs = append(errs, errors.New("BLACKBOX_OPS_LISTEN_ADDR must differ from BLACKBOX_LISTEN_ADDR"))
+		} else if allAddrs(c.OpsListenAddr) {
+			if v, _ := lookup("BLACKBOX_OPS_LISTEN_ALLOW_ANY"); strings.TrimSpace(v) != "yes" {
+				errs = append(errs, errors.New("BLACKBOX_OPS_LISTEN_ADDR binds every interface (unauthenticated /readyz and /metrics): bind a monitoring-network IP, or set BLACKBOX_OPS_LISTEN_ALLOW_ANY=yes"))
+			}
+		}
+	}
 	switch v, _ := lookup("BLACKBOX_DATAPOOL"); strings.TrimSpace(v) {
 	case "", "disabled":
 	case "enabled":
@@ -124,10 +141,16 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			d.StepUpMaxAge = age
 		}
 		if v, _ := lookup("BLACKBOX_TRUSTED_PROXY_CIDRS"); strings.TrimSpace(v) != "" {
-			for _, c := range list(v) {
-				p, err := netip.ParsePrefix(c)
+			for _, cidr := range list(v) {
+				p, err := netip.ParsePrefix(cidr)
 				if err != nil || p != p.Masked() {
-					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is not a canonical CIDR", c))
+					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is not a canonical CIDR", cidr))
+					continue
+				}
+				// Outside dev, trusting a huge range lets any client set its own
+				// address for rate limiting: refuse IPv4 shorter than /8, IPv6 than /32.
+				if c.Env != EnvDev && ((p.Addr().Is4() && p.Bits() < 8) || (!p.Addr().Is4() && p.Bits() < 32)) {
+					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is too broad outside dev", cidr))
 					continue
 				}
 				d.TrustedProxies = append(d.TrustedProxies, p)
@@ -151,7 +174,8 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		d.SupKillDSN, _ = lookup("BLACKBOX_SUP_KILL_DSN")
 		d.SupAuditDSN, _ = lookup("BLACKBOX_SUP_AUDIT_DSN")
 		d.SupKillDSN, d.SupAuditDSN = strings.TrimSpace(d.SupKillDSN), strings.TrimSpace(d.SupAuditDSN)
-		switch v := strings.TrimSpace(req("BLACKBOX_DPOP")); v {
+		dpop, _ := lookup("BLACKBOX_DPOP") // unset = disabled (dev only: refused outside dev below)
+		switch v := strings.TrimSpace(dpop); v {
 		case "required":
 			d.DPoPRequired = true
 			d.PublicURL = req("BLACKBOX_PUBLIC_URL")
@@ -165,6 +189,16 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, errors.New("BLACKBOX_DATAPOOL must be enabled|disabled"))
 	}
 	return c, errors.Join(errs...)
+}
+
+// allAddrs: the address binds every interface (empty host, 0.0.0.0, ::).
+func allAddrs(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return host == "" || (ip != nil && ip.IsUnspecified())
 }
 
 func checkAddr(env Env, addr string) error {
@@ -207,10 +241,10 @@ func checkDataPool(env Env, d *DataPool) error {
 	if len(d.AllowedAZP) == 0 && d.OIDCAudience != "" {
 		errs = append(errs, errors.New("BLACKBOX_OIDC_ALLOWED_AZP must list at least one client"))
 	}
-	if d.PGDSN != "" && env != EnvDev && !strings.Contains(d.PGDSN, "sslmode=verify-full") {
+	if d.PGDSN != "" && env != EnvDev && pgtls.VerifyFull(d.PGDSN) != nil {
 		errs = append(errs, errors.New("BLACKBOX_PG_DSN must use sslmode=verify-full outside dev"))
 	}
-	if d.LedgerDSN != "" && env != EnvDev && !strings.Contains(d.LedgerDSN, "sslmode=verify-full") {
+	if d.LedgerDSN != "" && env != EnvDev && pgtls.VerifyFull(d.LedgerDSN) != nil {
 		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
 	}
 	for k, v := range map[string]string{"BLACKBOX_SUP_KILL_DSN": d.SupKillDSN, "BLACKBOX_SUP_AUDIT_DSN": d.SupAuditDSN} {

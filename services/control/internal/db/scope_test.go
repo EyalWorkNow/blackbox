@@ -62,3 +62,11 @@ func TestScoperBoundToken(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrationBlock(t *testing.T) {
+	for in, want := range map[string]string{"migrations/0009_x.sql": "00", "migrations/0104_x.sql": "01", "migrations/0201_x.sql": "02"} {
+		if got := block(in); got != want {
+			t.Errorf("%s: %s", in, got)
+		}
+	}
+}
