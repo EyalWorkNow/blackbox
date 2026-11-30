@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,6 +22,17 @@ import (
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if len(os.Args) == 3 && os.Args[1] == "config" && os.Args[2] == "check" {
+		msg, err := configCheck(os.LookupEnv)
+		if err != nil {
+			for _, line := range strings.Split(err.Error(), "\n") {
+				fmt.Fprintln(os.Stderr, "config error:", line)
+			}
+			os.Exit(2)
+		}
+		fmt.Println(msg)
+		return
+	}
 	if len(os.Args) == 2 {
 		ctx := context.Background()
 		var err error
@@ -40,7 +54,7 @@ func main() {
 				err = nil
 			}
 		default:
-			err = errors.New("unknown command (migrate | ledger-init | reconcile)")
+			err = errors.New("unknown command (migrate | ledger-init | reconcile | config check)")
 		}
 		if err != nil {
 			log.Error(os.Args[1]+" failed", "err", err)
@@ -53,7 +67,8 @@ func main() {
 		log.Error("invalid configuration", "err", err)
 		os.Exit(2)
 	}
-	var extra []func(*http.ServeMux)
+	ops := &Ops{Log: log}
+	extra := []func(*http.ServeMux){ops.Register}
 	if cfg.DataPool != nil {
 		svc, closeFn, err := dataPool(context.Background(), cfg, log)
 		if err != nil {
@@ -62,10 +77,23 @@ func main() {
 		}
 		defer closeFn()
 		extra = append(extra, svc.Register)
+		ops.Checks = poolChecks(svc, cfg.Env)
+	}
+	if cfg.OpsListenAddr != "" {
+		osrv := &http.Server{Addr: cfg.OpsListenAddr, Handler: ops.OpsHandler(), ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8 << 10}
+		ln, err := net.Listen("tcp", cfg.OpsListenAddr)
+		if err != nil {
+			log.Error("ops listener failed", "err", err)
+			os.Exit(1)
+		}
+		go func() { _ = osrv.Serve(ln) }()
+		defer osrv.Close()
+		log.Info("ops listening (GET /metrics)", "addr", cfg.OpsListenAddr)
 	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           Routes(log, extra...),
+		Handler:           ops.Count(Routes(log, extra...)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,

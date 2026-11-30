@@ -28,8 +28,9 @@ ci: lint test vuln smoke
 
 # Real PostgreSQL and real S3-compatible object storage (RustFS, DATA-04) in
 # throwaway loopback containers (Colima/Docker). Nothing is skipped silently.
-PG_IMAGE := postgres:18.7-bookworm
-S3_IMAGE := rustfs/rustfs:1.0.6
+# Pinned by tag AND multi-arch index digest (resolved 2026-11-30; docs/ops/supply-chain.md).
+PG_IMAGE := postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+S3_IMAGE := rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
 # Override to run several suites side by side: make integration IT=bb-x-it IT_PG_PORT=56432 IT_S3_PORT=56434 IT_BAO_PORT=56436
 IT ?= bb-it
 IT_PG_PORT ?= 55432
@@ -73,7 +74,7 @@ secrets-broker-it:
 	@docker network rm $(SB_IT)-net >/dev/null 2>&1 || true
 	@docker network create $(SB_IT)-net >/dev/null
 	@tok=$$(openssl rand -hex 24); pgpw=$$(openssl rand -hex 16); \
-	docker run -d --name $(SB_IT)-pg --rm --network $(SB_IT)-net -p 127.0.0.1:$(SB_PG_PORT):5432 -e POSTGRES_USER=bb_owner -e POSTGRES_PASSWORD=$$pgpw -e POSTGRES_DB=blackbox postgres:18.7-bookworm >/dev/null || exit 1; \
+	docker run -d --name $(SB_IT)-pg --rm --network $(SB_IT)-net -p 127.0.0.1:$(SB_PG_PORT):5432 -e POSTGRES_USER=bb_owner -e POSTGRES_PASSWORD=$$pgpw -e POSTGRES_DB=blackbox $(PG_IMAGE) >/dev/null || exit 1; \
 	docker run -d --name $(SB_IT)-bao --rm --network $(SB_IT)-net -p 127.0.0.1:$(SB_BAO_PORT):8200 -e BAO_DEV_ROOT_TOKEN_ID=$$tok $(BAO_IMAGE) server -dev -dev-listen-address=0.0.0.0:8200 >/dev/null || exit 1; \
 	for i in $$(seq 60); do docker exec $(SB_IT)-pg pg_isready -h 127.0.0.1 -U bb_owner -d blackbox >/dev/null 2>&1 && curl -sf http://127.0.0.1:$(SB_BAO_PORT)/v1/sys/health >/dev/null && break; sleep 1; done; \
 	BLACKBOX_TEST_BAO_ADDR=http://127.0.0.1:$(SB_BAO_PORT) BLACKBOX_TEST_BAO_ROOT_TOKEN=$$tok \

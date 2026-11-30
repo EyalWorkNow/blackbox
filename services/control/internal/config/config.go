@@ -24,7 +24,10 @@ const (
 type Config struct {
 	Env        Env
 	ListenAddr string
-	DataPool   *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
+	// OpsListenAddr (BLACKBOX_OPS_LISTEN_ADDR, optional): a second listener
+	// that serves only GET /metrics, so metrics are never on the public port.
+	OpsListenAddr string
+	DataPool      *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
 }
 
 // DataPool configures the Data Pool / data room API (workstream D). When
@@ -74,6 +77,14 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if c.ListenAddr != "" {
 		errs = append(errs, checkAddr(c.Env, c.ListenAddr))
+	}
+	if v, _ := lookup("BLACKBOX_OPS_LISTEN_ADDR"); strings.TrimSpace(v) != "" {
+		c.OpsListenAddr = strings.TrimSpace(v)
+		if err := checkAddr(c.Env, c.OpsListenAddr); err != nil {
+			errs = append(errs, fmt.Errorf("BLACKBOX_OPS_LISTEN_ADDR: %w", err))
+		} else if c.OpsListenAddr == c.ListenAddr {
+			errs = append(errs, errors.New("BLACKBOX_OPS_LISTEN_ADDR must differ from BLACKBOX_LISTEN_ADDR"))
+		}
 	}
 	switch v, _ := lookup("BLACKBOX_DATAPOOL"); strings.TrimSpace(v) {
 	case "", "disabled":

@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:18.7-bookworm
+        image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
         env:
           POSTGRES_USER: bb_owner
           POSTGRES_PASSWORD: ci-only-not-a-secret
@@ -77,14 +77,16 @@ jobs:
           go-version-file: go.mod
       - name: start real S3-compatible object storage (RustFS, DATA-04)
         run: |
-          docker run -d --name bb-s3-it -p 127.0.0.1:9000:9000 -e RUSTFS_ACCESS_KEY=bb-it-access -e RUSTFS_SECRET_KEY=ci-only-not-a-secret rustfs/rustfs:1.0.6 /data
+          docker run -d --name bb-s3-it -p 127.0.0.1:9000:9000 -e RUSTFS_ACCESS_KEY=bb-it-access -e RUSTFS_SECRET_KEY=ci-only-not-a-secret rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a /data
           for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:9000/ && exit 0; sleep 1; done; docker logs bb-s3-it; exit 1
       - name: start OpenBao transit in dev mode (ROLLBACK checkpoint signer test; local simulation only)
         run: |
           docker run -d --name bb-bao-it -p 127.0.0.1:8200:8200 openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9 server -dev -dev-root-token-id=ci-only-not-a-secret -dev-listen-address=0.0.0.0:8200
           for i in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:8200/v1/sys/health && exit 0; sleep 1; done; docker logs bb-bao-it; exit 1
       - name: expose PostgreSQL 18 client tools of the service container (pg_dump/pg_restore restore tests)
-        run: echo "BLACKBOX_TEST_PG_EXEC=docker exec -i $(docker ps -qf ancestor=postgres:18.7-bookworm)" >> "$GITHUB_ENV"
+        run: |
+          id="$(docker ps -q --filter publish=5432)"; test -n "$id"
+          echo "BLACKBOX_TEST_PG_EXEC=docker exec -i $id" >> "$GITHUB_ENV"
       - name: integration tests (real PostgreSQL + real object storage)
         env:
           BLACKBOX_TEST_S3_ENDPOINT: http://127.0.0.1:9000
@@ -299,6 +301,64 @@ jobs:
           ls -la "$app/Contents/MacOS"
           shasum -a 256 "$app/Contents/MacOS/"*
           plutil -p "$app/Contents/Info.plist" | grep -iE 'blackbox|CFBundleIdentifier'
+
+  # Supply chain (docs/ops/supply-chain.md): workflow/pinning audit, reproducible Go
+  # builds, CycloneDX SBOMs per artifact (CI artifact, never committed), license policy,
+  # npm + cargo advisories. NOT in ci-ok: making it required is a human decision.
+  supply-chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: workflow permissions + action/image pinning audit
+        run: ruby infra/ops/workflow-audit.rb
+      - name: reproducible Go builds (two clean trees, compare SHA-256)
+        run: bash infra/ops/repro-build.sh "$RUNNER_TEMP/repro"
+      - name: rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -vV
+      - name: SBOMs (CycloneDX JSON)
+        run: |
+          s="$RUNNER_TEMP/sbom"; mkdir -p "$s" "$RUNNER_TEMP/bin"
+          for p in control bbkasdecide bbauditverify; do
+            go build -trimpath -o "$RUNNER_TEMP/bin/$p" ./services/control/cmd/$p
+          done
+          (cd services/bbhelper && go build -trimpath -o "$RUNNER_TEMP/bin/bbhelper" . && go build -trimpath -o "$RUNNER_TEMP/bin/bbkasgw" ./cmd/bbkasgw)
+          for p in control bbkasdecide bbauditverify bbhelper bbkasgw; do
+            go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 bin -json -licenses -output "$s/$p.cdx.json" "$RUNNER_TEMP/bin/$p"
+          done
+          (cd apps/desktop && npm sbom --sbom-format cyclonedx --package-lock-only > "$s/desktop-npm.cdx.json")
+          cargo install cargo-cyclonedx --locked --version 0.5.10
+          for d in crates/e2ee-proto apps/desktop/src-tauri; do
+            n="$(basename "$d")"
+            (cd "$d" && cargo cyclonedx --format json --override-filename "$n.cdx")
+            mv "$d/$n.cdx.json" "$s/cargo-$n.cdx.json"
+          done
+          ls -la "$s"
+      - name: license policy (deny strong copyleft / source-available)
+        run: python3 -I infra/ops/license-check.py "$RUNNER_TEMP"/sbom/*.cdx.json
+      - name: govulncheck (services/bbhelper module; the root module is scanned by make vuln)
+        working-directory: services/bbhelper
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+      - name: npm advisories (desktop lockfile)
+        working-directory: apps/desktop
+        run: npm audit --package-lock-only --audit-level=high
+      - name: cargo advisories (e2ee-proto)
+        working-directory: crates/e2ee-proto
+        run: cargo install cargo-audit --locked --version 0.22.2 && cargo audit
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-cyclonedx
+          path: ${{ runner.temp }}/sbom/
+          if-no-files-found: error
+          retention-days: 90
 
   # Single stable context for branch protection; matrix job names vary.
   ci-ok:

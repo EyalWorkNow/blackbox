@@ -29,6 +29,24 @@ paths:
                   status: { type: string, enum: [ok] }
         default:
           $ref: "#/components/responses/Error"
+  /readyz:
+    get:
+      operationId: getReady
+      security: []
+      summary: "Dependency readiness (database, ledger, authorization state reconciled, rollback anchor). Never carries error details."
+      responses:
+        "200":
+          description: Every readiness check passes.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+        "503":
+          description: At least one readiness check fails.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+        default:
+          $ref: "#/components/responses/Error"
   /me:
     get:
       operationId: getMe
@@ -573,6 +591,15 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
   schemas:
+    Readiness:
+      type: object
+      required: [status, checks]
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [ready, not_ready] }
+        checks:
+          type: object
+          additionalProperties: { type: string, enum: [ok, fail, disabled-dev-only] }
     ErrorCode:
       type: string
       enum:

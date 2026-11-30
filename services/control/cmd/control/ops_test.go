@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestReadyz(t *testing.T) {
+	fail := errors.New("dial tcp 10.0.0.7:5432: secret-host-detail")
+	for _, c := range []struct {
+		name   string
+		checks []Check
+		status int
+		want   map[string]string
+	}{
+		{"no dependencies", nil, 200, map[string]string{}},
+		{"all ok + informational", []Check{{Name: "database", Run: func(context.Context) error { return nil }},
+			{Name: "rollback_anchor", Info: "disabled-dev-only"}}, 200,
+			map[string]string{"database": "ok", "rollback_anchor": "disabled-dev-only"}},
+		{"one failing", []Check{{Name: "database", Run: func(context.Context) error { return nil }},
+			{Name: "authz_ready", Run: func(context.Context) error { return fail }}}, 503,
+			map[string]string{"database": "ok", "authz_ready": "fail"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := &Ops{Log: quiet, Checks: c.checks}
+			rec := httptest.NewRecorder()
+			Routes(quiet, o.Register).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/readyz", nil))
+			if rec.Code != c.status {
+				t.Fatalf("status %d want %d: %s", rec.Code, c.status, rec.Body)
+			}
+			if strings.Contains(rec.Body.String(), "secret-host-detail") {
+				t.Fatal("error detail leaked into readyz")
+			}
+			var body struct {
+				Status string
+				Checks map[string]string
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			wantStatus := map[int]string{200: "ready", 503: "not_ready"}[c.status]
+			if body.Status != wantStatus || len(body.Checks) != len(c.want) {
+				t.Fatalf("body %+v", body)
+			}
+			for k, v := range c.want {
+				if body.Checks[k] != v {
+					t.Fatalf("check %s = %q want %q", k, body.Checks[k], v)
+				}
+			}
+		})
+	}
+}
+
+func TestMetricsOnlyOnOpsListener(t *testing.T) {
+	o := &Ops{Log: quiet, Checks: []Check{{Name: "ledger", Run: func(context.Context) error { return errors.New("down") }}}}
+	api := o.Count(Routes(quiet, o.Register))
+	for _, p := range []string{"/v1/healthz", "/v1/healthz", "/v1/nope", "/v1/readyz"} {
+		api.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", p, nil))
+	}
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 404 {
+		t.Fatalf("/metrics on the API listener: %d", rec.Code)
+	}
+	ops := o.OpsHandler()
+	for _, p := range []string{"/", "/v1/healthz", "/metrics/", "/debug/pprof/"} {
+		rec := httptest.NewRecorder()
+		ops.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))
+		if rec.Code != 404 {
+			t.Fatalf("ops listener %s: %d", p, rec.Code)
+		}
+	}
+	rec = httptest.NewRecorder()
+	ops.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	out := rec.Body.String()
+	for _, want := range []string{`bb_http_responses_total{class="2xx"} 2`, `bb_http_responses_total{class="4xx"} 2`,
+		`bb_http_responses_total{class="5xx"} 1`, "bb_ready 0", `bb_check_ok{check="ledger"} 0`, "bb_build_info{"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestConfigCheck(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "scope.key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("ab", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loose := filepath.Join(dir, "loose.key")
+	if err := os.WriteFile(loose, []byte(strings.Repeat("cd", 32)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	short := filepath.Join(dir, "short.key")
+	if err := os.WriteFile(short, []byte("abcd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool := func(env string) map[string]string {
+		ssl := "sslmode=verify-full"
+		if env == "dev" {
+			ssl = "sslmode=disable"
+		}
+		return map[string]string{"BLACKBOX_ENV": env, "BLACKBOX_LISTEN_ADDR": "127.0.0.1:8080", "BLACKBOX_DATAPOOL": "enabled",
+			"BLACKBOX_PG_DSN": "postgres://app@db/bb?" + ssl, "BLACKBOX_LEDGER_DSN": "postgres://lw@db/ledger?" + ssl,
+			"BLACKBOX_SCOPE_KEY_FILE": key, "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/bb", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
+			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal", "BLACKBOX_REDEEM_STEPUP_AMR": "otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m"}
+	}
+	with := func(m map[string]string, kv ...string) map[string]string {
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string // "" = OK, else a substring of the error
+	}{
+		{"dev pool ok", pool("dev"), ""},
+		{"prod pool ok", pool("prod"), ""},
+		{"dev anchor opt-out ok", with(pool("dev"), "BLACKBOX_ROLLBACK_ANCHOR", "disabled-dev-only"), ""},
+		{"prod anchor opt-out refused", with(pool("prod"), "BLACKBOX_ROLLBACK_ANCHOR", "disabled-dev-only"), "BLACKBOX_ROLLBACK_ANCHOR"},
+		{"unknown anchor value refused", with(pool("dev"), "BLACKBOX_ROLLBACK_ANCHOR", "off"), "BLACKBOX_ROLLBACK_ANCHOR"},
+		{"prod plaintext DB refused", with(pool("prod"), "BLACKBOX_PG_DSN", "postgres://app@db/bb?sslmode=require"), "verify-full"},
+		{"prod owner DSN plaintext refused", with(pool("prod"), "BLACKBOX_PG_OWNER_DSN", "postgres://o@db/bb?sslmode=disable"), "BLACKBOX_PG_OWNER_DSN"},
+		{"prod http issuer refused", with(pool("prod"), "BLACKBOX_OIDC_ISSUER", "http://idp.example/realms/bb"), "https"},
+		{"short key refused", with(pool("dev"), "BLACKBOX_SCOPE_KEY_FILE", short), ">= 32 bytes"},
+		{"missing key file refused", with(pool("dev"), "BLACKBOX_LEDGER_KEY_FILE", filepath.Join(dir, "nope")), "BLACKBOX_LEDGER_KEY_FILE"},
+		{"dev public bind refused", with(pool("dev"), "BLACKBOX_LISTEN_ADDR", "0.0.0.0:8080"), "loopback"},
+		{"no MFA refused", with(pool("prod"), "BLACKBOX_REDEEM_STEPUP_AMR", ""), "MFA"},
+		{"missing env refused", map[string]string{}, "BLACKBOX_ENV is required"},
+	}
+	if runtime.GOOS != "windows" {
+		cases = append(cases, struct {
+			name string
+			env  map[string]string
+			want string
+		}{"prod world-readable key refused", with(pool("prod"), "BLACKBOX_SCOPE_KEY_FILE", loose), "readable by group/other"},
+			struct {
+				name string
+				env  map[string]string
+				want string
+			}{"dev world-readable key tolerated", with(pool("dev"), "BLACKBOX_SCOPE_KEY_FILE", loose), ""})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			msg, err := configCheck(env(c.env))
+			if c.want == "" {
+				if err != nil || !strings.HasPrefix(msg, "config OK") {
+					t.Fatalf("want OK, got %q %v", msg, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want error containing %q, got %v", c.want, err)
+			}
+		})
+	}
+}
+
+func TestReconcileRefusesAnchorOptOutOutsideDev(t *testing.T) {
+	m := map[string]string{"BLACKBOX_PG_OWNER_DSN": "postgres://o@127.0.0.1:1/x", "BLACKBOX_SCOPE_KEY_FILE": "/nonexistent",
+		"BLACKBOX_LEDGER_READER_DSN": "postgres://r@127.0.0.1:1/l", "BLACKBOX_LEDGER_KEY_FILE": "/nonexistent",
+		"BLACKBOX_LEDGER_ID": "00000000-0000-0000-0000-000000000000", "BLACKBOX_RECONCILE_EVERY": "10s",
+		"BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only", "BLACKBOX_ENV": "prod"}
+	// Key files are read first; give it real ones so the anchor rule is what refuses.
+	dir := t.TempDir()
+	k := filepath.Join(dir, "k")
+	if err := os.WriteFile(k, []byte(strings.Repeat("ab", 32)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m["BLACKBOX_SCOPE_KEY_FILE"], m["BLACKBOX_LEDGER_KEY_FILE"] = k, k
+	err := reconcileLoop(context.Background(), env(m), quiet)
+	if err == nil || !strings.Contains(err.Error(), "only with BLACKBOX_ENV=dev") {
+		t.Fatalf("prod reconcile with the anchor opt-out: %v", err)
+	}
+}
+
+func env(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+}

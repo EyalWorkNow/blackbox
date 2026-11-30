@@ -209,6 +209,9 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 	if v, _ := lookup("BLACKBOX_ROLLBACK_ANCHOR"); v != "disabled-dev-only" {
 		return errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in `control reconcile` (joint DB+ledger rollback is NOT detected)")
 	}
+	if err := anchorSetting(lookup); err != nil { // the opt-out is dev-only
+		return err
+	}
 	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: ledger.Store{Pool: lp, Key: lkey}, LedgerID: lid, DisableAnchor: true}
 	t := time.NewTicker(d)
 	defer t.Stop()
@@ -224,5 +227,33 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 			return ctx.Err()
 		case <-t.C:
 		}
+	}
+}
+
+// poolChecks are the readiness checks of a data-pool server: both databases
+// reachable and the authorization state reconciled with the ledger (the same
+// pool.authz_ready() every request checks). The rollback anchor is not wired
+// into `control`: informational in dev, a failing check everywhere else.
+func poolChecks(svc *pool.Service, env config.Env) []Check {
+	anchor := Check{Name: "rollback_anchor", Info: "disabled-dev-only"}
+	if env != config.EnvDev {
+		anchor = Check{Name: "rollback_anchor", Run: func(context.Context) error {
+			return errors.New("rollback anchor not wired into control (ADR-0010)")
+		}}
+	}
+	return []Check{
+		{Name: "database", Run: svc.DB.Ping},
+		{Name: "ledger", Run: svc.Life.Ledger.Pool.Ping},
+		{Name: "authz_ready", Run: func(ctx context.Context) error {
+			var ok bool
+			if err := svc.DB.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ok); err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("authorization state not reconciled with the revocation ledger")
+			}
+			return nil
+		}},
+		anchor,
 	}
 }

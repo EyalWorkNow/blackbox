@@ -1,0 +1,47 @@
+# Fresh installation
+
+Only the **dev-demo** package (`deploy/dev-demo`) is installable and tested. Everything else in `deploy/` is
+DOCUMENTED-ONLY or BLOCKED.
+
+## Prerequisites (complete list; verified by the clean-environment test)
+Build and test host (Linux or macOS):
+| Need | Version | Why |
+|---|---|---|
+| Go | exactly the `go` line of `go.mod` (1.27.4) | build, tests, `go tool staticcheck/govulncheck` |
+| C compiler + libc headers (`gcc libc6-dev` on Debian) | any | `go test -race` (cgo) — `make test` uses `-race` |
+| GNU make, git, curl, openssl, python3 | distro | Makefile, scripts (`scripts/smoke.sh` uses python3 and curl; `gen-secrets.sh` uses openssl) |
+| PostgreSQL 18 client tools (`pg_dump`, `pg_restore`, `psql`, `pg_isready`) | 18.x | backup/restore scripts and restore tests. Debian bookworm ships 15: add the PGDG repository (`postgresql-common` → `apt.postgresql.org.sh`), then `postgresql-client-18`. With Docker, the server container provides them (`BB_PG_EXEC="docker exec -i <pg>"`) |
+| `ca-certificates` | distro | module and toolchain downloads over TLS |
+| Docker Engine with Compose v2 (or Colima) | tested 29.5 | dev stacks and integration containers |
+| Internet access | — | Go modules (proxy.golang.org + sum.golang.org), images (Docker Hub, quay.io), Go toolchain download |
+Desktop app only: Node per `.nvmrc`, Rust per `rust-toolchain.toml`, platform WebView deps (see `ci.yml`).
+Enterprise slice only: everything in `infra/dev/opentdf/up.sh` (Docker, openssl).
+
+Undocumented dependencies found by the clean-environment test (now listed above): `gcc`/`libc6-dev` for `-race`;
+`python3` for `scripts/smoke.sh`; PostgreSQL **18** client tools (bookworm's default client is 15 and cannot
+dump a PostgreSQL 18 server); `ca-certificates` (a bare `debian:bookworm` has none, so `curl https://` fails).
+Details and raw output: `docs/work/evidence/OPS.md`.
+
+## dev-demo installation (tested)
+```
+git clone https://github.com/EyalWorkNow/blackbox && cd blackbox
+make build && make smoke                     # binary refuses unsafe config, serves /v1/healthz
+infra/dev/datapool/up.sh                     # stack + roles + ledger-init + migrate + reconciler + control
+#   (side by side with another stack: BB_POOL_NAME=… BB_POOL_PG_PORT=… BB_POOL_KC_PORT=… BB_POOL_API_PORT=… BB_POOL_OPS_PORT=…)
+deploy/dev-demo/smoke.sh                     # acceptance run A1–A7 (brings the stack up and down itself)
+```
+What `up.sh` does, in order: generate dev secrets (`gen-secrets.sh`, git-ignored) → `docker compose up`
+(PostgreSQL 18.7 + Keycloak 26.8.2, pinned by digest, loopback only) → Keycloak realm and synthetic users →
+roles `bb_owner`, `bb_app`, `bb_ledger_owner/_writer/_reader` and databases `bb_pool`, `bb_ledger` →
+`control ledger-init` → `control migrate` → `control reconcile` (background) → `control config check` →
+`control` on `127.0.0.1:18230` (ops listener `127.0.0.1:18231`).
+
+## Clean-environment test
+```
+infra/ops/clean-env-test.sh        # fresh debian:bookworm container, documented prerequisites only
+```
+It installs the prerequisites above into a pinned `debian:bookworm` container, copies the committed tree in
+(`git archive HEAD`), downloads Go from go.dev with SHA-256 verification, then runs `make build`, `make smoke`,
+`control config check` (OK + an unsafe-prod refusal), the control-plane unit tests, and the integration
+subset against sibling PostgreSQL/RustFS containers. Limitation: the container has no Docker, so the
+compose-based dev-demo itself is exercised on the host (`deploy/dev-demo/smoke.sh`), not inside it.

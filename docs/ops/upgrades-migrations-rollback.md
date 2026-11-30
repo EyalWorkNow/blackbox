@@ -1,0 +1,45 @@
+# Database migrations, application upgrades, failed upgrades and rollback
+
+## Migrations (`control migrate`, `services/control/internal/db.Migrate`)
+| Guarantee | Mechanism | Test |
+|---|---|---|
+| Runs as a NOSUPERUSER NOBYPASSRLS owner only | `control migrate` refuses otherwise (FORCE RLS confines SECURITY DEFINER functions) | `TestMigrateRefusesPrivilegedOwner` |
+| One migrator at a time | `pg_advisory_lock(727274)` | — |
+| Each file atomic | one transaction per file | — |
+| Applied files cannot change | SHA-256 per file in `public.bb_schema_migrations`; mismatch → error | isolation test (`sha256='tampered'`) |
+| **New:** lexical order is enforced | a pending file that sorts before the newest applied one is refused ("out of order") | `TestMigrateOrderingGuards` |
+| **New:** old binary on a newer schema is refused | a database row the binary does not embed → `ErrSchemaNewer` | `TestMigrateOrderingGuards` |
+| Runtime grants refreshed | `GrantApp` after every migration | existing suites |
+
+Naming: `NNNN_description.sql`, strictly increasing; ranges in use: `0001–0099` core, `0100–0199` data pool,
+`0200–` supervisor. Because ordering is lexical across ranges, **a new core migration (`0009_…`) added after
+`0200_…` is applied would now be refused** — new migrations must take a number above the newest applied file
+(today: ≥ `0201`). This is intentional: out-of-order DDL against a live schema is not reviewed anywhere.
+Migrations are forward-only (no down migrations).
+
+## Application upgrade (N → N+1)
+1. `control config check` with the N+1 binary and the production environment.
+2. Backup (backup-restore.md). Record the MANIFEST.
+3. `control migrate` with N+1 (applies pending files; old servers keep running only if the migration is
+   backward compatible — expand/contract discipline is a review rule, not enforced; gap OPS-U1).
+4. Roll the reconciler, then API servers; each must reach `/v1/readyz` 200 before the next is replaced.
+
+## Failed upgrade
+- Migration error: the failing file's transaction rolls back; earlier files of the same run stay applied
+  (each file is its own transaction). Fix forward with a NEW file; never edit an applied one (checksum).
+- New binary unhealthy, schema unchanged: roll the binary back (app rollback below).
+- New binary unhealthy after a schema change: the N binary now refuses to `migrate` (`ErrSchemaNewer`) —
+  servers still start (they do not run migrate), but compatibility is not guaranteed. Prefer fix-forward;
+  otherwise restore (data rollback) as below.
+
+## App rollback vs data rollback, and the rollback anchor
+| Action | Effect on authorization | Safe? |
+|---|---|---|
+| App rollback (older binary, same databases) | none; old code reads the same reconciled state | yes, if the schema is compatible |
+| Main-DB restore (ledger untouched) | fingerprint changes → decisions closed until `control reconcile`; the ledger re-applies every later revocation | yes — `TestOpsBackupRestoreDrill` |
+| Ledger restore alone (DB newer) | reconcile refused ("ledger rolled back"); decisions stay closed | fails closed |
+| JOINT restore of DB + ledger to the same point | consistent rollback; **not detected without the anchor**; revocations after the backup are lost | NO — needs the anchor (ADR-0010; `TestRollbackAnchor` shows detection when wired). `control` does not wire it (OPS-F1) |
+| Disk snapshot restore with the same fingerprint | bounded by `max_staleness`; plus the online ledger check (`TestRevocationAuthority`) | yes within those limits |
+
+With the anchor wired, a joint restore is detected and refused until a human re-bootstraps the anchor after
+inspecting the ledger (rollback-anchor.md §Bootstrap) — there is deliberately no automatic recovery path.

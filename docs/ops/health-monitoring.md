@@ -1,0 +1,72 @@
+# Health checks, monitoring and alerting
+
+## Endpoints (`services/control/cmd/control`)
+
+| Endpoint | Listener | Meaning | Use for |
+|---|---|---|---|
+| `GET /v1/healthz` → 200 `{"status":"ok"}` | API | process is up; touches no dependency | liveness probe |
+| `GET /v1/readyz` → 200 `ready` / 503 `not_ready`, `checks` map | API | every readiness check passes | readiness probe, load-balancer membership |
+| `GET /metrics` (Prometheus text 0.0.4) | ops (`BLACKBOX_OPS_LISTEN_ADDR`) only | counters + readiness gauges | scraping |
+
+Readiness checks of a data-pool server (`poolChecks`):
+
+| Check | Passes when | Fails → |
+|---|---|---|
+| `database` | `bb_app` pool ping | every request fails |
+| `ledger` | ledger writer pool ping | tracked changes and decisions fail closed |
+| `authz_ready` | `pool.authz_ready()` true: reconciled with the ledger within `max_staleness` (60 s default) AND same database fingerprint | every pool request returns `DEPENDENCY_UNAVAILABLE` (fail closed) |
+| `rollback_anchor` | dev: informational `disabled-dev-only`; staging/prod: **always fails** (anchor not wired into `control`) | a non-dev server never reports ready (deliberate; open finding OPS-F1) |
+
+Check errors are logged (`readiness check failed`, with the check name) and never returned to the client.
+Each check has a 5 s timeout. Tests: `TestReadyz` (unit, includes "no error detail leaks"),
+`TestReadyzReflectsDependencies` (integration: real PostgreSQL + ledger; stale authz state → 503, reconcile → 200,
+ledger unreachable → 503, prod without anchor → 503).
+
+Probe script: `infra/ops/healthcheck.sh <api-url> [ops-url]` — exit 0 ready, 1 live-not-ready, 2 not live.
+
+## Metrics
+
+| Series | Type | Notes |
+|---|---|---|
+| `bb_http_responses_total{class="1xx".."5xx"}` | counter | every API response, by status class |
+| `bb_ready` | gauge | 1 iff all readiness checks pass (evaluated at scrape) |
+| `bb_check_ok{check=…}` | gauge | per check; informational checks report 0 |
+| `bb_build_info{go_version, vcs_revision}` | gauge | always 1 |
+
+Not yet exported (gaps OPS-G1): reconcile lag (`authz_state.reconciled_seq` vs ledger head), outbox depth and
+dead letters (`db.Relay.DeadLetters`), purge backlog, ledger append latency, anchor checkpoint age, KAS
+decision rates. The reconciler worker logs `reconciled from_seq to_seq applied conflicts` and
+`reconcile failed (authorization fails closed)` as JSON lines — alert on the log until the metrics exist.
+
+The ops listener serves `/metrics` only (everything else 404, `TestMetricsOnlyOnOpsListener`); `/metrics` is
+not served on the API listener. It has no authentication: bind it to loopback or a monitoring-only network.
+
+## Alert rules (DESIGNED, Prometheus syntax; not deployed anywhere)
+```yaml
+groups:
+- name: blackbox-control
+  rules:
+  - alert: BlackboxNotReady            # fail-closed state: users get DEPENDENCY_UNAVAILABLE
+    expr: bb_ready == 0
+    for: 2m
+    labels: {severity: page}
+  - alert: BlackboxAuthzNotReconciled  # reconciler down/failing, or DB restored/replaced (fingerprint)
+    expr: bb_check_ok{check="authz_ready"} == 0
+    for: 1m
+    labels: {severity: page}
+  - alert: BlackboxLedgerUnreachable
+    expr: bb_check_ok{check="ledger"} == 0
+    for: 1m
+    labels: {severity: page}
+  - alert: BlackboxDown
+    expr: up{job="blackbox-control"} == 0
+    for: 1m
+    labels: {severity: page}
+  - alert: BlackboxServerErrors
+    expr: rate(bb_http_responses_total{class="5xx"}[5m]) > 0.1
+    for: 10m
+    labels: {severity: ticket}
+```
+Log-based alerts (until metrics exist): any `reconcile failed`; `ledger: hash chain broken`;
+`reconcile: database was reconciled against a different ledger`; any `ErrRolledBack` / `rollback anchor`
+message; `handler panic`. Each maps to a playbook in `incident-response.md`.
