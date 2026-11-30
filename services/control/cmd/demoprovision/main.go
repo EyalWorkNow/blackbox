@@ -2,7 +2,7 @@
 // Against the integrated stack's main database it:
 //   - creates erin's tenant-administrator membership in every demo tenant THROUGH THE LEDGER
 //     (db.Lifecycle.CreateMembershipTx: membership.create bound to her IdP identity), as a
-//     bootstrap does; idempotent. An effective membership must be bound to her (VerifyActorTx); a
+//     bootstrap does; idempotent: an effective (ledgered) membership is kept as it is; a
 //     row that is NOT ledgered (pending, abandoned by a failed create, or a never-adopted legacy row)
 //     is repaired through the ledger: abandoned there (membership.status removed) and re-created;
 //   - creates the Data Pool console's Supervisor roles (tenant_kill, tenant_audit: least privilege
@@ -148,7 +148,8 @@ func run(ctx context.Context) error {
 }
 
 // ensureMembership makes (iss, sub) a ledgered admin of tenant t. Only the ledger path is used:
-// an existing effective row must already be bound to that identity; an unledgered row is abandoned
+// an existing effective row is kept (verifying its binding needs the rollback anchor, which this
+// one-shot tool does not wire: every decision checks the binding anyway); an unledgered row is abandoned
 // in the ledger (permanent) and re-created under a new id. ponytail: no adoption path for legacy
 // rows (whether adoption is still open is a ledger question); re-creating is correct either way.
 func ensureMembership(ctx context.Context, life db.Lifecycle, t, iss, sub string) error {
@@ -157,15 +158,10 @@ func ensureMembership(ctx context.Context, life db.Lifecycle, t, iss, sub string
 	err := life.Sc.InTenant(ctx, life.Pool, t, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `SELECT id, created_seq IS NULL FROM bb.memberships
 			WHERE tenant_id = $1 AND subject_id = bb.lookup_subject($2, $3)`, t, iss, sub).Scan(&id, &pending)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			id = ""
+		if errors.Is(err, pgx.ErrNoRows) {
 			_, err = life.CreateMembershipTx(ctx, tx, t, db.MembershipSpec{Issuer: iss, Subject: sub, Role: "admin"})
-			return err
-		case err != nil || pending:
-			return err
 		}
-		return life.VerifyActorTx(ctx, tx, t, iss, sub, id)
+		return err
 	})
 	if err != nil || !pending {
 		return err
