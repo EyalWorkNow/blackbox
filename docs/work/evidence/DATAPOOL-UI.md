@@ -52,7 +52,16 @@ BLACKBOX_TEST_PG_OWNER_DSN=... BLACKBOX_TEST_PG_EXEC='docker exec -i <pg>' pytho
 ```
 
 ## Runs (actual output)
-Integration (final run, this commit, `-run "TestDataPoolE2E|TestPoolUI|TestPoolDPoP"`):
+Integration after the review round and the merge of #33 (`-run "TestDataPoolE2E|TestPoolUI|TestPoolDPoP"`; the scenario server's limiter timeout raised to 20 s because the 2 s default failed closed with 503 at host load ~230; the fail-closed behaviour is tested separately):
+```
+--- PASS: TestDataPoolE2E (46.02s)
+--- PASS: TestPoolDPoPSenderConstrainedTokens (3.35s)
+--- PASS: TestPoolUIPurgeExpiryAndRoles (26.58s)
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	75.993s
+```
+Same round, wider run (`-run "TestDataPool|TestPool|TestPGNoPublicExecuteInSup"`): all other pool tests PASS (TestPoolCatalog, RateLimiterDistributed, LimiterFailsClosed, RemovalOrderedAfterInFlightChange, Concurrency, GrantWithoutLedgerEntryDenies, FailedGrantRequestAbandonsTheGrant, RedeemR1Adversarial, RestoreReplaysGuestRevocation, ScopeAndPrincipalAreNotInterchangeable, AuthFailureLimitBehindTrustedProxy, GuestLimiterDoesNotStarveThePool, UIPurgeExpiryAndRoles, DPoP) and `TestPGNoPublicExecuteInSup` PASS; TestDataPoolE2E failed there only through limiter timeouts (`rate limiter unavailable, failing closed`, correlation ids matching each 503), fixed by the timeout above.
+
+Before the review round (`-run "TestDataPoolE2E|TestPoolUI|TestPoolDPoP"`):
 ```
 --- PASS: TestDataPoolE2E (69.67s)
 --- PASS: TestPoolDPoPSenderConstrainedTokens (11.51s)
@@ -81,9 +90,21 @@ U5 audit export open to every role: KILLED         U10 kill switch open to every
 D1 DPoP proof replay not checked: KILLED           D2 DPoP proof optional (stolen token alone accepted): KILLED
 D3 DPoP key not bound to cnf.jkt (kascap.CheckProof): KILLED
 ```
+Review round (after the merge for U1/U6/U11):
+```
+U1 account code MAC not checked: KILLED            S1 tenant_kill without tenant binding (SQL): KILLED
+U6 admin may add admins: KILLED                    S2 startup check ignores broader Supervisor functions: KILLED (first SURVIVED; killing test added: a kill role granted unkill is refused)
+U10 kill switch open to every role: KILLED         S3 device SoD dropped: KILLED
+U11 account code expiry not checked: KILLED        S4 step-up not required for destructive actions: KILLED
+```
 Caveat: U9 and U10 are killed by the whole `TestDataPoolE2E`, which on this host also has an intermittent limiter-timeout subtest; the specific failing assertion was not inspected for those two.
 
+## Merge of `origin/sec/membership-binding` (#33, DATA-06)
+Merged (no rebase). Every pool request now passes `Lifecycle.VerifyActorTx`; `POST /v1/members` creates the membership with `Lifecycle.CreateMembershipTx` (ledgered `membership.create` bound to the IdP identity). Account codes therefore name the IdP identity (issuer, subject) instead of the internal subject id; a membership created in a request that fails is abandoned in the ledger (`AbandonMembership`), like grants. Test fixtures create memberships through the ledger (`e.spec`).
+
 ## Playwright
+**Not re-run after the review round**: per the orchestrator (host load), agents no longer run Keycloak stacks; the run below is from commit c72ddd3, before step-up for admins, the Supervisor role change and the merge of #33. The journeys now need the admins enrolled in TOTP (kc-setup.sh does it) because member add, legal hold, purge and device state require a recent MFA.
+
 Stack: `BB_POOL_DPOP=required` up.sh on prefix `bb-pui` (PG 57510, Keycloak 57520, control + web app 57530), Chromium 1.65.1, real Keycloak login (investors with TOTP via `otpauth`), real control API with DPoP required. Run 9 (after fixing selectors and three app bugs the journeys found: Create dataset/room clicked before workspaces loaded did nothing; Keycloak's DPoP tokens are typ=DPoP; stale room page):
 ```
   ✓   1 onboarding: the provisioned owner signs in to the new company (accessible) (7.8s)

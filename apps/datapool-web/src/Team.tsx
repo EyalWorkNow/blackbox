@@ -70,7 +70,7 @@ export function Team({ me }: { me: Membership }) {
           available yet (investors are invited from a room).
         </p>
         <form onSubmit={add}>
-          <Field label="Account code">{(id) => <input id={id} value={code} onChange={(e) => setCode(e.target.value)} required maxLength={128} autoComplete="off" spellCheck={false} />}</Field>
+          <Field label="Account code">{(id) => <input id={id} value={code} onChange={(e) => setCode(e.target.value)} required maxLength={2048} autoComplete="off" spellCheck={false} />}</Field>
           <Field label="Display name">{(id) => <input id={id} value={name} onChange={(e) => setName(e.target.value)} required maxLength={200} />}</Field>
           <Field label="Role">
             {(id) => (

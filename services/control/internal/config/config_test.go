@@ -55,7 +55,8 @@ func TestLoadDataPool(t *testing.T) {
 			"BLACKBOX_PG_DSN": "postgres://x@127.0.0.1/db", "BLACKBOX_SCOPE_KEY_FILE": "/k",
 			"BLACKBOX_OIDC_ISSUER": "http://127.0.0.1:1/realms/blackbox", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
 			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal, bb-desktop", "BLACKBOX_LEDGER_DSN": "postgres://w@127.0.0.1/ledger",
-			"BLACKBOX_REDEEM_STEPUP_AMR": "otp, hwk", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m", "BLACKBOX_DPOP": "disabled-dev-only"}
+			"BLACKBOX_LEDGER_STATE_KEY_FILE": "/sk",
+			"BLACKBOX_REDEEM_STEPUP_AMR":     "otp, hwk", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m", "BLACKBOX_DPOP": "disabled-dev-only"}
 		for k, v := range extra {
 			if v == "-" {
 				delete(m, k)
@@ -100,6 +101,7 @@ func TestLoadDataPool(t *testing.T) {
 		"relative issuer":     {"BLACKBOX_OIDC_ISSUER": "/realms/x"},
 		"http issuer in prod": {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
 		"missing ledger":      {"BLACKBOX_LEDGER_DSN": "-"},
+		"missing state key":   {"BLACKBOX_LEDGER_STATE_KEY_FILE": "-"},
 		"no step-up method":   {"BLACKBOX_REDEEM_STEPUP_AMR": " , "},
 		"missing step-up age": {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "-"},
 		"zero step-up age":    {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "0s"},

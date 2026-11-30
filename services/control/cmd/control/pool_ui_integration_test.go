@@ -60,7 +60,7 @@ func (e *e2e) provisionNoWait(t *testing.T, user string) (tenant, ws string) {
 	t.Helper()
 	ctx := context.Background()
 	tenant = randUUID()
-	sub := e.subject(t, user)
+	sp := e.spec(t, user, "owner")
 	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO bb.tenants(id, slug, product, tombstone_retention) VALUES ($1, $2, 'data_pool', '0 seconds')`, tenant, "nowait-"+tenant[:8]); err != nil {
 			return err
@@ -68,7 +68,7 @@ func (e *e2e) provisionNoWait(t *testing.T, user string) (tenant, ws string) {
 		if err := tx.QueryRow(ctx, `INSERT INTO bb.workspaces(tenant_id, name) VALUES ($1, 'main') RETURNING id::text`, tenant).Scan(&ws); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name) VALUES ($1, $2, 'owner', 'owner')`, tenant, sub)
+		_, err := e.svc.Life.CreateMembershipTx(ctx, tx, tenant, sp)
 		return err
 	})
 	if err != nil {

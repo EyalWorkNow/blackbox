@@ -297,6 +297,7 @@ type effects struct {
 	ops     []trackedOp
 	then    tenantHandler
 	created []string // grants created with Lifecycle.CreateGrantTx: abandoned if the transaction fails
+	members []string // memberships created with Lifecycle.CreateMembershipTx: abandoned likewise
 }
 
 type trackedOp struct{ kind, target, detail string }
@@ -452,6 +453,15 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
+			// DATA-06 review R1: the acting membership must be backed by the
+			// revocation ledger, bound to the token's identity and its role;
+			// the main database alone (a DBA) can forge, leave pending or
+			// escalate a row. Checked online for every tenant request.
+			if err := s.Life.VerifyActorTx(ctx, tx, tid, p.Issuer, p.Subject, m.MembershipID); errors.Is(err, db.ErrActorNotLedgered) {
+				return errDenied
+			} else if err != nil {
+				return err
+			}
 			resp = &buffered{h: http.Header{}}
 			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx}
 			if err := fn(ctx, tx, *who, resp, r); err != nil {
@@ -476,7 +486,12 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		})
 		if err != nil {
 			s.abandon(ctx, tid, fx.created, corrID(w))
-			appended = appended || len(fx.created) > 0
+			for _, m := range fx.members {
+				if aerr := s.Life.AbandonMembership(context.WithoutCancel(ctx), tid, m); aerr != nil {
+					s.Log.Error("abandoning membership failed: its create entry stays in the ledger", "correlation_id", corrID(w), "membership", m, "err", aerr)
+				}
+			}
+			appended = appended || len(fx.created) > 0 || len(fx.members) > 0
 		}
 		if err != nil && appended && !errors.Is(err, db.ErrOutcomeUnknown) {
 			err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
@@ -546,7 +561,7 @@ func (b *buffered) flush(w http.ResponseWriter) {
 }
 
 func (s *Service) getMe(w http.ResponseWriter, r *http.Request) {
-	_, sub, ok := s.authenticate(w, r)
+	p, sub, ok := s.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -556,7 +571,7 @@ func (s *Service) getMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"memberships": ms}
-	if c := s.accountCode(sub, time.Now()); c != "" {
+	if c := s.accountCode(p.Issuer, p.Subject, time.Now()); c != "" {
 		out["account_code"] = c
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -970,7 +970,7 @@ components:
               tenant_slug: { type: string }
               membership_id: { type: string, format: uuid }
               role: { type: string, enum: [owner, admin, member, auditor, guest] }
-        account_code: { type: string, pattern: "^bbu1\\.[0-9a-f-]{36}\\.[0-9]{1,19}\\.[0-9a-f]{32}$", description: "Shown only to its subject, valid 24 h; an admin adds the person with it (POST /members)." }
+        account_code: { type: string, maxLength: 2048, pattern: "^bbu1\\.[A-Za-z0-9_-]+\\.[0-9]{1,19}\\.[0-9a-f]{32}$", description: "Names the caller's IdP identity (issuer, subject); shown only to them, valid 24 h; an admin adds the person with it (POST /members), which ledgers membership.create bound to that identity." }
     WorkspaceList:
       type: object
       additionalProperties: false
@@ -1007,7 +1007,7 @@ components:
       additionalProperties: false
       required: [account_code, role, display_name]
       properties:
-        account_code: { type: string, maxLength: 128 }
+        account_code: { type: string, maxLength: 2048 }
         role: { type: string, enum: [member, auditor, admin] }
         display_name: { type: string, minLength: 1, maxLength: 200 }
     RoomGuestList:

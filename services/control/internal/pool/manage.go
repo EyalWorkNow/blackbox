@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 )
 
@@ -34,40 +36,48 @@ import (
 // leaked code lets an admin add that person to their own tenant only.
 const accountPrefix = "bbu1."
 
-func (s *Service) accountMAC(subject, exp string) string {
+func (s *Service) accountMAC(who, exp string) string {
 	m := hmac.New(sha256.New, s.AccountKey)
-	m.Write([]byte("bb-account-code-v2\x00" + subject + "\x00" + exp))
+	m.Write([]byte("bb-account-code-v3\x00" + who + "\x00" + exp))
 	return hex.EncodeToString(m.Sum(nil)[:16])
 }
 
 // accountCodeTTL: a code shown on GET /v1/me is valid for one day.
 const accountCodeTTL = 24 * time.Hour
 
-func (s *Service) accountCode(subject string, now time.Time) string {
-	if len(s.AccountKey) < 32 {
+// accountCode names the person as the IdP does (issuer, subject): membership
+// creation binds exactly that identity in the ledger (DATA-06).
+func (s *Service) accountCode(issuer, subject string, now time.Time) string {
+	if len(s.AccountKey) < 32 || issuer == "" || subject == "" {
 		return ""
 	}
+	who := base64.RawURLEncoding.EncodeToString([]byte(issuer + "\n" + subject))
 	exp := strconv.FormatInt(now.Add(accountCodeTTL).Unix(), 10)
-	return accountPrefix + subject + "." + exp + "." + s.accountMAC(subject, exp)
+	return accountPrefix + who + "." + exp + "." + s.accountMAC(who, exp)
 }
 
-// accountSubject returns the subject named by a valid, unexpired code, or "".
-func (s *Service) accountSubject(code string, now time.Time) string {
-	if len(s.AccountKey) < 32 || !strings.HasPrefix(code, accountPrefix) {
-		return ""
+// accountSubject returns the identity named by a valid, unexpired code.
+func (s *Service) accountSubject(code string, now time.Time) (issuer, subject string, ok bool) {
+	if len(s.AccountKey) < 32 || !strings.HasPrefix(code, accountPrefix) || len(code) > 2048 {
+		return "", "", false
 	}
 	parts := strings.Split(strings.TrimPrefix(code, accountPrefix), ".")
-	if len(parts) != 3 || !validUUID(parts[0]) {
-		return ""
+	if len(parts) != 3 {
+		return "", "", false
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || parts[1] != strconv.FormatInt(exp, 10) || !hmac.Equal([]byte(parts[2]), []byte(s.accountMAC(parts[0], parts[1]))) {
-		return ""
+		return "", "", false
 	}
 	if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {
-		return ""
+		return "", "", false
 	}
-	return parts[0]
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", "", false
+	}
+	issuer, subject, ok = strings.Cut(string(raw), "\n")
+	return issuer, subject, ok && issuer != "" && subject != ""
 }
 
 // POST /v1/members {account_code, role, display_name}: admins add members and
@@ -92,16 +102,22 @@ func (s *Service) addMember(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	if in.Role == "admin" && a.Role != "owner" {
 		return errDenied
 	}
-	sub := s.accountSubject(strings.TrimSpace(in.AccountCode), time.Now())
-	if sub == "" {
+	iss, subj, ok := s.accountSubject(strings.TrimSpace(in.AccountCode), time.Now())
+	if !ok {
 		return errInvalid
 	}
-	m := Member{}
-	err := tx.QueryRow(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name)
-		VALUES ((SELECT bb.current_tenant()), $1, $2, $3) RETURNING id::text, role, coalesce(display_name, ''), status`,
-		sub, in.Role, in.DisplayName).Scan(&m.MembershipID, &m.Role, &m.DisplayName, &m.Status)
+	// DATA-06: a membership exists only with a membership.create ledger entry
+	// bound to this IdP identity (Lifecycle.CreateMembershipTx); abandoned in
+	// the ledger if the request transaction fails (see tenant()).
+	id, err := s.Life.CreateMembershipTx(ctx, tx, a.TenantID, db.MembershipSpec{Issuer: iss, Subject: subj, Role: in.Role, DisplayName: in.DisplayName})
 	if err != nil {
-		return err // 23505: already a member (or removed) -> CONFLICT
+		return err // already a member (or removed): CONFLICT
+	}
+	a.fx.members = append(a.fx.members, id)
+	m := Member{}
+	if err := tx.QueryRow(ctx, `SELECT id::text, role, coalesce(display_name, ''), status FROM bb.memberships WHERE id = $1`, id).
+		Scan(&m.MembershipID, &m.Role, &m.DisplayName, &m.Status); err != nil {
+		return err
 	}
 	if err := audit(ctx, tx, a, "membership.add", "membership", m.MembershipID); err != nil {
 		return err

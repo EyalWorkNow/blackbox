@@ -31,8 +31,8 @@ SQL
 (cd "$root" && go build -trimpath -o bin/control ./services/control/cmd/control)
 pg() { printf "postgres://%s:%s@127.0.0.1:$BB_POOL_PG_PORT/%s?sslmode=disable" "$1" "$2" "$3"; }
 ledger_id=$(BLACKBOX_LEDGER_OWNER_DSN="$(pg bb_ledger_owner "$BB_LEDGER_OWNER_PASSWORD" bb_ledger)" \
-  BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" BLACKBOX_LEDGER_WRITER_ROLE=bb_ledger_writer \
-  "$root/bin/control" ledger-init | python3 -I -c 'import json,sys; print(json.loads(sys.stdin.read())["ledger_id"])')
+  BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key" \
+  BLACKBOX_LEDGER_WRITER_ROLE=bb_ledger_writer "$root/bin/control" ledger-init | python3 -I -c 'import json,sys; print(json.loads(sys.stdin.read())["ledger_id"])')
 docker exec -i -e PGPASSWORD="$BB_LEDGER_OWNER_PASSWORD" "$BB_POOL_PREFIX-pg" psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 \
   -U bb_ledger_owner -d bb_ledger -c 'GRANT SELECT ON entries, ledger_meta TO bb_ledger_reader'
 BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_APP_ROLE=bb_app \
@@ -50,8 +50,8 @@ echo "provision a tenant with ./provision.sh <slug> <keycloak-username>, then ca
 env BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR=127.0.0.1:$BB_POOL_API_PORT BLACKBOX_DATAPOOL=enabled \
   BLACKBOX_PG_DSN="$(pg bb_app "$BB_APP_PASSWORD" bb_pool)" \
   BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" \
-  BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" \
-  BLACKBOX_OIDC_ISSUER="$BB_POOL_ISSUER" BLACKBOX_OIDC_AUDIENCE=bb-control \
+  BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key" \
+  BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only BLACKBOX_OIDC_ISSUER="$BB_POOL_ISSUER" BLACKBOX_OIDC_AUDIENCE=bb-control \
   BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop \
   BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m \
   BLACKBOX_DPOP="$BB_POOL_DPOP" BLACKBOX_PUBLIC_URL="http://127.0.0.1:$BB_POOL_API_PORT" \
