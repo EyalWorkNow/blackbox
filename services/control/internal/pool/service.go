@@ -57,9 +57,12 @@ type Service struct {
 	// AccountKey (>= 32 bytes) MACs the account codes of GET /v1/me that
 	// POST /v1/members accepts; without it neither is offered.
 	AccountKey []byte
-	Life       db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
-	StepUp     auth.StepUp  // required for invitation redemption (must be Valid)
-	Log        *slog.Logger
+	// Sup: the agent Supervisor's admin/auditor database roles for the kill
+	// switch and the audit chain (nil: those routes are DEPENDENCY_UNAVAILABLE).
+	Sup    *SupervisorAccess
+	Life   db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
+	StepUp auth.StepUp  // required for invitation redemption (must be Valid)
+	Log    *slog.Logger
 
 	// TrustedProxies: peers whose X-Forwarded-For is used for the client address.
 	TrustedProxies []netip.Prefix
@@ -143,6 +146,13 @@ func (s *Service) routes() []route {
 		{"GET /v1/rooms/{id}/guests", s.listRoomGuests, "", "", ""},
 		{"GET /v1/rooms/{id}/invitations", s.listInvitations, "", "", ""},
 		{"GET /v1/audit/events", s.listAudit, "", "", ""},
+		{"GET /v1/security/overview", s.securityOverview, "", "", ""},
+		{"GET /v1/devices", s.listDevices, "", "", ""},
+		{"POST /v1/devices/{id}/state", s.setDeviceState, "device.state", "device", "id"},
+		{"GET /v1/policies", s.listPolicies, "", "", ""},
+		{"POST /v1/security/kill", s.killSwitch(true), "agent.kill", "tenant", ""},
+		{"POST /v1/security/unkill", s.killSwitch(false), "agent.unkill", "tenant", ""},
+		{"GET /v1/security/agent-audit", s.agentAudit, "", "", ""},
 		{"POST /v1/rooms/{id}/questions", s.askQuestion, "question.create", "room", "id"},
 		{"GET /v1/rooms/{id}/questions", s.listQuestions, "", "", ""},
 		{"POST /v1/questions/{id}/answers", s.answerQuestion, "answer.create", "tenant", ""},

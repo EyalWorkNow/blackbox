@@ -62,3 +62,24 @@ dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; 
 dl.meta dt { font-weight: 600; }
 dl.meta dd { margin: 0; }
 .nda { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+
+/* design-system additions */
+.page-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: flex-start; }
+.empty-state { border: 1px dashed var(--line); border-radius: 6px; padding: 14px; text-align: center; }
+.empty-title { font-weight: 600; margin: 0 0 4px; }
+.badge-ok { border-color: var(--ok); color: #154d26; }
+.badge-warn { border-color: #8a6d00; color: #3d3000; }
+.badge-bad { border-color: var(--danger); color: #6e0f12; }
+.table-wrap { overflow-x: auto; }
+dialog { border: 1px solid var(--line); border-radius: 8px; max-width: 520px; padding: 16px 20px; }
+dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+.toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 20; }
+.toast { margin: 0; padding: 8px 12px; border-radius: 4px; background: #fff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2); }
+.toast-ok { border-left: 4px solid var(--ok); }
+.toast-bad { border-left: 4px solid var(--danger); }
+@media (max-width: 640px) {
+  header.top { padding: 8px 12px; }
+  .who { margin-left: 0; width: 100%; flex-wrap: wrap; }
+  main { padding: 12px; }
+  form.inline { flex-direction: column; align-items: stretch; }
+}

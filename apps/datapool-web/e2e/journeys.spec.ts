@@ -273,6 +273,15 @@ test("activity history and audit export (CSV and JSON)", async () => {
   expect(new Set(j.items.map((e) => e.tenant_id))).toEqual(new Set([s().acme]));
 });
 
+test("security administration: health, devices, agent controls (real backend state)", async () => {
+  await admin.getByRole("link", { name: "Security" }).click();
+  await expect(admin.getByText("reconciled with the revocation ledger")).toBeVisible();
+  await expect(admin.getByText("No devices enrolled yet.")).toBeVisible();
+  // the dev stack does not configure the Supervisor roles: the console says so instead of faking data
+  await expect(admin.getByText(/kill switch not configured/)).toBeVisible();
+  await axeClean(admin, "security");
+});
+
 test("cross-tenant: another company sees nothing of this one, and the API refuses", async ({ browser, request }) => {
   globex = await open(browser);
   const tok = bearerOf(globex);

@@ -721,6 +721,194 @@ paths:
               schema: { type: string }
         default:
           $ref: "#/components/responses/Error"
+  /security/overview:
+    get:
+      operationId: securityOverview
+      summary: "Admin console: tenant, authorization-state readiness, membership/device counts, which Supervisor functions are configured (owner/admin/auditor)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [tenant, authz_ready, counts, supervisor, checked_at, rollback_anchor]
+                properties:
+                  tenant:
+                    type: object
+                    additionalProperties: false
+                    required: [id, slug, state, tombstone_retention_seconds]
+                    properties:
+                      id: { type: string, format: uuid }
+                      slug: { type: string }
+                      state: { type: string }
+                      tombstone_retention_seconds: { type: integer, minimum: 0 }
+                  authz_ready: { type: boolean }
+                  counts: { type: object, additionalProperties: { type: integer } }
+                  supervisor:
+                    type: object
+                    additionalProperties: false
+                    required: [kill_switch, audit_chain]
+                    properties:
+                      kill_switch: { type: boolean }
+                      audit_chain: { type: boolean }
+                  checked_at: { type: string, format: date-time }
+                  rollback_anchor: { type: string, enum: [not_wired] }
+        default:
+          $ref: "#/components/responses/Error"
+  /devices:
+    get:
+      operationId: listDevices
+      summary: "Devices of the tenant (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Device" } }
+        default:
+          $ref: "#/components/responses/Error"
+  /devices/{id}/state:
+    post:
+      operationId: setDeviceState
+      summary: "Approve, suspend or revoke a device (owner/admin) through the ledger (device.state). Same state or already revoked = CONFLICT."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state]
+              properties:
+                state: { type: string, enum: [approved, suspended, revoked] }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Device" }
+        default:
+          $ref: "#/components/responses/Error"
+  /policies:
+    get:
+      operationId: listPolicies
+      summary: "Document access policies of the tenant, read only (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, name, version]
+                      properties:
+                        id: { type: string, format: uuid }
+                        name: { type: string }
+                        version: { type: integer }
+        default:
+          $ref: "#/components/responses/Error"
+  /security/kill:
+    post:
+      operationId: killAgents
+      summary: "Engage the Supervisor kill switch for one agent subject, or the whole tenant without subject (owner/admin). Needs BLACKBOX_SUP_ADMIN_DSN."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KillRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KillResult" }
+        default:
+          $ref: "#/components/responses/Error"
+  /security/unkill:
+    post:
+      operationId: unkillAgents
+      summary: "Lift the Supervisor kill switch (owner/admin). Needs BLACKBOX_SUP_ADMIN_DSN."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KillRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KillResult" }
+        default:
+          $ref: "#/components/responses/Error"
+  /security/agent-audit:
+    get:
+      operationId: agentAudit
+      summary: "Verify this tenant's Supervisor audit hash chain (no external anchor) and list recent events (owner/admin/auditor). Needs BLACKBOX_SUP_AUDITOR_DSN."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [entries, verified, head, error, recent]
+                properties:
+                  entries: { type: integer, minimum: 0 }
+                  verified: { type: boolean }
+                  head:
+                    type: object
+                    nullable: true
+                    additionalProperties: false
+                    required: [seq, hash]
+                    properties:
+                      seq: { type: integer }
+                      hash: { type: string }
+                  error: { type: string, nullable: true }
+                  recent:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [seq, kind, subject, at]
+                      properties:
+                        seq: { type: integer }
+                        kind: { type: string }
+                        subject: { type: string }
+                        at: { type: string }
+        default:
+          $ref: "#/components/responses/Error"
 components:
   parameters:
     Tenant:
@@ -876,6 +1064,29 @@ components:
               email: { type: string }
               expires_at: { type: string, format: date-time }
               status: { type: string, enum: [pending, redeemed, revoked, expired] }
+    Device:
+      type: object
+      additionalProperties: false
+      required: [id, membership_id, display_name, key_assurance, state]
+      properties:
+        id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        display_name: { type: string }
+        key_assurance: { type: string, enum: [tpm_attested, tpm_unattested, software] }
+        state: { type: string, enum: [pending, approved, suspended, revoked] }
+    KillRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        subject: { type: string, pattern: "^[A-Za-z0-9._:@/-]{1,200}$", description: "Agent subject; omitted = the whole tenant." }
+    KillResult:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, subject, killed]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        subject: { type: string }
+        killed: { type: boolean }
     GrantList:
       type: object
       additionalProperties: false

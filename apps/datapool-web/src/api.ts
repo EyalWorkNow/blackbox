@@ -141,6 +141,17 @@ const q = (params: Record<string, string | undefined>) => {
   return s ? `?${s}` : "";
 };
 
+export type Device = { id: string; membership_id: string; display_name: string; key_assurance: string; state: "pending" | "approved" | "suspended" | "revoked" };
+export type SecurityOverview = {
+  tenant: { id: string; slug: string; state: string; tombstone_retention_seconds: number };
+  authz_ready: boolean;
+  counts: Record<string, number>;
+  supervisor: { kill_switch: boolean; audit_chain: boolean };
+  checked_at: string;
+  rollback_anchor: string;
+};
+export type AgentAudit = { entries: number; verified: boolean; head: { seq: number; hash: string } | null; error: string | null; recent: { seq: number; kind: string; subject: string; at: string }[] };
+
 export const api = {
   me: () => call<Me>("/v1/me"),
   workspaces: () => call<{ items: Workspace[] }>("/v1/workspaces"),
@@ -184,6 +195,14 @@ export const api = {
   ask: (room: string, body: string, asset_id: string | null) => call<Question>(`/v1/rooms/${room}/questions`, { body: { body, asset_id } }),
   answer: (question: string, body: string) => call<Answer>(`/v1/questions/${question}/answers`, { body: { body } }),
   approve: (answer: string) => call<Answer>(`/v1/answers/${answer}/approve`, { method: "POST" }),
+  health: () => call<{ status: string }>("/v1/healthz"),
+  overview: () => call<SecurityOverview>("/v1/security/overview"),
+  devices: () => call<{ items: Device[] }>("/v1/devices"),
+  setDevice: (id: string, state: string) => call<Device>(`/v1/devices/${id}/state`, { body: { state } }),
+  policies: () => call<{ items: { id: string; name: string; version: number }[] }>("/v1/policies"),
+  kill: (subject: string) => call<{ killed: boolean }>("/v1/security/kill", { body: subject ? { subject } : {} }),
+  unkill: (subject: string) => call<{ killed: boolean }>("/v1/security/unkill", { body: subject ? { subject } : {} }),
+  agentAudit: () => call<AgentAudit>("/v1/security/agent-audit"),
   audit: (limit = 200) => call<{ items: AuditEvent[] }>(`/v1/audit/events?limit=${limit}`),
   auditExport: (format: "csv" | "json") => call<string>(`/v1/audit/events?format=${format}&limit=5000`, { raw: true }),
 };

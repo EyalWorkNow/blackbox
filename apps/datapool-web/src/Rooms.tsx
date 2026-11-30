@@ -195,6 +195,7 @@ function Invitations({ roomId }: { roomId: string }) {
   const [email, setEmail] = useState("");
   const [hours, setHours] = useState(72);
   const [created, setCreated] = useState<Invitation | null>(null);
+  const [copied, setCopied] = useState(false);
   const invite = async (e: FormEvent) => {
     e.preventDefault();
     const inv = await act.run(() => api.invite(roomId, email.trim(), hours));
@@ -228,10 +229,19 @@ function Invitations({ roomId }: { roomId: string }) {
           </p>
           <label htmlFor="invite-link">Invitation link</label>
           <input id="invite-link" readOnly value={link} onFocus={(e) => e.target.select()} />
-          <button type="button" onClick={() => void navigator.clipboard?.writeText(link)}>
+          <button
+            type="button"
+            onClick={() => {
+              const el = document.getElementById("invite-link") as HTMLInputElement | null;
+              el?.select();
+              navigator.clipboard?.writeText(link).catch(() => undefined);
+              setCopied(true);
+            }}
+          >
             Copy link
           </button>
-          <button type="button" onClick={() => setCreated(null)}>
+          {copied && <span role="status">Link copied (or selected — press Ctrl/Cmd+C).</span>}
+          <button type="button" onClick={() => (setCreated(null), setCopied(false))}>
             Done
           </button>
         </div>
@@ -318,7 +328,7 @@ function Guests({ roomId }: { roomId: string }) {
                         Access ends at, for {g.display_name}
                       </label>
                       <input id={`exp-${g.grant_id}`} type="datetime-local" step={1} value={until[g.membership_id] ?? ""} onChange={(e) => setUntil({ ...until, [g.membership_id]: e.target.value })} required />
-                      <button type="submit" disabled={act.busy}>
+                      <button type="submit" disabled={act.busy || !until[g.membership_id]}>
                         Set end
                       </button>
                     </form>
@@ -433,7 +443,7 @@ function QandA({ roomId, admin }: { roomId: string; admin: boolean }) {
                   }}
                 >
                   <Field label="Answer">{(fid) => <input id={fid} value={answers[q.id] ?? ""} onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })} required maxLength={8000} />}</Field>
-                  <button type="submit" disabled={act.busy}>
+                  <button type="submit" disabled={act.busy || !(answers[q.id] ?? "").trim()}>
                     Save answer
                   </button>
                 </form>

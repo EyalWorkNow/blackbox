@@ -112,7 +112,9 @@ function Catalog({ me }: { me: Membership }) {
           }}
         >
           <Field label="Search by name">{(id) => <input id={id} type="search" value={search} maxLength={100} onChange={(e) => setSearch(e.target.value)} />}</Field>
-          <button type="submit">Search</button>
+          <button type="submit" disabled={search.trim() === query}>
+            Search
+          </button>
           {query && (
             <button type="button" onClick={() => (setSearch(""), setQuery(""))}>
               Clear search

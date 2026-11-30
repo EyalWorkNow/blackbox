@@ -29,9 +29,9 @@ const me = (role: string) => ({ memberships: [{ tenant_id: T, tenant_slug: "acme
 
 describe("navigation per role (the UI hides what the role cannot do)", () => {
   it("maps roles to pages", () => {
-    expect(navFor("owner").map((n) => n.key)).toEqual(["documents", "rooms", "team", "activity"]);
+    expect(navFor("owner").map((n) => n.key)).toEqual(["documents", "rooms", "team", "activity", "security"]);
     expect(navFor("member").map((n) => n.key)).toEqual(["documents"]);
-    expect(navFor("auditor").map((n) => n.key)).toEqual(["activity"]);
+    expect(navFor("auditor").map((n) => n.key)).toEqual(["activity", "security"]);
     expect(navFor("guest").map((n) => n.key)).toEqual(["rooms"]);
   });
 });

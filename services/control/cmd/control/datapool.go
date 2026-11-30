@@ -88,9 +88,36 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, err
 	}
-	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
+	var sup *pool.SupervisorAccess
+	if d.SupAdminDSN != "" || d.SupAuditorDSN != "" {
+		sup = &pool.SupervisorAccess{}
+		if d.SupAdminDSN != "" {
+			if sup.Admin, err = pgxpool.New(ctx, d.SupAdminDSN); err != nil {
+				p.Close()
+				lp.Close()
+				return nil, nil, err
+			}
+		}
+		if d.SupAuditorDSN != "" {
+			if sup.Auditor, err = pgxpool.New(ctx, d.SupAuditorDSN); err != nil {
+				p.Close()
+				lp.Close()
+				return nil, nil, err
+			}
+		}
+	}
+	return &pool.Service{Sup: sup, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
-		func() { p.Close(); lp.Close() }, nil
+		func() {
+			p.Close()
+			lp.Close()
+			if sup != nil && sup.Admin != nil {
+				sup.Admin.Close()
+			}
+			if sup != nil && sup.Auditor != nil {
+				sup.Auditor.Close()
+			}
+		}, nil
 }
 
 // migrate: `control migrate` applies migrations as the owner, refreshes the

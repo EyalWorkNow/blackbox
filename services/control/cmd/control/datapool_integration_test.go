@@ -42,6 +42,7 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
 )
 
 var testUsers = map[string]string{
@@ -159,6 +160,31 @@ func setupE2E(t *testing.T) *e2e {
 	if err := db.GrantApp(ctx, oc, appRole); err != nil {
 		t.Fatal(err)
 	}
+	// Supervisor admin/auditor roles for the admin console's kill switch and audit chain.
+	supAdm, supAud, supPass := "bb_supadm_"+mustRand(4), "bb_supaud_"+mustRand(4), mustRand(16)
+	for _, r := range []string{supAdm, supAud} {
+		if _, err := super.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", r, supPass)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, r := range []string{supAdm, supAud} {
+			_, _ = e.super.Exec(context.Background(), "DROP ROLE IF EXISTS "+r)
+		}
+	})
+	if err := errors.Join(supervisor.Grant(ctx, oc, supervisor.RoleAdmin, supAdm), supervisor.Grant(ctx, oc, supervisor.RoleAuditor, supAud)); err != nil {
+		t.Fatal(err)
+	}
+	supAdmPool, err := pgxpool.New(ctx, pgURL(t, dsn, dbName, supAdm, supPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(supAdmPool.Close)
+	supAudPool, err := pgxpool.New(ctx, pgURL(t, dsn, dbName, supAud, supPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(supAudPool.Close)
 	if err := errors.Join(db.SetScopeKey(ctx, oc, key), db.SetLedgerKey(ctx, oc, lkey)); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +220,8 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"),
+		Sup: &pool.SupervisorAccess{Admin: supAdmPool, Auditor: supAudPool}, Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},

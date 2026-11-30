@@ -138,7 +138,7 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 	}
 
 	// ---- search by name: escaped, tenant-scoped
-	held := e.newAsset(t, "acme-admin", dsID, "Hold-Me_Board.pdf", nil)
+	held := e.newAsset(t, "acme-admin", dsID, "Hold-Me-Board.pdf", nil)
 	hid := held["id"].(string)
 	if held["legal_hold"] != false || held["purge_after"] != nil {
 		t.Fatalf("new asset %v", held)
@@ -263,6 +263,8 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 		t.Fatalf("app released a hold directly: %v", err)
 	}
 
+	exerciseSecurityRoutes(t, e, acme, globex)
+
 	// a purge that is due (tenant without a tombstone window)
 	nw, ws := e.provisionNoWait(t, "acme-admin")
 	sel := []string{"X-BB-Tenant", nw}
@@ -350,4 +352,73 @@ func TestPoolUIPurgeExpiryAndRoles(t *testing.T) {
 		e.want(t, e.do(t, "acme-analyst", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "admin", "display_name": "x"}), 403, "ACCESS_DENIED")
 		e.want(t, e.do(t, "acme-analyst", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "member", "display_name": "x"}), 201, "")
 	})
+}
+
+// exerciseSecurityRoutes: the admin console routes (tenant overview, devices
+// through the ledger, policies, Supervisor kill switch and audit chain).
+func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
+	ctx := context.Background()
+	ov := e.do(t, "acme-admin", "GET", "/v1/security/overview", nil)
+	e.want(t, ov, 200, "")
+	if ov.body["authz_ready"] != true || ov.body["tenant"].(map[string]any)["id"] != acme {
+		t.Fatalf("overview %s", ov.raw)
+	}
+	e.want(t, e.do(t, "outsider", "GET", "/v1/security/overview", nil), 200, "") // auditor reads
+	e.want(t, e.do(t, "acme-analyst", "GET", "/v1/security/overview", nil), 403, "ACCESS_DENIED")
+	e.want(t, e.do(t, "acme-admin", "GET", "/v1/policies", nil), 200, "")
+	e.want(t, e.do(t, "outsider", "GET", "/v1/policies", nil), 403, "ACCESS_DENIED")
+
+	// a pending device of the analyst (enrolment itself is the desktop path)
+	analyst := membershipIn(t, e, "acme-analyst", acme)
+	var dev string
+	if err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `INSERT INTO bb.devices(tenant_id, membership_id, public_key, key_assurance) VALUES ($1, $2, '\x01', 'software') RETURNING id::text`, acme, analyst).Scan(&dev)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if l := e.do(t, "acme-admin", "GET", "/v1/devices", nil); len(l.items()) != 1 || l.items()[0]["state"] != "pending" {
+		t.Fatalf("devices %s", l.raw)
+	}
+	set := func(user, state string) resp {
+		return e.do(t, user, "POST", "/v1/devices/"+dev+"/state", map[string]any{"state": state})
+	}
+	e.want(t, set("acme-analyst", "approved"), 403, "ACCESS_DENIED")
+	e.want(t, set("globex-admin", "approved"), 404, "NOT_FOUND")
+	e.want(t, set("acme-admin", "pending"), 400, "INVALID_REQUEST")
+	if r := set("acme-admin", "approved"); r.status != 200 || r.str("state") != "approved" {
+		t.Fatalf("approve %d %s", r.status, r.raw)
+	}
+	if r := set("acme-admin", "revoked"); r.status != 200 || r.str("state") != "revoked" {
+		t.Fatalf("revoke %d %s", r.status, r.raw)
+	}
+	e.want(t, set("acme-admin", "approved"), 409, "CONFLICT") // revocation is final
+	if k := e.ledgerKinds(t, dev); !slices.Equal(k, []string{"device.state:approved", "device.state:revoked"}) {
+		t.Fatalf("device ledger %v", k)
+	}
+	if e.do(t, "globex-admin", "GET", "/v1/devices", nil).items() != nil {
+		t.Fatal("globex sees acme devices")
+	}
+
+	// Supervisor kill switch: this tenant only, admins only
+	e.want(t, e.do(t, "acme-analyst", "POST", "/v1/security/kill", map[string]any{"subject": "agent-7"}), 403, "ACCESS_DENIED")
+	e.want(t, e.do(t, "outsider", "POST", "/v1/security/kill", map[string]any{}), 403, "ACCESS_DENIED") // auditor
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/kill", map[string]any{"subject": "bad subject"}), 400, "INVALID_REQUEST")
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/kill", map[string]any{"subject": "agent-7"}), 200, "")
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/unkill", map[string]any{"subject": "agent-7"}), 200, "")
+	var killed int
+	if err := e.owner.QueryRow(ctx, `SELECT count(*)::int FROM sup.agent_state WHERE tenant_id = $1 AND subject = 'agent-7' AND killed_at IS NOT NULL`, acme).Scan(&killed); err != nil || killed != 0 {
+		t.Fatalf("unkill: %d %v", killed, err)
+	}
+	e.want(t, e.do(t, "globex-admin", "POST", "/v1/security/kill", map[string]any{}), 200, "") // globex kills globex
+	var acmeTenantKilled int
+	_ = e.owner.QueryRow(ctx, `SELECT count(*)::int FROM sup.tenant_state WHERE tenant_id = $1 AND killed_at IS NOT NULL`, acme).Scan(&acmeTenantKilled)
+	if acmeTenantKilled != 0 {
+		t.Fatal("globex's kill reached acme")
+	}
+	au := e.do(t, "outsider", "GET", "/v1/security/agent-audit", nil)
+	e.want(t, au, 200, "")
+	if au.body["verified"] != true || au.body["entries"].(float64) < 2 {
+		t.Fatalf("agent audit %s", au.raw)
+	}
+	e.want(t, e.do(t, "acme-analyst", "GET", "/v1/security/agent-audit", nil), 403, "ACCESS_DENIED")
 }

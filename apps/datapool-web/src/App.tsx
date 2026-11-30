@@ -5,6 +5,7 @@ import { Activity } from "./Activity";
 import { Documents } from "./Documents";
 import { Invite } from "./Invite";
 import { Rooms } from "./Rooms";
+import { Security } from "./Security";
 import { Team } from "./Team";
 import { ErrorBox, Loading, NotAvailable, Section } from "./ui";
 
@@ -30,11 +31,15 @@ export function navFor(role: Membership["role"]): Nav[] {
         { key: "rooms", label: "Data rooms" },
         { key: "team", label: "Team" },
         { key: "activity", label: "Activity" },
+        { key: "security", label: "Security" },
       ];
     case "member":
       return [{ key: "documents", label: "Documents" }];
     case "auditor":
-      return [{ key: "activity", label: "Activity" }];
+      return [
+        { key: "activity", label: "Activity" },
+        { key: "security", label: "Security" },
+      ];
     case "guest":
       return [{ key: "rooms", label: "Data rooms" }];
   }
@@ -145,6 +150,7 @@ function Shell() {
     } else if (key === "documents") body = <Documents me={current} assetId={sub} key={current.tenant_id} />;
     else if (key === "rooms") body = <Rooms me={current} roomId={sub} key={current.tenant_id + (sub ?? "")} />;
     else if (key === "team") body = <Team me={current} key={current.tenant_id} />;
+    else if (key === "security") body = <Security me={current} key={current.tenant_id} />;
     else body = <Activity key={current.tenant_id} />;
   }
 

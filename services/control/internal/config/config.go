@@ -49,6 +49,10 @@ type DataPool struct {
 	// directory (BLACKBOX_WEB_DIR) and the public OIDC client it signs in with
 	// (BLACKBOX_WEB_OIDC_CLIENT_ID, must be one of AllowedAZP). Both or neither.
 	WebDir, WebClientID string
+	// Optional: the agent Supervisor's admin and auditor database roles
+	// (BLACKBOX_SUP_ADMIN_DSN, BLACKBOX_SUP_AUDITOR_DSN) for the admin console's
+	// kill switch and audit-chain verification. Unset: those routes are unavailable.
+	SupAdminDSN, SupAuditorDSN string
 }
 
 func list(v string) (out []string) {
@@ -117,6 +121,9 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		d.WebDir, _ = lookup("BLACKBOX_WEB_DIR")
 		d.WebClientID, _ = lookup("BLACKBOX_WEB_OIDC_CLIENT_ID")
 		d.WebDir, d.WebClientID = strings.TrimSpace(d.WebDir), strings.TrimSpace(d.WebClientID)
+		d.SupAdminDSN, _ = lookup("BLACKBOX_SUP_ADMIN_DSN")
+		d.SupAuditorDSN, _ = lookup("BLACKBOX_SUP_AUDITOR_DSN")
+		d.SupAdminDSN, d.SupAuditorDSN = strings.TrimSpace(d.SupAdminDSN), strings.TrimSpace(d.SupAuditorDSN)
 		errs = append(errs, checkDataPool(c.Env, d))
 		c.DataPool = d
 	default:
@@ -170,6 +177,11 @@ func checkDataPool(env Env, d *DataPool) error {
 	}
 	if d.LedgerDSN != "" && env != EnvDev && !strings.Contains(d.LedgerDSN, "sslmode=verify-full") {
 		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
+	}
+	for k, v := range map[string]string{"BLACKBOX_SUP_ADMIN_DSN": d.SupAdminDSN, "BLACKBOX_SUP_AUDITOR_DSN": d.SupAuditorDSN} {
+		if v != "" && env != EnvDev && !strings.Contains(v, "sslmode=verify-full") {
+			errs = append(errs, errors.New(k+" must use sslmode=verify-full outside dev"))
+		}
 	}
 	if (d.WebDir == "") != (d.WebClientID == "") {
 		errs = append(errs, errors.New("BLACKBOX_WEB_DIR and BLACKBOX_WEB_OIDC_CLIENT_ID go together"))
