@@ -30,17 +30,15 @@ MUT = [
     ("D1 DPoP proof replay not checked", D, "if err := d.Replay.Use(p.Issuer+\"\\x00\"+p.Subject, p.JKT, jti, exp, now); err != nil {", "if false {", [C] + DT),
     ("D2 DPoP proof optional (stolen token alone accepted)", D, "\tproofs := r.Header.Values(\"DPoP\")\n", "\tproofs := r.Header.Values(\"DPoP\")\n\tif len(proofs) == 0 {\n\t\treturn nil\n\t}\n", [C] + DT),
     ("D3 DPoP key not bound to cnf.jkt (kascap.CheckProof)", "services/control/internal/kascap/kascap.go", "err != nil || wantJKT == \"\" || base64.RawURLEncoding.EncodeToString(tp) != wantJKT", "err != nil", [C] + DT),
+    ("S4 step-up never required", "services/control/internal/pool/service.go", "\tif !a.stepUp {\n\t\treturn errStepUp\n\t}", "", [C] + IT),
+    ("S5 SQL chain check always ok", M, "      ok := false; bad_seq := r.seq; RETURN;", "      NULL;", [C] + E2E),
+    ("S6 startup check ignores role memberships", S, "\"role membership\": member,", "\"role membership\": false,", [C] + E2E),
+    ("S7 startup check allows extra EXECUTE", S, "\t\t\tbad = append(bad, \"EXECUTE on \"+h)", "\t\t\t_ = h", [C] + E2E),
+    ("S8 step-up challenge not in the DPoP scheme", "services/control/internal/pool/service.go", "\t\tc = \"DPoP\" + strings.TrimPrefix(c, \"Bearer\")", "\t\t_ = c", [C] + IT),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),
     ("S3 device SoD dropped", S, "if holder == a.MembershipID || (holderRole == \"owner\" && a.Role != \"owner\") {", "if false {", [C] + IT),
-    ("S4 step-up never required", "services/control/internal/pool/service.go", "	if !a.stepUp {
-		return errStepUp
-	}", "", [C] + IT),
-    ("S5 SQL chain check always ok", M, "      ok := false; bad_seq := r.seq; RETURN;", "      NULL;", [C] + E2E),
-    ("S6 startup check ignores role memberships", S, "\"role membership\": member,", "\"role membership\": false,", [C] + E2E),
-    ("S7 startup check allows extra EXECUTE", S, "			bad = append(bad, \"EXECUTE on \"+h)", "			_ = h", [C] + E2E),
-    ("S8 step-up challenge not in the DPoP scheme", "services/control/internal/pool/service.go", "		c = \"DPoP\" + strings.TrimPrefix(c, \"Bearer\")", "		_ = c", [C] + IT),
 ]
 only = os.environ.get("ONLY", "")
 for name, f, old, new, args in MUT:

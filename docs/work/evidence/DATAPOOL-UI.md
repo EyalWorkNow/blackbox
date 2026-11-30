@@ -107,6 +107,15 @@ Caveat: U9 and U10 are killed by the whole `TestDataPoolE2E`, which on this host
 - **N5**: a tenant not bound to the kill role answers DEPENDENCY_UNAVAILABLE (logged as a deployment gap); `provision.sh` documents the Supervisor-admin binding step.
 - **Device SoD gap**: in a single-owner company the owner's own device cannot be approved through the API (nobody else may). Operator path: a second owner (provisioning), or the operator's `Lifecycle.SetDeviceState` tooling; the desktop workstream (#34) is defining the approval path.
 
+Runs after the re-review fixes (`-run "TestDataPool|TestPool"`): all 15 PASS, e.g.
+```
+--- PASS: TestDataPoolE2E (21.80s)
+--- PASS: TestPoolDPoPSenderConstrainedTokens (1.55s)
+--- PASS: TestPoolUIPurgeExpiryAndRoles (25.97s)
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	82.844s
+```
+Mutations (re-review): S1 tenant binding (SQL), S3 device SoD, S4 step-up never required, S5 SQL chain check always ok, S6 startup check ignores role membership, S7 startup check allows extra EXECUTE, S8 challenge not in the DPoP scheme, U10 kill open to every role: **all KILLED**.
+
 ## Merge of `origin/sec/membership-binding` (#33, DATA-06)
 Merged (no rebase). Every pool request now passes `Lifecycle.VerifyActorTx`; `POST /v1/members` creates the membership with `Lifecycle.CreateMembershipTx` (ledgered `membership.create` bound to the IdP identity). Account codes therefore name the IdP identity (issuer, subject) instead of the internal subject id; a membership created in a request that fails is abandoned in the ledger (`AbandonMembership`), like grants. Test fixtures create memberships through the ledger (`e.spec`).
 
