@@ -80,6 +80,10 @@ with 7-Zip (including its embedded CAB; nothing in it is executed, no `msiexec`)
 found inside **byte-for-byte** (SHA-256), and each found copy must be validly signed by the pinned signer.
 Only then is `SIGNED` written.
 
+All Windows `tauri build`/`tauri bundle` calls use `--no-binary-patching`: otherwise Tauri rewrites the main
+exe per bundle type (bundle-type marker for the updater, which this app does not use), which would break a
+signature applied before packaging and make payloads differ from the signed exe.
+
 **Signer pin:** `BB_WINDOWS_SIGNER_SHA1` (expected certificate thumbprint) and `APPLE_TEAM_ID` (expected
 TeamIdentifier). Validity alone (`/pa`, any trusted publisher) is not accepted for a release: with
 `BB_RELEASE=1` a missing pin fails closed.

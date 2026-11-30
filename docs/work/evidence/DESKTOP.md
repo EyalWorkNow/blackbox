@@ -181,3 +181,37 @@ CI run 46319759865 (head 2c33392): all 8 jobs success; Windows payload verifier 
 | N2 LOW | `sign_out` during an in-flight open → session re-saved | `session_epoch` counter: `helper::sign_out` bumps it and clears; an open whose epoch changed never stores its session | `session_returned_after_sign_out_is_not_stored` (MR13 epoch ignored → KILLED) |
 | N4 info | scope not pinned | `scope` must be exactly `openid` (the only value bbhelper requests) | `only_pkce_requests_…` (+`openid offline_access`, `email`) (MR14 → KILLED) |
 | 3b | environment + tag ruleset are human prerequisites | kept and expanded in docs/ops/code-signing.md and the workflow header | — |
+
+### Round 2 CI iterations and final result (honest record)
+
+- b434550: desktop-windows FAILED in the payload step: `PAYLOAD NOT FOUND` for every payload.
+- 4cffce1 (diagnostics only): two causes visible: (a) `sha256sum <path>` escapes Windows paths with a leading
+  `\`, so expected hashes never matched; (b) Tauri **patches the main exe per bundle type**
+  (`__TAURI_BUNDLE_TYPE_VAR_*`), so the NSIS copy of `blackbox-viewer.exe` differed from the built exe — the
+  same patching would have invalidated a signature applied before packaging in the release split.
+- 19093ce: hashes via stdin; `--no-binary-patching` on every Windows `tauri build`/`tauri bundle` (PR CI and
+  release; the updater plugin is not used, so the bundle-type marker is not needed).
+- CI run 46325901074 (head 19093ce): **all 8 jobs success**. Windows raw lines:
+```
+UNSIGNED installer: BLACKBOX Viewer_0.1.0_x64_en-US.msi
+extracted 2 files from BLACKBOX Viewer_0.1.0_x64_en-US.msi
+  Bin_bbhelper.exe (43554304 bytes)
+  Path (6132736 bytes)
+UNSIGNED payload: bbhelper.exe in BLACKBOX Viewer_0.1.0_x64_en-US.msi
+UNSIGNED payload: blackbox-viewer.exe in BLACKBOX Viewer_0.1.0_x64_en-US.msi
+UNSIGNED installer: BLACKBOX Viewer_0.1.0_x64-setup.exe
+extracted 9 files from BLACKBOX Viewer_0.1.0_x64-setup.exe   (… bbhelper.exe, blackbox-viewer.exe, uninstall.exe)
+UNSIGNED payload: bbhelper.exe in BLACKBOX Viewer_0.1.0_x64-setup.exe
+UNSIGNED payload: blackbox-viewer.exe in BLACKBOX Viewer_0.1.0_x64-setup.exe
+verifier exit 1
+SIGNER PIN NOT SET: BB_WINDOWS_SIGNER_SHA1 is required for a release
+NSIS NOT RELEASABLE (unsigned uninstaller): BLACKBOX Viewer_0.1.0_x64-setup.exe
+repacked: src-tauri/target/release/bundle/msi/BLACKBOX Viewer_0.1.0_x64_en-US.msi
+UNSIGNED payload: bbhelper.exe in BLACKBOX Viewer_0.1.0_x64_en-US.msi     (stand-in found by hash after `tauri bundle`)
+UNSIGNED payload: blackbox-viewer.exe in BLACKBOX Viewer_0.1.0_x64_en-US.msi
+```
+  The MSI's files are named by WiX file id (`Path`, `Bin_bbhelper.exe`), which is why payloads are matched by
+  content hash, not by name. desktop-linux: `release pipeline invariants: OK` (3 signing jobs: secrets=yes,
+  build=no, env=desktop-release, scripts=trusted).
+- Local real E2E on the round-2 code (run 10; run 9 hit a Colima port still bound from a previous stack and
+  was retried): all E2E-1…7 PASS, `result: CLEAN`, unified log 0, Spotlight 0, `e2e-real: PASS`.
