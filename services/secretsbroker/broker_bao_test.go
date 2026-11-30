@@ -480,6 +480,38 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 	})
 
+	// VAULT F1 regression. The attacker controls the broker process: it holds
+	// the broker's Config (the IdentitySource it is wired to, the OpenBao
+	// address) but no capability for agent-2 and none for the KV scope. It must
+	// not obtain an OpenBao token for either.
+	t.Run("f1_compromised_broker_cannot_mint_identity_without_capability", func(t *testing.T) {
+		ctx := context.Background()
+		for name, w := range map[string]Workload{
+			"another agent (agent-2), no capability": {Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-2", DB: "reporting"},
+			"uncovered scope (agent-1 kv)":           {Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", KV: "billing-token"},
+			"another tenant (agent-9)":               {Role: RoleAgentOp, Tenant: "tenant-b", Agent: "agent-9", DB: "reporting"},
+		} {
+			jwt, err := cfg.Identity.Token(ctx, w)
+			if err != nil {
+				t.Logf("%s: identity source refused: %v", name, err)
+				continue
+			}
+			tok, _, err := LoginJWT(ctx, e.hc, e.addr, RoleAgentOp, jwt)
+			if err != nil {
+				t.Logf("%s: OpenBao refused the login", name)
+				continue
+			}
+			e.secrets = append(e.secrets, tok, jwt)
+			path := "kv/data/" + w.Tenant + "/" + w.KV
+			if w.DB != "" {
+				path = "database/creds/" + w.Tenant + "." + w.Agent + "." + w.DB
+			}
+			code := e.call("GET", tok, path, nil, nil)
+			e.call("POST", tok, "auth/token/revoke-self", nil, nil)
+			t.Errorf("F1: compromised broker obtained an OpenBao token for %s without any capability: GET %s -> %d", name, path, code)
+		}
+	})
+
 	// From here the test plays an attacker who obtained the broker's vault
 	// token for one scope (broker memory disclosure).
 	tokDB, _ := e.leak(RoleAgentOp, Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "reporting"})
