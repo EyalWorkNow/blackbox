@@ -133,7 +133,9 @@ function Shell() {
         onRedeemed={(t, room) => {
           choose(t);
           loadMe();
-          window.location.hash = `#/rooms/${room}`;
+          // replace (not push) the invite URL so the token does not stay in history
+          window.history.replaceState(null, "", `/#/rooms/${room}`);
+          window.dispatchEvent(new HashChangeEvent("hashchange"));
         }}
       />
     );

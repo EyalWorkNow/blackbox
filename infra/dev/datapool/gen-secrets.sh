@@ -13,8 +13,9 @@ INVESTOR_ONE_PASSWORD=%s
 INVESTOR_TWO_PASSWORD=%s
 OUTSIDER_PASSWORD=%s
 ' "$(r 20)" "$(r 20)" "$(r 20)" "$(r 20)" "$(r 20)" "$(r 20)" >secrets/users.env
-# TOTP secrets of the users enrolled in OTP by kc-setup.sh (redemption requires MFA).
-for u in INVESTOR_ONE INVESTOR_TWO; do
+# TOTP secrets of the users enrolled in OTP by kc-setup.sh (redemption and the
+# admins' destructive actions require MFA).
+for u in INVESTOR_ONE INVESTOR_TWO ACME_ADMIN GLOBEX_ADMIN; do
   grep -q "^${u}_OTP_SECRET=" secrets/users.env || printf '%s_OTP_SECRET=%s\n' "$u" "$(r 32)" >>secrets/users.env
 done
 chmod 600 secrets/*.env

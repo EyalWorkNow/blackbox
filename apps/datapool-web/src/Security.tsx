@@ -56,7 +56,7 @@ function Health() {
           </dd>
           <dt>Agent supervisor</dt>
           <dd>
-            kill switch {o.supervisor.kill_switch ? "connected" : "not configured"}; audit chain {o.supervisor.audit_chain ? "connected" : "not configured"}
+            kill switch {o.supervisor.kill_switch ? "configured" : "not configured"}; audit chain {o.supervisor.audit_chain ? "configured" : "not configured"}
           </dd>
           <dt>Checked</dt>
           <dd>{fmtDate(o.checked_at)}</dd>
@@ -141,23 +141,21 @@ function Policies() {
 
 function KillSwitch() {
   const [subject, setSubject] = useState("");
-  const [confirm, setConfirm] = useState<null | "kill" | "unkill">(null);
+  const [confirm, setConfirm] = useState(false);
   const act = useAction();
   const toast = useToast();
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    setConfirm("kill");
+    setConfirm(true);
   };
-  const run = async (kind: "kill" | "unkill") => {
-    setConfirm(null);
+  const run = async () => {
+    setConfirm(false);
     const s = subject.trim();
-    if (await act.run(() => (kind === "kill" ? api.kill(s) : api.unkill(s)))) {
-      toast(kind === "kill" ? `Kill switch engaged for ${s || "every agent of this company"}.` : `Kill switch lifted for ${s || "this company"}.`);
-    }
+    if (await act.run(() => api.kill(s))) toast(`Kill switch engaged for ${s || "every agent of this company"}.`);
   };
   return (
     <Section title="Agent kill switch">
-      <p className="muted">Stops every agent capability at once: all later checks by the Supervisor are denied until the switch is lifted.</p>
+      <p className="muted">Stops every agent capability at once: all later checks by the Supervisor are denied until an operator lifts the switch. Requires a recent sign-in with your authenticator.</p>
       <form onSubmit={submit} className="inline">
         <Field label="Agent subject (empty = all agents of this company)">
           {(id) => <input id={id} value={subject} onChange={(e) => setSubject(e.target.value)} maxLength={200} pattern="[A-Za-z0-9._:@/\-]{1,200}" />}
@@ -165,18 +163,16 @@ function KillSwitch() {
         <Button type="submit" variant="danger" disabled={act.busy}>
           Engage kill switch
         </Button>
-        <Button disabled={act.busy} onClick={() => setConfirm("unkill")}>
-          Lift kill switch
-        </Button>
       </form>
+      <NotAvailable what="Lifting the kill switch" why="An operator lifts it with the Supervisor's own admin tooling; this application can only engage it." />
       <ErrorBox error={act.error} />
-      <Dialog open={confirm !== null} title={confirm === "kill" ? "Engage the kill switch?" : "Lift the kill switch?"} onClose={() => setConfirm(null)}>
-        <p>{confirm === "kill" ? "Running agents lose every capability immediately." : "Agents can be issued capabilities again."} Scope: {subject.trim() || "all agents of this company"}.</p>
+      <Dialog open={confirm} title="Engage the kill switch?" onClose={() => setConfirm(false)}>
+        <p>Running agents lose every capability immediately. Scope: {subject.trim() || "all agents of this company"}. Your identity is recorded in the Supervisor's audit chain.</p>
         <div className="actions">
-          <Button variant="danger" onClick={() => void run(confirm ?? "kill")}>
+          <Button variant="danger" onClick={() => void run()}>
             Confirm
           </Button>
-          <Button onClick={() => setConfirm(null)}>Cancel</Button>
+          <Button onClick={() => setConfirm(false)}>Cancel</Button>
         </div>
       </Dialog>
     </Section>

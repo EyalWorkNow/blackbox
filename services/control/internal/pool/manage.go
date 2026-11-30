@@ -25,37 +25,49 @@ import (
 
 // ---- account codes (team membership without a privileged lookup) -----------
 
-// An account code names a subject and proves that the subject itself showed it:
-// it is "bbu1.<subject id>.<mac>", MACed with AccountKey, and only GET /v1/me
-// returns it, to that subject. An admin adds a member by the code the person
-// gave them; a subject id seen elsewhere (e.g. in a deny audit event) is not
-// enough. ponytail: no expiry; a leaked code lets an admin add that person to
-// their own tenant only (it gives the admin nothing in any other tenant).
+// An account code names a subject and proves that the subject itself showed it
+// recently: "bbu1.<subject id>.<expiry unix s>.<mac>", MACed with AccountKey,
+// valid 24 h, and only GET /v1/me returns it, to that subject. An admin adds a
+// member by the code the person gave them; a subject id seen elsewhere (e.g.
+// in a deny audit event) is not enough. Limitation: there is no acceptance step
+// (the core membership status has no "invited" state); within its lifetime a
+// leaked code lets an admin add that person to their own tenant only.
 const accountPrefix = "bbu1."
 
-func (s *Service) accountMAC(subject string) string {
+func (s *Service) accountMAC(subject, exp string) string {
 	m := hmac.New(sha256.New, s.AccountKey)
-	m.Write([]byte("bb-account-code-v1\x00" + subject))
+	m.Write([]byte("bb-account-code-v2\x00" + subject + "\x00" + exp))
 	return hex.EncodeToString(m.Sum(nil)[:16])
 }
 
-func (s *Service) accountCode(subject string) string {
+// accountCodeTTL: a code shown on GET /v1/me is valid for one day.
+const accountCodeTTL = 24 * time.Hour
+
+func (s *Service) accountCode(subject string, now time.Time) string {
 	if len(s.AccountKey) < 32 {
 		return ""
 	}
-	return accountPrefix + subject + "." + s.accountMAC(subject)
+	exp := strconv.FormatInt(now.Add(accountCodeTTL).Unix(), 10)
+	return accountPrefix + subject + "." + exp + "." + s.accountMAC(subject, exp)
 }
 
-// accountSubject returns the subject named by a valid code, or "".
-func (s *Service) accountSubject(code string) string {
+// accountSubject returns the subject named by a valid, unexpired code, or "".
+func (s *Service) accountSubject(code string, now time.Time) string {
 	if len(s.AccountKey) < 32 || !strings.HasPrefix(code, accountPrefix) {
 		return ""
 	}
-	sub, mac, ok := strings.Cut(strings.TrimPrefix(code, accountPrefix), ".")
-	if !ok || !validUUID(sub) || !hmac.Equal([]byte(mac), []byte(s.accountMAC(sub))) {
+	parts := strings.Split(strings.TrimPrefix(code, accountPrefix), ".")
+	if len(parts) != 3 || !validUUID(parts[0]) {
 		return ""
 	}
-	return sub
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || parts[1] != strconv.FormatInt(exp, 10) || !hmac.Equal([]byte(parts[2]), []byte(s.accountMAC(parts[0], parts[1]))) {
+		return ""
+	}
+	if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {
+		return ""
+	}
+	return parts[0]
 }
 
 // POST /v1/members {account_code, role, display_name}: admins add members and
@@ -80,7 +92,7 @@ func (s *Service) addMember(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	if in.Role == "admin" && a.Role != "owner" {
 		return errDenied
 	}
-	sub := s.accountSubject(strings.TrimSpace(in.AccountCode))
+	sub := s.accountSubject(strings.TrimSpace(in.AccountCode), time.Now())
 	if sub == "" {
 		return errInvalid
 	}

@@ -3,6 +3,8 @@ package pool
 import (
 	"context"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -23,11 +25,61 @@ import (
 // database roles. Who may act is the tenant membership role, as everywhere
 // else in this package: owner/admin act, auditor reads.
 
-// SupervisorAccess holds pools logged in as the Supervisor's database roles
-// (supervisor.RoleAdmin: kill/unkill; supervisor.RoleAuditor: read the audit
-// chain). Either may be nil: the routes then answer DEPENDENCY_UNAVAILABLE.
+// SupervisorAccess holds pools logged in as TENANT-BOUND Supervisor roles
+// (migration 0202): Kill may only call sup.tenant_kill, Audit only
+// sup.tenant_audit, each for the tenants an operator bound it to. The API never
+// holds the Supervisor's global admin or auditor role (CheckSupervisorRole
+// refuses them at startup). Either may be nil: the routes then answer
+// DEPENDENCY_UNAVAILABLE.
 type SupervisorAccess struct {
-	Admin, Auditor *pgxpool.Pool
+	Kill, Audit *pgxpool.Pool
+}
+
+// broaderSup are Supervisor functions an API role must NOT be able to execute.
+var broaderSup = []string{
+	"sup.register_approver(uuid, text, text, bytea)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
+	"sup.bind_enforcer(name, uuid)", "sup.bind_tenant_role(name, uuid, text)", "sup.kill(uuid, text)",
+	"sup.revoke_all(uuid, text)", "sup.revoke_capability(uuid, uuid)", "sup.create_request(uuid, uuid, text, text, bytea, timestamptz)",
+	"sup.register_capability(text)", "sup.consume(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
+}
+
+// CheckSupervisorRole refuses a pool whose login role has more power than the
+// one tenant-bound function it is for (kind "kill" or "audit"): superuser,
+// BYPASSRLS, membership in the sup schema owner, table SELECT on sup, or
+// EXECUTE on any broader Supervisor function.
+func CheckSupervisorRole(ctx context.Context, p *pgxpool.Pool, kind string) error {
+	want := map[string]string{"kill": "sup.tenant_kill(uuid, text, text)", "audit": "sup.tenant_audit(uuid, integer)"}[kind]
+	if want == "" {
+		return errors.New("supervisor role kind must be kill|audit")
+	}
+	other := map[string]string{"kill": "sup.tenant_audit(uuid, integer)", "audit": "sup.tenant_kill(uuid, text, text)"}[kind]
+	var bad []string
+	var super, bypass, owner, can, canOther, tables bool
+	err := p.QueryRow(ctx, `SELECT r.rolsuper, r.rolbypassrls,
+		pg_has_role(current_user, (SELECT nspowner FROM pg_namespace WHERE nspname = 'sup'), 'MEMBER'),
+		has_function_privilege(current_user, $1, 'EXECUTE'), has_function_privilege(current_user, $2, 'EXECUTE'),
+		EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		         WHERE n.nspname = 'sup' AND c.relkind IN ('r', 'v', 'm', 'p') AND has_table_privilege(current_user, c.oid, 'SELECT'))
+		FROM pg_roles r WHERE r.rolname = current_user`, want, other).Scan(&super, &bypass, &owner, &can, &canOther, &tables)
+	if err != nil {
+		return err
+	}
+	if super || bypass || owner || tables || canOther || !can {
+		bad = append(bad, "role attributes, ownership, table access or the wrong function")
+	}
+	for _, f := range broaderSup {
+		var x bool
+		if err := p.QueryRow(ctx, `SELECT has_function_privilege(current_user, $1, 'EXECUTE')`, f).Scan(&x); err != nil {
+			return err
+		}
+		if x {
+			bad = append(bad, f)
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("supervisor %s role has more power than sup.tenant_%s: %v", kind, kind, bad)
+	}
+	return nil
 }
 
 func requireAdminOrAuditor(a actor) error {
@@ -69,7 +121,8 @@ func (s *Service) securityOverview(ctx context.Context, tx pgx.Tx, a actor, w ht
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	sup := map[string]bool{"kill_switch": s.Sup != nil && s.Sup.Admin != nil, "audit_chain": s.Sup != nil && s.Sup.Auditor != nil}
+	// "configured" only: no connection is attempted here.
+	sup := map[string]bool{"kill_switch": s.Sup != nil && s.Sup.Kill != nil, "audit_chain": s.Sup != nil && s.Sup.Audit != nil}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tenant":          map[string]any{"id": a.TenantID, "slug": slug, "state": state, "tombstone_retention_seconds": int64(bin.Seconds())},
 		"authz_ready":     ready,
@@ -124,9 +177,17 @@ func (s *Service) setDeviceState(ctx context.Context, tx pgx.Tx, a actor, w http
 	if err := decode(r, &in); err != nil || !slices.Contains([]string{"approved", "suspended", "revoked"}, in.State) {
 		return errInvalid
 	}
-	var cur string
-	if err := tx.QueryRow(ctx, `SELECT state FROM bb.devices WHERE id = $1`, id).Scan(&cur); err != nil {
+	var cur, holder, holderRole string
+	if err := tx.QueryRow(ctx, `SELECT d.state, d.membership_id::text, m.role FROM bb.devices d
+		JOIN bb.memberships m ON m.tenant_id = d.tenant_id AND m.id = d.membership_id WHERE d.id = $1`, id).Scan(&cur, &holder, &holderRole); err != nil {
 		return err
+	}
+	// Separation of duties: nobody changes the state of their own device, and
+	// only an owner changes an owner's device.
+	// TODO(desktop #34): call the Lifecycle device-approval function that binds
+	// membership, identity and key thumbprint once it is on main.
+	if holder == a.MembershipID || (holderRole == "owner" && a.Role != "owner") {
+		return errDenied
 	}
 	if cur == in.State || cur == "revoked" {
 		return errConflict
@@ -170,44 +231,43 @@ func (s *Service) listPolicies(ctx context.Context, tx pgx.Tx, a actor, w http.R
 	return nil
 }
 
+// maxChain bounds the chain one request verifies (the database caps at 100000).
+const maxChain = 50000
+
 var agentSubjectRe = regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,200}$`)
 
-// POST /v1/security/kill | /v1/security/unkill {subject?}: the Supervisor
-// kill switch for one agent subject, or the whole tenant when subject is
-// empty (owner/admin). The switch is the Supervisor's own definer function,
-// called with its admin database role; this tenant only (the tenant comes from
-// the caller's membership, never from the body). The audit event is written
-// first in the request transaction; if the switch call fails, the transaction
-// rolls back. A COMMIT failure after a successful kill leaves the kill in
-// effect (the safe direction).
-func (s *Service) killSwitch(engage bool) tenantHandler {
-	return func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-		if err := requireAdmin(a); err != nil {
-			return err
-		}
-		var in struct {
-			Subject string `json:"subject"`
-		}
-		if err := decode(r, &in); err != nil || (in.Subject != "" && !agentSubjectRe.MatchString(in.Subject)) {
-			return errInvalid
-		}
-		if s.Sup == nil || s.Sup.Admin == nil {
-			return fail(apierr.DependencyUnavailable)
-		}
-		action := "agent.kill"
-		fn := `SELECT sup.kill($1, $2)`
-		if !engage {
-			action, fn = "agent.unkill", `SELECT sup.unkill($1, $2)`
-		}
-		if err := audit(ctx, tx, a, action, "tenant", a.TenantID); err != nil {
-			return err
-		}
-		if _, err := s.Sup.Admin.Exec(ctx, fn, a.TenantID, nullable(in.Subject)); err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"tenant_id": a.TenantID, "subject": in.Subject, "killed": engage})
-		return nil
+// POST /v1/security/kill {subject?}: the Supervisor kill switch for one agent
+// subject, or the whole tenant when subject is empty (owner/admin, recent MFA).
+// It calls sup.tenant_kill with a role bound to this tenant only (the tenant
+// comes from the caller's membership, never from the body); that function
+// writes the acting membership id into the Supervisor audit chain in the same
+// transaction as the kill. The API's own audit event is written in the
+// request transaction BEFORE the call; if the request transaction fails after
+// the kill, the kill stays in effect (the safe direction) and the Supervisor
+// chain still records who engaged it. Lifting a kill is not offered here: it
+// is an operator action with the Supervisor admin tooling.
+func (s *Service) killSwitch(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+	if err := requireAdmin(a); err != nil {
+		return err
 	}
+	var in struct {
+		Subject string `json:"subject"`
+	}
+	if err := decode(r, &in); err != nil || (in.Subject != "" && !agentSubjectRe.MatchString(in.Subject)) {
+		return errInvalid
+	}
+	if s.Sup == nil || s.Sup.Kill == nil {
+		return fail(apierr.DependencyUnavailable)
+	}
+	if err := audit(ctx, tx, a, "agent.kill", "tenant", a.TenantID); err != nil {
+		return err
+	}
+	var seq int64
+	if err := s.Sup.Kill.QueryRow(ctx, `SELECT sup.tenant_kill($1, $2, $3)`, a.TenantID, nullable(in.Subject), a.MembershipID).Scan(&seq); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tenant_id": a.TenantID, "subject": in.Subject, "killed": true, "audit_seq": seq})
+	return nil
 }
 
 func nullable(s string) any {
@@ -219,16 +279,16 @@ func nullable(s string) any {
 
 // GET /v1/security/agent-audit (owner/admin/auditor): verifies this tenant's
 // Supervisor audit hash chain (supervisor.VerifyChain, no external anchor)
-// with the Supervisor's auditor role and returns the result and the latest
+// through sup.tenant_audit (a role bound to this tenant) and returns the result and the latest
 // events (kinds and times only).
 func (s *Service) agentAudit(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireAdminOrAuditor(a); err != nil {
 		return err
 	}
-	if s.Sup == nil || s.Sup.Auditor == nil {
+	if s.Sup == nil || s.Sup.Audit == nil {
 		return fail(apierr.DependencyUnavailable)
 	}
-	rows, err := s.Sup.Auditor.Query(ctx, `SELECT tenant_id::text, seq, payload, prev_hash, hash FROM sup.audit WHERE tenant_id = $1 ORDER BY seq`, a.TenantID)
+	rows, err := s.Sup.Audit.Query(ctx, `SELECT $1::text, seq, payload, prev_hash, hash FROM sup.tenant_audit($1, $2)`, a.TenantID, maxChain+1)
 	if err != nil {
 		return err
 	}
@@ -240,7 +300,10 @@ func (s *Service) agentAudit(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 		return err
 	}
 	out := map[string]any{"entries": len(entries), "verified": true, "head": nil, "error": nil}
-	if len(entries) > 0 {
+	if len(entries) > maxChain {
+		out["verified"], out["error"], out["entries"] = false, "chain longer than this console verifies; use cmd/bbauditverify", maxChain
+		entries = entries[len(entries)-100:]
+	} else if len(entries) > 0 {
 		h, verr := supervisor.VerifyChain(entries, nil)
 		if verr != nil {
 			out["verified"], out["error"] = false, "chain verification failed"

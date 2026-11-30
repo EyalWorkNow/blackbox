@@ -49,10 +49,11 @@ type DataPool struct {
 	// directory (BLACKBOX_WEB_DIR) and the public OIDC client it signs in with
 	// (BLACKBOX_WEB_OIDC_CLIENT_ID, must be one of AllowedAZP). Both or neither.
 	WebDir, WebClientID string
-	// Optional: the agent Supervisor's admin and auditor database roles
-	// (BLACKBOX_SUP_ADMIN_DSN, BLACKBOX_SUP_AUDITOR_DSN) for the admin console's
-	// kill switch and audit-chain verification. Unset: those routes are unavailable.
-	SupAdminDSN, SupAuditorDSN string
+	// Optional: TENANT-BOUND Supervisor roles (migration 0202) for the console's
+	// kill switch (BLACKBOX_SUP_KILL_DSN, sup.tenant_kill only) and audit-chain
+	// view (BLACKBOX_SUP_AUDIT_DSN, sup.tenant_audit only). Never the Supervisor's
+	// global admin/auditor roles: control refuses them at startup.
+	SupKillDSN, SupAuditDSN string
 	// DPoP (RFC 9449) sender-constrained tokens: BLACKBOX_DPOP=required with
 	// BLACKBOX_PUBLIC_URL (the origin clients call, for htu). Only dev may set
 	// BLACKBOX_DPOP=disabled-dev-only (bearer tokens accepted).
@@ -126,9 +127,9 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		d.WebDir, _ = lookup("BLACKBOX_WEB_DIR")
 		d.WebClientID, _ = lookup("BLACKBOX_WEB_OIDC_CLIENT_ID")
 		d.WebDir, d.WebClientID = strings.TrimSpace(d.WebDir), strings.TrimSpace(d.WebClientID)
-		d.SupAdminDSN, _ = lookup("BLACKBOX_SUP_ADMIN_DSN")
-		d.SupAuditorDSN, _ = lookup("BLACKBOX_SUP_AUDITOR_DSN")
-		d.SupAdminDSN, d.SupAuditorDSN = strings.TrimSpace(d.SupAdminDSN), strings.TrimSpace(d.SupAuditorDSN)
+		d.SupKillDSN, _ = lookup("BLACKBOX_SUP_KILL_DSN")
+		d.SupAuditDSN, _ = lookup("BLACKBOX_SUP_AUDIT_DSN")
+		d.SupKillDSN, d.SupAuditDSN = strings.TrimSpace(d.SupKillDSN), strings.TrimSpace(d.SupAuditDSN)
 		switch v := strings.TrimSpace(req("BLACKBOX_DPOP")); v {
 		case "required":
 			d.DPoPRequired = true
@@ -191,7 +192,7 @@ func checkDataPool(env Env, d *DataPool) error {
 	if d.LedgerDSN != "" && env != EnvDev && !strings.Contains(d.LedgerDSN, "sslmode=verify-full") {
 		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
 	}
-	for k, v := range map[string]string{"BLACKBOX_SUP_ADMIN_DSN": d.SupAdminDSN, "BLACKBOX_SUP_AUDITOR_DSN": d.SupAuditorDSN} {
+	for k, v := range map[string]string{"BLACKBOX_SUP_KILL_DSN": d.SupKillDSN, "BLACKBOX_SUP_AUDIT_DSN": d.SupAuditDSN} {
 		if v != "" && env != EnvDev && !strings.Contains(v, "sslmode=verify-full") {
 			errs = append(errs, errors.New(k+" must use sslmode=verify-full outside dev"))
 		}

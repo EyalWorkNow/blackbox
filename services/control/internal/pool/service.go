@@ -153,8 +153,7 @@ func (s *Service) routes() []route {
 		{"GET /v1/devices", s.listDevices, "", "", ""},
 		{"POST /v1/devices/{id}/state", s.setDeviceState, "device.state", "device", "id"},
 		{"GET /v1/policies", s.listPolicies, "", "", ""},
-		{"POST /v1/security/kill", s.killSwitch(true), "agent.kill", "tenant", ""},
-		{"POST /v1/security/unkill", s.killSwitch(false), "agent.unkill", "tenant", ""},
+		{"POST /v1/security/kill", s.killSwitch, "agent.kill", "tenant", ""},
 		{"GET /v1/security/agent-audit", s.agentAudit, "", "", ""},
 		{"POST /v1/rooms/{id}/questions", s.askQuestion, "question.create", "room", "id"},
 		{"GET /v1/rooms/{id}/questions", s.listQuestions, "", "", ""},
@@ -162,6 +161,9 @@ func (s *Service) routes() []route {
 		{"POST /v1/answers/{id}/approve", s.approveAnswer, "answer.approve", "tenant", ""},
 	}
 }
+
+// stepUpActions need a recent MFA (s.StepUp) on top of the role check.
+var stepUpActions = map[string]bool{"membership.add": true, "asset.hold": true, "asset.purge": true, "device.state": true, "agent.kill": true}
 
 // MutatingActions lists the audit action of every mutating route, including
 // redemption: each must emit an allow audit.event when it succeeds.
@@ -330,7 +332,13 @@ func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Pri
 		err = errDPoP // a key-bound token is never accepted as a plain bearer token
 	}
 	if err == nil && s.DPoP != nil {
-		if err = s.DPoP.check(r, raw, scheme, p); err != nil {
+		if err = s.DPoP.check(r, raw, scheme, p); errors.Is(err, errDPoPQuota) {
+			// a valid token whose key or subject exceeded the proof quota: 429, and
+			// the per-address failed-authentication bucket is not touched
+			w.Header().Set("Retry-After", "10")
+			apierr.Write(w, apierr.QuotaExceeded, corrID(w))
+			return p, "", false
+		} else if err != nil {
 			w.Header().Set("WWW-Authenticate", dpopChallenge)
 		}
 	}
@@ -360,8 +368,15 @@ type tenantHandler func(ctx context.Context, tx pgx.Tx, a actor, w http.Response
 func (s *Service) tenant(rt route) http.HandlerFunc {
 	fn := rt.fn
 	return func(w http.ResponseWriter, r *http.Request) {
-		_, sub, ok := s.authenticate(w, r)
+		p, sub, ok := s.authenticate(w, r)
 		if !ok {
+			return
+		}
+		// Destructive or privilege-granting actions need a recent strong
+		// authentication (RFC 9470), like invitation redemption.
+		if stepUpActions[rt.action] && !s.StepUp.Satisfied(p, time.Now()) {
+			w.Header().Set("WWW-Authenticate", s.StepUp.Challenge())
+			apierr.Write(w, apierr.AuthRequired, corrID(w))
 			return
 		}
 		ctx := r.Context()
@@ -541,7 +556,7 @@ func (s *Service) getMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"memberships": ms}
-	if c := s.accountCode(sub); c != "" {
+	if c := s.accountCode(sub, time.Now()); c != "" {
 		out["account_code"] = c
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -54,6 +54,8 @@ print(json.dumps({"ifResourceExists":"OVERWRITE","users":[{"id":a[0],"username":
 }
 otp_user investor-one investor-one@example.test Investor One "$INVESTOR_ONE_PASSWORD" "$INVESTOR_ONE_OTP_SECRET"
 otp_user investor-two investor-two@example.test Investor Two "$INVESTOR_TWO_PASSWORD" "$INVESTOR_TWO_OTP_SECRET"
+otp_user acme-admin acme-admin@example.test Acme Admin "$ACME_ADMIN_PASSWORD" "$ACME_ADMIN_OTP_SECRET"
+otp_user globex-admin globex-admin@example.test Globex Admin "$GLOBEX_ADMIN_PASSWORD" "$GLOBEX_ADMIN_OTP_SECRET"
 # amr claim (RFC 8176 values: pwd, otp) in access tokens of the browser clients.
 for client in bb-portal bb-desktop; do
   cid=$(kc get clients -r blackbox -q "clientId=$client" --fields id --format csv --noquotes | head -1)

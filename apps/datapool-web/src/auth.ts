@@ -22,8 +22,9 @@ let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
 // DPoP (RFC 9449): one ECDSA P-256 key per page load, generated NON-extractable
 // by WebCrypto and held only in memory. Tokens are bound to it (cnf.jkt), so a
-// copied access token is useless without the key; a reload makes a new key and
-// silently signs in again. Signing uses WebCrypto (raw r||s = the JOSE ES256 form).
+// copied access token is useless elsewhere; a reload makes a new key and
+// silently signs in again. Limit: script running in this page (XSS) can still
+// ask the key to sign while the page is open; the key itself cannot be read out. Signing uses WebCrypto (raw r||s = the JOSE ES256 form).
 let dpopKey: Promise<CryptoKeyPair> | null = null;
 function keyPair(): Promise<CryptoKeyPair> {
   dpopKey ??= crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) as Promise<CryptoKeyPair>;
@@ -191,6 +192,9 @@ export function wasSignedIn(): boolean {
   return sessionStorage.getItem(SIGNED_IN) === "1";
 }
 
+// The id_token is NOT verified here (no signature, iss, aud or nonce check); it
+// is kept only as the logout hint and never used for decisions. The nonce sent
+// with the request is therefore not a protection this app relies on.
 // claims decodes the access token payload for DISPLAY only (email, name).
 // Nothing here is trusted: the API verifies every token itself.
 export function claims(): { email?: string; name?: string; preferred_username?: string } {

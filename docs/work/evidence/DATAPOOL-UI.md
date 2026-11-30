@@ -19,7 +19,7 @@
 ### Backend routes added (all tenant-scoped through `pool.Service.tenant`, role checked server-side, OpenAPI updated, every mutation audited)
 | Route | Rule | Tests |
 |---|---|---|
-| `GET /v1/me` + `account_code` | `bbu1.<subject>.<HMAC(AccountKey)>`, only to its subject | `TestAccountCodeIsBoundToItsSubjectAndKey`; U1 |
+| `GET /v1/me` + `account_code` | `bbu1.<subject>.<expiry>.<HMAC(AccountKey)>`, only to its subject, valid 24 h | `TestAccountCodeIsBoundToItsSubjectKeyAndExpiry`; U1, U11 |
 | `POST /v1/members` (team member by account code) | owner/admin; admin role only by owner; never owner/guest; existing/removed = CONFLICT; action `membership.add` | e2e subtests; U6 |
 | `GET /v1/assets?q=` | name substring, LIKE metacharacters escaped, same visibility predicate | U7 |
 | `POST /v1/assets/{id}/legal-hold` | ledgered `asset.hold:on`; release not offered (privileged) | e2e (ledger kinds asserted, bb_app cannot release directly → 42501) |
@@ -29,10 +29,12 @@
 | `POST /v1/rooms/{id}/guests/{m}/expiry` | room access end via ledgered `grant.expiry`; lengthening = CONFLICT | e2e (guest denied after expiry: room, documents, list); U8 |
 | `GET /v1/audit/events?format=json|csv` | owner/admin/auditor; tenant's `audit.event` payloads; CSV formula characters neutralised | e2e (tenant-only, no emails/tokens); U2, U5 |
 | `GET /v1/security/overview` | owner/admin/auditor: tenant, `pool.authz_ready()`, counts, Supervisor connectivity, `rollback_anchor: not_wired` | e2e |
-| `GET /v1/devices`, `POST /v1/devices/{id}/state` | owner/admin; ledgered `device.state`; revoked is final | e2e (ledger kinds); U9 |
+| `GET /v1/devices`, `POST /v1/devices/{id}/state` | owner/admin + recent MFA; ledgered `device.state`; revoked is final; separation of duties: not your own device, an owner's device only by an owner (call site isolated for the desktop workstream's coming Lifecycle function, #34) | e2e (ledger kinds, own device 403, admin → owner device 403, owner → admin device 200); U9, S3 |
+| Step-up (RFC 9470, `BLACKBOX_REDEEM_STEPUP_*`) for member add, legal hold, purge, device state, kill | 401 + `insufficient_user_authentication` without a recent MFA; reads unaffected | e2e; S4 |
 | `GET /v1/policies` | owner/admin, read only | e2e |
-| `POST /v1/security/kill`, `/unkill` | owner/admin; Supervisor `sup.kill/unkill` with the Supervisor **admin** DB role (`BLACKBOX_SUP_ADMIN_DSN`), caller's tenant only | e2e (globex kill does not reach acme); U10 |
-| `GET /v1/security/agent-audit` | owner/admin/auditor; tenant's `sup.audit` chain verified with `supervisor.VerifyChain` using the Supervisor **auditor** role | e2e (verified, ≥2 entries after kill/unkill) |
+| `POST /v1/security/kill` | owner/admin + recent MFA; `sup.tenant_kill(tenant, subject, actor)` (migration 0202) with a login role an operator bound to that tenant (`BLACKBOX_SUP_KILL_DSN`); the acting membership id is written into the Supervisor audit chain in the kill's own transaction. **No unkill** in the API (operator tooling only) | e2e (kill in effect, actor in `sup.audit`, globex kill does not reach acme, unkill route absent); U10, S1 |
+| `GET /v1/security/agent-audit` | owner/admin/auditor; `sup.tenant_audit(tenant, limit)` with a tenant-bound role (`BLACKBOX_SUP_AUDIT_DSN`, no table SELECT), chain verified with `supervisor.VerifyChain` (≤ 50000 entries, else "use cmd/bbauditverify") | e2e |
+| Startup check `pool.CheckSupervisorRole` | control refuses a Supervisor DSN whose role is superuser/BYPASSRLS, a member of the `sup` owner, has SELECT on any `sup` table, or EXECUTE on any broader Supervisor function (register/revoke approver, bind enforcer/tenant role, kill, unkill, revoke, consume, …) or on the other tenant function | e2e (tenant roles pass; global admin/auditor and the schema owner are refused; the API roles get 42501 on register_approver, bind_enforcer, bind_tenant_role, unkill, kill, revoke_all, sup.audit SELECT and BB403 for an unbound tenant); S2 |
 
 No migrations were needed (0104–0109 stay unused).
 
@@ -106,10 +108,14 @@ Backend refusals in the browser journeys are observed on the app's own requests 
 - **Company onboarding** has no API: tenants are inserted by the schema owner only (RLS `tenant_provision`), and the API process never holds owner credentials. The UI labels it "Not available yet"; the journeys start from `provision.sh` (operator step). Needs the IAM provisioning path.
 - **Team invitation by email / role change**: no tenant-less lookup exists without a new SECURITY DEFINER function (human SEC review). Members are added by account code; roles are fixed at creation (bb_app has no UPDATE on `role`). Both labelled in the UI.
 - **Encrypted upload, document versions, viewing/download** (POOL-02, ROOM-03): not built; registration is metadata only, labelled. S3 is not used by the data pool.
+- Review of #29 (2026-11-30) addressed: the API no longer can hold the Supervisor's global admin/auditor roles (migration 0202 tenant-bound roles + startup check), unkill removed, kill actor recorded, device SoD, step-up for destructive actions, test assertions tightened, "configured" wording, DPoP 429, bounded chain verification, invite URL replaced in history, account-code expiry.
 - **Agent capability approvals and secret-access approvals**: approvals are signed by an approver device key (Ed25519) outside the browser; secrets-broker approvals have no control-API route. Shown as "Not available yet" with the reason. Agent-state listing is not exposed (the Supervisor admin role has no SELECT on its state tables).
 - The dev stack does not configure `BLACKBOX_SUP_*_DSN` (no CLI to grant the Supervisor roles); kill switch/audit chain are exercised in the integration tests only, the console shows "not configured" in the dev stack.
 - Audit export is not itself audited; no pagination beyond `limit` (≤ 5000). Supervisor chain verification has no external anchor (truncation of newest entries undetectable).
-- Kill switch: the Supervisor call runs on its own connection; if the request transaction fails after a successful kill, the kill stays in effect (safe direction) but its audit event is lost.
+- Kill switch: `sup.tenant_kill` commits on its own connection (Supervisor database role), after the API's audit event was written in the request transaction. If the request transaction then fails, the kill stays in effect (safe direction) and the Supervisor chain still records the actor; only the API-side `agent.kill` outbox event is lost in that case.
+- DPoP: XSS in the page can still make the in-memory key sign requests while the page is open; the key cannot be exported. Over-quota proofs answer 429 and do not touch the failed-authentication bucket.
+- The id_token is not verified in the browser (it is used only as the logout hint); the `nonce` sent is not relied on.
+- Account codes have no acceptance step (core memberships have no "invited" state); they expire after 24 h.
 - Account codes do not expire; anyone the person gives the code to can add them to a company (only that company is affected).
 - `jsdom 31` declares node ≥ 24.15; tests ran on node 24.5.
 - DPoP replay cache is per process (as in kascap): several API instances do not share it. Proof `iat` window 60 s + 5 s skew. A reload creates a new key and re-authenticates silently.

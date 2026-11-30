@@ -18,6 +18,10 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
 )
 
 func init() {
@@ -88,6 +92,9 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 	other := e.do(t, "acme-analyst", "GET", "/v1/me", nil).str("account_code")
 	sub := strings.Split(other, ".")[1]
 	add := func(user, code, role string) resp {
+		if user != "acme-admin" {
+			user += "+mfa" // step-up satisfied: the role check is what is tested
+		}
 		return e.do(t, user, "POST", "/v1/members", map[string]any{"account_code": code, "role": role, "display_name": "Outside auditor"})
 	}
 	e.want(t, add("acme-admin", forged, "auditor"), 400, "INVALID_REQUEST")
@@ -159,8 +166,8 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 	}
 
 	// ---- legal hold: ledgered, cannot be released here, blocks purge
-	e.want(t, e.do(t, "acme-analyst", "POST", "/v1/assets/"+hid+"/legal-hold", nil), 403, "ACCESS_DENIED")
-	e.want(t, e.do(t, "globex-admin", "POST", "/v1/assets/"+hid+"/legal-hold", nil), 404, "NOT_FOUND")
+	e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/assets/"+hid+"/legal-hold", nil), 403, "ACCESS_DENIED")
+	e.want(t, e.do(t, "globex-admin+mfa", "POST", "/v1/assets/"+hid+"/legal-hold", nil), 404, "NOT_FOUND")
 	h := e.do(t, "acme-admin", "POST", "/v1/assets/"+hid+"/legal-hold", nil)
 	e.want(t, h, 200, "")
 	if h.body["legal_hold"] != true {
@@ -344,13 +351,46 @@ func TestPoolUIPurgeExpiryAndRoles(t *testing.T) {
 		e.want(t, e.do(t, "outsider", "GET", "/v1/audit/events", nil), 403, "ACCESS_DENIED")
 	})
 
+	t.Run("step-up: destructive and privilege-granting actions need a recent MFA", func(t *testing.T) {
+		pwdOnly := "raw:" + e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}})
+		a := e.newAsset(t, "acme-admin", ds, "stepup.pdf", nil)["id"].(string)
+		for _, c := range []struct {
+			path string
+			body any
+		}{
+			{"/v1/assets/" + a + "/legal-hold", nil}, {"/v1/assets/" + a + "/purge", nil}, {"/v1/security/kill", map[string]any{}},
+			{"/v1/members", map[string]any{"account_code": "x", "role": "member", "display_name": "x"}},
+		} {
+			r := e.do(t, pwdOnly, "POST", c.path, c.body)
+			if r.status != 401 || !strings.Contains(r.hdr.Get("WWW-Authenticate"), "insufficient_user_authentication") {
+				t.Errorf("%s without MFA: %d %q", c.path, r.status, r.hdr.Get("WWW-Authenticate"))
+			}
+		}
+		e.want(t, e.do(t, pwdOnly, "GET", "/v1/assets/"+a, nil), 200, "") // reads need no step-up
+	})
+
 	t.Run("only an owner adds an admin", func(t *testing.T) {
 		code := e.do(t, "acme-analyst", "GET", "/v1/me", nil).str("account_code")
 		r := e.do(t, "acme-admin", "POST", "/v1/members", map[string]any{"account_code": code, "role": "admin", "display_name": "second admin"})
 		e.want(t, r, 201, "")
 		code2 := e.do(t, "globex-admin", "GET", "/v1/me", nil).str("account_code")
-		e.want(t, e.do(t, "acme-analyst", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "admin", "display_name": "x"}), 403, "ACCESS_DENIED")
-		e.want(t, e.do(t, "acme-analyst", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "member", "display_name": "x"}), 201, "")
+		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "admin", "display_name": "x"}), 403, "ACCESS_DENIED")
+		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "member", "display_name": "x"}), 201, "")
+		// device separation of duties: an admin cannot change an owner's device; the owner can change the admin's
+		dev := func(user string) string {
+			var id string
+			if err := e.sc.InTenant(context.Background(), e.app, tenant, func(tx pgx.Tx) error {
+				return tx.QueryRow(context.Background(), `INSERT INTO bb.devices(tenant_id, membership_id, public_key, key_assurance) VALUES ($1, $2, '\x03', 'software') RETURNING id::text`,
+					tenant, membershipIn(t, e, user, tenant)).Scan(&id)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		ownerDev, adminDev := dev("acme-admin"), dev("acme-analyst")
+		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/devices/"+ownerDev+"/state", map[string]any{"state": "approved"}), 403, "ACCESS_DENIED")
+		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/devices/"+adminDev+"/state", map[string]any{"state": "approved"}), 403, "ACCESS_DENIED") // own
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/devices/"+adminDev+"/state", map[string]any{"state": "approved"}), 200, "")
 	})
 }
 
@@ -380,6 +420,9 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 		t.Fatalf("devices %s", l.raw)
 	}
 	set := func(user, state string) resp {
+		if user != "acme-admin" {
+			user += "+mfa" // step-up satisfied: the role check is what is tested
+		}
 		return e.do(t, user, "POST", "/v1/devices/"+dev+"/state", map[string]any{"state": state})
 	}
 	e.want(t, set("acme-analyst", "approved"), 403, "ACCESS_DENIED")
@@ -395,25 +438,46 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	if k := e.ledgerKinds(t, dev); !slices.Equal(k, []string{"device.state:approved", "device.state:revoked"}) {
 		t.Fatalf("device ledger %v", k)
 	}
+	var own string
+	if err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `INSERT INTO bb.devices(tenant_id, membership_id, public_key, key_assurance) VALUES ($1, $2, '\x02', 'software') RETURNING id::text`,
+			acme, membershipIn(t, e, "acme-admin", acme)).Scan(&own)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/devices/"+own+"/state", map[string]any{"state": "approved"}), 403, "ACCESS_DENIED") // own device
 	if e.do(t, "globex-admin", "GET", "/v1/devices", nil).items() != nil {
 		t.Fatal("globex sees acme devices")
 	}
 
-	// Supervisor kill switch: this tenant only, admins only
-	e.want(t, e.do(t, "acme-analyst", "POST", "/v1/security/kill", map[string]any{"subject": "agent-7"}), 403, "ACCESS_DENIED")
-	e.want(t, e.do(t, "outsider", "POST", "/v1/security/kill", map[string]any{}), 403, "ACCESS_DENIED") // auditor
-	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/kill", map[string]any{"subject": "bad subject"}), 400, "INVALID_REQUEST")
-	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/kill", map[string]any{"subject": "agent-7"}), 200, "")
-	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/unkill", map[string]any{"subject": "agent-7"}), 200, "")
-	var killed int
-	if err := e.owner.QueryRow(ctx, `SELECT count(*)::int FROM sup.agent_state WHERE tenant_id = $1 AND subject = 'agent-7' AND killed_at IS NOT NULL`, acme).Scan(&killed); err != nil || killed != 0 {
-		t.Fatalf("unkill: %d %v", killed, err)
+	// Supervisor kill switch through the tenant-bound role (migration 0202).
+	// The operator binds the API's kill/audit roles to acme and globex.
+	for _, tid := range []string{acme, globex} {
+		for k, kind := range map[supervisor.Role]string{supervisor.RoleTenantKill: "kill", supervisor.RoleTenantAudit: "audit"} {
+			if _, err := e.supPools[2].Exec(ctx, `SELECT sup.bind_tenant_role($1, $2, $3)`, e.supRoles[k], tid, kind); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	e.want(t, e.do(t, "globex-admin", "POST", "/v1/security/kill", map[string]any{}), 200, "") // globex kills globex
+	e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/security/kill", map[string]any{"subject": "agent-7"}), 403, "ACCESS_DENIED")
+	e.want(t, e.do(t, "outsider+mfa", "POST", "/v1/security/kill", map[string]any{}), 403, "ACCESS_DENIED") // auditor
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/kill", map[string]any{"subject": "bad subject"}), 400, "INVALID_REQUEST")
+	k := e.do(t, "acme-admin", "POST", "/v1/security/kill", map[string]any{"subject": "agent-7"})
+	e.want(t, k, 200, "")
+	var killed int
+	if err := e.owner.QueryRow(ctx, `SELECT count(*)::int FROM sup.agent_state WHERE tenant_id = $1 AND subject = 'agent-7' AND killed_at IS NOT NULL`, acme).Scan(&killed); err != nil || killed != 1 {
+		t.Fatalf("kill not in effect: %d %v", killed, err)
+	}
+	var actor string
+	if err := e.owner.QueryRow(ctx, `SELECT convert_from(payload, 'UTF8')::jsonb #>> '{detail,actor}' FROM sup.audit WHERE tenant_id = $1 AND seq = $2`,
+		acme, int64(k.body["audit_seq"].(float64))).Scan(&actor); err != nil || actor != membershipIn(t, e, "acme-admin", acme) {
+		t.Fatalf("kill actor in sup.audit: %q %v", actor, err)
+	}
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/security/unkill", map[string]any{"subject": "agent-7"}), 404, "NOT_FOUND") // not offered
+	e.want(t, e.do(t, "globex-admin+mfa", "POST", "/v1/security/kill", map[string]any{}), 200, "")                          // globex kills globex
 	var acmeTenantKilled int
-	_ = e.owner.QueryRow(ctx, `SELECT count(*)::int FROM sup.tenant_state WHERE tenant_id = $1 AND killed_at IS NOT NULL`, acme).Scan(&acmeTenantKilled)
-	if acmeTenantKilled != 0 {
-		t.Fatal("globex's kill reached acme")
+	if err := e.owner.QueryRow(ctx, `SELECT count(*)::int FROM sup.tenant_state WHERE tenant_id = $1 AND killed_at IS NOT NULL`, acme).Scan(&acmeTenantKilled); err != nil || acmeTenantKilled != 0 {
+		t.Fatalf("globex's kill reached acme: %d %v", acmeTenantKilled, err)
 	}
 	au := e.do(t, "outsider", "GET", "/v1/security/agent-audit", nil)
 	e.want(t, au, 200, "")
@@ -421,4 +485,47 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 		t.Fatalf("agent audit %s", au.raw)
 	}
 	e.want(t, e.do(t, "acme-analyst", "GET", "/v1/security/agent-audit", nil), 403, "ACCESS_DENIED")
+
+	// The API's roles have exactly their one function: nothing broader, no other tenant.
+	killP, auditP := e.supPools[0], e.supPools[1]
+	other := randUUID()
+	for name, q := range map[string]struct {
+		p   *pgxpool.Pool
+		sql string
+	}{
+		"register approver": {killP, `SELECT sup.register_approver('` + acme + `', 'k', 'x', decode(repeat('00', 32), 'hex'))`},
+		"bind enforcer":     {killP, `SELECT sup.bind_enforcer('x', '` + acme + `')`},
+		"bind tenant role":  {killP, `SELECT sup.bind_tenant_role('x', '` + other + `', 'kill')`},
+		"unkill":            {killP, `SELECT sup.unkill('` + acme + `', 'agent-7')`},
+		"global kill":       {killP, `SELECT sup.kill('` + other + `', NULL)`},
+		"revoke all":        {killP, `SELECT sup.revoke_all('` + acme + `', NULL)`},
+		"read audit table":  {auditP, `SELECT count(*) FROM sup.audit`},
+		"audit role kills":  {auditP, `SELECT sup.tenant_kill('` + acme + `', NULL, '` + acme + `')`},
+	} {
+		if _, err := q.p.Exec(ctx, q.sql); err == nil || !strings.Contains(err.Error(), "42501") {
+			t.Errorf("%s: %v (want 42501)", name, err)
+		}
+	}
+	if _, err := killP.Exec(ctx, `SELECT sup.tenant_kill($1, NULL, $2)`, other, other); err == nil || !strings.Contains(err.Error(), "BB403") {
+		t.Errorf("kill of an unbound tenant: %v", err)
+	}
+	if _, err := auditP.Exec(ctx, `SELECT * FROM sup.tenant_audit($1, 10)`, other); err == nil || !strings.Contains(err.Error(), "BB403") {
+		t.Errorf("audit of an unbound tenant: %v", err)
+	}
+	// startup check: the tenant roles pass, the global admin/auditor roles are refused
+	for i, want := range []struct {
+		kind string
+		ok   bool
+	}{{"kill", true}, {"audit", true}, {"kill", false}, {"audit", false}} {
+		err := pool.CheckSupervisorRole(ctx, e.supPools[i], want.kind)
+		if (err == nil) != want.ok {
+			t.Errorf("CheckSupervisorRole(pool %d, %s): %v", i, want.kind, err)
+		}
+	}
+	if pool.CheckSupervisorRole(ctx, e.supPools[0], "audit") == nil || pool.CheckSupervisorRole(ctx, e.supPools[1], "kill") == nil {
+		t.Error("a role passed the check for the other function")
+	}
+	if pool.CheckSupervisorRole(ctx, e.owner, "kill") == nil {
+		t.Error("the schema owner passed the startup check")
+	}
 }

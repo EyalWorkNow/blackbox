@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { ApiError } from "./api";
+import { login } from "./auth";
 
 // useLoad runs a loader, tracks loading/error, and reloads on demand or when deps change.
 export function useLoad<T>(fn: () => Promise<T>, deps: unknown[]) {
@@ -61,6 +62,11 @@ export function ErrorBox({ error, onRetry }: { error: ApiError | null; onRetry?:
     <div className="error" role="alert">
       <p>{error.message}</p>
       {error.correlationId && <p className="muted small">Reference: {error.correlationId}</p>}
+      {error.code === "STEP_UP" && (
+        <button type="button" onClick={() => void login({ stepUp: true, returnTo: window.location.hash })}>
+          Verify with authenticator
+        </button>
+      )}
       {onRetry && (
         <button type="button" onClick={onRetry}>
           Retry

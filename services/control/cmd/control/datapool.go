@@ -90,20 +90,34 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		return nil, nil, err
 	}
 	var sup *pool.SupervisorAccess
-	if d.SupAdminDSN != "" || d.SupAuditorDSN != "" {
-		sup = &pool.SupervisorAccess{}
-		if d.SupAdminDSN != "" {
-			if sup.Admin, err = pgxpool.New(ctx, d.SupAdminDSN); err != nil {
-				p.Close()
-				lp.Close()
-				return nil, nil, err
-			}
+	closeSup := func() {
+		if sup != nil && sup.Kill != nil {
+			sup.Kill.Close()
 		}
-		if d.SupAuditorDSN != "" {
-			if sup.Auditor, err = pgxpool.New(ctx, d.SupAuditorDSN); err != nil {
+		if sup != nil && sup.Audit != nil {
+			sup.Audit.Close()
+		}
+	}
+	if d.SupKillDSN != "" || d.SupAuditDSN != "" {
+		sup = &pool.SupervisorAccess{}
+		for _, x := range []struct {
+			dsn, kind string
+			dst       **pgxpool.Pool
+		}{{d.SupKillDSN, "kill", &sup.Kill}, {d.SupAuditDSN, "audit", &sup.Audit}} {
+			if x.dsn == "" {
+				continue
+			}
+			sp, err := pgxpool.New(ctx, x.dsn)
+			if err == nil {
+				*x.dst = sp
+				// Refuse a role with more power than its one tenant-bound function.
+				err = pool.CheckSupervisorRole(cctx, sp, x.kind)
+			}
+			if err != nil {
+				closeSup()
 				p.Close()
 				lp.Close()
-				return nil, nil, err
+				return nil, nil, fmt.Errorf("supervisor %s role: %w", x.kind, err)
 			}
 		}
 	}
@@ -116,12 +130,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		func() {
 			p.Close()
 			lp.Close()
-			if sup != nil && sup.Admin != nil {
-				sup.Admin.Close()
-			}
-			if sup != nil && sup.Auditor != nil {
-				sup.Auditor.Close()
-			}
+			closeSup()
 		}, nil
 }
 

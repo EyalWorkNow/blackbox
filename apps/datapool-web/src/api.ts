@@ -200,7 +200,6 @@ export const api = {
   setDevice: (id: string, state: string) => call<Device>(`/v1/devices/${id}/state`, { body: { state } }),
   policies: () => call<{ items: { id: string; name: string; version: number }[] }>("/v1/policies"),
   kill: (subject: string) => call<{ killed: boolean }>("/v1/security/kill", { body: subject ? { subject } : {} }),
-  unkill: (subject: string) => call<{ killed: boolean }>("/v1/security/unkill", { body: subject ? { subject } : {} }),
   agentAudit: () => call<AgentAudit>("/v1/security/agent-audit"),
   audit: (limit = 200) => call<{ items: AuditEvent[] }>(`/v1/audit/events?limit=${limit}`),
   auditExport: (format: "csv" | "json") => call<string>(`/v1/audit/events?format=${format}&limit=5000`, { raw: true }),

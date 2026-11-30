@@ -22,7 +22,10 @@ type DPoP struct {
 	MaxAge, Skew time.Duration
 }
 
-var errDPoP = errors.New("dpop")
+var (
+	errDPoP      = errors.New("dpop")
+	errDPoPQuota = errors.New("dpop proof quota")
+)
 
 // checkDPoP returns nil when the request carries a valid, unreplayed proof for p.
 func (d *DPoP) check(r *http.Request, raw, scheme string, p auth.Principal) error {
@@ -39,7 +42,10 @@ func (d *DPoP) check(r *http.Request, raw, scheme string, p auth.Principal) erro
 		return errDPoP
 	}
 	if err := d.Replay.Use(p.Issuer+"\x00"+p.Subject, p.JKT, jti, exp, now); err != nil {
-		return errDPoP
+		if errors.Is(err, kascap.ErrReplayed) {
+			return errDPoP
+		}
+		return errDPoPQuota // per-key rate, per-subject or global cap
 	}
 	return nil
 }

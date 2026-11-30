@@ -15,9 +15,10 @@ IT = ["-tags", "integration", "-run", "TestPoolUIPurgeExpiryAndRoles"]
 E2E = ["-tags", "integration", "-run", "TestDataPoolE2E"]
 S = "services/control/internal/pool/security.go"
 D = "services/control/internal/pool/dpop.go"
+M = "services/control/internal/db/migrations/0202_sup_tenant_roles.sql"
 DT = ["-tags", "integration", "-run", "TestPoolDPoP"]
 MUT = [
-    ("U1 account code MAC not checked", P, "!ok || !validUUID(sub) || !hmac.Equal([]byte(mac), []byte(s.accountMAC(sub)))", "!ok || !validUUID(sub)", [U, "-run", "TestAccountCode"]),
+    ("U1 account code MAC not checked", P, "|| !hmac.Equal([]byte(parts[2]), []byte(s.accountMAC(parts[0], parts[1])))", "", [U, "-run", "TestAccountCode"]),
     ("U2 CSV formula neutralisation dropped", P, 'strings.ContainsRune("=+-@\\t\\r", rune(v[0]))', "false", [U, "-run", "TestAuditCSV"]),
     ("U3 web CSP header dropped", W, 'h.Set("Content-Security-Policy", a.csp)', "_ = a.csp", [C, "-run", "TestWebApp"]),
     ("U4 web asset name allowlist dropped", W, "if !assetName.MatchString(name) {", "if false {", [C, "-run", "TestWebApp"]),
@@ -29,7 +30,12 @@ MUT = [
     ("D1 DPoP proof replay not checked", D, "if err := d.Replay.Use(p.Issuer+\"\\x00\"+p.Subject, p.JKT, jti, exp, now); err != nil {", "if false {", [C] + DT),
     ("D2 DPoP proof optional (stolen token alone accepted)", D, "\tproofs := r.Header.Values(\"DPoP\")\n", "\tproofs := r.Header.Values(\"DPoP\")\n\tif len(proofs) == 0 {\n\t\treturn nil\n\t}\n", [C] + DT),
     ("D3 DPoP key not bound to cnf.jkt (kascap.CheckProof)", "services/control/internal/kascap/kascap.go", "err != nil || wantJKT == \"\" || base64.RawURLEncoding.EncodeToString(tp) != wantJKT", "err != nil", [C] + DT),
-    ("U10 kill switch open to every role", S, "\t\tif err := requireAdmin(a); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tvar in struct {\n\t\t\tSubject", "\t\tvar in struct {\n\t\t\tSubject", [C] + E2E),
+    ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
+    ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
+    ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),
+    ("S2 startup check ignores broader Supervisor functions", S, "\t\tif x {\n\t\t\tbad = append(bad, f)\n\t\t}", "\t\t_ = x", [C] + E2E),
+    ("S3 device SoD dropped", S, "if holder == a.MembershipID || (holderRole == \"owner\" && a.Role != \"owner\") {", "if false {", [C] + IT),
+    ("S4 step-up not required for destructive actions", "services/control/internal/pool/service.go", "if stepUpActions[rt.action] && !s.StepUp.Satisfied(p, time.Now()) {", "if false {", [C] + IT),
 ]
 only = os.environ.get("ONLY", "")
 for name, f, old, new, args in MUT:

@@ -71,7 +71,7 @@ paths:
           $ref: "#/components/responses/Error"
     post:
       operationId: addMember
-      summary: "Add a member or auditor (owner/admin; admin only by an owner) by the account code the person shows (GET /me). Existing or removed membership = CONFLICT."
+      summary: "Add a member or auditor (owner/admin, recent MFA; admin only by an owner) by the account code the person shows (GET /me, valid 24 h). Existing or removed membership = CONFLICT."
       parameters:
         - $ref: "#/components/parameters/Tenant"
       requestBody:
@@ -303,7 +303,7 @@ paths:
   /assets/{id}/legal-hold:
     post:
       operationId: holdAsset
-      summary: "Place a legal hold (owner/admin; ledgered asset.hold on). Release is privileged and not offered. Already held = CONFLICT."
+      summary: "Place a legal hold (owner/admin, recent MFA; ledgered asset.hold on). Release is privileged and not offered. Already held = CONFLICT."
       parameters:
         - $ref: "#/components/parameters/Id"
         - $ref: "#/components/parameters/Tenant"
@@ -343,7 +343,7 @@ paths:
   /assets/{id}/purge:
     post:
       operationId: purgeAsset
-      summary: "Start destruction of a tombstoned asset (owner/admin; ledgered asset.purge). CONFLICT unless tombstoned, not held, and past purge_after and the retention floor."
+      summary: "Start destruction of a tombstoned asset (owner/admin, recent MFA; ledgered asset.purge). CONFLICT unless tombstoned, not held, and past purge_after and the retention floor."
       parameters:
         - $ref: "#/components/parameters/Id"
         - $ref: "#/components/parameters/Tenant"
@@ -781,7 +781,7 @@ paths:
   /devices/{id}/state:
     post:
       operationId: setDeviceState
-      summary: "Approve, suspend or revoke a device (owner/admin) through the ledger (device.state). Same state or already revoked = CONFLICT."
+      summary: "Approve, suspend or revoke a device (owner/admin, recent MFA) through the ledger (device.state). Not your own device; an owner's device only by an owner (ACCESS_DENIED). Same state or already revoked = CONFLICT."
       parameters:
         - $ref: "#/components/parameters/Id"
         - $ref: "#/components/parameters/Tenant"
@@ -834,26 +834,7 @@ paths:
   /security/kill:
     post:
       operationId: killAgents
-      summary: "Engage the Supervisor kill switch for one agent subject, or the whole tenant without subject (owner/admin). Needs BLACKBOX_SUP_ADMIN_DSN."
-      parameters:
-        - $ref: "#/components/parameters/Tenant"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/KillRequest" }
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/KillResult" }
-        default:
-          $ref: "#/components/responses/Error"
-  /security/unkill:
-    post:
-      operationId: unkillAgents
-      summary: "Lift the Supervisor kill switch (owner/admin). Needs BLACKBOX_SUP_ADMIN_DSN."
+      summary: "Engage the Supervisor kill switch for one agent subject, or the whole tenant without subject (owner/admin, recent MFA: 401 + RFC 9470 challenge otherwise). Calls sup.tenant_kill with a role bound to this tenant (BLACKBOX_SUP_KILL_DSN); the actor is recorded in the Supervisor audit chain. Lifting is operator-only (not in this API)."
       parameters:
         - $ref: "#/components/parameters/Tenant"
       requestBody:
@@ -872,7 +853,7 @@ paths:
   /security/agent-audit:
     get:
       operationId: agentAudit
-      summary: "Verify this tenant's Supervisor audit hash chain (no external anchor) and list recent events (owner/admin/auditor). Needs BLACKBOX_SUP_AUDITOR_DSN."
+      summary: "Verify this tenant's Supervisor audit hash chain (no external anchor, at most 50000 entries) via sup.tenant_audit and list recent events (owner/admin/auditor). Needs BLACKBOX_SUP_AUDIT_DSN."
       parameters:
         - $ref: "#/components/parameters/Tenant"
       responses:
@@ -989,7 +970,7 @@ components:
               tenant_slug: { type: string }
               membership_id: { type: string, format: uuid }
               role: { type: string, enum: [owner, admin, member, auditor, guest] }
-        account_code: { type: string, pattern: "^bbu1\\.[0-9a-f-]{36}\\.[0-9a-f]{32}$", description: "Shown only to its subject; an admin adds the person with it (POST /members)." }
+        account_code: { type: string, pattern: "^bbu1\\.[0-9a-f-]{36}\\.[0-9]{1,19}\\.[0-9a-f]{32}$", description: "Shown only to its subject, valid 24 h; an admin adds the person with it (POST /members)." }
     WorkspaceList:
       type: object
       additionalProperties: false
@@ -1082,11 +1063,12 @@ components:
     KillResult:
       type: object
       additionalProperties: false
-      required: [tenant_id, subject, killed]
+      required: [tenant_id, subject, killed, audit_seq]
       properties:
         tenant_id: { type: string, format: uuid }
         subject: { type: string }
         killed: { type: boolean }
+        audit_seq: { type: integer, description: "Sequence number of the kill entry (with the actor) in the tenant's Supervisor audit chain." }
     GrantList:
       type: object
       additionalProperties: false
@@ -1371,7 +1353,8 @@ components:
     # With BLACKBOX_DPOP=required (mandatory outside dev) every request sends
     # "Authorization: DPoP <token>" (token with cnf.jkt) plus a "DPoP" proof header
     # for this method and URL (RFC 9449); a bearer token alone is AUTH_REQUIRED with
-    # WWW-Authenticate: DPoP error="invalid_dpop_proof".
+    # WWW-Authenticate: DPoP error="invalid_dpop_proof". A valid proof over the
+    # per-key/per-subject proof quota is 429 QUOTA_EXCEEDED.
     oidc:
       type: openIdConnect
       openIdConnectUrl: https://idp.invalid/.well-known/openid-configuration

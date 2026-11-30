@@ -20,6 +20,10 @@ const (
 	RoleEnforcer   Role = "enforcer"   // consume, log_deny, read approver keys
 	RoleAdmin      Role = "admin"      // approver registry, lift a kill, revoke, kill
 	RoleAuditor    Role = "auditor"    // read the audit chain only
+	// Tenant-bound roles for an application (the Data Pool console), bound per
+	// tenant by an admin with sup.bind_tenant_role (migration 0202):
+	RoleTenantKill  Role = "tenant_kill"  // sup.tenant_kill only: no unkill, approver, enforcer or revoke powers
+	RoleTenantAudit Role = "tenant_audit" // sup.tenant_audit only: no table SELECT
 )
 
 var roleFuncs = map[Role][]string{
@@ -29,7 +33,10 @@ var roleFuncs = map[Role][]string{
 	RoleEnforcer: {"sup.consume(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
 		"sup.approver_key(uuid, text)"},
 	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
-		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
+		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)",
+		"sup.bind_tenant_role(name, uuid, text)"},
+	RoleTenantKill:  {"sup.tenant_kill(uuid, text, text)"},
+	RoleTenantAudit: {"sup.tenant_audit(uuid, integer)"},
 }
 
 var roleTables = map[Role]string{

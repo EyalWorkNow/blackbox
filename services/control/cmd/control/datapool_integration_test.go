@@ -56,7 +56,10 @@ var testUsers = map[string]string{
 
 // mfaUsers are enrolled in TOTP in Keycloak (kc-setup.sh) and get amr
 // ["pwd","otp"] from the local issuer; everyone else authenticates with pwd only.
-var mfaUsers = []string{"investor-one", "investor-two"}
+// acme-admin needs it for the step-up actions (member add, hold, purge, device,
+// kill); other users get an MFA token through the "<user>+mfa" alias of e.token
+// (globex-admin must stay password-only for the redemption step-up tests).
+var mfaUsers = []string{"investor-one", "investor-two", "acme-admin"}
 
 type e2e struct {
 	idp       testIdP
@@ -77,6 +80,10 @@ type e2e struct {
 	ledgerDB string
 	ledger   ledger.Store // writer pool + verification key
 	rec      db.Reconciler
+
+	// Supervisor login roles by kind and their pools (tenant kill, tenant audit, admin, auditor).
+	supRoles map[supervisor.Role]string
+	supPools []*pgxpool.Pool
 }
 
 // testStepUp is the redemption requirement used by the suite (production
@@ -160,31 +167,29 @@ func setupE2E(t *testing.T) *e2e {
 	if err := db.GrantApp(ctx, oc, appRole); err != nil {
 		t.Fatal(err)
 	}
-	// Supervisor admin/auditor roles for the admin console's kill switch and audit chain.
-	supAdm, supAud, supPass := "bb_supadm_"+mustRand(4), "bb_supaud_"+mustRand(4), mustRand(16)
-	for _, r := range []string{supAdm, supAud} {
+	// Supervisor roles: the console's tenant-bound kill/audit roles (migration
+	// 0202), and the global admin/auditor roles, which control must refuse.
+	sup := map[supervisor.Role]string{}
+	supPass := mustRand(16)
+	for _, k := range []supervisor.Role{supervisor.RoleTenantKill, supervisor.RoleTenantAudit, supervisor.RoleAdmin, supervisor.RoleAuditor} {
+		r := "bb_sup" + strings.ReplaceAll(string(k), "_", "") + "_" + mustRand(3)
 		if _, err := super.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", r, supPass)); err != nil {
 			t.Fatal(err)
 		}
-	}
-	t.Cleanup(func() {
-		for _, r := range []string{supAdm, supAud} {
-			_, _ = e.super.Exec(context.Background(), "DROP ROLE IF EXISTS "+r)
+		t.Cleanup(func() { _, _ = e.super.Exec(context.Background(), "DROP ROLE IF EXISTS "+r) })
+		if err := supervisor.Grant(ctx, oc, k, r); err != nil {
+			t.Fatal(err)
 		}
-	})
-	if err := errors.Join(supervisor.Grant(ctx, oc, supervisor.RoleAdmin, supAdm), supervisor.Grant(ctx, oc, supervisor.RoleAuditor, supAud)); err != nil {
-		t.Fatal(err)
+		sup[k] = r
+		sp, err := pgxpool.New(ctx, pgURL(t, dsn, dbName, r, supPass))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sp.Close)
+		e.supPools = append(e.supPools, sp)
 	}
-	supAdmPool, err := pgxpool.New(ctx, pgURL(t, dsn, dbName, supAdm, supPass))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(supAdmPool.Close)
-	supAudPool, err := pgxpool.New(ctx, pgURL(t, dsn, dbName, supAud, supPass))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(supAudPool.Close)
+	e.supRoles = sup
+	supKillPool, supAuditPool := e.supPools[0], e.supPools[1]
 	if err := errors.Join(db.SetScopeKey(ctx, oc, key), db.SetLedgerKey(ctx, oc, lkey)); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +226,7 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"),
-		Sup: &pool.SupervisorAccess{Admin: supAdmPool, Auditor: supAudPool}, Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		Sup: &pool.SupervisorAccess{Kill: supKillPool, Audit: supAuditPool}, Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
@@ -288,7 +293,12 @@ func (e *e2e) token(t *testing.T, user string) string {
 			return tok
 		}
 	}
-	tok := e.idp.Token(t, user)
+	var tok string
+	if base, ok := strings.CutSuffix(user, "+mfa"); ok && e.local != nil {
+		tok = e.local.mint(t, e.local.key, base, map[string]any{"amr": []string{"pwd", "otp"}})
+	} else {
+		tok = e.idp.Token(t, user)
+	}
 	e.tokens[user] = tok
 	return tok
 }

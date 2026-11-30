@@ -120,6 +120,16 @@ func TestPoolDPoPSenderConstrainedTokens(t *testing.T) {
 			t.Errorf("%s: %d %q, want 401 with the DPoP challenge", name, r.StatusCode, r.Header.Get("WWW-Authenticate"))
 		}
 	}
+	// quota (not a forgery): 429 without the DPoP challenge, and the failed-auth bucket is untouched
+	e.svc.DPoP.Replay = kascap.NewReplay()
+	e.svc.DPoP.Replay.PerKey = 1
+	if r := send("GET", "/v1/me", "DPoP", bound, dpopProof(t, key, "GET", e.srv.URL+"/v1/me", bound)); r.StatusCode != 200 {
+		t.Fatalf("first proof in the window: %d", r.StatusCode)
+	}
+	if r := send("GET", "/v1/me", "DPoP", bound, dpopProof(t, key, "GET", e.srv.URL+"/v1/me", bound)); r.StatusCode != 429 || r.Header.Get("WWW-Authenticate") != "" {
+		t.Fatalf("over the per-key quota: %d %q", r.StatusCode, r.Header.Get("WWW-Authenticate"))
+	}
+	e.svc.DPoP.Replay = kascap.NewReplay()
 	// a fresh proof of the right key still works after all of that
 	if r := send("GET", "/v1/me", "DPoP", bound, dpopProof(t, key, "GET", e.srv.URL+"/v1/me", bound)); r.StatusCode != 200 {
 		t.Fatalf("fresh proof: %d", r.StatusCode)
