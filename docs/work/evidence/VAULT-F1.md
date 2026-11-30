@@ -68,6 +68,20 @@ ok  github.com/EyalWorkNow/blackbox/services/secretsbroker 109.686s
 ```
 The host was heavily loaded by other workstreams during these runs (load average 70–170); two earlier runs of the unchanged `provision_refuses_tampered_preexisting_state` subtest hit the test's 15 s OpenBao HTTP timeout and passed on re-run. No test was changed to absorb this.
 
+### lint, unit, supervisor integration
+```
+make lint                       # gofmt + vet + staticcheck: clean (also staticcheck -tags vault / -tags integration on touched packages: clean)
+make test                       # go test -count=1 -race ./...: 15 packages ok, 0 FAIL
+make integration IT=bb-a2-it IT_PG_PORT=57352 IT_S3_PORT=57353 IT_BAO_PORT=57354 IT_ARGS='-run TestPG -v'
+    --- PASS: TestPGIssueConsumeReplayAudit · TestPGConcurrentReplayIsAtomic · TestPGRevocation · TestPGKillSwitch ·
+              TestPGExpiryUsesDatabaseClock · TestPGFailClosedWhenOffline · TestPGCompromisedSupervisorRole ·
+              TestPGTokenSubstitutionAndCrossTenant · TestPGTamperedAuditDetected · TestPGReplayRaceDeterministic ·
+              TestPGSensitivityListMatchesGo · TestPGRowDerivedFromToken · TestPGForgedApprovalIsAudited ·
+              TestPGRevokeAllOrderedByLockNotTxStart · TestPGEnforcerBoundToTenant · TestPGNoPublicExecuteInSup
+    ok  github.com/EyalWorkNow/blackbox/services/control/internal/supervisor 132.033s
+```
+`TestPGNoPublicExecuteInSup` covers the new `sup.mint_identity` (revoked from PUBLIC). A first run under load average ~70 failed `TestPGExpiryUsesDatabaseClock` (unchanged test; its 1 s capability expired before registration committed: `capability expiry out of range`); it passed on re-run at lower load.
+
 ### Adversarial cases (all in `TestOpenBaoF1CapabilityBoundIdentity` unless noted)
 | Case | How | Result |
 |---|---|---|
@@ -90,7 +104,29 @@ The host was heavily loaded by other workstreams during these runs (load average
 | Role separation | identity role calls `sup.consume`, enforcer role calls `sup.mint_identity`, identity role reads `sup.audit` | all refused |
 
 ## Step 4: mutations
-MUTATION_TABLE
+Each mutation was applied by a script that requires exactly one match, confirmed with `git diff --stat`, run, then reverted with `git checkout` (worktree confirmed clean). Integration mutations ran `make secrets-broker-it SB_IT=bb-a2 SB_BAO_PORT=57350 SB_PG_PORT=57351 SB_PKGS=<pkg> IT_ARGS='-run …'`.
+
+| # | Mutation | Result |
+|---|---|---|
+| U1 | `JWTIssuer.Token` stops refusing agent-op | **survived**: `Sign` still refuses (no binding → `ErrUnbound`). Defence in depth, see U1b/U1c |
+| U1b | `Sign` binding check reduced to the parse error | `TestJWTIssuerBinding`: `no capability id: signed`, `capability id shape: signed`, `other agent resource: signed`, `other scope resource: signed`, `op mismatch: signed` (first variant did not compile, unused vars; re-run as U1b) |
+| U1c | U1 + `Sign` binding check removed entirely | same 5 failures; the Token assertion still passes because a zero `NotAfter` makes `exp ≤ now` (third layer) |
+| U2 | JWT `exp` not capped at the capability expiry | `expired capability: signed`; `JWT exp 1.80000006e+09 outlives the capability` |
+| U3 | `ParseResource` accepts extra segments | `accepted "tenant-a/agent-1/db/reporting/q/x#…"` |
+| U4 | `brokerauth.Authorizer.Verify` returns nil (stub) | `TestAuthorizerChecks`: `unserved tenant: <nil>`, `non-canonical: <nil>`, `exact scope as prefix: <nil>`; issuer tests fail (`own scope afterwards: denied`) |
+| U5a | issuer pre-online workload check removed | `mismatched workload reached the online step` |
+| U7 | `Issuer.LeaseAdmin` gate removed | `lease-admin without LeaseAdmin: <nil>` |
+| M5b | workload binding removed in all three layers (issuer pre-check, issuer post-check, `Sign`) | IT: `F1: confused deputy: agent-1's grant, agent-2 scope: compromised broker obtained an OpenBao token` |
+| M6 | issuer skips capability verification (fabricated capability) | IT: `F1: another agent (agent-2), no capability: compromised broker obtained an OpenBao token` (+ 5 more F1 lines), `16 identities minted for one consumed use`, `revoked capability accepted`, `capability of an old policy version accepted`, `capability revoked mid-flight still produced a result`, `agent killed mid-flight still produced a result` |
+| S1 | `mint_identity`: replay line (`identities >= uses`) removed | IT `replay_and_skipped_consume` fails (`replay at the issuer` refused for the wrong reason). A second identity is still refused by the table CHECK `identities BETWEEN 0 AND uses` (second layer; `concurrent_identity_requests_mint_one` passes) |
+| S1b | S1 + the CHECK constraint removed | `second identity for one consumed use`; `16 identities minted for one consumed use (16 concurrent requests)` |
+| S2 | `mint_identity`: `uses = 0` ("not consumed") line removed | IT fails: `unconsumed capability at the issuer` refused for the wrong reason. Still refused by the replay line (`identities(0) >= uses(0)`): second layer. (First attempt hit a container-name race in the make target, fixed by waiting for `--rm` removal; re-run.) |
+| S3 | `mint_identity`: revoked check removed | `capability revoked mid-flight still produced a result` (first attempt timed out in provisioning under host load; re-run) |
+| S4 | `mint_identity`: agent kill line removed | **survived**: `sup.kill` also sets `revoked_before`, so the "agent capabilities revoked" line still refuses. See S4b |
+| S4b | S4 + agent revoke-all line removed | `agent killed mid-flight still produced a result` |
+| P1 | OpenBao `agent-op` role without `bb_cap`/`bb_op` bound claims | `no capability binding (bb_cap absent): login succeeded`, `bb_cap not capability-id shaped: login succeeded`, `no brokered operation (bb_op absent): login succeeded`, `bb_op not a brokered operation: login succeeded` |
+
+**Not mutation-tested:** the Verifier's own checks (signature, tenant, subject, scope, digest, expiry, policy version): they belong to `supervisor` and are mutation-tested there (`docs/work/evidence/SUPERVISOR.md`); here they are exercised end to end. The tenant-kill line of `mint_identity` (same overlap as S4 with tenant `revoked_before`). The `claim_mappings` of `cap`/`op` into token metadata (observed by the test, no mutation).
 
 ## Changes to existing tests
 - `secretsbroker` tests: `Resource(tenant, agent, r)` calls became `resOf(...)` (same registries; HTTP targets map to `billing-token`). The test `IdentitySource` is `testIssuer`, which binds agent-op JWTs to a made-up capability id **without verifying** (the binding is tested in `brokerauth`). This is stated in the test file.
