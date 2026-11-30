@@ -4,7 +4,7 @@
 - Evidence level: **INTEGRATION_TESTED** (real PostgreSQL 18.7, ledger, RustFS 1.0.6 S3, local OIDC issuer) and **ADVERSARIAL_TESTED** for the listed mutations. Not AI_REVIEWED by an independent reviewer, not HUMAN_REVIEWED. Personal-data pre-commit check: clean.
 
 ## Model (owner decisions)
-- Upload only through the BLACKBOX Desktop: it encrypts on the client (TDF container profile `bbx-tdf3-v1`); the server never sees plaintext or keys.
+- Upload only through the BLACKBOX Desktop (token `azp` allowlist, default `bb-desktop`): it encrypts on the client (TDF container profile `bbx-tdf3-v1`); the server never handles keys. The server CANNOT prove that the payload is encrypted: it checks structure and refuses payloads that look like plaintext (best effort); a malicious authorized client could still upload unencrypted bytes (its own data).
 - An admin creates the document entry (asset) in the web app; the Desktop reserves a version, then PUTs the ciphertext.
 - Checks are structure-only (ciphertext cannot be scanned): DATA-03 "opaque" ingestion; the asset's workspace must be in `opaque` mode, the asset `active`.
 - Attribute scheme = TDF-GW's (`https://blackbox.local/attr/{tenant,asset,classification}/value/…`): `internal/tdfcheck` is a byte-identical copy of `services/bbhelper/internal/profile` (separate module); `TestSameSchemeAsBBHelper` fails on any drift.
@@ -14,7 +14,7 @@
 | Route | Rule |
 |---|---|
 | `POST /v1/assets/{id}/uploads` `{size_bytes, sha256, format:"tdf3-zip"}` | owner/admin; asset active, workspace opaque (else CONFLICT); size ≤ `max_bytes` (default 80 MiB = the client's cap; `BLACKBOX_UPLOAD_MAX_BYTES`); reserves `bb.asset_versions` (next seq, random 64-hex object key, `opaque_unscanned`) + `pool.uploads` (uploader, 15 min expiry, migration 0104). 201 `{upload_id, version_seq, max_bytes, expires_at, upload_url:"/v1/uploads/{upload_id}"}`. Audited `asset.version_upload_start` |
-| `PUT /v1/uploads/{id}` (body `application/vnd.blackbox+tdf`) | same membership, before expiry, recent MFA (401 + `insufficient_user_authentication`, `acr_values` when configured, DPoP scheme under DPoP); Content-Length and SHA-256 = reservation; profile check: one wrapped KAO with KAS in `BLACKBOX_TDF_KAS_URLS`, encrypted payload, policy tenant = this tenant, policy asset = this asset; stored at `t/{tenant}/{object_key}.blackbox`; `bb.publish_version`. Single use. Audited `asset.version_upload` |
+| `PUT /v1/uploads/{id}` (body `application/vnd.blackbox+tdf`) | same membership, before expiry, recent MFA (401 + `insufficient_user_authentication`, `acr_values` when configured, DPoP scheme under DPoP); Content-Length and SHA-256 = reservation; profile check: one wrapped KAO with KAS in `BLACKBOX_TDF_KAS_URLS`, encrypted payload, policy tenant = this tenant, policy asset = this asset; stored at `{tenant}/{object_key}` (exactly `bb.purge_target`, so the DATA-04 purge deletes it); `bb.publish_version`. Single use. Audited `asset.version_upload` |
 | `GET /v1/assets/{id}/versions` | catalog users who may see the asset |
 | `GET /v1/assets/{id}/versions/{seq\|latest}/content` | owner/admin, or anyone passing `Lifecycle.AccessAllowedAsTx(view)` on THIS asset (new: the same decision inside the request transaction; ledger + anchor checked as in `AccessAllowedAs`). Streams the stored ciphertext after COMMIT (connection released). Audited `asset.download` (an audited read) |
 
@@ -42,6 +42,16 @@ P4 other admin's reservation: KILLED (after adding the same-tenant admin case; f
 P8 single use not enforced: SURVIVED — the database refuses a second publication anyway (bb.publish_version BB409): the handler check is defence in depth.
 ```
 
+## Review of #38 (fixes)
+| # | Finding | Fix | Test / mutation |
+|---|---|---|---|
+| 1 HIGH | purge targeted another key | stored key = `tenant_id/object_key` = `bb.purge_target` | `TestPoolUploadPurgeDeletesCiphertext` (upload → tombstone → purge → `DeleteObject` → no versions of that key); H6 |
+| 2 MED | "encrypted" was only a JSON flag | zip must start at offset 0 (no polyglot), no zip comment, payload not a known plaintext format (PDF/ZIP/OOXML/PNG/JPEG/GIF/RTF/OLE/XML/HTML magic) and not ≥ 90 % printable text; `azp` must be in `BLACKBOX_UPLOAD_CLIENTS` (default bb-desktop) on reserve and PUT. Best effort, documented | polyglot / comment / plaintext-payload / portal-client cases; H1–H4 |
+| 3 MED | onFail deleted on a lost COMMIT ack; concurrent PUTs | delete only if `pg_xact_status(xid)` is `aborted`/unknown xid; PUT claims the reservation (`reserved → uploading`, row lock) in its own short transaction, a second PUT is CONFLICT; unfinished claims are released | in-flight PUT → 409; H5. The lost-ack path has no automated test (cannot be provoked deterministically) |
+| 5 LOW-MED | tx held during the body read; 30 s server timeouts | three phases: claim (short tx) → body spooled to `BLACKBOX_UPLOAD_TMP_DIR` with NO transaction → request tx; per-tenant concurrent uploads (default 4, 429); per-transfer read/write deadlines (15 min) via `http.ResponseController` | concurrency limit → 429 |
+| 6 LOW | unbounded reservations; failed ones listed | ≤ 3 open reservations per admin and asset (CONFLICT); failed (reaped) reservations not listed | cap test; H7 |
+| 7 LOW | download not verified | the object is hashed (spooled) and compared with the recorded SHA-256 before any byte is sent; `X-BB-SHA256` header | download byte-equality tests |
+
 ## Desktop helper against the real server (PR #37 merged into this branch)
 `TestPoolDesktopHelperAgainstControl` (control, integration) starts the control API over **TLS with DPoP required**, real PostgreSQL/ledger/RustFS and the suite's issuer, mints the user's DPoP-bound token (azp bb-desktop, cnf.jkt of a P-256 key) and runs the helper's own test `TestHelperAgainstControl` (`services/bbhelper/datapool_control_test.go`, build tag `poolhelper`): the helper's real `upload()` (GET asset, reserve, upload-URL pinning, PUT with DPoP) and `download()` code. Only the TDF encryption is replaced (no OpenTDF platform/KAS without Keycloak): the writer emits a structurally valid bbx-tdf3-v1 container with the real profile attributes, checked by the server like a real one. Decryption (`open` → KAS rewrap) is NOT exercised here.
 ```
@@ -59,7 +69,8 @@ Mismatches found: none in product code (#37 untouched); the test key needed `alg
 
 ## Not done / limitations
 - The helper-driven test replaces encryption and does not run `open`'s decryption (needs the OpenTDF stack with Keycloak).
-- The request transaction is held while the ciphertext is read (≤ cap); control's server ReadTimeout/WriteTimeout (30 s) bound transfer time. Cleanup after a failed PUT is best effort (a crash between store and cleanup leaves the object until the tenant's next reservation reaps it, if the reservation has expired).
+- Cleanup after a failed PUT is best effort (a crash between store and cleanup leaves the object until the tenant's next reservation reaps it, once the reservation expired). The lost-COMMIT-ack protection (pg_xact_status) has no deterministic test.
+- Downloads spool the object to a temp file to verify its hash before sending (≤ cap per transfer).
 - Reaped reservations stay as failed (quarantined) version rows (no DELETE for the runtime role); reaping is lazy (per tenant, at the next reservation).
 - Room grants do not authorize download (POLICY-02). Key release, device approval and clearance are enforced at bbkasdecide/KAS, not here.
 - The bbx-meta `version_id` is the client's own id (it encrypts before reserving) and is not bound to the server version; the key-release policy (tenant, asset) is.

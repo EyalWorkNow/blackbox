@@ -16,7 +16,7 @@ E2E = ["-tags", "integration", "-run", "TestDataPoolE2E"]
 S = "services/control/internal/pool/security.go"
 D = "services/control/internal/pool/dpop.go"
 UP = "services/control/internal/pool/upload.go"
-UT = ["-tags", "integration", "-run", "TestPoolProtectedUpload"]
+UT = ["-tags", "integration", "-run", "TestPoolProtectedUpload|TestPoolUploadPurge"]
 M = "services/control/internal/db/migrations/0202_sup_tenant_roles.sql"
 DT = ["-tags", "integration", "-run", "TestPoolDPoP"]
 MUT = [
@@ -40,12 +40,18 @@ MUT = [
     ("P2 upload: policy asset not checked", UP, " || c.Asset != asset {", " {", [C] + UT),
     ("P3 upload: KAS allowlist ignored", UP, "tdfcheck.ValidateContainer(f, size, cfg.KASURLs)", "tdfcheck.ValidateContainer(f, size, append(cfg.KASURLs, \"https://evil.example/kas\"))", [C] + UT),
     ("P4 upload: another admin's reservation accepted", UP, "if uploader != a.MembershipID || !live {", "if !live {", [C] + UT),
-    ("P5 upload: size/hash not checked", UP, "if err != nil || n != size || !bytesEqual(h.Sum(nil), sum) {", "if err != nil {", [C] + UT),
+    ("P5 upload: size/hash not checked", UP, "if err != nil || n != u.size || !bytes.Equal(h.Sum(nil), u.sum) {", "if err != nil {", [C] + UT),
     ("P6 download: no access decision for non-admins", UP, "\tif !a.IsAdmin() {\n\t\tok, err := s.Life.AccessAllowedAsTx", "\tif false {\n\t\tok, err := s.Life.AccessAllowedAsTx", [C] + UT),
     ("P7 upload: workspace ingestion mode not checked", UP, "if lifecycle != \"active\" || mode != \"opaque\" {", "if lifecycle != \"active\" {", [C] + UT),
-    ("P8 upload: single use not enforced", UP, "if published || scan == \"quarantined\" {", "if false {", [C] + UT),
     ("P9 failed upload leaves its stored object", UP, "\ta.fx.onFail = append(a.fx.onFail, func() {", "\t_ = append(a.fx.onFail, func() {", [C] + UT),
     ("P10 reaper disabled", UP, "\tif err := s.reapUploads(ctx, tx, a, cfg); err != nil {", "\tif err := error(nil); err != nil {", [C] + UT),
+    ("H1 zip must start at offset 0 (polyglot)", UP, "!bytes.Equal(head, []byte(\"PK\\x03\\x04\"))", "false", [C] + UT),
+    ("H2 zip comment allowed", UP, " || zr.Comment != \"\"", "", [C] + UT),
+    ("H3 plaintext-payload heuristics skipped", UP, "\tif err := checkCiphertext(f, size); err != nil {", "\tif false {", [C] + UT),
+    ("H4 any client may reserve", UP, "\tif !cfg.clientAllowed(a.AZP) {\n\t\treturn errDenied // uploads come", "\tif false {\n\t\treturn errDenied // uploads come", [C] + UT),
+    ("H5 second PUT on a claimed reservation", UP, "if state != \"reserved\" || published", "if published", [C] + UT),
+    ("H6 stored key differs from bb.purge_target", UP, "func objectPath(tenant, key string) string { return tenant + \"/\" + key }", "func objectPath(tenant, key string) string { return \"t/\" + tenant + \"/\" + key + \".blackbox\" }", [C] + UT),
+    ("H7 open reservations not capped", UP, "\tif open >= maxOpen {", "\tif false {", [C] + UT),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),

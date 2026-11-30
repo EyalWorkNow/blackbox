@@ -28,6 +28,7 @@ type Principal struct {
 	AMR           []string
 	AuthTime      time.Time // zero when the token has no auth_time
 	JKT           string    // cnf.jkt: thumbprint of the DPoP key the token is bound to ("" = not bound)
+	AZP           string    // the client the token was issued to (azp)
 }
 
 // StepUp is a step-up authentication requirement (RFC 9470): the token must
@@ -163,7 +164,7 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 	if len(c.Cnf.JKT) > 128 {
 		return Principal{}, ErrUnauthenticated
 	}
-	p := Principal{Issuer: tok.Issuer, Subject: tok.Subject, Email: c.Email, EmailVerified: c.EmailVerified, ACR: c.ACR, AMR: c.AMR, JKT: c.Cnf.JKT}
+	p := Principal{Issuer: tok.Issuer, Subject: tok.Subject, Email: c.Email, EmailVerified: c.EmailVerified, ACR: c.ACR, AMR: c.AMR, JKT: c.Cnf.JKT, AZP: c.AZP}
 	if c.AuthTime > 0 {
 		p.AuthTime = time.Unix(c.AuthTime, 0)
 	}

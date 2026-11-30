@@ -76,7 +76,7 @@ func (e *e2e) setupUploads(t *testing.T) *s3.Client {
 	if _, err := cl.CreateBucket(context.Background(), &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
 		t.Fatal(err)
 	}
-	e.svc.Uploads = &pool.UploadConfig{Objects: storage.Objects{Client: cl, Bucket: bucket}, MaxBytes: 1 << 20, KASURLs: []string{testKAS}}
+	e.svc.Uploads = &pool.UploadConfig{Objects: storage.Objects{Client: cl, Bucket: bucket}, MaxBytes: 1 << 20, KASURLs: []string{testKAS}, MaxOpen: 100}
 	return cl
 }
 
@@ -118,6 +118,9 @@ func TestPoolProtectedUpload(t *testing.T) {
 	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
 	asset := e.newAsset(t, "acme-admin", ds, "deck.pdf", nil)["id"].(string)
 	start := func(user string, ct []byte) resp {
+		if user == "acme-admin" {
+			user = "acme-admin+desktop" // uploads come from the desktop client
+		}
 		sum := sha256.Sum256(ct)
 		return e.do(t, user, "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
 	}
@@ -132,6 +135,9 @@ func TestPoolProtectedUpload(t *testing.T) {
 	})
 
 	put := func(user, path string, body []byte) (*http.Response, []byte) {
+		if user == "acme-admin" {
+			user = "acme-admin+desktop"
+		}
 		return e.raw(t, user, "PUT", path, "application/vnd.blackbox+tdf", body)
 	}
 	var ver string
@@ -150,6 +156,41 @@ func TestPoolProtectedUpload(t *testing.T) {
 				t.Errorf("%s: %d %s", name, res.StatusCode, b)
 			}
 		}
+		// hardening: prepended data (polyglot), a zip comment, a plaintext payload
+		polyglot := append([]byte("%PDF-1.7\n"), good...)
+		withComment := func() []byte {
+			b := append([]byte{}, good...)
+			// end-of-central-directory: last 22 bytes; set a 4-byte comment
+			b[len(b)-2], b[len(b)-1] = 4, 0
+			return append(b, []byte("note")...)
+		}()
+		plainPDF := func() []byte {
+			var buf bytes.Buffer
+			z := zip.NewWriter(&buf)
+			c := container(t, acme, asset, randUUID(), testKAS, nil)
+			zr, _ := zip.NewReader(bytes.NewReader(c), int64(len(c)))
+			for _, f := range zr.File {
+				w, _ := z.Create(f.Name)
+				if f.Name == "0.payload" {
+					_, _ = w.Write([]byte("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n"))
+					continue
+				}
+				rc, _ := f.Open()
+				_, _ = io.Copy(w, rc)
+				rc.Close()
+			}
+			_ = z.Close()
+			return buf.Bytes()
+		}()
+		for name, c := range map[string][]byte{"polyglot": polyglot, "zip comment": withComment, "plaintext payload": plainPDF} {
+			r := start("acme-admin", c)
+			e.want(t, r, 201, "")
+			if res, b := put("acme-admin", r.str("upload_url"), c); res.StatusCode != 400 {
+				t.Errorf("%s: %d %s", name, res.StatusCode, b)
+			}
+		}
+		// only the desktop client may reserve or upload
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(good), "sha256": hex.EncodeToString(func() []byte { x := sha256.Sum256(good); return x[:] }()), "format": "tdf3-zip"}), 403, "ACCESS_DENIED")
 		r := start("acme-admin", good)
 		e.want(t, r, 201, "")
 		ver = r.str("upload_id")
@@ -179,7 +220,7 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res0.StatusCode != 404 {
 			t.Fatalf("other admin's PUT: %d", res0.StatusCode)
 		}
-		pwd := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}})
+		pwd := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}, "azp": "bb-desktop"})
 		req, _ := http.NewRequest("PUT", e.srv.URL+path, bytes.NewReader(good))
 		req.Header.Set("Authorization", "Bearer "+pwd)
 		req.Header.Set("Content-Type", "application/vnd.blackbox+tdf")
@@ -191,6 +232,28 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res.StatusCode != 401 || !strings.Contains(res.Header.Get("WWW-Authenticate"), "insufficient_user_authentication") {
 			t.Fatalf("PUT without MFA: %d %q", res.StatusCode, res.Header.Get("WWW-Authenticate"))
 		}
+		// a PUT already in flight on this reservation: a second one is refused
+		setState := func(st string) {
+			if err := e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = $2, claimed_at = now() WHERE version_id = $1`, ver, st)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setState("uploading")
+		if res, _ := put("acme-admin", path, good); res.StatusCode != 409 {
+			t.Fatalf("PUT while another is in flight: %d", res.StatusCode)
+		}
+		// per-tenant concurrency limit (1 here): another reservation's PUT is refused while one is in flight
+		e.svc.Uploads.MaxConcurrent = 1
+		other := start("acme-admin", good)
+		e.want(t, other, 201, "")
+		if res, _ := put("acme-admin", other.str("upload_url"), good); res.StatusCode != 429 {
+			t.Fatalf("over the concurrency limit: %d", res.StatusCode)
+		}
+		e.svc.Uploads.MaxConcurrent = 0
+		setState("reserved")
 		res2, b := put("acme-admin", path, good)
 		if res2.StatusCode != 200 {
 			t.Fatalf("upload: %d %s", res2.StatusCode, b)
@@ -203,7 +266,7 @@ func TestPoolProtectedUpload(t *testing.T) {
 		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
 			return tx.QueryRow(ctx, `SELECT object_key FROM bb.asset_versions WHERE id = $1`, ver).Scan(&key)
 		})
-		obj, err := cl.GetObject(ctx, &s3.GetObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String("t/" + acme + "/" + key + ".blackbox")})
+		obj, err := cl.GetObject(ctx, &s3.GetObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String(acme + "/" + key)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +276,11 @@ func TestPoolProtectedUpload(t *testing.T) {
 			t.Fatal("stored object differs from the uploaded ciphertext")
 		}
 		vs := e.do(t, "acme-admin", "GET", "/v1/assets/"+asset+"/versions", nil)
-		if items := vs.items(); len(items) == 0 || items[0]["state"] != "available" {
+		ok := false
+		for _, v := range vs.items() {
+			ok = ok || (v["seq"] == r.body["version_seq"] && v["state"] == "available")
+		}
+		if !ok {
 			t.Fatalf("versions %s", vs.raw)
 		}
 	})
@@ -239,7 +306,7 @@ func TestPoolProtectedUpload(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		_, err := cl.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String("t/" + tenant + "/" + key + ".blackbox")})
+		_, err := cl.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String(tenant + "/" + key)})
 		return err == nil
 	}
 	t.Run("a failure after storing deletes the object; the reaper ends expired reservations", func(t *testing.T) {
@@ -247,7 +314,7 @@ func TestPoolProtectedUpload(t *testing.T) {
 		a2 := e.newAsset(t, "acme-admin", ds, "late.pdf", nil)["id"].(string)
 		c2 := container(t, acme, a2, randUUID(), testKAS, nil)
 		s2 := sha256.Sum256(c2)
-		r := e.do(t, "acme-admin", "POST", "/v1/assets/"+a2+"/uploads", map[string]any{"size_bytes": len(c2), "sha256": hex.EncodeToString(s2[:]), "format": "tdf3-zip"})
+		r := e.do(t, "acme-admin+desktop", "POST", "/v1/assets/"+a2+"/uploads", map[string]any{"size_bytes": len(c2), "sha256": hex.EncodeToString(s2[:]), "format": "tdf3-zip"})
 		e.want(t, r, 201, "")
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+a2+"/tombstone", nil), 200, "")
 		if res, b := put("acme-admin", r.str("upload_url"), c2); res.StatusCode != 409 {
@@ -263,7 +330,7 @@ func TestPoolProtectedUpload(t *testing.T) {
 		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
 			return tx.QueryRow(ctx, `SELECT object_key FROM bb.asset_versions WHERE id = $1`, r3.str("upload_id")).Scan(&key)
 		})
-		if _, err := cl.PutObject(ctx, &s3.PutObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String("t/" + acme + "/" + key + ".blackbox"),
+		if _, err := cl.PutObject(ctx, &s3.PutObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String(acme + "/" + key),
 			Body: bytes.NewReader(good)}); err != nil {
 			t.Fatal(err)
 		}
@@ -277,15 +344,33 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if objectExists(acme, r3.str("upload_id")) {
 			t.Fatal("reaper left the orphan object")
 		}
+		var scan, state string
+		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT v.scan_state, u.state FROM bb.asset_versions v JOIN pool.uploads u ON u.version_id = v.id WHERE v.id = $1`,
+				r3.str("upload_id")).Scan(&scan, &state)
+		})
+		if scan != "quarantined" || state != "failed" {
+			t.Fatalf("reaped reservation: scan_state %q, state %q", scan, state)
+		}
 		vs := e.do(t, "acme-admin", "GET", "/v1/assets/"+asset+"/versions", nil)
-		found := false
 		for _, v := range vs.items() {
 			if v["seq"].(float64) == r3.body["version_seq"].(float64) {
-				found = v["state"] == "rejected"
+				t.Fatalf("failed reservation still listed: %s", vs.raw)
 			}
 		}
-		if !found {
-			t.Fatalf("reaped version not marked failed: %s", vs.raw)
+	})
+
+	t.Run("open reservations are capped per admin and asset", func(t *testing.T) {
+		a4 := e.newAsset(t, "acme-admin", ds, "cap.pdf", nil)["id"].(string)
+		c4 := container(t, acme, a4, randUUID(), testKAS, nil)
+		s4 := sha256.Sum256(c4)
+		e.svc.Uploads.MaxOpen = 2
+		defer func() { e.svc.Uploads.MaxOpen = 100 }()
+		for i, want := range []int{201, 201, 409} {
+			r := e.do(t, "acme-admin+desktop", "POST", "/v1/assets/"+a4+"/uploads", map[string]any{"size_bytes": len(c4), "sha256": hex.EncodeToString(s4[:]), "format": "tdf3-zip"})
+			if r.status != want {
+				t.Fatalf("reservation %d: %d", i, r.status)
+			}
 		}
 	})
 
@@ -344,4 +429,50 @@ func TestPoolProtectedUpload(t *testing.T) {
 		e.want(t, start("acme-admin", good), 409, "CONFLICT") // no new versions on a tombstoned asset
 	})
 	_ = gws
+}
+
+// Purge (DATA-04) deletes the uploaded ciphertext: the stored key is exactly
+// bb.purge_target's (tenant_id/object_key).
+func TestPoolUploadPurgeDeletesCiphertext(t *testing.T) {
+	e := setupE2E(t)
+	ctx := context.Background()
+	cl := e.setupUploads(t)
+	tenant, ws := e.provisionNoWait(t, "acme-admin")
+	e.opaque(t, tenant)
+	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
+	asset := e.newAsset(t, "acme-admin", ds, "gone.pdf", nil)["id"].(string)
+	c := container(t, tenant, asset, randUUID(), testKAS, nil)
+	sum := sha256.Sum256(c)
+	r := e.do(t, "acme-admin+desktop", "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(c), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
+	e.want(t, r, 201, "")
+	if res, b := e.raw(t, "acme-admin+desktop", "PUT", r.str("upload_url"), "application/vnd.blackbox+tdf", c); res.StatusCode != 200 {
+		t.Fatalf("upload %d %s", res.StatusCode, b)
+	}
+	var key string
+	_ = e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT object_key FROM bb.asset_versions WHERE id = $1`, r.str("upload_id")).Scan(&key)
+	})
+	objKey := tenant + "/" + key
+	if _, err := cl.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: &objKey}); err != nil {
+		t.Fatalf("uploaded object not at the purge key: %v", err)
+	}
+	e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/tombstone", nil), 200, "")
+	p := e.do(t, "acme-admin+mfa", "POST", "/v1/assets/"+asset+"/purge", nil)
+	if p.status != 200 || p.str("lifecycle") != "purging" {
+		t.Fatalf("purge %d %s", p.status, p.raw)
+	}
+	// the storage worker step (DATA-04): delete every version of bb.purge_target's key
+	if _, err := e.svc.Life.DeleteObject(ctx, tenant, r.str("upload_id"), storage.S3{Client: cl, Bucket: e.svc.Uploads.Objects.Bucket}); err != nil {
+		t.Fatal(err)
+	}
+	vs, err := cl.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: &e.svc.Uploads.Objects.Bucket, Prefix: &objKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs.Versions)+len(vs.DeleteMarkers) != 0 {
+		t.Fatalf("ciphertext still stored after purge: %d versions", len(vs.Versions))
+	}
+	if r2 := e.do(t, "acme-admin", "GET", "/v1/assets/"+asset, nil); r2.status != 404 {
+		t.Fatalf("purged asset still visible: %d", r2.status)
+	}
 }

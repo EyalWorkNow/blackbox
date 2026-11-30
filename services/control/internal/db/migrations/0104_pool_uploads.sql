@@ -12,6 +12,10 @@ CREATE TABLE pool.uploads (
   asset_id    uuid NOT NULL,
   uploader    uuid NOT NULL,
   expires_at  timestamptz NOT NULL,
+  -- reserved -> uploading (one PUT claimed it; body read outside any transaction)
+  -- -> done | failed; a second PUT on the same reservation is refused.
+  state       text NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved', 'uploading', 'done', 'failed')),
+  claimed_at  timestamptz,
   created_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, version_id),
   FOREIGN KEY (tenant_id, uploader) REFERENCES bb.memberships(tenant_id, id)

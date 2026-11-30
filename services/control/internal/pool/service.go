@@ -325,6 +325,7 @@ type actor struct {
 	stepUp    bool   // recent strong authentication (ActionStepUp) for this request
 	Issuer    string // the authenticated identity (IdP issuer, subject)
 	Subject   string
+	AZP       string // the client the token was issued to
 	fx        *effects
 }
 
@@ -463,6 +464,38 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		if guest && s.limited(w, r, "guest|"+tid+"|"+sub+"|"+rt.pattern, s.GuestPerSubject, true) {
 			return
 		}
+		// Routes with a large request body (ciphertext upload): claim the
+		// operation in a short transaction, then read the body OUTSIDE any
+		// transaction (no connection or row lock held during the transfer),
+		// then run the handler in the request transaction as usual.
+		if newPhase := s.preBody(rt.pattern); newPhase != nil {
+			pre := newPhase()
+			err := s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
+				a, err := s.loadActor(ctx, tx, tid, sub, p, corrID(w), &effects{}, strong)
+				if err != nil {
+					return err
+				}
+				return pre.claim(ctx, tx, a, r)
+			})
+			if err != nil {
+				if errors.Is(err, errStepUp) {
+					w.Header().Set("WWW-Authenticate", s.challenge(s.actionStepUp()))
+					apierr.Write(w, apierr.AuthRequired, corrID(w))
+					return
+				}
+				s.writeErr(w, r, err)
+				return
+			}
+			nr, release, err := pre.spool(w, r)
+			if err != nil {
+				pre.release(context.WithoutCancel(ctx), tid)
+				s.writeErr(w, r, err)
+				return
+			}
+			defer release()
+			r = nr
+			defer pre.release(context.WithoutCancel(ctx), tid) // no-op once the upload completed
+		}
 		var resp *buffered
 		var who *actor
 		fx := &effects{}
@@ -479,31 +512,12 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		// (AbandonGrant) if anything after its creation fails, so a failed
 		// request can never leave an effective grant behind.
 		err = s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
-			var ready bool
-			if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
-				return err
-			}
-			if !ready {
-				return db.ErrAuthzPending
-			}
-			m, err := auth.Load(ctx, tx, tid, sub)
-			if errors.Is(err, auth.ErrNoMembership) {
-				return errDenied
-			}
+			a, err := s.loadActor(ctx, tx, tid, sub, p, corrID(w), fx, strong)
 			if err != nil {
 				return err
 			}
-			// DATA-06 review R1: the acting membership must be backed by the
-			// revocation ledger, bound to the token's identity and its role;
-			// the main database alone (a DBA) can forge, leave pending or
-			// escalate a row. Checked online for every tenant request.
-			if err := s.Life.VerifyActorTx(ctx, tx, tid, p.Issuer, p.Subject, m.MembershipID); errors.Is(err, db.ErrActorNotLedgered) {
-				return errDenied
-			} else if err != nil {
-				return err
-			}
 			resp = &buffered{h: http.Header{}}
-			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx, stepUp: strong, Issuer: p.Issuer, Subject: p.Subject}
+			who = &a
 			if err := fn(ctx, tx, *who, resp, r); err != nil {
 				return err
 			}
@@ -554,6 +568,35 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			fx.after(w)
 		}
 	}
+}
+
+// loadActor: authorization state ready, the active membership (share-locked)
+// and its ledger backing (VerifyActorTx), in tx.
+func (s *Service) loadActor(ctx context.Context, tx pgx.Tx, tid, sub string, p auth.Principal, corr string, fx *effects, strong bool) (actor, error) {
+	var ready bool
+	if err := tx.QueryRow(ctx, `SELECT pool.authz_ready()`).Scan(&ready); err != nil {
+		return actor{}, err
+	}
+	if !ready {
+		return actor{}, db.ErrAuthzPending
+	}
+	m, err := auth.Load(ctx, tx, tid, sub)
+	if errors.Is(err, auth.ErrNoMembership) {
+		return actor{}, errDenied
+	}
+	if err != nil {
+		return actor{}, err
+	}
+	// DATA-06 review R1: the acting membership must be backed by the
+	// revocation ledger, bound to the token's identity and its role;
+	// the main database alone (a DBA) can forge, leave pending or
+	// escalate a row. Checked online for every tenant request.
+	if err := s.Life.VerifyActorTx(ctx, tx, tid, p.Issuer, p.Subject, m.MembershipID); errors.Is(err, db.ErrActorNotLedgered) {
+		return actor{}, errDenied
+	} else if err != nil {
+		return actor{}, err
+	}
+	return actor{Membership: m, SubjectID: sub, Corr: corr, fx: fx, stepUp: strong, Issuer: p.Issuer, Subject: p.Subject, AZP: p.AZP}, nil
 }
 
 // abandon records in the ledger that grants created in a transaction that did

@@ -293,7 +293,7 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 		"provenance": map[string]any{"source": "manual"}}, sel...).str("id")
 	ct := container(t, nw, pa, randUUID(), testKAS, nil)
 	sum := sha256.Sum256(ct)
-	up := e.do(t, "acme-admin", "POST", "/v1/assets/"+pa+"/uploads", map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"}, sel...)
+	up := e.do(t, "acme-admin+desktop", "POST", "/v1/assets/"+pa+"/uploads", map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"}, sel...)
 	e.want(t, up, 201, "")
 	for _, x := range []struct {
 		method, path, ctype string
@@ -304,7 +304,7 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 		{"GET", "/v1/assets/" + pa + "/versions/latest/content", "", nil, 200},
 	} {
 		req, _ := http.NewRequest(x.method, e.srv.URL+x.path, bytes.NewReader(x.body))
-		req.Header.Set("Authorization", "Bearer "+e.token(t, "acme-admin"))
+		req.Header.Set("Authorization", "Bearer "+e.token(t, "acme-admin+desktop"))
 		req.Header.Set("X-BB-Tenant", nw)
 		if x.ctype != "" {
 			req.Header.Set("Content-Type", x.ctype)

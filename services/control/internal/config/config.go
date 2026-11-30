@@ -78,6 +78,8 @@ type DataPool struct {
 	ObjectStoreEndpoint, ObjectStoreBucket, ObjectStoreRegion, ObjectStoreCredentialsFile string
 	UploadMaxBytes                                                                        int64
 	TDFKASURLs                                                                            []string
+	UploadClients                                                                         []string // BLACKBOX_UPLOAD_CLIENTS (default bb-desktop)
+	UploadTempDir                                                                         string   // BLACKBOX_UPLOAD_TMP_DIR (default the OS temp dir)
 	DPoPRequired                                                                          bool
 	PublicURL                                                                             string
 }
@@ -182,6 +184,10 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		opt := func(k string) string { v, _ := lookup(k); return strings.TrimSpace(v) }
 		d.ObjectStoreEndpoint, d.ObjectStoreBucket = opt("BLACKBOX_OBJECT_STORE_ENDPOINT"), opt("BLACKBOX_OBJECT_STORE_BUCKET")
 		d.ObjectStoreRegion, d.ObjectStoreCredentialsFile = opt("BLACKBOX_OBJECT_STORE_REGION"), opt("BLACKBOX_OBJECT_STORE_CREDENTIALS_FILE")
+		if v := opt("BLACKBOX_UPLOAD_CLIENTS"); v != "" {
+			d.UploadClients = list(v)
+		}
+		d.UploadTempDir = opt("BLACKBOX_UPLOAD_TMP_DIR")
 		if v := opt("BLACKBOX_TDF_KAS_URLS"); v != "" {
 			d.TDFKASURLs = list(v)
 		}
