@@ -3,15 +3,16 @@
 - Date: 2026-11-30 · Author: Claude (integration agent) · Branch `integration/e2e-env-r2` (clean branch from main 42c0448; replaces `integration/e2e-env`, see "Failures met")
 - Evidence level: **INTEGRATION_TESTED (local dev stack: Colima/Docker on macOS arm64, Ubuntu 24.04 VM kernel 6.8, Go 1.27.4) · ADVERSARIAL_TESTED for the new adapters (unit mutants U1, C1, C2; e2e mutants E1, E4, E5 on an earlier revision)**. Not AI_REVIEWED, not HUMAN_REVIEWED, not SEC-approved. Dev-stack demonstration only.
 - Directive: MASTER_DIRECTIVE follow-up §5 as refined by the owner (§4 lifecycle). Rebased on main d20a4a9 (#30 anchor, #33 membership binding, #34 device binding, #27 ops, #29 DPoP on the control API). Steps 1 and 8 are PARTIAL; steps 3, 6, 11, 13 changed for this base and have **not** been through a full run (the coordinator runs `make e2e` on final main).
-- **Since run 14, step 6/11 changed** (grant via the control API by the tenant admin instead of a bbkasdecide admin endpoint).
-  This revision has NOT been through a full run: the coordinator runs `make e2e` on the final merged main.
-- **Latest full clean run (run 14, merged tree with VAULT F1):** [`E2E-run.txt`](E2E-run.txt) — 77 `PASS [` lines; steps 1–12 and
-  13a passed (statuses as in the table); then `FAIL [13b]` on the *precondition* of the joint restore: the reconciler, still
-  running, reconciled the restored main DB against the not-yet-restored ledger and re-revoked the row. Fixed afterwards (the
-  joint restore now stops the reconciler, like an operator restore); **that fix has not been through a full run** — the next
-  two attempts died in stack start-up (Keycloak crashed: `Failed to obtain JDBC connection`, host load average 60–230).
-- The previous revision (pre-merge; with a branch-local anchor wiring since removed) passed end to end:
-  `--- PASS: TestE2E (40.14s)`, 69 PASS lines, `ALL STEPS PASSED`, including the joint-restore denial.
+- **Latest full clean run (main d20a4a9 + this branch):** [`E2E-run.txt`](E2E-run.txt) — 109 `PASS [` lines, `ALL STEPS PASSED`,
+  `--- PASS: TestE2E (124.76s)`, `e2e: exit 0`; JSON summary `passed: true, complete: true, blocked: null, failed_step: null`;
+  statuses 1 PARTIAL, 2–7 IMPLEMENTED, 8 PARTIAL, 9–13 IMPLEMENTED. Includes 13b: joint DB+ledger restore → `deny DEPENDENCY_UNAVAILABLE`,
+  newest checkpoint undeletable. (The run used the working tree that was committed immediately after; JWTs in enrollment output
+  are redacted in the evidence copy, and the test now prints only the enrollment fields.)
+- Root cause of the coordinator's run failure at step 6 (`HTTP 404`): the document's asset existed only in `bb.assets` (dev
+  bootstrap) with no Data Pool metadata (`pool.asset_meta`), so the control API's `loadAsset` cannot see it. Fixed by creating the
+  asset through the control API as erin (dataset + asset), registering it in the OpenTDF policy (`bbent-admin provision`), and
+  granting the uploader through the API. Regression assertion: the bootstrap-only asset is `404` to the control API.
+  A second fix: after revocation the key release now reports `ACCESS_REVOKED` (more specific than `ACCESS_DENIED`); step 12 asserts it.
 
 ## One command
 ```

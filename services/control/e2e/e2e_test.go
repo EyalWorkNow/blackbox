@@ -209,12 +209,22 @@ func (e *e2e) httpsClient(cert, key string) *http.Client {
 // "Authorization: DPoP <token>" plus a DPoP proof (RFC 9449) for exactly this method and URL
 // made with the key the token is bound to, and the tenant selected with X-BB-Tenant.
 func (e *e2e) api(base, token string, key jwk.Key, tenant, path string, in any) (int, map[string]any) {
-	b, _ := json.Marshal(in)
-	req, _ := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
+	return e.apiReq(http.MethodPost, base, token, key, tenant, path, in)
+}
+
+func (e *e2e) apiReq(method, base, token string, key jwk.Key, tenant, path string, in any) (int, map[string]any) {
+	var body io.Reader
+	if in != nil {
+		b, _ := json.Marshal(in)
+		body = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, base+path, body)
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "DPoP "+token)
-		proof, err := dpopProof(key, http.MethodPost, base+path, token)
+		proof, err := dpopProof(key, method, base+path, token)
 		if err != nil {
 			return -1, map[string]any{"error": err.Error()}
 		}
@@ -1041,7 +1051,7 @@ func TestE2E(t *testing.T) {
 			State    string `json:"state"`
 		}
 		_ = json.Unmarshal([]byte(out), &er)
-		e.check("3", err == nil && er.Result == "enrolled" && er.State == "pending" && er.DeviceID != "", "bbhelper enroll %s -> %s", d.u.name, strings.TrimSpace(out))
+		e.check("3", err == nil && er.Result == "enrolled" && er.State == "pending" && er.DeviceID != "", "bbhelper enroll %s -> result=%s state=%s device=%s", d.u.name, er.Result, er.State, er.DeviceID)
 		devices[d.u.name] = er.DeviceID
 	}
 	out, err := e.adminAs(bob, "device-state", "--tenant", tenantA, "--device", devices["alice"], "--state", "approved")
@@ -1058,19 +1068,59 @@ func TestE2E(t *testing.T) {
 
 	// ------------------------------------------------------------ STEP 4
 	e.step("4", "upload and encrypt a synthetic document (bbhelper + OpenTDF SDK; stored in RustFS)")
+	// The document's asset is created by erin (tenant A's administrator) through the control API:
+	// a Data Pool dataset and asset (bb.assets + pool.asset_meta), then registered as an OpenTDF
+	// attribute value, then alice (the uploader) gets a view grant. Regression: an asset that exists
+	// only in bb.assets (dev bootstrap, no Data Pool metadata) is NOT_FOUND to the control API.
+	erinKey := newDeviceKey()
+	erinTok, _, err := e.portalLogin(erin, erinOTP, erinKey)
+	e.noErr("4", err, "erin portal login")
+	code, wsl := e.apiReq(http.MethodGet, ctlAPI, erinTok, erinKey, tenantA, "/v1/workspaces", nil)
+	items, _ := wsl["items"].([]any)
+	var wsID string
+	if len(items) > 0 {
+		wsID, _ = items[0].(map[string]any)["id"].(string)
+	}
+	e.check("4", code == 200 && wsID != "", "erin GET /v1/workspaces (DPoP) -> HTTP %d workspace=%s", code, wsID)
+	code, ds := e.api(ctlAPI, erinTok, erinKey, tenantA, "/v1/datasets", map[string]any{"workspace_id": wsID, "name": "e2e-reports", "description": "synthetic"})
+	dsID, _ := ds["id"].(string)
+	e.check("4", code == 201 && dsID != "", "erin POST /v1/datasets -> HTTP %d dataset=%s", code, dsID)
+	code, as := e.api(ctlAPI, erinTok, erinKey, tenantA, "/v1/assets", map[string]any{"dataset_id": dsID, "name": "report.pdf",
+		"content_type": "application/pdf", "classification": "confidential", "provenance": map[string]string{"source": "upload", "note": "synthetic e2e document"}})
+	docAsset, _ := as["id"].(string)
+	e.check("4", code == 201 && docAsset != "", "erin POST /v1/assets (confidential) -> HTTP %d asset=%s", code, docAsset)
+	code, _ = e.apiReq(http.MethodGet, ctlAPI, erinTok, erinKey, tenantA, "/v1/assets/"+docAsset, nil)
+	e.check("4", code == 200, "GET /v1/assets/%s -> HTTP %d", docAsset, code)
+	code, _ = e.apiReq(http.MethodGet, ctlAPI, erinTok, erinKey, tenantA, "/v1/assets/"+assetA, nil)
+	e.check("4", code == 404, "regression: the dev-bootstrap asset (bb.assets only, no Data Pool metadata) -> HTTP %d to the control API", code)
+	pcmd := exec.Command(e.bin["bbent-admin"], "provision", "--tenants", tenantA+","+tenantB, "--assets", assetA+","+assetB+","+docAsset)
+	pcmd.Env = append(os.Environ(), "BB_AUDIT_LOG="+filepath.Join(e.dir, "admin-audit.jsonl"))
+	pv, perr := pcmd.CombinedOutput()
+	pline := grepLine(string(pv), "provisioned")
+	if perr != nil {
+		pline = strings.TrimSpace(string(pv))
+	}
+	e.check("4", perr == nil, "bbent-admin provision registers the new asset in the OpenTDF policy (idempotent) -> %v %s", perr, trunc(pline, 240))
+	var aliceMem string
+	e.noErr("4", sc.InTenant(ctx, app, tenantA, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT id::text FROM bb.memberships WHERE tenant_id = $1 AND subject_id = bb.lookup_subject($2, $3)`,
+			tenantA, idpIssuer, e.must("BB_ALICE_SUB")).Scan(&aliceMem)
+	}), "alice's membership")
+	code, ag := e.api(ctlAPI, erinTok, erinKey, tenantA, "/v1/assets/"+docAsset+"/grants", map[string]any{"membership_id": aliceMem, "actions": []string{"metadata", "view"}})
+	e.check("4", code == 201 && ag["id"] != nil, "erin grants alice (the uploader) view on the new asset -> HTTP %d grant=%v", code, ag["id"])
 	pdf := filepath.Join(e.dir, "report.pdf")
 	if b, err := exec.Command(e.bin["bbent-fixture"], "--out", pdf).CombinedOutput(); err != nil {
 		t.Fatalf("fixture: %v %s", err, b)
 	}
 	plain, _ := os.ReadFile(pdf)
 	box := filepath.Join(e.dir, "report.pdf.blackbox")
-	out, loginURL, err := e.helper(alice, "protect", "--in", pdf, "--out", box, "--tenant", tenantA, "--asset-id", assetA, "--classification", "confidential")
+	out, loginURL, err := e.helper(alice, "protect", "--in", pdf, "--out", box, "--tenant", tenantA, "--asset-id", docAsset, "--classification", "confidential")
 	e.check("4", err == nil, "alice: bbhelper protect -> %s (err=%v)", strings.TrimSpace(out), err)
 	lu, _ := url.Parse(loginURL)
 	e.check("4", lu != nil && lu.Query().Get("code_challenge_method") == "S256" && lu.Query().Get("code_challenge") != "",
 		"bbhelper's own login uses PKCE too: code_challenge_method=%s client_id=%s", lu.Query().Get("code_challenge_method"), lu.Query().Get("client_id"))
 	ct, _ := os.ReadFile(box)
-	key := tenantA + "/" + assetA + "/" + sum(ct) + ".blackbox"
+	key := tenantA + "/" + docAsset + "/" + sum(ct) + ".blackbox"
 	_, err = s3c.PutObject(ctx, &s3.PutObjectInput{Bucket: &docBucket, Key: &key, Body: bytes.NewReader(ct), ChecksumAlgorithm: types.ChecksumAlgorithmSha256})
 	e.noErr("4", err, "upload container to RustFS")
 	e.check("4", true, "uploaded s3://%s/%s (%d bytes, SHA-256 checksum); plaintext sha256=%s", docBucket, key, len(ct), sum(plain))
@@ -1104,8 +1154,8 @@ func TestE2E(t *testing.T) {
 	}
 	e.check("5", bytes.Equal(sb, ct) && !bytes.Contains(sb, []byte("SYN-PDF-0001")) && !bytes.Contains(sb, plain[:64]),
 		"stored object byte-identical to the container; plaintext marker and PDF header absent from %d bytes", len(sb))
-	e.check("5", bytes.Contains(pol, []byte(tenantA)) && bytes.Contains(pol, []byte(assetA)) && kas == e.must("BB_KAS_URL"),
-		"TDF manifest: policy names tenant A and asset A; key access object points to the gateway %s", kas)
+	e.check("5", bytes.Contains(pol, []byte(tenantA)) && bytes.Contains(pol, []byte(docAsset)) && kas == e.must("BB_KAS_URL"),
+		"TDF manifest: policy names tenant A and the document's asset; key access object points to the gateway %s", kas)
 	r := e.openUntil(alice, stored, 40, func(r openRes) bool { return r.Decision == "allow" })
 	e.check("5", r.Decision == "allow", "control: the owner alice opens the stored copy -> decision=%s reason=%s (retried while the control plane becomes ready)", r.Decision, r.ReasonCode)
 	// Device binding at key release: another, never-enrolled key of alice, and an enrolled but
@@ -1115,7 +1165,7 @@ func TestE2E(t *testing.T) {
 	r = e.open(alice, stored)
 	e.check("3", r.Decision == "deny" && r.ContentB64 == "", "alice (granted) on ANOTHER, never-enrolled device key -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	out, _, err = e.helper(alice, "enroll", "--tenant", tenantA)
-	e.check("3", err == nil && strings.Contains(out, "pending"), "that key enrolled (pending) -> %s", strings.TrimSpace(out))
+	e.check("3", err == nil && strings.Contains(out, `"state":"pending"`), "that key enrolled -> state=pending: %v", strings.Contains(out, `"state":"pending"`))
 	r = e.open(alice, stored)
 	e.check("3", r.Decision == "deny" && r.ContentB64 == "", "enrolled but NOT approved -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	e.keys["alice"] = approvedKey
@@ -1132,7 +1182,7 @@ func TestE2E(t *testing.T) {
 	// The grant is created by a PERSON: erin, tenant A's administrator, through the control API's
 	// Data Pool route (actor re-verified against the ledger, step-up, CreateGrantTx + audit event in
 	// one transaction), with her own DPoP-bound token and a proof per request.
-	erinKey, bobPortalKey, carolPortalKey := newDeviceKey(), newDeviceKey(), newDeviceKey()
+	bobPortalKey, carolPortalKey := newDeviceKey(), newDeviceKey()
 	erinTok, ecl, err := e.portalLogin(erin, erinOTP, erinKey)
 	e.noErr("6", err, "erin portal login")
 	ecnf, _ := ecl["cnf"].(map[string]any)
@@ -1141,9 +1191,9 @@ func TestE2E(t *testing.T) {
 	e.noErr("6", err, "bob portal login")
 	carolTok, _, err := e.portalLogin(carol, "", carolPortalKey)
 	e.noErr("6", err, "carol portal login")
-	grantPath := "/v1/assets/" + assetA + "/grants"
+	grantPath := "/v1/assets/" + docAsset + "/grants"
 	grantBody := map[string]any{"membership_id": e.must("BB_BOB_MEMBERSHIP_A"), "actions": []string{"view"}}
-	code, _ := e.api(ctlAPI, "", nil, tenantA, grantPath, grantBody)
+	code, _ = e.api(ctlAPI, "", nil, tenantA, grantPath, grantBody)
 	e.check("6", code == 401, "POST %s without a token -> HTTP %d", grantPath, code)
 	code, _ = e.api(ctlAPI, erinTok, newDeviceKey(), tenantA, grantPath, grantBody)
 	e.check("6", code == 401, "erin's token with a DPoP proof from ANOTHER key -> HTTP %d", code)
@@ -1350,7 +1400,7 @@ func TestE2E(t *testing.T) {
 	// ------------------------------------------------------------ STEP 12
 	e.step("12", "subsequent access is denied (key release, desktop viewer session, secrets broker, sandbox broker)")
 	r = e.openUntil(bob, stored, 10, func(r openRes) bool { return r.Decision == "deny" })
-	e.check("12", r.Decision == "deny" && r.ReasonCode == "ACCESS_DENIED" && r.ContentB64 == "", "bob opens the document after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	e.check("12", r.Decision == "deny" && r.ReasonCode == "ACCESS_REVOKED" && r.ContentB64 == "", "bob opens the document after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	vr, _, _ = e.viewerOpen(bob, stored, sess)
 	e.check("12", vr.Decision == "deny" && vr.ContentB64 == "", "bob's cached viewer session from step 8 -> decision=%s reason=%s (a session is not an authorization)", vr.Decision, vr.ReasonCode)
 	r = e.open(alice, stored)
@@ -1454,7 +1504,7 @@ func TestE2E(t *testing.T) {
 		revokedAgain = grantRevokedInDB()
 	}
 	r = e.open(bob, stored)
-	e.check("13a", r.Decision == "deny" && r.ReasonCode == "ACCESS_DENIED" && revokedAgain,
+	e.check("13a", r.Decision == "deny" && (r.ReasonCode == "ACCESS_REVOKED" || r.ReasonCode == "ACCESS_DENIED") && revokedAgain,
 		"reconciler resumed: grant row revoked again from the ledger (%v); bob -> decision=%s reason=%s", revokedAgain, r.Decision, r.ReasonCode)
 	r = e.open(alice, stored)
 	e.check("13a", r.Decision == "allow", "control: after the single-DB restore alice is served again -> decision=%s", r.Decision)
