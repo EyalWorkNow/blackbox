@@ -258,3 +258,23 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 - **Residual risk:** denials (Pool `auditDenial`, gateway deny paths `_ = g.emit(...)`) and capability issuance are only logged when the audit store is down; a revocation is **blocked** while audit is down (availability of revocation depends on audit — a deliberate fail-closed choice that delays revocation).
 - **Required mitigation:** decide (human) whether revocation should bypass a down audit store with a local durable queue; store denials durably.
 - **In threat model:** yes.
+
+---
+
+## Declared guarantees vs enforcement (integration registry §4 and §8)
+
+Source: `git show origin/coord/integration-registry:docs/work/integration-registry.md` (read 2026-11-30). Each declared guarantee is checked against the code at 42c0448; **NOT ENFORCED** marks an assumption the code does not enforce today.
+
+| Registry item | Declared | Enforced in code? | Evidence |
+|---|---|---|---|
+| §4 key release | `AccessAllowedAs` + ledger facts (`ledgerPermits`) | yes, in `bbkasdecide` (`main.go:dbDecider.Allowed`) | `TestGrantTampering`, `TestGrantReviewR1/F2` (RUN) |
+| §4 key release | rollback anchor snapshot verified "unless DisableAnchor in dev" | **NOT ENFORCED outside dev**: `cmd/control/datapool.go:212` Reconciler `DisableAnchor: true` is hard-coded in the product binary (no opt-in); `bbkasdecide` runs with `BBKD_ROLLBACK_ANCHOR=disabled-dev-only` (`compose.yaml:86,114`); no shipped configuration constructs an `Anchor` | ADV-7 (row 14); wiring in progress elsewhere |
+| §4 key release | `membership.create` match (A1) | **NOT ENFORCED yet** (DATA-05 F2(a), in progress) | `ledgerPermits` has no membership-create kind (`lifecycle.go:519`) |
+| §4 tracked changes | every tracked change via `Lifecycle.Op/OpTx` with receipt | partly: `bb.*` lifecycle columns yes (`TestLifecycleReviewRound1/H2`, RUN); **NOT ENFORCED** for Pool invitation revocation (pool table, not a ledger kind; POOL.md) and for Supervisor state (`sup` revocations/kill live only in the main DB, no ledger, no anchor) | row 9, row 12 residuals |
+| §4 grants | only via `CreateGrant[Tx]` | yes: `bb_app` INSERT on `bb.grants` refused (42501); rows without a ledger `grant.create` never authorize | `TestTenantIsolation/…direct_grant_insert`, `TestPoolGrantWithoutLedgerEntryDenies` (RUN) |
+| §4 agent ops | Supervisor `Verifier.Verify` + online consume | **NOT ENFORCED on the shipped agent paths**: the network broker uses the `Authorizer` interface with the static `AllowList` (`services/sandbox/broker.go:39`); the Secrets Broker's `Authorizer` is not the supervisor; the supervisor is a library with tests only | readiness 6.4; `TestPG*` cover the library (RUN) |
+| §4 client checks | usability only, backend is the boundary | yes for key release (E2E-5 server denial with a valid cached session, recorded in DESKTOP.md) and Pool (server-side RLS); the viewer PDF check is an extra layer only | row 6, row 10 |
+| §8 ledger separation | ledger DB administered separately; state key never in the main DB | key split enforced in code (equal keys refused, DATA-05 F1, `TestGrantReviewR1/F1` RUN); **administrative separation is NOT enforced by code** and the dev stack hosts `bb_ledger` on the same PostgreSQL server as the main DB (`compose.yaml:83,110` `@db:5432/bb_ledger`) | assumption; behaviour-only locally |
+| §8 WORM/KMS domain | separate administrative domain | **NOT ENFORCED by code** (configuration/infra); local RustFS + OpenBao stand-ins share the operator | ADR-0010; `ROLLBACK.md` limits |
+| §8 trusted hosts | bbkasdecide/control hosts trusted; compromised authorized endpoint out of scope | assumption (consistent with rows 6b, 15) | — |
+| §8 sandbox | containers + Landlock, not absolute | consistent: `bbinit` refuses Landlock ABI < 4; Windows `Run` refuses | `TestSandboxAdversarial`, `TestSandboxMutations` (RUN) |
