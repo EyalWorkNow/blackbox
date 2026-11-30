@@ -88,4 +88,4 @@ and the catalog tripwire test in the same PR.
 ## 9. Post-merge verification (run on the exact merged main commit)
 `make lint && make test && make integration && make ent-demo && make secrets-broker-it` plus sandbox integration
 (`cd services/sandbox && go test -tags integration ./...`), desktop `apps/desktop/scripts/e2e-real.sh`, and the E2E
-environment (`make e2e` once merged). Results recorded in `docs/work/evidence/MAIN-VERIFICATION.md` per commit.
+environment (`make e2e` — target added by the E2E workstream, branch `integration/e2e-env`; not on main yet). Results recorded in `docs/work/evidence/MAIN-VERIFICATION.md` per commit.
