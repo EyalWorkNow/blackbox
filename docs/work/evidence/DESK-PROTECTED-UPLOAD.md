@@ -94,3 +94,9 @@ Also: `transportCode` reports OFFLINE only for real network failures (`*url.Erro
 | 4 | `can_open` on catalog items | passed through helper → viewer when the server sends it (absent stays absent); `can_open: false` disables "Open latest" (with a tooltip). The server still decides at download/KAS | Go catalog test (MCANOPEN → KILLED), `data_pool_catalog_upload_and_remote_open` (MCANOPENRS → KILLED), vitest (MCANOPENTS → KILLED) |
 
 New viewer reason codes (fixed copy in `reasons.ts`): `UPLOAD_UNCONFIRMED`, `CONFLICT`.
+
+## Round 4 (orchestrator review: idle timer while the server works)
+
+| # | Finding | Fix | Test (mutation) |
+|---|---|---|---|
+| Low | the 60 s idle timer could fire while the server legitimately works (upload: after the last byte the server validates, stores and publishes; download: the server hashes the object before the first byte) | the idle timer runs only while bytes are flowing: from the first request-body byte until its last byte (counted against Content-Length, not EOF), and from the response headers on while the body is read. Before the request body, after its last byte and until the response headers arrive, only the 15-min transfer window applies | `TestUploadWaitsForTheServerAfterTheLastByte` (server works 0.9 s after the full body, idle 0.3 s → upload succeeds), `TestTransferAbortsWhenIdle` (download prepared 0.7 s before headers → succeeds; stall mid-body → aborted; headers then no body byte → aborted; slow steady body → completes). MHEAD1 timer runs regardless of flow → KILLED; MHEAD2 request body never marks "done" → KILLED; MHEAD3 first SURVIVED (the stall mock lacked `X-BB-SHA256`, so the download failed on the missing digest before reading the body), mock fixed and headers-only stall test added → MHEAD3c KILLED; MIDLE, MIDLEDL2 still KILLED |

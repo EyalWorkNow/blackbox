@@ -102,8 +102,8 @@ func (a *apiClient) do(ctx context.Context, method, target, tenant string, body 
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
-		if t, ok := ctx.Value(progressKey{}).(func()); ok {
-			rd = progressReader{rd, t}
+		if t, ok := ctx.Value(progressKey{}).(func(bool)); ok {
+			rd = &progressReader{r: rd, touch: t, left: int64(len(body))}
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, rd)
@@ -604,27 +604,35 @@ var lastChallenge string
 
 type progressKey struct{}
 
-// progressReader reports every read (bytes moving) to touch.
+// progressReader reports bytes moving to touch(true). A request body (left > 0) reports
+// touch(false) once its last byte is read: the client then waits for the server's answer,
+// which is not an idle stall.
 type progressReader struct {
 	r     io.Reader
-	touch func()
+	touch func(flowing bool)
+	left  int64 // request body bytes still to send; -1 for a response body
 }
 
-func (p progressReader) Read(b []byte) (int, error) {
+func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.r.Read(b)
 	if n > 0 {
-		p.touch()
+		if p.left > 0 {
+			p.left -= int64(n)
+		}
+		p.touch(p.left != 0)
 	}
 	return n, err
 }
 
-// transferCtx bounds a transfer by the server's window overall and aborts it when no byte
-// moved for transferIdle (instead of a fixed total timeout that a slow link would hit).
+// transferCtx bounds a transfer by the server's window overall and aborts it when bytes
+// were flowing and then none moved for idle. While the server works (before the first
+// request byte, after the last one, and before the response headers) only the window
+// applies: the idle timer runs only between touch(true) and touch(false).
 func transferCtx(parent context.Context, window, idle time.Duration) (context.Context, func()) {
 	ctx, cancel := context.WithTimeout(parent, window)
 	var mu sync.Mutex
-	last := time.Now()
-	touch := func() { mu.Lock(); last = time.Now(); mu.Unlock() }
+	last, flowing := time.Now(), false
+	touch := func(f bool) { mu.Lock(); last, flowing = time.Now(), f; mu.Unlock() }
 	stop := make(chan struct{})
 	go func() {
 		t := time.NewTicker(idle / 4)
@@ -637,7 +645,7 @@ func transferCtx(parent context.Context, window, idle time.Duration) (context.Co
 				return
 			case <-t.C:
 				mu.Lock()
-				stalled := time.Since(last) > idle
+				stalled := flowing && time.Since(last) > idle
 				mu.Unlock()
 				if stalled {
 					cancel()
@@ -711,8 +719,9 @@ func download(ctx context.Context, a *apiClient, tenant, asset string) ([]byte, 
 		return nil, errs.DependencyUnavailable // the server states the container's digest; no digest, no open
 	}
 	var body io.Reader = resp.Body
-	if t, ok := ctx.Value(progressKey{}).(func()); ok {
-		body = progressReader{body, t}
+	if t, ok := ctx.Value(progressKey{}).(func(bool)); ok {
+		t(true) // headers arrived: the body is flowing now
+		body = &progressReader{r: body, touch: t, left: -1}
 	}
 	b, err := io.ReadAll(io.LimitReader(body, maxDownload+1))
 	if err != nil {

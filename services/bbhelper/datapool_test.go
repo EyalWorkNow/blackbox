@@ -42,25 +42,27 @@ const (
 // mockAPI is a stand-in for the control API endpoints the Data Pool agent builds
 // (shapes only; tests). It verifies the DPoP proof of every request.
 type mockAPI struct {
-	t        *testing.T
-	srv      *httptest.Server
-	key      jwk.Key
-	mu       sync.Mutex
-	posted   map[string]any
-	put      []byte
-	putCT    string
-	stepUp   int  // number of PUTs answered with a step-up challenge
-	evilURL  bool // reserve answers an upload_url on another origin
-	proofErr []string
-	digest   string // download: "" correct X-BB-SHA256, "none" absent, else this value
-	broken   bool   // GET /v1/assets fails (500) for the tenant c0c0…
-	stepUpRs int    // reserve answers with a step-up challenge this many times
-	hangUp   int    // PUTs whose connection is closed without an answer
-	lostAck  bool   // the first PUT is stored but its answer lost; later PUTs get 409
-	listSHA  string // GET versions: the sha256 listed for seq 3 ("" = the stored PUT's)
-	stall    bool   // download: send part of the body, then stop sending
-	trickle  bool   // download: send the body slowly but steadily
-	calls    []string
+	t         *testing.T
+	srv       *httptest.Server
+	key       jwk.Key
+	mu        sync.Mutex
+	posted    map[string]any
+	put       []byte
+	putCT     string
+	stepUp    int  // number of PUTs answered with a step-up challenge
+	evilURL   bool // reserve answers an upload_url on another origin
+	proofErr  []string
+	digest    string        // download: "" correct X-BB-SHA256, "none" absent, else this value
+	broken    bool          // GET /v1/assets fails (500) for the tenant c0c0…
+	stepUpRs  int           // reserve answers with a step-up challenge this many times
+	hangUp    int           // PUTs whose connection is closed without an answer
+	lostAck   bool          // the first PUT is stored but its answer lost; later PUTs get 409
+	listSHA   string        // GET versions: the sha256 listed for seq 3 ("" = the stored PUT's)
+	stall     bool          // download: send part of the body, then stop sending
+	trickle   bool          // download: send the body slowly but steadily
+	stallHead bool          // with stall: send only the headers, then stop
+	slowHead  time.Duration // PUT and download: the server works this long before answering
+	calls     []string
 }
 
 func newMockAPI(t *testing.T, key jwk.Key) *mockAPI {
@@ -87,6 +89,22 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case m.slowHead > 0 && (r.Method == "PUT" || strings.HasSuffix(r.URL.Path, "/content")) && !m.stall:
+		d := m.slowHead
+		if r.Method == "PUT" {
+			m.put, _ = io.ReadAll(r.Body) // whole body received, then the server works
+		}
+		m.mu.Unlock()
+		time.Sleep(d)
+		m.mu.Lock()
+		if r.Method == "PUT" {
+			w.WriteHeader(201)
+			return
+		}
+		body := []byte("PK-container-bytes")
+		sum := sha256.Sum256(body)
+		w.Header().Set("X-BB-SHA256", hex.EncodeToString(sum[:]))
+		_, _ = w.Write(body)
 	case r.Method == "GET" && r.URL.Path == "/v1/me":
 		_ = json.NewEncoder(w).Encode(map[string]any{"memberships": []map[string]string{
 			{"tenant_id": tA, "tenant_slug": "acme", "membership_id": upID, "role": "admin"},
@@ -166,7 +184,10 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(201)
 	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA+"/versions/latest/content" && m.stall:
 		w.Header().Set("Content-Length", "100")
-		_, _ = w.Write([]byte("PK"))
+		w.Header().Set("X-BB-SHA256", strings.Repeat("0", 64)) // the body read is reached
+		if !m.stallHead {
+			_, _ = w.Write([]byte("PK"))
+		}
 		w.(http.Flusher).Flush()
 		m.mu.Unlock()
 		<-r.Context().Done()
@@ -491,10 +512,10 @@ func TestPutRetryConflictConfirmsFromTheVersionList(t *testing.T) {
 func TestTransferAbortsWhenIdle(t *testing.T) {
 	ctx, done := transferCtx(context.Background(), time.Hour, 200*time.Millisecond)
 	defer done()
-	touch := ctx.Value(progressKey{}).(func())
+	touch := ctx.Value(progressKey{}).(func(bool))
 	for i := 0; i < 5; i++ { // progress keeps it alive past the idle span
 		time.Sleep(100 * time.Millisecond)
-		touch()
+		touch(true)
 	}
 	if ctx.Err() != nil {
 		t.Fatal("a progressing transfer must not be aborted")
@@ -518,6 +539,30 @@ func TestTransferAbortsWhenIdle(t *testing.T) {
 	if _, code := download(context.Background(), a, tA, assetA); code == "" || time.Since(start) > 10*time.Second {
 		t.Fatalf("stalled download: code=%q after %s", code, time.Since(start))
 	}
+	// Headers arrived but not a single body byte follows: idle as well.
+	m.stallHead = true
+	got := make(chan string, 1)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _, code := download(ctx, a, tA, assetA); got <- code }()
+	select {
+	case code := <-got:
+		if code != errs.DependencyUnavailable {
+			t.Fatalf("headers-only stall: %s", code)
+		}
+	case <-time.After(5 * time.Second):
+		stop()
+		<-got
+		t.Fatal("a body that never starts after the headers must be aborted by the idle timeout")
+	}
+	m.stallHead = false
+	// The server working before it answers (hashing the object before the first byte) is not
+	// an idle stall: only the window applies until the headers arrive.
+	m.stall, m.slowHead = false, 700*time.Millisecond
+	if b, code := download(context.Background(), a, tA, assetA); code != "" || string(b) != "PK-container-bytes" {
+		t.Fatalf("download aborted while the server prepared it: %q %s", b, code)
+	}
+	m.slowHead = 0
 	// A slow download that keeps moving runs past the idle span (no total cap).
 	m.stall, m.trickle = false, true
 	if b, code := download(context.Background(), a, tA, assetA); code != "" || string(b) != "PK-container-bytes" {
@@ -551,5 +596,20 @@ func TestConfigRechecksTheConfirmedCA(t *testing.T) {
 	_ = os.WriteFile(ca, mk(), 0o600) // replaced after confirmation
 	if _, err := config(); err == nil || !strings.Contains(err.Error(), "BB_CA_SHA256") {
 		t.Fatalf("a replaced CA file must be refused: %v", err)
+	}
+}
+
+// After the last request byte the server validates and stores the upload; that wait is
+// bounded by the transfer window, not by the idle timeout.
+func TestUploadWaitsForTheServerAfterTheLastByte(t *testing.T) {
+	fakeTDF(t)
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	old := transferIdleFor
+	transferIdleFor = func() time.Duration { return 300 * time.Millisecond }
+	t.Cleanup(func() { transferIdleFor = old })
+	m.slowHead = 900 * time.Millisecond
+	if res, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code != "" || res.Result != "uploaded" {
+		t.Fatalf("upload aborted while the server worked: %+v %s", res, code)
 	}
 }
