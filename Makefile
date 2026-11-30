@@ -1,5 +1,5 @@
 # Single entry point. Every target works from a clean checkout (FOUND-02).
-.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it secrets-broker-it-one brokerauth-two-uid-it
+.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it secrets-broker-it-one brokerauth-two-uid-it e2e e2e-mutation
 GO ?= go
 EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 BIN := bin/control$(EXE)
@@ -104,6 +104,15 @@ brokerauth-two-uid-it:
 	@docker cp bin/brokerauth-twouid.test $(SB_IT)-twouid:/usr/local/bin/brokerauth-twouid.test
 	docker start -a $(SB_IT)-twouid
 
+# ONE end-to-end run of steps 1-13 against real local components (infra/dev/e2e/run.sh).
+# BB_E2E_NAME / BB_E2E_PORT_BASE override names and ports (default bb-x, 571xx).
+e2e:
+	bash infra/dev/e2e/run.sh
+
+# Mutations that the e2e run must catch (infra/dev/e2e/mutation.sh); MUTANTS=E1,E4 runs a subset.
+e2e-mutation:
+	bash infra/dev/e2e/mutation.sh
+
 clean:
 	$(GO) clean
 	rm -f $(BIN)
@@ -111,10 +120,22 @@ clean:
 # Enterprise slice targets (ent-up, ent-down, ent-build, ent-demo, ent-mutation)
 include infra/dev/opentdf/ent.mk
 
-# Complete DEV demonstration environment (deploy/dev-demo/demo.sh): synthetic data and identities only.
-.PHONY: demo-up demo-down
+# The WHOLE local system as one stack (infra/dev/full/full.sh): web app + control API, desktop-app backend
+# (key gateway, KAS, key-release authority), one identity provider, one database + ledger + rollback anchor.
+# DEV ONLY, synthetic data, loopback only. demo-status prints URLs and readiness.
+.PHONY: demo-up demo-down demo-status pool-demo-up pool-demo-down
 demo-up:
-	bash deploy/dev-demo/demo.sh up
+	bash infra/dev/full/full.sh up
 
 demo-down:
+	bash infra/dev/full/full.sh down
+
+demo-status:
+	bash infra/dev/full/full.sh status
+
+# The Data Pool-only demonstration environment (deploy/dev-demo/demo.sh), unchanged.
+pool-demo-up:
+	bash deploy/dev-demo/demo.sh up
+
+pool-demo-down:
 	bash deploy/dev-demo/demo.sh down

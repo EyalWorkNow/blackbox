@@ -48,6 +48,9 @@ BB_ANCHOR_PUBLIC_KEY=$(openssl pkey -inform DER -in "$STATE/anchor-dev.der" -pub
 S
   rm -f "$STATE/anchor-dev.der"
 fi
+if ! grep -q '^BB_ERIN_PASSWORD=' "$STATE/secrets.env"; then # make e2e: control-API tenant administrator (TOTP)
+  printf 'BB_ERIN_PASSWORD=%s\nBB_ERIN_OTP_SECRET=%s\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" >>"$STATE/secrets.env"
+fi
 set -a; source "$STATE/secrets.env"; set +a
 # WORM credentials are handed to the services as a 0600 file, never as environment values.
 printf 'access_key_id=%s\nsecret_access_key=%s\n' "$BB_ANCHOR_WORM_ID" "$BB_ANCHOR_WORM_PW" >"$STATE/worm.cred"
