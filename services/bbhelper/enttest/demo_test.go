@@ -574,7 +574,7 @@ func TestEnterpriseDemo(t *testing.T) {
 
 	d.step("8-9", "alice requests the key again -> must be denied")
 	r = d.open(box, alice)
-	d.check("9", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "bbhelper open after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	d.check("9", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_REVOKED", "bbhelper open after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
 	d.check("9", rr.status == 403 && !rr.permit, "hand-built capability request via gateway after revocation -> %s", rr)
 	rr = rawRewrap(t, gw, pre.token, aliceKey, box)

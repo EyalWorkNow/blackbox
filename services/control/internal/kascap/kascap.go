@@ -49,6 +49,8 @@ const (
 	JWKSPath      = "/v1/kas/jwks"
 	// CapabilityPath is the gateway path the user's DPoP proof must name: CapabilityPath/{tenant}/{asset}.
 	CapabilityPath = "/bb/v1/kas-capability"
+	// DeviceEnrollPath is the gateway path an enrollment proof must name: DeviceEnrollPath/{tenant}.
+	DeviceEnrollPath = "/bb/v1/device-enroll"
 	// AdminTokenPath is the gateway path the admin's DPoP proof must name.
 	AdminTokenPath = "/bb/v1/admin-token"
 	// AdminClient and AdminRole identify the policy-admin service account.
@@ -319,8 +321,9 @@ func (a *Authority) MintKAS(u *User, tenant, asset, clearance string) (string, s
 // Classifications are the control-plane classification levels (bb.assets.classification).
 var Classifications = []string{"public", "internal", "confidential", "restricted"}
 
-// Capability is a verified capability (for the execution-time re-check).
-type Capability struct{ Subject, Tenant, Asset string }
+// Capability is a verified capability (for the execution-time re-check). JKT is the
+// thumbprint of the DPoP key it is bound to (cnf.jkt), i.e. the device key.
+type Capability struct{ Subject, Tenant, Asset, JKT string }
 
 // VerifyCapability verifies a capability this authority minted (signature, iss, aud,
 // exp/nbf) and returns its subject, tenant and asset.
@@ -336,6 +339,11 @@ func (a *Authority) VerifyCapability(raw string) (*Capability, error) {
 	as, _ := tok.Get("bb_asset")
 	c.Tenant, _ = t.(string)
 	c.Asset, _ = as.(string)
+	if cnf, ok := tok.Get("cnf"); ok {
+		if m, ok := cnf.(map[string]any); ok {
+			c.JKT, _ = m["jkt"].(string)
+		}
+	}
 	if c.Subject == "" || c.Tenant == "" || c.Asset == "" {
 		return nil, fmt.Errorf("%w: capability without subject/tenant/asset", ErrAuth)
 	}

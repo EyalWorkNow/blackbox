@@ -17,6 +17,13 @@
 //!   MODE:session     -> needs --session-stdin: if stdin holds the session it handed
 //!                       out before, allow without a new one; else allow + new session
 //!   MODE:authreq     -> deny AUTH_REQUIRED
+//!   MODE:expired     -> deny AUTH_REQUIRED with session_rejected=true (cached session
+//!                       rejected, new sign-in not completed)
+//!   MODE:devicekey   -> needs --session-stdin: allow + session whose dpop_jwk is the key
+//!                       received on stdin (device key), else a new one; the watermark
+//!                       label "device" says which ("fromstdin" / "newkey")
+//!   enroll --file F  -> MODE:enroll: {"result":"enrolled","state":"pending","device":"AbCd1234"}
+//!                       anything else: {"result":"deny","reason_code":"DEVICE_LIMIT"}
 //!
 //! If `BBFAKE_RECEIPT` names a file, one line `invoked <mode>` is appended to
 //! it, so end-to-end runs (scripts/forensic-session.sh) can prove the viewer
@@ -32,7 +39,10 @@ const PDF: &[u8] = b"%PDF-1.4\n%BBPLAINTEXTMARKER-6c1f0e2a9d\n1 0 obj<</Type/Cat
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let session_stdin = args.len() == 5 && args[4] == "--session-stdin";
-    if !(args.len() == 4 || session_stdin) || args[1] != "open" || args[2] != "--file" {
+    if !(args.len() == 4 || session_stdin)
+        || !(args[1] == "open" || args[1] == "enroll")
+        || args[2] != "--file"
+    {
         std::process::exit(2);
     }
     let mut stdin = String::new();
@@ -56,6 +66,17 @@ fn main() {
     }
     debug_assert!(String::from_utf8_lossy(PDF).contains(MARKER));
     let mut out = std::io::stdout().lock();
+    if args[1] == "enroll" {
+        let _ = if first == "MODE:enroll" {
+            write!(
+                out,
+                r#"{{"result":"enrolled","device_id":"d4d4d4d4-0000-4000-8000-00000000000d","state":"pending","device":"AbCd1234"}}"#
+            )
+        } else {
+            write!(out, r#"{{"result":"deny","reason_code":"DEVICE_LIMIT"}}"#)
+        };
+        return;
+    }
     match first.as_str() {
         "MODE:allow" => allow(&mut out, ""),
         m if m.starts_with("MODE:deny:") => {
@@ -124,6 +145,28 @@ fn main() {
                     r#","session":{"dpop_jwk":{"kty":"EC","d":"k"},"access_token":"fresh-token","expires_at":4102444800}"#,
                 );
             }
+        }
+        "MODE:expired" => {
+            let _ = write!(
+                out,
+                r#"{{"decision":"deny","reason_code":"AUTH_REQUIRED","message":"fixed text","session_rejected":true}}"#
+            );
+        }
+        "MODE:devicekey" if session_stdin => {
+            let v: serde_json::Value = serde_json::from_str(&stdin).unwrap_or_default();
+            let (key, how) = match v.get("dpop_jwk") {
+                Some(k) if v.get("access_token").is_none() => (k.clone(), "fromstdin"),
+                _ => (
+                    serde_json::json!({"crv":"P-256","d":"n".repeat(43),"kty":"EC","x":"x".repeat(43),"y":"y".repeat(43)}),
+                    "newkey",
+                ),
+            };
+            allow(
+                &mut out,
+                &format!(
+                    r#","viewer":{{"user":"alice","device":"{how}"}},"session":{{"dpop_jwk":{key},"access_token":"tok-{how}","expires_at":4102444800}}"#
+                ),
+            );
         }
         "MODE:authreq" => {
             let _ = write!(

@@ -7,8 +7,11 @@
 //! Fail closed: every parse/limit/timeout problem becomes a deny. The helper
 //! is launched from an explicit absolute path with no shell and no PATH lookup.
 
-use crate::session::{LoginPolicy, SessionStore, sanitize_session, valid_login_url};
+use crate::session::{
+    DeviceKeyStore, LoginPolicy, SessionStore, sanitize_session, valid_login_url,
+};
 use base64::Engine as _;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,6 +38,8 @@ pub const SUPPORTED_MIME: &str = "application/pdf";
 pub const DEPENDENCY_UNAVAILABLE: &str = "DEPENDENCY_UNAVAILABLE";
 pub const UNSUPPORTED_FORMAT: &str = "UNSUPPORTED_FORMAT";
 pub const AUTH_REQUIRED: &str = "AUTH_REQUIRED";
+/// The cached session was rejected by the server and the new sign-in did not complete.
+pub const SESSION_EXPIRED: &str = "SESSION_EXPIRED";
 
 #[derive(Clone)]
 pub struct HelperConfig {
@@ -50,6 +55,8 @@ pub struct HelperConfig {
     pub session_epoch: Arc<AtomicU64>,
     /// Which login URLs may be opened in the system browser. `None`: none are.
     pub login: Option<LoginPolicy>,
+    /// The enrolled device key (OS keystore). `None`: the helper makes a new key per login.
+    pub device: Option<Arc<dyn DeviceKeyStore>>,
 }
 
 impl std::fmt::Debug for HelperConfig {
@@ -58,6 +65,7 @@ impl std::fmt::Debug for HelperConfig {
             .field("path", &self.path)
             .field("timeout", &self.timeout)
             .field("session", &self.session.is_some())
+            .field("device", &self.device.is_some())
             .field("login", &self.login)
             .finish()
     }
@@ -73,22 +81,40 @@ impl HelperConfig {
             session: None,
             session_epoch: Arc::new(AtomicU64::new(0)),
             login: None,
+            device: None,
         }
     }
+}
+
+/// Who and which device an allowed open is for: stamped into the visible watermark.
+/// Bounded labels from the helper (signed-in user name, device key thumbprint prefix);
+/// empty when the helper did not supply a well-formed value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Label {
+    pub user: String,
+    pub device: String,
 }
 
 /// Result of an open. `Allow` carries plaintext in memory only.
 #[derive(PartialEq, Eq)]
 pub enum Outcome {
-    Allow { mime: String, content: Vec<u8> },
-    Deny { reason_code: String },
+    Allow {
+        mime: String,
+        content: Vec<u8>,
+        label: Label,
+    },
+    Deny {
+        reason_code: String,
+    },
 }
 
 impl std::fmt::Debug for Outcome {
     // Never print plaintext.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Outcome::Allow { mime, content } => write!(f, "Allow({mime}, {} bytes)", content.len()),
+            Outcome::Allow { mime, content, .. } => {
+                write!(f, "Allow({mime}, {} bytes)", content.len())
+            }
             Outcome::Deny { reason_code } => write!(f, "Deny({reason_code})"),
         }
     }
@@ -97,6 +123,27 @@ impl std::fmt::Debug for Outcome {
 pub fn deny(code: &str) -> Outcome {
     Outcome::Deny {
         reason_code: code.to_string(),
+    }
+}
+
+/// Watermark/device labels: 1..=64 chars of `[A-Za-z0-9._@+-]`.
+pub fn sane_label(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'+' | b'-'))
+}
+
+fn label_of(v: Option<&serde_json::Value>) -> Label {
+    let get = |k: &str| {
+        v.and_then(|o| o.get(k))
+            .and_then(|x| x.as_str())
+            .filter(|x| sane_label(x))
+            .unwrap_or("")
+            .to_string()
+    };
+    Label {
+        user: get("user"),
+        device: get("device"),
     }
 }
 
@@ -188,6 +235,7 @@ fn decide(obj: &serde_json::Map<String, serde_json::Value>, b64: Option<&str>) -
             Outcome::Allow {
                 mime: mime.to_string(),
                 content,
+                label: label_of(obj.get("viewer")),
             }
         }
         _ => deny(DEPENDENCY_UNAVAILABLE),
@@ -215,15 +263,30 @@ pub fn check_helper_path(p: &Path) -> Result<(), RunError> {
     Ok(())
 }
 
-/// Runs the helper and returns raw stdout on exit code 0.
+/// What the helper gets on stdin: the cached session, else only the device key, else nothing.
+fn helper_input(cfg: &HelperConfig) -> Option<Zeroizing<String>> {
+    if let Some(s) = cfg.session.as_ref().and_then(|s| s.load()) {
+        return Some(s);
+    }
+    let k = cfg.device.as_ref().and_then(|d| d.load())?;
+    Some(Zeroizing::new(format!("{{\"dpop_jwk\":{}}}", k.as_str())))
+}
+
+/// Runs `bbhelper open --file <file>` and returns raw stdout on exit code 0.
 pub fn run_helper(cfg: &HelperConfig, file: &Path) -> Result<Vec<u8>, RunError> {
+    run_helper_args(cfg, &["open".into(), "--file".into(), file.into()])
+}
+
+/// Runs the helper with `args` (+ `--session-stdin` when a keystore is configured).
+pub fn run_helper_args(cfg: &HelperConfig, args: &[OsString]) -> Result<Vec<u8>, RunError> {
     check_helper_path(&cfg.path)?;
     let mut cmd = Command::new(&cfg.path);
-    cmd.arg("open").arg("--file").arg(file);
-    if cfg.session.is_some() {
+    cmd.args(args);
+    let stdin_used = cfg.session.is_some() || cfg.device.is_some();
+    if stdin_used {
         cmd.arg("--session-stdin");
     }
-    cmd.stdin(if cfg.session.is_some() {
+    cmd.stdin(if stdin_used {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -250,10 +313,11 @@ pub fn run_helper(cfg: &HelperConfig, file: &Path) -> Result<Vec<u8>, RunError> 
     let start = Instant::now();
     let mut child = cmd.spawn().map_err(|_| RunError::Spawn)?;
     let mut stdout = child.stdout.take().ok_or(RunError::Spawn)?;
-    if let (Some(store), Some(mut stdin)) = (cfg.session.clone(), child.stdin.take()) {
-        // Cached session (or nothing) on stdin, then EOF.
+    if let Some(mut stdin) = child.stdin.take() {
+        // Cached session, or only the device key, or nothing on stdin; then EOF.
+        let input = helper_input(cfg);
         std::thread::spawn(move || {
-            if let Some(s) = store.load() {
+            if let Some(s) = input {
                 let _ = stdin.write_all(s.as_bytes());
             }
         });
@@ -402,22 +466,109 @@ pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
         Err(_) => return deny(DEPENDENCY_UNAVAILABLE),
     };
     let p = parse_full(&stdout, cfg.max_stdout);
-    if let Some(store) = &cfg.session {
-        let auth_required =
-            matches!(&p.outcome, Outcome::Deny { reason_code } if reason_code == AUTH_REQUIRED);
-        if p.session_rejected || auth_required {
+    let auth_required =
+        matches!(&p.outcome, Outcome::Deny { reason_code } if reason_code == AUTH_REQUIRED);
+    keep_session(cfg, epoch, p.session, p.session_rejected, auth_required);
+    if auth_required && p.session_rejected {
+        return deny(SESSION_EXPIRED);
+    }
+    p.outcome
+}
+
+/// Session/device-key bookkeeping after a helper run. A session the server rejected (or an
+/// AUTH_REQUIRED end) is deleted; a returned session is stored unless a sign-out happened
+/// meanwhile; the first DPoP key the helper ever returns becomes the device key.
+fn keep_session(
+    cfg: &HelperConfig,
+    epoch: u64,
+    session: Option<Zeroizing<String>>,
+    rejected: bool,
+    auth_required: bool,
+) {
+    let Some(s) = session else {
+        if let Some(store) = &cfg.session
+            && (rejected || auth_required)
+        {
             store.clear();
         }
-        // A sign-out happened while this open ran: drop the returned session.
+        return;
+    };
+    if let Some(dev) = &cfg.device
+        && dev.load().is_none()
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&s)
+        && !dev.save(&v["dpop_jwk"])
+    {
+        eprintln!("bbviewer: device key store unavailable");
+    }
+    if let Some(store) = &cfg.session {
+        if rejected || auth_required {
+            store.clear();
+        }
+        // A sign-out happened while this run went on: drop the returned session.
         let signed_out = cfg.session_epoch.load(Ordering::SeqCst) != epoch;
-        if let Some(s) = p.session
-            && !signed_out
-            && !store.save(&s)
-        {
+        if !signed_out && !store.save(&s) {
             eprintln!("bbviewer: session cache unavailable; next open will ask to sign in");
         }
     }
-    p.outcome
+}
+
+/// Result of a device enrollment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Enrollment {
+    /// Registered; `state` is the control plane's device state (normally `pending`).
+    /// `device_id`: the control-plane device UUID the administrator approves.
+    Enrolled {
+        state: String,
+        device: String,
+        device_id: String,
+    },
+    Deny {
+        reason_code: String,
+    },
+}
+
+/// Runs `bbhelper enroll --file <file>`: registers this device's key in the file's tenant.
+pub fn enroll_with_helper(cfg: &HelperConfig, file: &Path) -> Enrollment {
+    let fail = |c: &str| Enrollment::Deny {
+        reason_code: c.to_string(),
+    };
+    let epoch = cfg.session_epoch.load(Ordering::SeqCst);
+    let Ok(stdout) =
+        run_helper_args(cfg, &["enroll".into(), "--file".into(), file.into()]).map(Zeroizing::new)
+    else {
+        return fail(DEPENDENCY_UNAVAILABLE);
+    };
+    if stdout.len() > 64 * 1024 {
+        return fail(DEPENDENCY_UNAVAILABLE);
+    }
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&stdout) else {
+        return fail(DEPENDENCY_UNAVAILABLE);
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return fail(DEPENDENCY_UNAVAILABLE);
+    };
+    let session = obj.remove("session").and_then(|s| sanitize_session(&s));
+    let rejected = obj.remove("session_rejected") == Some(serde_json::Value::Bool(true));
+    let str_of = |k: &str| obj.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let out = match str_of("result") {
+        "enrolled" if sane_label(str_of("state")) => Enrollment::Enrolled {
+            state: str_of("state").to_string(),
+            device: Some(str_of("device"))
+                .filter(|d| sane_label(d))
+                .unwrap_or("")
+                .to_string(),
+            device_id: Some(str_of("device_id"))
+                .filter(|d| d.len() == 36 && sane_label(d))
+                .unwrap_or("")
+                .to_string(),
+        },
+        "deny" if sane_reason_code(str_of("reason_code")) => fail(str_of("reason_code")),
+        _ => fail(DEPENDENCY_UNAVAILABLE),
+    };
+    let auth_required =
+        matches!(&out, Enrollment::Deny { reason_code } if reason_code == AUTH_REQUIRED);
+    keep_session(cfg, epoch, session, rejected, auth_required);
+    out
 }
 
 /// Deletes the cached session and invalidates any open still in flight, so a session it
@@ -454,7 +605,8 @@ mod tests {
             parse_output(s.as_bytes(), 1 << 20),
             Outcome::Allow {
                 mime: SUPPORTED_MIME.into(),
-                content: b"%PDF-1.7 x".to_vec()
+                content: b"%PDF-1.7 x".to_vec(),
+                label: Label::default(),
             }
         );
     }
@@ -551,7 +703,34 @@ mod tests {
         let o = Outcome::Allow {
             mime: "application/pdf".into(),
             content: b"%PDF-SECRET".to_vec(),
+            label: Label::default(),
         };
         assert!(!format!("{o:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn watermark_labels_are_bounded() {
+        let s = format!(
+            r#"{{"decision":"allow","mime":"application/pdf","content_b64":"{}","viewer":{{"user":"alice@example.test","device":"AbC-_123xyz"}}}}"#,
+            b64(b"%PDF-1.7 x")
+        );
+        let Outcome::Allow { label, .. } = parse_output(s.as_bytes(), 1 << 20) else {
+            panic!()
+        };
+        assert_eq!(label.user, "alice@example.test");
+        assert_eq!(label.device, "AbC-_123xyz");
+        for bad in [r#""<img>""#, r#""a b""#, "5", r#""""#] {
+            let long = format!("\"{}\"", "a".repeat(65));
+            for b in [bad, long.as_str()] {
+                let s = format!(
+                    r#"{{"decision":"allow","mime":"application/pdf","content_b64":"{}","viewer":{{"user":{b},"device":{b}}}}}"#,
+                    b64(b"%PDF-1.7 x")
+                );
+                let Outcome::Allow { label, .. } = parse_output(s.as_bytes(), 1 << 20) else {
+                    panic!()
+                };
+                assert_eq!(label, Label::default(), "{b}");
+            }
+        }
     }
 }

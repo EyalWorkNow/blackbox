@@ -1,25 +1,30 @@
 #!/usr/bin/env bash
 # Real desktop decrypt end-to-end on this machine (macOS verified; DEV ONLY):
-#   upload (bbhelper protect) -> login (PKCE, loopback) -> decrypt via KAS through the
-#   gateway -> revoke -> decrypt denied, driven through the viewer's open pipeline
-#   (src-tauri/examples/e2e_real_helper.rs) with the OS keystore as session cache.
+#   upload (bbhelper protect) -> login (PKCE, loopback) -> device not enrolled -> enroll
+#   (pending) -> admin approves (ledger) -> decrypt via KAS through the gateway -> no-grant
+#   user denied -> gateway stopped (OFFLINE) -> device revoked (DEVICE_REVOKED) -> new
+#   device approved -> grant revoked (ACCESS_REVOKED), driven through the viewer's open and
+#   enroll pipeline (src-tauri/examples/e2e_real_helper.rs) with the OS keystore holding the
+#   session and the device key. The control plane runs with BBKD_DEVICE_BINDING=required.
 #
 # The OpenTDF stack (infra/dev/opentdf) runs with its own name and ports
-# (BB_ENT_NAME=bb-d, BB_ENT_PORT_BASE=565 -> 565xx, ports.sh) and its dev keys/secrets in
-# apps/desktop/.e2e-stack/ (gitignored, removed at the end). BB_E2E_KEEP=1 leaves it up.
+# (BB_ENT_NAME, default bb-d; BB_ENT_PORT_BASE, default 565 -> 565xx; ports.sh) and its dev
+# keys/secrets in apps/desktop/.e2e-stack/ (gitignored, removed at the end).
+# BB_E2E_KEEP=1 leaves it up.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
 stack="$root/infra/dev/opentdf"
 step() { printf '\n[e2e] %s\n' "$*"; }
-export BB_ENT_NAME=bb-d BB_ENT_PORT_BASE=565 BB_ENT_STATE="$here/.e2e-stack/state"
+export BB_ENT_NAME="${BB_ENT_NAME:-bb-d}" BB_ENT_PORT_BASE="${BB_ENT_PORT_BASE:-565}" BB_ENT_STATE="$here/.e2e-stack/state"
+export BB_ENT_DEVICE_BINDING=required
 # The Docker VM is shared with other workstreams; Keycloak's first start can take minutes.
 export BB_ENT_WAIT_ITER=600
 
 cleanup() {
   local rc=$?
   if [ "${BB_E2E_KEEP:-0}" != 1 ]; then
-    step "tearing down bb-d stack"
+    step "tearing down $BB_ENT_NAME stack"
     BB_ENT_PURGE=1 bash "$stack/down.sh" >/dev/null 2>&1 || true
     rm -rf "$here/.e2e-stack"
   fi
@@ -29,10 +34,10 @@ trap cleanup EXIT
 BB_ENT_PURGE=1 bash "$stack/down.sh" >/dev/null 2>&1 || true
 
 # Colima's port forwarder can hold a host port for a while after a teardown.
-for p in 56500 56501 56502 56503 56504 56580; do
+for p in "${BB_ENT_PORT_BASE}00" "${BB_ENT_PORT_BASE}01" "${BB_ENT_PORT_BASE}02" "${BB_ENT_PORT_BASE}03" "${BB_ENT_PORT_BASE}04" "${BB_ENT_PORT_BASE}80"; do
   for _ in $(seq 60); do lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 2; done
 done
-step "starting stack (bb-d, ports 565xx)"
+step "starting stack ($BB_ENT_NAME, ports ${BB_ENT_PORT_BASE}xx, device binding required)"
 bash "$stack/up.sh"
 # shellcheck disable=SC1091
 source "$BB_ENT_STATE/env"
@@ -68,6 +73,7 @@ rm -f "$work/fixture.pdf" # from here on the plaintext must exist nowhere on dis
 step "viewer open pipeline end-to-end"
 TMPDIR="$work/tmp" BB_E2E_HELPER="$bin/bbhelper" BB_E2E_BROWSER="$bin/bbent-browser" BB_E2E_ADMIN="$BB_ENT_STATE/bin/bbent-admin" \
 BB_E2E_BOX="$box" BB_E2E_PLAIN_SHA="$plain_sha" BB_E2E_MARKER="$marker" BB_E2E_WORK="$work" \
+BB_E2E_REASONS="$here/src/reasons.ts" \
   "$tdir/debug/examples/e2e_real_helper" 2>"$work/harness-stderr.log"
 echo "== harness stderr (viewer event lines only):"; cat "$work/harness-stderr.log"
 if grep -q "$marker" "$work/harness-stderr.log"; then echo "marker in logs" >&2; exit 1; fi

@@ -4,6 +4,8 @@
 //	        OpenTDF namespace, tenant/asset/classification attributes, claim-based subject mappings
 //	bbent-admin revoke --tenant <uuid> --grant <uuid>
 //	        BLACKBOX revocation: control plane db.Lifecycle.RevokeGrant (ledgered), mTLS client "bb-ent-admin"
+//	bbent-admin device-state --tenant <uuid> --device <uuid> --state approved|suspended|revoked
+//	        device approval/revocation: db.Lifecycle.SetDeviceState (ledgered), mTLS client "bb-ent-admin"
 //
 // It authenticates as the bb-ent-admin service account (client credentials, DPoP-bound).
 // OpenTDF policy calls use a control-plane-issued admin token (requested through the gateway,
@@ -60,13 +62,15 @@ type env struct {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("usage: bbent-admin provision|revoke ...")
+		return errors.New("usage: bbent-admin provision|revoke|device-state ...")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ContinueOnError)
 	tenants := fs.String("tenants", "", "comma-separated tenant UUIDs")
 	assets := fs.String("assets", "", "comma-separated control-plane asset UUIDs")
 	grant := fs.String("grant", "", "control-plane grant UUID")
 	tenant := fs.String("tenant", "", "tenant UUID")
+	device := fs.String("device", "", "control-plane device UUID")
+	state := fs.String("state", "", "device state: approved|suspended|revoked")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		return err
 	}
@@ -84,6 +88,13 @@ func run() error {
 	defer cancel()
 	if os.Args[1] == "revoke" {
 		return revoke(ctx, *tenant, *grant)
+	}
+	if os.Args[1] == "device-state" {
+		if !profile.ValidTenant(*device) || !slices.Contains([]string{"approved", "suspended", "revoked"}, *state) {
+			return errors.New("--device must be a lowercase UUID and --state approved|suspended|revoked")
+		}
+		return controlAdmin(ctx, "/v1/admin/devices/state", map[string]string{"tenant": *tenant, "device": *device, "state": *state},
+			fmt.Sprintf("device-state tenant=%s device=%s state=%s", *tenant, *device, *state))
 	}
 	key, err := dpop.NewKey()
 	if err != nil {
@@ -334,6 +345,14 @@ func revoke(ctx context.Context, tenant, grant string) error {
 	if !profile.ValidTenant(tenant) || !profile.ValidTenant(grant) {
 		return errors.New("--tenant and --grant must be lowercase UUIDs")
 	}
+	return controlAdmin(ctx, "/v1/admin/grants/revoke", map[string]string{"tenant": tenant, "grant": grant}, fmt.Sprintf("revoke tenant=%s grant=%s", tenant, grant))
+}
+
+// controlAdmin POSTs body to a control-plane admin endpoint over mTLS (client bb-ent-admin).
+func controlAdmin(ctx context.Context, path string, body map[string]string, label string) error {
+	if !profile.ValidTenant(body["tenant"]) {
+		return errors.New("--tenant must be a lowercase UUID")
+	}
 	base := os.Getenv("BB_CONTROL_URL")
 	if err := devtls.RequireHTTPS("BB_CONTROL_URL", base); err != nil {
 		return err
@@ -342,8 +361,8 @@ func revoke(ctx context.Context, tenant, grant string) error {
 	if err != nil {
 		return err
 	}
-	b, _ := json.Marshal(map[string]string{"tenant": tenant, "grant": grant})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/admin/grants/revoke", bytes.NewReader(b))
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
@@ -355,8 +374,8 @@ func revoke(ctx context.Context, tenant, grant string) error {
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("revoke: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(out)))
 	}
-	fmt.Printf("revoke tenant=%s grant=%s -> %s\n", tenant, grant, strings.TrimSpace(string(out)))
+	fmt.Printf("%s -> %s\n", label, strings.TrimSpace(string(out)))
 	return nil
 }

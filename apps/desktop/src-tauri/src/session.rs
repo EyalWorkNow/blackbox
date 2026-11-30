@@ -202,6 +202,85 @@ impl<B: SecretBackend> SessionStore for ChunkedStore<B> {
     }
 }
 
+/// The device key: the private P-256 DPoP key that the control plane enrolls as this
+/// device. Unlike the session it has no reuse cap and survives sign-out and re-login (a
+/// new key would be a new, unapproved device). It lives ONLY in the OS keystore (one entry,
+/// a few hundred bytes); it is handed to the helper over stdin, never to the WebView.
+pub trait DeviceKeyStore: Send + Sync {
+    fn load(&self) -> Option<Zeroizing<String>>;
+    fn save(&self, jwk: &serde_json::Value) -> bool;
+    fn clear(&self);
+}
+
+/// Validates a private EC P-256 JWK and re-serialises only `crv, d, kty, x, y`.
+pub fn sanitize_device_key(v: &serde_json::Value) -> Option<Zeroizing<String>> {
+    let o = v.as_object()?;
+    const ALLOWED: [&str; 7] = ["crv", "d", "kty", "x", "y", "kid", "alg"];
+    if o.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
+        return None;
+    }
+    if o.get("kty")?.as_str()? != "EC" || o.get("crv")?.as_str()? != "P-256" {
+        return None;
+    }
+    let part = |k: &str| -> Option<&str> {
+        let s = o.get(k)?.as_str()?;
+        (40..=48).contains(&s.len()).then_some(s).filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    };
+    let (d, x, y) = (part("d")?, part("x")?, part("y")?);
+    let out = serde_json::json!({"crv": "P-256", "d": d, "kty": "EC", "x": x, "y": y});
+    serde_json::to_string(&out).ok().map(Zeroizing::new)
+}
+
+/// Device key in one credential-store entry (`device <client> <endpoint>`).
+pub struct DeviceKeyEntry<B: SecretBackend> {
+    backend: B,
+    account: String,
+}
+
+pub type KeyringDeviceKey = DeviceKeyEntry<KeyringBackend>;
+
+impl KeyringDeviceKey {
+    pub const SERVICE: &'static str = "dev.blackbox.viewer.device";
+
+    pub fn new(service: &str, auth_endpoint: &str, client_id: &str) -> Self {
+        DeviceKeyEntry::with_backend(
+            KeyringBackend {
+                service: service.to_string(),
+            },
+            &format!("{client_id} {auth_endpoint}"),
+        )
+    }
+}
+
+impl<B: SecretBackend> DeviceKeyEntry<B> {
+    pub fn with_backend(backend: B, account: &str) -> Self {
+        Self {
+            backend,
+            account: format!("device {account}"),
+        }
+    }
+}
+
+impl<B: SecretBackend> DeviceKeyStore for DeviceKeyEntry<B> {
+    fn load(&self) -> Option<Zeroizing<String>> {
+        let raw = self.backend.get(&self.account).ok()??;
+        let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        sanitize_device_key(&v)
+    }
+    fn save(&self, jwk: &serde_json::Value) -> bool {
+        match sanitize_device_key(jwk) {
+            Some(s) => self.backend.set(&self.account, s.as_bytes()).is_ok(),
+            None => false,
+        }
+    }
+    fn clear(&self) {
+        self.backend.delete(&self.account);
+    }
+}
+
 /// Validates the shape of a session object returned by the helper and re-serialises it
 /// (so only the three expected fields are ever stored).
 pub fn sanitize_session(v: &serde_json::Value) -> Option<Zeroizing<String>> {
@@ -507,5 +586,32 @@ mod tests {
         assert!(s.load().is_none(), "beyond the cap");
         assert!(b.m.lock().unwrap().is_empty(), "expired session is deleted");
         NOW.store(start, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn device_key_is_strict_and_survives_alone() {
+        let b = CredManLike::default();
+        let k = DeviceKeyEntry::with_backend(&b, "acct");
+        let good = json!({"kty":"EC","crv":"P-256","d":"d".repeat(43),"x":"x".repeat(43),"y":"y".repeat(43)});
+        assert!(k.save(&good));
+        let loaded: serde_json::Value = serde_json::from_str(&k.load().unwrap()).unwrap();
+        assert_eq!(loaded, good);
+        for bad in [
+            json!({"kty":"EC","crv":"P-256","x":"x".repeat(43),"y":"y".repeat(43)}),
+            json!({"kty":"EC","crv":"P-384","d":"d".repeat(43),"x":"x".repeat(43),"y":"y".repeat(43)}),
+            json!({"kty":"RSA","crv":"P-256","d":"d".repeat(43),"x":"x".repeat(43),"y":"y".repeat(43)}),
+            json!({"kty":"EC","crv":"P-256","d":"d".repeat(43),"x":"x".repeat(43),"y":"y".repeat(43),"extra":1}),
+            json!({"kty":"EC","crv":"P-256","d":"d/".repeat(22),"x":"x".repeat(43),"y":"y".repeat(43)}),
+            json!("x"),
+        ] {
+            assert!(sanitize_device_key(&bad).is_none(), "{bad}");
+        }
+        // The session cache and the device key are separate entries: clearing one keeps the other.
+        let s = ChunkedStore::with_backend(&b, "acct", clock);
+        assert!(s.save(&session(100)));
+        s.clear();
+        assert!(k.load().is_some());
+        k.clear();
+        assert!(k.load().is_none());
     }
 }

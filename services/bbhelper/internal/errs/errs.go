@@ -10,6 +10,12 @@ const (
 	DependencyUnavailable = "DEPENDENCY_UNAVAILABLE"
 	InvalidRequest        = "INVALID_REQUEST"
 	Internal              = "INTERNAL"
+	// Desktop product codes (DESKTOP-PRODUCT): distinct messages in the viewer.
+	AccessRevoked     = "ACCESS_REVOKED"      // the user's grant for this asset was revoked
+	DeviceNotEnrolled = "DEVICE_NOT_ENROLLED" // this device key is not registered
+	DeviceUnapproved  = "DEVICE_UNAPPROVED"   // registered, not (or no longer) approved
+	DeviceRevoked     = "DEVICE_REVOKED"      // this device was revoked (permanent)
+	Offline           = "OFFLINE"             // the access service could not be reached
 )
 
 // Message returns the fixed public text for a code.
@@ -25,6 +31,16 @@ func Message(code string) string {
 		return "This file is not a valid BLACKBOX file."
 	case DependencyUnavailable:
 		return "The access service is unavailable. Try again later."
+	case AccessRevoked:
+		return "Your access to this file was revoked."
+	case DeviceNotEnrolled:
+		return "This device is not enrolled."
+	case DeviceUnapproved:
+		return "This device is not approved."
+	case DeviceRevoked:
+		return "This device was revoked."
+	case Offline:
+		return "The access service could not be reached."
 	case InvalidRequest:
 		return "This file failed an integrity check and cannot be opened."
 	default:

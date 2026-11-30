@@ -94,6 +94,9 @@ services:
       BBKD_GATEWAY_URL: https://localhost:${BB_ENT_GW_PORT:-18100}
       BBKD_CAP_ISSUER: https://control:${BB_ENT_CAP_PORT:-18104}
       BBKD_KAS_AUDIENCE: bb-kas
+      # Key release needs an APPROVED device (the DPoP key the capability binds). Only the
+      # explicit dev-only opt-out disables it (bbkasdecide refuses to start otherwise).
+      BBKD_DEVICE_BINDING: ${BB_ENT_DEVICE_BINDING:-required}
     depends_on:
       db:
         condition: service_healthy

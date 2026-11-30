@@ -36,6 +36,33 @@ type fake struct {
 	calls   int
 	revoked int
 	who     string // subject the last decision was asked about
+	device  string // device state; "" = approved
+	jkt     string // key the last device check was asked about
+	reason  string // DenyReason answer; "" = ACCESS_DENIED
+	enrolls [][]byte
+	devSet  string
+}
+
+func (f *fake) DenyReason(context.Context, string, string, string, string) string {
+	if f.reason == "" {
+		return "ACCESS_DENIED"
+	}
+	return f.reason
+}
+func (f *fake) Device(_ context.Context, _, _, _, jkt string) (string, error) {
+	f.jkt = jkt
+	if f.device == "" {
+		return db.DeviceApproved, nil
+	}
+	return f.device, nil
+}
+func (f *fake) Enroll(_ context.Context, _, _, _ string, pub []byte) (string, string, error) {
+	f.enrolls = append(f.enrolls, pub)
+	return "d4d4d4d4-0000-4000-8000-00000000000d", "pending", nil
+}
+func (f *fake) SetDevice(_ context.Context, _, _, state string) (string, error) {
+	f.devSet = state
+	return "change", nil
 }
 
 func (f *fake) Allowed(_ context.Context, _, sub, _, _, _ string) (bool, error) {
@@ -237,5 +264,107 @@ func TestNoSubjectCreationOutsideBootstrap(t *testing.T) {
 	}
 	if strings.Contains(string(b), "resolve_subject(") {
 		t.Error("main.go calls bb.resolve_subject")
+	}
+}
+
+func TestDeviceBinding(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	e := newEnv(t)
+	gw, adm := []string{GatewayClient}, []string{AdminClient}
+
+	for _, c := range []struct {
+		state, want string
+		code        int
+	}{
+		{db.DeviceApproved, "access_token", 200},
+		{db.DeviceUnknown, "DEVICE_NOT_ENROLLED", 403},
+		{db.DevicePending, "DEVICE_UNAPPROVED", 403},
+		{db.DeviceSuspended, "DEVICE_UNAPPROVED", 403},
+		{db.DeviceRevoked, "DEVICE_REVOKED", 403},
+	} {
+		f := &fake{allow: true, device: c.state}
+		code, body := run(Handler(f, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, e.capBody("alice")))
+		if code != c.code || !strings.Contains(body, c.want) || f.jkt != thumb(e.uK) {
+			t.Errorf("device %s: %d %s (asked about %q)", c.state, code, body, f.jkt)
+		}
+	}
+	// Dev-only opt-out mints without consulting devices.
+	f := &fake{allow: true, device: db.DeviceRevoked}
+	if code, _ := run(HandlerWith(f, e.ca, idp, log, Options{DeviceBindingDisabled: true}), req("/v1/kas/capability", GatewayClient, gw, e.capBody("alice"))); code != 200 || f.jkt != "" {
+		t.Errorf("binding disabled: %d jkt=%q", code, f.jkt)
+	}
+	// Denial reasons for the user's message.
+	if code, body := run(Handler(&fake{reason: "ACCESS_REVOKED"}, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, e.capBody("alice"))); code != 403 || !strings.Contains(body, "ACCESS_REVOKED") {
+		t.Errorf("revoked grant: %d %s", code, body)
+	}
+
+	// Recheck: a device revoked inside the capability lifetime denies.
+	f = &fake{allow: true}
+	_, body := run(Handler(f, e.ca, idp, log), req("/v1/kas/capability", GatewayClient, gw, e.capBody("alice")))
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.Unmarshal([]byte(body), &out)
+	rc, _ := json.Marshal(map[string]string{"capability": out.AccessToken})
+	f.device = db.DeviceRevoked
+	if code, body := run(Handler(f, e.ca, idp, log), req("/v1/kas/recheck", GatewayClient, gw, string(rc))); code != 200 || body != `{"allow":false}` || f.jkt != thumb(e.uK) {
+		t.Errorf("recheck after device revocation: %d %s jkt=%q", code, body, f.jkt)
+	}
+
+	// Enrollment: only the proof key, public only, gateway identity only.
+	pub, _ := jwk.PublicKeyOf(e.uK)
+	pubRaw, _ := json.Marshal(pub)
+	enroll := func(jwkRaw []byte) string {
+		at := e.userToken("alice")
+		b, _ := json.Marshal(map[string]any{"access_token": at, "dpop": e.proof(gwURL+kascap.DeviceEnrollPath+"/"+tA, at), "tenant": tA, "public_jwk": json.RawMessage(jwkRaw)})
+		return string(b)
+	}
+	f = &fake{}
+	code, body := run(Handler(f, e.ca, idp, log), req("/v1/devices/enroll", GatewayClient, gw, enroll(pubRaw)))
+	if code != 200 || !strings.Contains(body, `"state":"pending"`) || len(f.enrolls) != 1 || db.KeyThumbprint(f.enrolls[0]) != thumb(e.uK) {
+		t.Fatalf("enroll: %d %s", code, body)
+	}
+	other, _ := jwk.PublicKeyOf(key())
+	otherRaw, _ := json.Marshal(other)
+	privRaw, _ := json.Marshal(e.uK)
+	for name, r := range map[string]*http.Request{
+		"another key":  req("/v1/devices/enroll", GatewayClient, gw, enroll(otherRaw)),
+		"private key":  req("/v1/devices/enroll", GatewayClient, gw, enroll(privRaw)),
+		"admin cert":   req("/v1/devices/enroll", AdminClient, adm, enroll(pubRaw)),
+		"no cert":      req("/v1/devices/enroll", "", nil, enroll(pubRaw)),
+		"not json key": req("/v1/devices/enroll", GatewayClient, gw, enroll([]byte(`"x"`))),
+	} {
+		f.enrolls = nil
+		if code, body := run(Handler(f, e.ca, idp, log), r); code == 200 || len(f.enrolls) != 0 {
+			t.Errorf("enroll with %s: %d %s", name, code, body)
+		}
+	}
+
+	// Admin state change: admin identity, known states only.
+	f = &fake{}
+	h := Handler(f, e.ca, idp, log)
+	body2 := `{"tenant":"` + tA + `","device":"` + aA + `","state":"revoked"}`
+	if code, _ := run(h, req("/v1/admin/devices/state", GatewayClient, gw, body2)); code != 403 || f.devSet != "" {
+		t.Errorf("gateway cert on device state: %d", code)
+	}
+	if code, _ := run(h, req("/v1/admin/devices/state", AdminClient, adm, strings.Replace(body2, "revoked", "pending", 1))); code != 400 {
+		t.Errorf("state pending accepted: %d", code)
+	}
+	if code, _ := run(h, req("/v1/admin/devices/state", AdminClient, adm, body2)); code != 200 || f.devSet != "revoked" {
+		t.Errorf("admin device revoke: %d %q", code, f.devSet)
+	}
+}
+
+func TestDeviceBindingConfig(t *testing.T) {
+	if o, err := deviceBinding("required"); err != nil || o.DeviceBindingDisabled {
+		t.Error("required")
+	}
+	if o, err := deviceBinding("disabled-dev-only"); err != nil || !o.DeviceBindingDisabled {
+		t.Error("disabled-dev-only")
+	}
+	for _, v := range []string{"", "off", "false", "disabled", "REQUIRED"} {
+		if _, err := deviceBinding(v); err == nil {
+			t.Errorf("%q accepted", v)
+		}
 	}
 }

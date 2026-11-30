@@ -13,10 +13,14 @@
 //!
 //! Prints one PASS/FAIL line per check; exits 1 on the first failure.
 
+use blackbox_viewer_lib::helper::Enrollment;
 use blackbox_viewer_lib::helper::{HelperConfig, Outcome};
 use blackbox_viewer_lib::open_pipeline;
-use blackbox_viewer_lib::session::{KeyringStore, LoginPolicy, SessionStore};
+use blackbox_viewer_lib::session::{
+    DeviceKeyStore, KeyringDeviceKey, KeyringStore, LoginPolicy, SessionStore,
+};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -69,6 +73,7 @@ fn scan(dir: &Path, needles: &[Vec<u8>], hits: &mut Vec<PathBuf>, files: &mut u6
 struct User {
     name: &'static str,
     store: Arc<KeyringStore>,
+    device: Arc<KeyringDeviceKey>,
     logins: Arc<AtomicU32>,
     cfg: HelperConfig,
 }
@@ -78,8 +83,14 @@ fn user(name: &'static str, password: String, service: &str) -> User {
     let client = env("BB_CLIENT_ID");
     let browser = env("BB_E2E_BROWSER");
     let store = Arc::new(KeyringStore::new(service, &ep, &format!("{client}/{name}")));
+    let device = Arc::new(KeyringDeviceKey::new(
+        &format!("{service}.device"),
+        &ep,
+        &format!("{client}/{name}"),
+    ));
     let client = client.clone();
     store.clear();
+    device.clear();
     let logins = Arc::new(AtomicU32::new(0));
     let l = logins.clone();
     let opener = Arc::new(move |u: &str| {
@@ -95,6 +106,7 @@ fn user(name: &'static str, password: String, service: &str) -> User {
     let cfg = HelperConfig {
         timeout: Duration::from_secs(120),
         session: Some(store.clone()),
+        device: Some(device.clone()),
         login: Some(LoginPolicy {
             auth_endpoint: ep,
             client_id: client,
@@ -105,6 +117,7 @@ fn user(name: &'static str, password: String, service: &str) -> User {
     User {
         name,
         store,
+        device,
         logins,
         cfg,
     }
@@ -147,13 +160,66 @@ fn open_watched(
 
 fn describe(o: &Outcome) -> String {
     match o {
-        Outcome::Allow { mime, content } => format!(
+        Outcome::Allow { mime, content, .. } => format!(
             "allow mime={mime} bytes={} sha256={}",
             content.len(),
             hex(&Sha256::digest(content))
         ),
         Outcome::Deny { reason_code } => format!("deny reason={reason_code}"),
     }
+}
+
+/// Runs bbent-admin (mTLS admin client of the control plane) and returns its stdout.
+fn admin(args: &[&str]) -> String {
+    let out = Command::new(env("BB_E2E_ADMIN"))
+        .args(args)
+        .output()
+        .expect("bbent-admin");
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    println!("    bbent-admin: {txt}");
+    txt
+}
+
+fn enroll(u: &User, file: &Path) -> (String, String) {
+    match blackbox_viewer_lib::helper::enroll_with_helper(&u.cfg, file) {
+        Enrollment::Enrolled {
+            state, device_id, ..
+        } => {
+            println!("    enroll: state={state} device_id={device_id}");
+            (state, device_id)
+        }
+        Enrollment::Deny { reason_code } => {
+            println!("    enroll: deny {reason_code}");
+            (format!("deny {reason_code}"), String::new())
+        }
+    }
+}
+
+fn denied(o: &Outcome, code: &str) -> bool {
+    matches!(o, Outcome::Deny { reason_code } if reason_code == code)
+}
+
+fn docker(args: &[&str]) -> bool {
+    Command::new("docker")
+        .args(args)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Waits until the gateway answers its health check through TLS (dev CA only).
+fn wait_gateway() -> bool {
+    for _ in 0..120 {
+        let ok = Command::new("curl")
+            .args(["-sf", "--cacert", &env("BB_CA_FILE"), "-o", "/dev/null"])
+            .arg(format!("{}/healthz", env("BB_PLATFORM_URL")))
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    false
 }
 
 fn main() {
@@ -173,109 +239,285 @@ fn main() {
     let mut temp_hits = Vec::new();
     let mut scans = 0;
 
-    println!("\n=== E2E-1: alice opens (no cached session -> browser login, PKCE)");
-    let (o, h, n) = open_watched(&alice, &file, &temp, &marker);
-    temp_hits.extend(h);
-    scans += n;
-    println!("    outcome: {}", describe(&o));
+    let tenant = env("BB_TENANT_A");
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut observe = |o: &Outcome| {
+        if let Outcome::Deny { reason_code } = o {
+            seen.insert(reason_code.clone());
+        }
+    };
+    let run = |u: &User, temp_hits: &mut Vec<PathBuf>, scans: &mut u64| {
+        let (o, h, n) = open_watched(u, &file, &temp, &marker);
+        temp_hits.extend(h);
+        *scans += n;
+        println!("    outcome: {}", describe(&o));
+        o
+    };
+
+    println!(
+        "\n=== E2E-1: alice opens on a new device (browser login, PKCE) -> device not enrolled"
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    observe(&o);
     check(
         "1",
-        matches!(&o, Outcome::Allow { content, .. } if hex(&Sha256::digest(content)) == want_sha),
-        "allow, plaintext sha256 equals the original",
+        denied(&o, "DEVICE_NOT_ENROLLED"),
+        "deny DEVICE_NOT_ENROLLED (control plane: no device for this DPoP key)",
     );
     check(
         "1",
         alice.logins.load(Ordering::SeqCst) == 1,
-        &format!(
-            "system-browser opener called {} time(s) with a policy-checked URL",
-            alice.logins.load(Ordering::SeqCst)
-        ),
+        "one system-browser login with a policy-checked URL",
     );
-    let sess = alice.store.load();
     check(
         "1",
-        sess.is_some(),
+        alice.store.load().is_some(),
         &format!("session stored in the OS keystore (service {service})"),
     );
-    let sess = sess.unwrap();
+    let dkey = alice.device.load();
+    check(
+        "1",
+        dkey.is_some(),
+        "device key stored in the OS keystore (separate entry)",
+    );
+    let dkey_d = serde_json::from_str::<serde_json::Value>(&dkey.unwrap()).unwrap()["d"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sess = alice.store.load().unwrap();
     let v: serde_json::Value = serde_json::from_str(&sess).unwrap();
     let token = v["access_token"].as_str().unwrap().to_string();
     let dpop_d = v["dpop_jwk"]["d"].as_str().unwrap().to_string();
+    check(
+        "1",
+        dpop_d == dkey_d,
+        "the session's DPoP key IS the device key",
+    );
     println!(
         "    session: access token sha256 prefix {} (value not printed)",
         &hex(&Sha256::digest(token.as_bytes()))[..12]
     );
 
-    println!("\n=== E2E-2: alice opens again (cached session from the keystore, no browser)");
-    let (o, h, n) = open_watched(&alice, &file, &temp, &marker);
-    temp_hits.extend(h);
-    scans += n;
-    println!("    outcome: {}", describe(&o));
-    check("2", matches!(o, Outcome::Allow { .. }), "allow");
+    println!("\n=== E2E-2: alice enrolls this device (registers the DPoP public key) -> pending");
+    let (st, alice_dev) = enroll(&alice, &file);
+    check(
+        "2",
+        st == "pending" && alice_dev.len() == 36,
+        "device registered as pending",
+    );
     check(
         "2",
         alice.logins.load(Ordering::SeqCst) == 1,
-        "no second browser login",
+        "enrollment reused the cached session (no 2nd login)",
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    observe(&o);
+    check(
+        "2",
+        denied(&o, "DEVICE_UNAPPROVED"),
+        "open with a pending device: deny DEVICE_UNAPPROVED",
     );
 
-    println!("\n=== E2E-3: bob (authenticated, no grant) opens -> KAS decision denies");
-    let (o, h, n) = open_watched(&bob, &file, &temp, &marker);
-    temp_hits.extend(h);
-    scans += n;
-    println!("    outcome: {}", describe(&o));
+    println!("\n=== E2E-3: administrator approves the device (ledgered) -> alice opens");
     check(
         "3",
-        o == Outcome::Deny {
-            reason_code: "ACCESS_DENIED".into(),
-        },
-        "deny ACCESS_DENIED",
+        admin(&[
+            "device-state",
+            "--tenant",
+            &tenant,
+            "--device",
+            &alice_dev,
+            "--state",
+            "approved",
+        ])
+        .contains(r#""result":"change""#),
+        "approval recorded",
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    check(
+        "3",
+        matches!(&o, Outcome::Allow { content, .. } if hex(&Sha256::digest(content)) == want_sha),
+        "allow, plaintext sha256 equals the original",
+    );
+    if let Outcome::Allow { label, .. } = &o {
+        println!(
+            "    watermark label: user={} device={}",
+            label.user, label.device
+        );
+        check(
+            "3",
+            label.user == "alice" && label.device.len() == 16,
+            "watermark label: signed-in user + device key id",
+        );
+    }
+    check(
+        "3",
+        alice.logins.load(Ordering::SeqCst) == 1,
+        "no second browser login (session reused)",
+    );
+
+    println!("\n=== E2E-4: bob (approved device, no grant) -> no access");
+    let o = run(&bob, &mut temp_hits, &mut scans);
+    observe(&o);
+    check(
+        "4",
+        denied(&o, "DEVICE_NOT_ENROLLED"),
+        "bob's new device: DEVICE_NOT_ENROLLED",
+    );
+    let (st, bob_dev) = enroll(&bob, &file);
+    check("4", st == "pending", "bob's device pending");
+    admin(&[
+        "device-state",
+        "--tenant",
+        &tenant,
+        "--device",
+        &bob_dev,
+        "--state",
+        "approved",
+    ]);
+    let o = run(&bob, &mut temp_hits, &mut scans);
+    observe(&o);
+    check(
+        "4",
+        denied(&o, "ACCESS_DENIED"),
+        "deny ACCESS_DENIED (no grant; decided by the server)",
     );
     check(
-        "3",
+        "4",
         bob.logins.load(Ordering::SeqCst) == 1,
-        "bob logged in (authn ok); denial came from the server",
+        "bob logged in once (authn ok)",
     );
 
-    println!("\n=== E2E-4: revoke alice's grant (control plane, revocation ledger)");
-    let out = Command::new(env("BB_E2E_ADMIN"))
-        .args([
+    println!("\n=== E2E-5: network disconnection: gateway stopped -> fail closed OFFLINE");
+    let gw = format!("{}-gateway", env("BB_ENT_NAME"));
+    check(
+        "5",
+        docker(&["stop", "-t", "2", &gw]),
+        &format!("docker stop {gw}"),
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    observe(&o);
+    check(
+        "5",
+        denied(&o, "OFFLINE"),
+        "deny OFFLINE (no plaintext, nothing cached for offline use)",
+    );
+    check(
+        "5",
+        docker(&["start", &gw]) && wait_gateway(),
+        "gateway restarted and healthy",
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    check(
+        "5",
+        matches!(o, Outcome::Allow { .. }),
+        "allow again once online",
+    );
+
+    println!("\n=== E2E-6: administrator revokes alice's DEVICE (grant untouched) -> denied");
+    check(
+        "6",
+        admin(&[
+            "device-state",
+            "--tenant",
+            &tenant,
+            "--device",
+            &alice_dev,
+            "--state",
+            "revoked",
+        ])
+        .contains(r#""result":"change""#),
+        "device revocation recorded",
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    observe(&o);
+    check(
+        "6",
+        denied(&o, "DEVICE_REVOKED"),
+        "deny DEVICE_REVOKED although the grant still allows",
+    );
+    check(
+        "6",
+        alice.logins.load(Ordering::SeqCst) == 1,
+        "client-side session was reused; the denial is the server's",
+    );
+    let (st, _) = enroll(&alice, &file);
+    check(
+        "6",
+        st == "revoked",
+        "re-enrolling the revoked key does not reset it (still revoked)",
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    check("6", denied(&o, "DEVICE_REVOKED"), "still DEVICE_REVOKED");
+
+    println!("\n=== E2E-7: alice on a NEW device key (re-enrolled + approved), then grant revoked");
+    alice.device.clear();
+    alice.store.clear();
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    check(
+        "7",
+        denied(&o, "DEVICE_NOT_ENROLLED"),
+        "new key: DEVICE_NOT_ENROLLED",
+    );
+    let (_, alice_dev2) = enroll(&alice, &file);
+    check(
+        "7",
+        !alice_dev2.is_empty() && alice_dev2 != alice_dev,
+        "second device registered",
+    );
+    admin(&[
+        "device-state",
+        "--tenant",
+        &tenant,
+        "--device",
+        &alice_dev2,
+        "--state",
+        "approved",
+    ]);
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    check(
+        "7",
+        matches!(o, Outcome::Allow { .. }),
+        "allow on the approved second device",
+    );
+    check(
+        "7",
+        admin(&[
             "revoke",
             "--tenant",
-            &env("BB_TENANT_A"),
+            &tenant,
             "--grant",
             &env("BB_GRANT_ALICE_A"),
         ])
-        .output()
-        .expect("bbent-admin");
-    let txt = String::from_utf8_lossy(&out.stdout);
-    println!("    bbent-admin: {}", txt.trim());
+        .contains(r#""result":"change""#),
+        "grant revocation recorded",
+    );
+    let o = run(&alice, &mut temp_hits, &mut scans);
+    observe(&o);
     check(
-        "4",
-        txt.contains(r#""result":"change""#),
-        "revocation recorded",
+        "7",
+        denied(&o, "ACCESS_REVOKED"),
+        "deny ACCESS_REVOKED with a reused session on an approved device",
     );
 
-    println!("\n=== E2E-5: alice opens after revocation, still holding a valid cached session");
-    let (o, h, n) = open_watched(&alice, &file, &temp, &marker);
-    temp_hits.extend(h);
-    scans += n;
-    println!("    outcome: {}", describe(&o));
+    println!("\n=== E2E-8: every denial seen has its own denial-screen copy (src/reasons.ts)");
+    let reasons = std::fs::read_to_string(env("BB_E2E_REASONS")).expect("reasons.ts");
+    for code in &seen {
+        check(
+            "8",
+            reasons.contains(&format!("  {code}: {{")),
+            &format!("{code} has a title + message"),
+        );
+    }
     check(
-        "5",
-        o == Outcome::Deny {
-            reason_code: "ACCESS_DENIED".into(),
-        },
-        "deny ACCESS_DENIED",
-    );
-    check(
-        "5",
-        alice.logins.load(Ordering::SeqCst) == 1,
-        "client-side session was reused; the denial is the server's KAS decision",
+        "8",
+        seen.len() >= 6,
+        &format!("distinct denial states exercised: {seen:?}"),
     );
 
-    println!("\n=== E2E-6: leakage checks");
+    println!("\n=== E2E-9: leakage checks");
     check(
-        "6a",
+        "9a",
         temp_hits.is_empty(),
         &format!(
             "plaintext marker never appeared under {} during any open ({scans} full scans while helper ran); hits={temp_hits:?}",
@@ -289,24 +531,29 @@ fn main() {
         token.as_bytes().to_vec(),
         dpop_d.as_bytes().to_vec(),
     ];
+    // (dpop_d is the first device key's private part.)
     scan(&work, &needles, &mut hits, &mut files);
     // The work dir holds the original plaintext fixture by design; exclude it.
     hits.retain(|p| !p.ends_with("fixture.pdf"));
     check(
-        "6b",
+        "9b",
         hits.is_empty(),
         &format!(
-            "no plaintext, access token or DPoP private key in any file of the run dir incl. audit logs ({files} files); hits={hits:?}"
+            "no plaintext, access token or DPoP/device private key in any file of the run dir incl. audit logs ({files} files); hits={hits:?}"
         ),
     );
 
-    println!("\n=== E2E-7: cleanup (keystore entries removed)");
-    alice.store.clear();
-    bob.store.clear();
+    println!("\n=== E2E-10: cleanup (keystore entries removed)");
+    for u in [&alice, &bob] {
+        u.store.clear();
+        u.device.clear();
+    }
     check(
-        "7",
-        alice.store.load().is_none() && bob.store.load().is_none(),
-        "keystore entries deleted",
+        "10",
+        [&alice, &bob]
+            .iter()
+            .all(|u| u.store.load().is_none() && u.device.load().is_none()),
+        "session and device-key keystore entries deleted",
     );
     println!("\nE2E PASSED ({}, {})", alice.name, bob.name);
 }
