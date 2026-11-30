@@ -525,6 +525,16 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	if pool.CheckSupervisorRole(ctx, e.supPools[0], "audit") == nil || pool.CheckSupervisorRole(ctx, e.supPools[1], "kill") == nil {
 		t.Error("a role passed the check for the other function")
 	}
+	// a kill role that ALSO got one broader function (here unkill) is refused
+	if _, err := e.owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION sup.unkill(uuid, text) TO `+e.supRoles[supervisor.RoleTenantKill]); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.CheckSupervisorRole(ctx, e.supPools[0], "kill"); err == nil || !strings.Contains(err.Error(), "sup.unkill") {
+		t.Errorf("kill role with unkill passed the startup check: %v", err)
+	}
+	if _, err := e.owner.Exec(ctx, `REVOKE EXECUTE ON FUNCTION sup.unkill(uuid, text) FROM `+e.supRoles[supervisor.RoleTenantKill]); err != nil {
+		t.Fatal(err)
+	}
 	if pool.CheckSupervisorRole(ctx, e.owner, "kill") == nil {
 		t.Error("the schema owner passed the startup check")
 	}

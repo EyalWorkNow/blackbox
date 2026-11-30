@@ -11,7 +11,23 @@ cd "$(dirname "$0")"
 . ./env.sh
 c=${1:-"$BB_POOL_PREFIX-kc"} web=${2:-}
 set -a; . secrets/kc.env; . secrets/users.env; set +a
-kc() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"; }
+login() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh config credentials --server http://127.0.0.1:8080 --realm master \
+  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null; }
+# On a loaded host the admin CLI token can expire between calls: log in again
+# and retry once on HTTP 401 (stdin is buffered so a piped body can be resent).
+kc() {
+  local in="" out rc a
+  for a in "$@"; do [ "$a" = "-" ] && in=$(cat); done # only "-f -" reads a body
+  out=$(printf '%s' "$in" | docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@" 2>&1) && { printf '%s\n' "$out"; return 0; }
+  rc=$?
+  if printf '%s' "$out" | grep -q 'HTTP 401'; then
+    login
+    printf '%s' "$in" | docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"
+    return
+  fi
+  printf '%s\n' "$out" >&2
+  return $rc
+}
 kc config credentials --server http://127.0.0.1:8080 --realm master \
   --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null
 # The admin CLI token lives 60 s by default: too short for this script on a loaded
