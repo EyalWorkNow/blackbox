@@ -166,6 +166,19 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res, _ := put("globex-admin", path, good); res.StatusCode != 404 {
 			t.Fatalf("foreign PUT: %d", res.StatusCode)
 		}
+		// another admin of the SAME tenant cannot use this admin's reservation
+		e.addMember(t, acme, "outsider", "admin")
+		req0, _ := http.NewRequest("PUT", e.srv.URL+path, bytes.NewReader(good))
+		req0.Header.Set("Authorization", "Bearer "+e.token(t, "outsider+mfa"))
+		req0.Header.Set("Content-Type", "application/vnd.blackbox+tdf")
+		res0, err0 := http.DefaultClient.Do(req0)
+		if err0 != nil {
+			t.Fatal(err0)
+		}
+		res0.Body.Close()
+		if res0.StatusCode != 404 {
+			t.Fatalf("other admin's PUT: %d", res0.StatusCode)
+		}
 		pwd := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}})
 		req, _ := http.NewRequest("PUT", e.srv.URL+path, bytes.NewReader(good))
 		req.Header.Set("Authorization", "Bearer "+pwd)

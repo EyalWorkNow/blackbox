@@ -31,6 +31,8 @@ function routes(role: string, lifecycle = "active"): (url: string, method: strin
     if (url.startsWith("/v1/datasets/")) return { items: [{ id: "f", dataset_id: "d", parent_id: null, name: "Fin", asset_count: 1 }] };
     if (url.startsWith("/v1/assets?")) return { items: [asset("active")], total: 1 };
     if (url === `/v1/assets/${ASSET}/grants`) return method === "POST" ? {} : { items: [{ id: "g", asset_id: ASSET, membership_id: M2, actions: ["metadata"], expires_at: null, revoked_at: null }] };
+    if (url === `/v1/assets/${ASSET}/versions`) return { items: [{ seq: 1, size_bytes: 2048, sha256: "a".repeat(64), state: "available", uploaded_at: "2026-11-30T00:00:00Z" }] };
+    if (url.endsWith("/versions/latest/content")) return "ciphertext";
     if (url.startsWith(`/v1/assets/${ASSET}`)) return asset(lifecycle);
     if (url === "/v1/members") return { items: [{ membership_id: ME_ID, role, display_name: "Me", status: "active" }, { membership_id: M2, role: "member", display_name: "Ann", status: "active" }] };
     if (url.startsWith("/v1/members/")) return {};

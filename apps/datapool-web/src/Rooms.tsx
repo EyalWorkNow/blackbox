@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, type Invitation, type Membership, type Room } from "./api";
+import { downloadBlob } from "./Documents";
 import { ConfirmButton, Empty, ErrorBox, Field, fmtDate, Loading, NotAvailable, Notice, Section, useAction, useLoad } from "./ui";
 
 const isAdmin = (m: Membership) => m.role === "owner" || m.role === "admin";
@@ -389,13 +390,14 @@ function GuestRoom({ id }: { id: string }) {
                         .filter((d) => d.folder_id === f.id)
                         .map((d) => (
                           <li key={d.asset_id}>
-                            <span className="docname">{d.name}</span> <span className="muted">{d.content_type}</span> <span className="badge">{d.classification}</span>
+                            <span className="docname">{d.name}</span> <span className="muted">{d.content_type}</span> <span className="badge">{d.classification}</span>{" "}
+                            <GuestDownload assetId={d.asset_id} />
                           </li>
                         ))}
                     </ul>
                   </div>
                 ))}
-            <NotAvailable what="Opening documents" why="Secure viewing (ROOM-03) is not built; you can see which documents the room holds." />
+            <p className="muted">Protected files open only in the BLACKBOX Desktop app on an approved device. A download works only for documents the company has shared with you individually.</p>
           </Section>
           <QandA roomId={id} admin={false} />
         </>
@@ -472,5 +474,28 @@ function QandA({ roomId, admin }: { roomId: string; admin: boolean }) {
       <ErrorBox error={act.error} />
       {act.notice && <Notice text={act.notice} />}
     </Section>
+  );
+}
+
+function GuestDownload({ assetId }: { assetId: string }) {
+  const act = useAction();
+  return (
+    <>
+      <button
+        type="button"
+        disabled={act.busy}
+        onClick={async () => {
+          const b = await act.run(() => api.protectedFile(assetId));
+          if (b) downloadBlob(`${assetId}.blackbox`, b);
+        }}
+      >
+        Download protected file
+      </button>
+      {act.error && (
+        <span role="alert" className="error small">
+          {act.error.code === "NOT_FOUND" ? "This document's file has not been shared with you, or it is not uploaded yet." : act.error.message}
+        </span>
+      )}
+    </>
   );
 }

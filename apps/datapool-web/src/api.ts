@@ -89,7 +89,7 @@ export function currentTenant() {
   return tenant;
 }
 
-type Opts = { method?: string; body?: unknown; raw?: boolean; signal?: AbortSignal };
+type Opts = { method?: string; body?: unknown; raw?: boolean; blob?: boolean; signal?: AbortSignal };
 
 export async function call<T>(path: string, opts: Opts = {}, retried = false): Promise<T> {
   const method = opts.method ?? (opts.body !== undefined ? "POST" : "GET");
@@ -129,6 +129,7 @@ export async function call<T>(path: string, opts: Opts = {}, retried = false): P
     }
     throw new ApiError(code, r.status, corr);
   }
+  if (opts.blob) return (await r.blob()) as T;
   if (opts.raw) return (await r.text()) as T;
   return (await r.json()) as T;
 }
@@ -150,6 +151,8 @@ export type SecurityOverview = {
   rollback_anchor: string;
 };
 export type AgentAudit = { entries: number; verified: boolean; head: { seq: number; hash: string } | null; error: string | null; recent: { seq: number; kind: string; subject: string; at: string }[] };
+
+export type AssetVersion = { seq: number; size_bytes: number; sha256: string; state: "awaiting_upload" | "available" | "rejected"; uploaded_at: string | null };
 
 export const api = {
   me: () => call<Me>("/v1/me"),
@@ -200,6 +203,8 @@ export const api = {
   policies: () => call<{ items: { id: string; name: string; version: number }[] }>("/v1/policies"),
   kill: (subject: string) => call<{ killed: boolean }>("/v1/security/kill", { body: subject ? { subject } : {} }),
   agentAudit: () => call<AgentAudit>("/v1/security/agent-audit"),
+  versions: (id: string) => call<{ items: AssetVersion[] }>(`/v1/assets/${id}/versions`),
+  protectedFile: (id: string) => call<Blob>(`/v1/assets/${id}/versions/latest/content`, { blob: true }),
   audit: (limit = 200) => call<{ items: AuditEvent[] }>(`/v1/audit/events?limit=${limit}`),
   auditExport: (format: "csv" | "json") => call<string>(`/v1/audit/events?format=${format}&limit=5000`, { raw: true }),
 };

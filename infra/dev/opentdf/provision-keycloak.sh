@@ -42,6 +42,9 @@ api() { # method path [json]
 ok() { case "$1" in 2*|409) ;; *) echo "keycloak admin call failed: HTTP $1 ($2)" >&2; exit 1;; esac; }
 
 aud_mapper='{"name":"bb-gateway-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.custom.audience":"bb-gateway","access.token.claim":"true","id.token.claim":"false"}}'
+# The desktop also calls the control API's Data Pool routes (protected upload/download),
+# whose verifier requires aud to contain bb-control.
+aud_control='{"name":"bb-control-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.custom.audience":"bb-control","access.token.claim":"true","id.token.claim":"false"}}'
 
 realm() {
   local j; j=$(jq -nc --arg r "$1" '{realm:$r,enabled:true,accessTokenLifespan:300,bruteForceProtected:false}')
@@ -62,7 +65,7 @@ ok "$(api POST /realms/blackbox/roles '{"name":"opentdf-standard"}')" role
 ok "$(api POST /realms/blackbox/roles '{"name":"bb-grant-admin"}')" role
 client blackbox '{"clientId":"bb-control","enabled":true,"publicClient":false,"bearerOnly":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"secret":"'"$BB_CONTROL_SECRET"'"}'
 client blackbox '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://localhost:18300/*"],"attributes":{"pkce.code.challenge.method":"S256"}}'
-client blackbox '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
+client blackbox '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"','"$aud_control"']}'
 CLI='"enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/callback"]'
 client blackbox '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
 client blackbox '{"clientId":"bb-dev-short",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true","access.token.lifespan":"10"},"protocolMappers":['"$aud_mapper"']}'
