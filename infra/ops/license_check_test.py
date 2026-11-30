@@ -1,5 +1,6 @@
 """Tests for license-check.py (run: python3 -I infra/ops/license_check_test.py)."""
 import importlib.util, os, sys, unittest
+sys.dont_write_bytecode = True
 
 spec = importlib.util.spec_from_file_location("lc", os.path.join(os.path.dirname(os.path.abspath(__file__)), "license-check.py"))
 lc = importlib.util.module_from_spec(spec)
