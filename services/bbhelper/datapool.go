@@ -29,6 +29,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -53,7 +54,19 @@ const (
 	TDFContentType = "application/vnd.blackbox+tdf"
 	// errStepUp marks a 401 that demands a fresher/stronger authentication (RFC 9470).
 	codeStepUp = "STEP_UP_REQUIRED"
+	// codeConflict: the server refused the PUT as a conflict (409).
+	codeConflict = "CONFLICT"
+	// codeUnconfirmed: a retried PUT was refused and the version list does not show our
+	// upload as available; the user must check before uploading again (never automatic).
+	codeUnconfirmed = "UPLOAD_UNCONFIRMED"
+	// transferWindow bounds one upload/download overall (the server's transfer window);
+	// transferIdle aborts a transfer that makes no progress for this long.
+	transferWindow = 15 * time.Minute
+	transferIdle   = 60 * time.Second
 )
+
+// transferIdleFor is the idle timeout (a variable for tests).
+var transferIdleFor = func() time.Duration { return transferIdle }
 
 // apiClient talks to the control API as one user.
 type apiClient struct {
@@ -89,6 +102,9 @@ func (a *apiClient) do(ctx context.Context, method, target, tenant string, body 
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
+		if t, ok := ctx.Value(progressKey{}).(func(bool)); ok {
+			rd = &progressReader{r: rd, touch: t, left: int64(len(body))}
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
@@ -135,6 +151,8 @@ func httpCode(resp *http.Response) string {
 		return errs.AuthRequired
 	case resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusNotFound:
 		return errs.AccessDenied
+	case resp.StatusCode == http.StatusConflict:
+		return codeConflict
 	case resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return errs.UnsupportedFormat
 	default:
@@ -150,6 +168,14 @@ var (
 
 // pkceLogin is idp.PKCELogin (tests substitute it: no browser).
 var pkceLogin = idp.PKCELogin
+
+func knownRole(r string) bool {
+	switch r {
+	case "owner", "admin", "member", "auditor", "guest":
+		return true
+	}
+	return false
+}
 
 // session plumbing shared by the Data Pool commands (same contract as open/enroll).
 type userSession struct {
@@ -218,7 +244,13 @@ func (u *userSession) retry(ctx context.Context, call func() string) string {
 }
 
 func (u *userSession) client(base string) *apiClient {
-	return &apiClient{base: base, key: u.key, tok: u.tok, hc: &http.Client{Timeout: 60 * time.Second}}
+	return &apiClient{base: base, key: u.key, tok: u.tok, hc: noRedirectClient(60 * time.Second)}
+}
+
+// noRedirectClient never follows redirects: a 3xx is answered as is (and refused by the
+// caller), so a DPoP-bound token or a ciphertext is never re-sent to another URL.
+func noRedirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 type catalogTenant struct {
@@ -226,12 +258,16 @@ type catalogTenant struct {
 	TenantSlug string         `json:"tenant_slug"`
 	Role       string         `json:"role"`
 	Assets     []catalogAsset `json:"assets"`
+	// Notice: the documents of this company could not be listed (a contract code); the
+	// other companies are listed regardless.
+	Notice string `json:"notice,omitempty"`
 }
 
 type catalogAsset struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
 	Classification string `json:"classification"`
+	CanOpen        *bool  `json:"can_open,omitempty"` // passed through when the server sends it
 }
 
 type dpResult struct {
@@ -257,9 +293,12 @@ type apiAsset struct {
 	Name           string `json:"name"`
 	Classification string `json:"classification"`
 	Lifecycle      string `json:"lifecycle"`
+	CanOpen        *bool  `json:"can_open"`
 }
 
-// catalog lists the tenants where the user may upload (owner/admin) with their active assets.
+// catalog lists every tenant of the user with the active assets it may see (GET /v1/assets
+// is the server's view predicate: grants for members, shared documents for guests). Upload
+// is offered only where the role is owner or admin; the server decides either way.
 func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 	var me struct {
 		Memberships []struct {
@@ -273,18 +312,51 @@ func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 	}
 	var out []catalogTenant
 	for _, m := range me.Memberships {
-		if !uuidRe.MatchString(m.TenantID) || (m.Role != "owner" && m.Role != "admin") || len(out) >= 50 {
+		if !uuidRe.MatchString(m.TenantID) || !knownRole(m.Role) || len(out) >= 50 {
 			continue
-		}
-		var list struct {
-			Items []apiAsset `json:"items"`
-		}
-		if code := a.getJSON(ctx, "/v1/assets?limit=100", m.TenantID, &list); code != "" {
-			return nil, code
 		}
 		t := catalogTenant{TenantID: m.TenantID, TenantSlug: m.TenantSlug, Role: m.Role, Assets: []catalogAsset{}}
 		if !labelOK.MatchString(t.TenantSlug) {
 			t.TenantSlug = ""
+		}
+		// One company's failure is isolated: it is listed with a notice and the others are
+		// still shown. An expired session is global (the caller signs in again).
+		if code := listTenantAssets(ctx, a, &t); code != "" {
+			if code == errs.AuthRequired || code == codeStepUp {
+				return nil, errs.AuthRequired
+			}
+			t.Notice = code
+		}
+		out = append(out, t)
+	}
+	return out, ""
+}
+
+const (
+	catalogPageSize = 100
+	catalogMaxPages = 50 // at most 5000 documents per company, then a notice
+	// codeTruncated: the company has more documents than the catalog lists.
+	codeTruncated = "CATALOG_TRUNCATED"
+)
+
+// listTenantAssets pages through GET /v1/assets for one company. Owners, admins and members
+// follow next_cursor (bounded); guests and auditors get one server-capped list without
+// cursors (the server refuses them), so a next_cursor there only marks truncation.
+func listTenantAssets(ctx context.Context, a *apiClient, t *catalogTenant) string {
+	pageable := t.Role == "owner" || t.Role == "admin" || t.Role == "member"
+	cursor := ""
+	for page := 0; ; page++ {
+		path := fmt.Sprintf("/v1/assets?limit=%d", catalogPageSize)
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var list struct {
+			Items      []apiAsset `json:"items"`
+			Total      int        `json:"total"`
+			NextCursor string     `json:"next_cursor"`
+		}
+		if code := a.getJSON(ctx, path, t.TenantID, &list); code != "" {
+			return code
 		}
 		for _, as := range list.Items {
 			if !uuidRe.MatchString(as.ID) || as.Lifecycle != "active" || !profile.ValidClassification(as.Classification) {
@@ -294,11 +366,16 @@ func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 			if !labelOK.MatchString(name) {
 				name = "(unnamed)"
 			}
-			t.Assets = append(t.Assets, catalogAsset{ID: as.ID, Name: name, Classification: as.Classification})
+			t.Assets = append(t.Assets, catalogAsset{ID: as.ID, Name: name, Classification: as.Classification, CanOpen: as.CanOpen})
 		}
-		out = append(out, t)
+		if list.NextCursor == "" {
+			return ""
+		}
+		if !pageable || page+1 >= catalogMaxPages || len(list.NextCursor) > 1024 || list.NextCursor == cursor {
+			return codeTruncated
+		}
+		cursor = list.NextCursor
 	}
-	return out, ""
 }
 
 func cmdCatalog(ctx context.Context, args []string, stdout io.Writer) error {
@@ -471,16 +548,36 @@ func upload(ctx context.Context, u *userSession, base, tenant, asset, file strin
 	}
 	sum := sha256.Sum256(ct)
 	body, _ := json.Marshal(map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
-	resp, err := a.do(ctx, http.MethodPost, base+"/v1/assets/"+asset+"/uploads", tenant, body, "application/json")
-	if err != nil {
-		return dpResult{}, transportCode(err)
+	reserve := func(a *apiClient) (uploadSlot, string) {
+		var slot uploadSlot
+		resp, err := a.do(ctx, http.MethodPost, base+"/v1/assets/"+asset+"/uploads", tenant, body, "application/json")
+		if err != nil {
+			return slot, transportCode(err)
+		}
+		defer resp.Body.Close()
+		code := httpCode(resp)
+		if code == codeStepUp {
+			lastChallenge = resp.Header.Get("WWW-Authenticate")
+		}
+		if code == "" && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&slot) != nil {
+			code = errs.DependencyUnavailable
+		}
+		return slot, code
 	}
-	var slot uploadSlot
-	code = httpCode(resp)
-	if code == "" && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&slot) != nil {
-		code = errs.DependencyUnavailable
+	slot, code := reserve(a)
+	stepped := false
+	if code == codeStepUp {
+		// The server demands a recent strong sign-in before it reserves (small request, so
+		// the challenge always arrives as an answer, never as a broken upload).
+		if code = u.stepUp(ctx); code == "" {
+			stepped = true
+			a = u.client(base)
+			slot, code = reserve(a)
+		}
+		if code == codeStepUp {
+			code = errs.AuthRequired
+		}
 	}
-	resp.Body.Close()
 	if code != "" {
 		return dpResult{}, code
 	}
@@ -492,20 +589,30 @@ func upload(ctx context.Context, u *userSession, base, tenant, asset, file strin
 		return dpResult{}, errs.UnsupportedFormat
 	}
 	code = putCiphertext(ctx, a, put, tenant, ct)
-	if code == codeStepUp {
+	if code == errs.Offline {
+		// A server that answers 401 (e.g. step-up) while the body is still streaming closes
+		// the connection: the client sees a transport error, not the answer. Retry the PUT
+		// once with a fresh proof; a step-up answer then arrives as a response.
+		code = putCiphertext(ctx, a, put, tenant, ct)
+		if code == codeConflict {
+			// The first PUT may have completed although its answer was lost: look for our
+			// version (same SHA-256, available). Never upload again automatically.
+			if confirmUploaded(ctx, a, tenant, asset, slot.VersionSeq, hex.EncodeToString(sum[:])) {
+				code = ""
+			} else {
+				code = codeUnconfirmed
+			}
+		}
+	}
+	if code == codeStepUp && !stepped {
 		// RFC 9470: the server wants a recent strong authentication; sign in again (same
 		// device key) and retry once.
-		challenge := lastChallenge
-		opts := []oauth2.AuthCodeOption{oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0")}
-		if m := acrRe.FindStringSubmatch(challenge); m != nil {
-			opts = append(opts, oauth2.SetAuthURLParam("acr_values", m[1]))
-		}
-		if code = u.login(ctx, opts...); code == "" {
+		if code = u.stepUp(ctx); code == "" {
 			code = putCiphertext(ctx, u.client(base), put, tenant, ct)
 		}
-		if code == codeStepUp || code == errs.AuthRequired {
-			code = errs.AuthRequired
-		}
+	}
+	if code == codeStepUp {
+		code = errs.AuthRequired
 	}
 	if code != "" {
 		return dpResult{}, code
@@ -513,11 +620,87 @@ func upload(ctx context.Context, u *userSession, base, tenant, asset, file strin
 	return dpResult{Result: "uploaded", AssetID: asset, VersionSeq: slot.VersionSeq}, ""
 }
 
+// stepUp signs in again with the device key, forcing a fresh (strong) authentication with
+// the parameters of the last challenge.
+func (u *userSession) stepUp(ctx context.Context) string {
+	opts := []oauth2.AuthCodeOption{oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0")}
+	if m := acrRe.FindStringSubmatch(lastChallenge); m != nil {
+		opts = append(opts, oauth2.SetAuthURLParam("acr_values", m[1]))
+	}
+	return u.login(ctx, opts...)
+}
+
 // lastChallenge keeps the WWW-Authenticate of the last step-up answer (one upload per process).
 var lastChallenge string
 
+type progressKey struct{}
+
+// progressReader reports bytes moving to touch(true). A request body (left > 0) reports
+// touch(false) once its last byte is read: the client then waits for the server's answer,
+// which is not an idle stall.
+type progressReader struct {
+	r     io.Reader
+	touch func(flowing bool)
+	left  int64 // request body bytes still to send; -1 for a response body
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		if p.left > 0 {
+			p.left -= int64(n)
+		}
+		p.touch(p.left != 0)
+	}
+	return n, err
+}
+
+// transferCtx bounds a transfer by the server's window overall and aborts it when bytes
+// were flowing and then none moved for idle. While the server works (before the first
+// request byte, after the last one, and before the response headers) only the window
+// applies: the idle timer runs only between touch(true) and touch(false).
+func transferCtx(parent context.Context, window, idle time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(parent, window)
+	var mu sync.Mutex
+	last, flowing := time.Now(), false
+	touch := func(f bool) { mu.Lock(); last, flowing = time.Now(), f; mu.Unlock() }
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(idle / 4)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				mu.Lock()
+				stalled := flowing && time.Since(last) > idle
+				mu.Unlock()
+				if stalled {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return context.WithValue(ctx, progressKey{}, touch), func() { close(stop); cancel() }
+}
+
+// transferClient is a copy without the client-wide timeout (the transfer context bounds it).
+func (a *apiClient) transferClient() *apiClient {
+	hc := *a.hc
+	hc.Timeout = 0
+	c := *a
+	c.hc = &hc
+	return &c
+}
+
 func putCiphertext(ctx context.Context, a *apiClient, target, tenant string, ct []byte) string {
-	resp, err := a.do(ctx, http.MethodPut, target, tenant, ct, TDFContentType)
+	ctx, done := transferCtx(ctx, transferWindow, transferIdleFor())
+	defer done()
+	resp, err := a.transferClient().do(ctx, http.MethodPut, target, tenant, ct, TDFContentType)
 	if err != nil {
 		return transportCode(err)
 	}
@@ -529,9 +712,32 @@ func putCiphertext(ctx context.Context, a *apiClient, target, tenant string, ct 
 	return code
 }
 
+// confirmUploaded reports whether the asset's version seq is available with exactly our
+// ciphertext digest.
+func confirmUploaded(ctx context.Context, a *apiClient, tenant, asset string, seq int64, sha string) bool {
+	var vs struct {
+		Items []struct {
+			Seq    int64  `json:"seq"`
+			SHA256 string `json:"sha256"`
+			State  string `json:"state"`
+		} `json:"items"`
+	}
+	if a.getJSON(ctx, "/v1/assets/"+asset+"/versions", tenant, &vs) != "" {
+		return false
+	}
+	for _, v := range vs.Items {
+		if v.Seq == seq && strings.EqualFold(v.SHA256, sha) && v.State == "available" {
+			return true
+		}
+	}
+	return false
+}
+
 // download fetches the latest version's .blackbox container into memory.
 func download(ctx context.Context, a *apiClient, tenant, asset string) ([]byte, string) {
-	resp, err := a.do(ctx, http.MethodGet, a.base+"/v1/assets/"+asset+"/versions/latest/content", tenant, nil, "")
+	ctx, done := transferCtx(ctx, transferWindow, transferIdleFor())
+	defer done()
+	resp, err := a.transferClient().do(ctx, http.MethodGet, a.base+"/v1/assets/"+asset+"/versions/latest/content", tenant, nil, "")
 	if err != nil {
 		return nil, transportCode(err)
 	}
@@ -539,12 +745,25 @@ func download(ctx context.Context, a *apiClient, tenant, asset string) ([]byte, 
 	if code := httpCode(resp); code != "" {
 		return nil, code
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxDownload+1))
+	want := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-BB-SHA256")))
+	if len(want) != 64 {
+		return nil, errs.DependencyUnavailable // the server states the container's digest; no digest, no open
+	}
+	var body io.Reader = resp.Body
+	if t, ok := ctx.Value(progressKey{}).(func(bool)); ok {
+		t(true) // headers arrived: the body is flowing now
+		body = &progressReader{r: body, touch: t, left: -1}
+	}
+	b, err := io.ReadAll(io.LimitReader(body, maxDownload+1))
 	if err != nil {
 		return nil, errs.DependencyUnavailable
 	}
 	if len(b) > maxDownload {
 		return nil, errs.UnsupportedFormat
+	}
+	got := sha256.Sum256(b)
+	if hex.EncodeToString(got[:]) != want {
+		return nil, errs.InvalidRequest // truncated or altered in transit/storage
 	}
 	return b, ""
 }

@@ -34,12 +34,16 @@ export interface CatalogAsset {
   id: string;
   name: string;
   classification: string;
+  /** From the server when present: false = this user cannot open it (Open greyed out). */
+  can_open?: boolean;
 }
 export interface CatalogTenant {
   tenant_id: string;
   tenant_slug: string;
   role: string;
   assets: CatalogAsset[];
+  /** Set when this company's documents could not be listed (reason code). */
+  notice?: string;
 }
 
 export interface ViewActions {
@@ -109,6 +113,15 @@ function openButton(actions: ViewActions, label: string): HTMLButtonElement {
   const b = el("button", "bb-button", label);
   b.type = "button";
   b.addEventListener("click", () => actions.pickFile());
+  return b;
+}
+
+function openLatest(t: CatalogTenant, a: CatalogAsset, actions: ViewActions): HTMLButtonElement {
+  const b = actionButton("Open latest", "open-" + a.id, () => actions.openRemote(t.tenant_id, a.id), t.role === "owner" || t.role === "admin");
+  if (a.can_open === false) {
+    b.disabled = true;
+    b.title = "You do not have access to open this document.";
+  }
   return b;
 }
 
@@ -220,12 +233,20 @@ export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant
     el("p", "bb-note", "Documents are encrypted on this device before upload; the server never receives the plaintext or the keys."),
   );
   if (state.tenants.length === 0) {
-    wrap.append(el("p", "bb-reason", "You are not an owner or administrator of any organization's documents."));
+    wrap.append(el("p", "bb-reason", "No organization has shared documents with you yet."));
   }
   for (const t of state.tenants) {
     const sec = el("section", "bb-tenant");
     sec.append(el("h2", undefined, t.tenant_slug || t.tenant_id));
-    if (t.assets.length === 0) sec.append(el("p", "bb-note", "No documents yet."));
+    if (t.notice === "CATALOG_TRUNCATED") {
+      const n = el("p", "bb-reason", `Only the first ${t.assets.length} documents of this company are shown.`);
+      n.dataset.testid = "tenant-notice";
+      sec.append(n);
+    } else if (t.notice) {
+      const n = el("p", "bb-reason", `Documents of this company could not be listed: ${reasonCopy(t.notice).title}.`);
+      n.dataset.testid = "tenant-notice";
+      sec.append(n);
+    } else if (t.assets.length === 0) sec.append(el("p", "bb-note", "No documents yet."));
     const list = el("ul", "bb-assets");
     for (const a of t.assets) {
       const li = el("li");
@@ -233,8 +254,12 @@ export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant
       li.append(
         el("span", "bb-asset-name", a.name),
         el("span", "bb-code", ` (${a.classification})`),
-        actionButton("Upload new version…", "upload-" + a.id, () => actions.uploadDocument(t.tenant_id, a.id)),
-        actionButton("Open latest", "open-" + a.id, () => actions.openRemote(t.tenant_id, a.id), true),
+        // Upload is offered only where the user administers documents (owner/admin);
+        // members, auditors and guests (investors) open what the server lets them see.
+        ...(t.role === "owner" || t.role === "admin"
+          ? [actionButton("Upload new version…", "upload-" + a.id, () => actions.uploadDocument(t.tenant_id, a.id))]
+          : []),
+        openLatest(t, a, actions),
       );
       list.appendChild(li);
     }
@@ -315,9 +340,14 @@ export function renderSettings(root: HTMLElement, data: SettingsData, act: Setti
   const ca = el("p", "bb-code", `CA certificate: ${data.ca_file_name || "not chosen"}`);
   ca.dataset.testid = "ca-name";
   const pick = actionButton("Choose CA certificate…", "pick-ca", () => {
-    void act.pickCa().then((n) => {
-      if (n) ca.textContent = `CA certificate: ${n}`;
-    });
+    act.pickCa().then(
+      (n) => {
+        if (n) ca.textContent = `CA certificate: ${n}`;
+      },
+      (e: unknown) => {
+        ca.textContent = `CA certificate refused: ${typeof e === "string" ? e : "not an acceptable CA certificate"}`;
+      },
+    );
   }, true);
   const err = el("p", "bb-reason");
   err.setAttribute("role", "alert");

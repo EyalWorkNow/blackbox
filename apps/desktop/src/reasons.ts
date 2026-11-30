@@ -70,6 +70,14 @@ const COPY: Record<string, ReasonCopy> = {
     title: "Cannot check access right now",
     message: "BLACKBOX could not verify access to this file. Try again later.",
   },
+  UPLOAD_UNCONFIRMED: {
+    title: "Upload not confirmed",
+    message: "The connection dropped during the upload and BLACKBOX could not confirm that your document arrived. Check the document's versions in the Data Pool before uploading it again.",
+  },
+  CONFLICT: {
+    title: "Upload refused",
+    message: "The Data Pool refused this upload because the upload slot was already used. Start the upload again.",
+  },
   INVALID_PATH: {
     title: "File cannot be opened",
     message: "This is not a BLACKBOX file that the viewer can open.",
