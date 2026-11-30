@@ -97,6 +97,26 @@ DROP TRIGGER IF EXISTS append_only ON entries;
 CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON entries FOR EACH ROW EXECUTE FUNCTION entries_append_only();
 DROP TRIGGER IF EXISTS no_truncate ON entries;
 CREATE TRIGGER no_truncate BEFORE TRUNCATE ON entries FOR EACH STATEMENT EXECUTE FUNCTION entries_append_only();
+-- Defence in depth (ROLLBACK H1): every INSERT, by any role, must extend the
+-- hash chain: seq = max+1, prev_hash = hash(max), hash recomputed from the
+-- row. A verbatim row pasted onto an older ledger is refused. The table
+-- owner or a superuser can still disable this trigger; the external rollback
+-- anchor (checkpoint package) does not rely on it.
+CREATE OR REPLACE FUNCTION entries_chain_insert() RETURNS trigger LANGUAGE plpgsql
+  SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE ps pg_catalog.int8; ph pg_catalog.bytea;
+BEGIN
+  SELECT e.seq, e.hash INTO ps, ph FROM public.entries e ORDER BY e.seq DESC LIMIT 1;
+  IF ps IS NULL THEN ps := 0; ph := pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex'); END IF;
+  IF NEW.seq <> ps + 1 OR NEW.prev_hash <> ph OR NEW.hash <> pg_catalog.sha256(NEW.prev_hash || pg_catalog.convert_to(
+       NEW.seq::pg_catalog.text || '|' || NEW.tenant_id::pg_catalog.text || '|' || NEW.kind || '|' || NEW.target_id::pg_catalog.text
+       || '|' || NEW.detail || '|' || (EXTRACT(epoch FROM NEW.at) * 1000000)::pg_catalog.int8::pg_catalog.text, 'UTF8')) THEN
+    RAISE EXCEPTION 'ledger entries must extend the hash chain' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END $f$;
+DROP TRIGGER IF EXISTS chain_insert ON entries;
+CREATE TRIGGER chain_insert BEFORE INSERT ON entries FOR EACH ROW EXECUTE FUNCTION entries_chain_insert();
 CREATE OR REPLACE FUNCTION ledger_append(p_tenant uuid, p_kind text, p_target uuid, p_detail text)
   RETURNS TABLE (seq bigint, at timestamptz, mac bytea)
   LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
