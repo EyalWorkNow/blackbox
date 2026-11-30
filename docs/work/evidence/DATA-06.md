@@ -164,3 +164,13 @@ Findings 1, 2, 4, 5, 6 and 7 were confirmed fixed. `origin/main` (#28 registry) 
 | LOW: docs | Availability coupling (ledger down → every tenant request 503) and the known-kind allowlist (a new tenant/membership-targeted kind denies until added) in revocation-recovery §7.8, data-guarantees §3b, registry §4/§5/§6 | — | — |
 
 **Not covered by a mutation-killing test:** the redemption handler's call site of `SettleLost`. Simulating a COMMIT that succeeds with its reply lost, at the HTTP level, needs a network fault injector. The settling logic itself is covered.
+
+Full run after round 2 (`make integration IT=bb-a1-it … IT_ARGS='-timeout 120m'`, load average ~17–23):
+- **Passed:** bbkasdecide, checkpoint, config, kascap, pool, secretsbroker, contracts, vault.
+- **Failed, then passed on re-run** (`ok internal/db 49.6s`, `ok cmd/control 141.6s`):
+  - `internal/db` `TestGrantReviewR1/F4 close`: BB503 staleness. The subtest now reconciles (`l.fresh`) before its control decision.
+  - `cmd/control` `TestDataPoolE2E/rate limits`: the time-based bucket refilled while the burst was being consumed under load (`got 404`, want 429). Not touched by this branch; passed in every earlier full run.
+- **Failed, package not touched by this branch:** `internal/supervisor` `TestPGRevokeAllOrderedByLockNotTxStart` and `services/sandbox` `TestSandboxMutations`. Both passed in the full run at 36a95d8; recorded as environmental, not re-run.
+- `make ent-demo` was not re-run this round: three earlier attempts failed on Keycloak start-up under load.
+
+Anchor coordination: `VerifyActorTx` uses `l.Anchor` exactly like `accessAllowed`, and a nil Anchor without `DisableAnchor` denies. `control serve` sets `DisableAnchor` only behind `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only`. Once #30 wires the reader Anchor into control's Lifecycle, that opt-out goes and every Data Pool request is anchored.

@@ -1137,6 +1137,7 @@ func TestGrantReviewR1(t *testing.T) {
 		if _, err := l.owner.AdoptGrant(ctx, c.id, late); !errors.Is(err, ErrWrongState) || len(l.facts(t, late)) != before {
 			t.Fatalf("adoption after close must be refused before the ledger: %v", err)
 		}
+		l.fresh(t) // keep the authorization state within max_staleness on a slow host
 		if ok, err := l.app.AccessAllowed(ctx, c.id, c.asset, c.mem, "view"); err != nil || !ok {
 			t.Fatalf("control: a grant adopted before closing still works (%v %v)", ok, err)
 		}
