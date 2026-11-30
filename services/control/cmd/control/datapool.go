@@ -81,6 +81,12 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, fmt.Errorf("ledger: %w", err)
 	}
+	sk, err := readKey(d.LedgerStateKeyFile)
+	if err != nil {
+		p.Close()
+		lp.Close()
+		return nil, nil, fmt.Errorf("ledger state key: %w", err)
+	}
 	sc := db.Scoper{Key: key, TTL: 30 * time.Second}
 	su := auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.StepUpMaxAge}
 	if err := su.Valid(); err != nil {
@@ -89,7 +95,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		return nil, nil, err
 	}
 	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
-			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
+			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}}},
 		func() { p.Close(); lp.Close() }, nil
 }
 
@@ -181,10 +187,15 @@ func ledgerInit(ctx context.Context, lookup func(string) (string, bool)) (string
 	dsn, err1 := get("BLACKBOX_LEDGER_OWNER_DSN")
 	kf, err2 := get("BLACKBOX_LEDGER_KEY_FILE")
 	writer, err3 := get("BLACKBOX_LEDGER_WRITER_ROLE")
-	if err := errors.Join(err1, err2, err3); err != nil {
+	skf, err4 := get("BLACKBOX_LEDGER_STATE_KEY_FILE")
+	if err := errors.Join(err1, err2, err3, err4); err != nil {
 		return "", err
 	}
 	key, err := readKey(kf)
+	if err != nil {
+		return "", err
+	}
+	skey, err := readKey(skf)
 	if err != nil {
 		return "", err
 	}
@@ -193,7 +204,7 @@ func ledgerInit(ctx context.Context, lookup func(string) (string, bool)) (string
 		return "", err
 	}
 	defer c.Close(ctx)
-	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, key), ledger.GrantWriter(ctx, c, writer)); err != nil {
+	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, key), ledger.SetStateKey(ctx, c, skey), ledger.GrantWriter(ctx, c, writer)); err != nil {
 		return "", err
 	}
 	var id string

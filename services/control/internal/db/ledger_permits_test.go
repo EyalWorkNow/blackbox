@@ -150,9 +150,17 @@ func TestGrantDigest(t *testing.T) {
 
 // membershipDigest must stay stable and fit the ledger's detail alphabet; every
 // bound field changes it, and length framing keeps field boundaries.
+const membershipKAT = "btwf47hluid3vjc4n2lb6mytj436k7u2"
+
 func TestMembershipDigest(t *testing.T) {
 	const tn, id = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
 	d := membershipDigest(tn, id, "https://idp.test", "alice", "member")
+	// Known answer (independently computed: SHA-256 of the canonical string,
+	// first 20 bytes, RFC 4648 base32 lower case). TestMembershipLifecycle
+	// asserts bb.membership_digest gives the same value.
+	if d != membershipKAT {
+		t.Fatalf("known-answer vector: got %s want %s", d, membershipKAT)
+	}
 	if !regexp.MustCompile(`^[a-z0-9_]{32}$`).MatchString(d) {
 		t.Fatalf("digest %q not in ^[a-z0-9_]{32}$", d)
 	}

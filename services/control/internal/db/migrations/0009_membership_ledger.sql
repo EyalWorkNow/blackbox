@@ -16,6 +16,14 @@
 -- membership.adopt until the tenant's membership adoption window is closed
 -- (tenant.membership_adoption_close, itself a ledger entry).
 
+-- Digests hash text as UTF-8 (convert_to). Go hashes the same strings as
+-- UTF-8 bytes, so the database must store text as UTF-8 for the two to agree.
+DO $$ BEGIN
+  IF pg_catalog.current_setting('server_encoding') <> 'UTF8' THEN
+    RAISE EXCEPTION 'blackbox requires a UTF8 database (found %)', pg_catalog.current_setting('server_encoding');
+  END IF;
+END $$;
+
 ALTER TABLE bb.memberships
   ADD COLUMN created_seq bigint CHECK (created_seq > 0), -- ledger seq of membership.create/adopt; NULL = pending, never effective
   ADD COLUMN staged_xact xid8;                            -- transaction that inserted the row (trigger), immutable

@@ -36,6 +36,9 @@ type DataPool struct {
 	OIDCAudience string   // resource-server client id (bb-control)
 	AllowedAZP   []string // client ids allowed to call the API
 	LedgerDSN    string   // revocation ledger (DATA-04), ledger WRITER role
+	// Ledger STATE key file (hex, >= 32 bytes): authenticates the ledger's
+	// online answers when the API verifies the acting membership (DATA-06).
+	LedgerStateKeyFile string
 	// Step-up for invitation redemption (RFC 9470): an amr value in StepUpAMR
 	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
 	StepUpAMR, StepUpACR []string
@@ -79,12 +82,13 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	case "", "disabled":
 	case "enabled":
 		d := &DataPool{
-			PGDSN:        req("BLACKBOX_PG_DSN"),
-			ScopeKeyFile: req("BLACKBOX_SCOPE_KEY_FILE"),
-			OIDCIssuer:   req("BLACKBOX_OIDC_ISSUER"),
-			OIDCAudience: req("BLACKBOX_OIDC_AUDIENCE"),
-			LedgerDSN:    req("BLACKBOX_LEDGER_DSN"),
-			AllowedAZP:   list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
+			PGDSN:              req("BLACKBOX_PG_DSN"),
+			ScopeKeyFile:       req("BLACKBOX_SCOPE_KEY_FILE"),
+			OIDCIssuer:         req("BLACKBOX_OIDC_ISSUER"),
+			OIDCAudience:       req("BLACKBOX_OIDC_AUDIENCE"),
+			LedgerDSN:          req("BLACKBOX_LEDGER_DSN"),
+			LedgerStateKeyFile: req("BLACKBOX_LEDGER_STATE_KEY_FILE"),
+			AllowedAZP:         list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
 		}
 		amr, _ := lookup("BLACKBOX_REDEEM_STEPUP_AMR")
 		acr, _ := lookup("BLACKBOX_REDEEM_STEPUP_ACR")

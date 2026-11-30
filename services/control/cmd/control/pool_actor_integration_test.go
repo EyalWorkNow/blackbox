@@ -5,10 +5,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -84,4 +87,84 @@ func TestActorMustBeLedgered(t *testing.T) {
 			`ALTER TABLE bb.memberships ENABLE TRIGGER USER`)
 		e.want(t, grant("acme-analyst", mkAsset()), 403, "ACCESS_DENIED")
 	})
+}
+
+// Review of PR #33, finding 2: upgrade tooling. A pre-0009 tenant's
+// memberships are not effective until adopted from a reviewed list; the window
+// then closes for good. A legacy guest re-redeeming an invitation before
+// adoption gets a clear CONFLICT, not an internal error.
+func TestLegacyAdoptionTooling(t *testing.T) {
+	e := setupE2E(t)
+	ctx := context.Background()
+	lookup := func(k string) (string, bool) { v, ok := e.opEnv[k]; return v, ok }
+	// A tenant as it existed before 0009: rows inserted by the owner, listed in the legacy set.
+	tenant, ws := randUUID(), ""
+	admin, guest := e.subject(t, "outsider"), e.subject(t, "investor-one")
+	e.asSuper(t, fmt.Sprintf(`INSERT INTO bb.tenants(id,slug,product) VALUES('%s','legacyco','data_pool')`, tenant),
+		fmt.Sprintf(`INSERT INTO bb.workspaces(tenant_id,name) VALUES('%s','main')`, tenant),
+		fmt.Sprintf(`INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES('%[1]s','%[2]s','owner'),('%[1]s','%[3]s','guest')`, tenant, admin, guest),
+		`ALTER TABLE bb.membership_legacy_ids DISABLE TRIGGER USER`,
+		fmt.Sprintf(`INSERT INTO bb.membership_legacy_ids SELECT tenant_id, id FROM bb.memberships WHERE tenant_id = '%s'`, tenant),
+		`ALTER TABLE bb.membership_legacy_ids ENABLE TRIGGER USER`)
+	if err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT id::text FROM bb.workspaces`).Scan(&ws)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	memOf := func(sid string) (id string) {
+		if err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT id::text FROM bb.memberships WHERE subject_id = $1`, sid).Scan(&id)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	hdr := []string{pool.TenantHeader, tenant}
+	e.want(t, e.do(t, "outsider", "GET", "/v1/datasets", nil, hdr...), 403, "ACCESS_DENIED") // not adopted: no authority
+
+	list := t.TempDir() + "/reviewed.txt"
+	if err := os.WriteFile(list, []byte("# reviewed by ops\n"+memOf(admin)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := adoptCmd(ctx, []string{"-kind", "membership", "-tenant", tenant, "-list", list}, lookup, &out); err != nil {
+		t.Fatalf("adopt: %v\n%s", err, out.String())
+	}
+	t.Logf("control adopt: %s", strings.TrimSpace(out.String()))
+	e.want(t, e.do(t, "outsider", "GET", "/v1/datasets", nil, hdr...), 200, "")
+
+	// legacy guest, not adopted, redeems a new invitation: clear CONFLICT
+	room := e.do(t, "outsider", "POST", "/v1/rooms", map[string]any{"workspace_id": ws, "name": "r", "template": "empty", "nda_required": false}, hdr...)
+	e.want(t, room, 201, "")
+	inv := e.do(t, "outsider", "POST", "/v1/rooms/"+room.str("id")+"/invitations", map[string]any{"email": "investor-one@example.test", "expires_in_hours": 72}, hdr...)
+	e.want(t, inv, 201, "")
+	e.want(t, e.do(t, "investor-one", "POST", "/v1/invitations/redeem", map[string]any{"token": inv.str("token"), "accept_nda": true}), 409, "CONFLICT")
+
+	out.Reset()
+	if err := closeAdoptionCmd(ctx, []string{"-kind", "membership", "-tenant", tenant}, lookup, &out); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("control close-adoption: %s", strings.TrimSpace(out.String()))
+	if err := os.WriteFile(list, []byte(memOf(guest)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := adoptCmd(ctx, []string{"-kind", "membership", "-tenant", tenant, "-list", list}, lookup, &out); err == nil || !strings.Contains(out.String(), "FAILED") {
+		t.Fatalf("adoption after close must fail: %v %s", err, out.String())
+	}
+	for name, args := range map[string][]string{
+		"bad kind":   {"-kind", "device", "-tenant", tenant, "-list", list},
+		"bad tenant": {"-kind", "grant", "-tenant", "ACME", "-list", list},
+		"no list":    {"-kind", "grant", "-tenant", tenant, "-list", t.TempDir() + "/missing"},
+	} {
+		if err := adoptCmd(ctx, args, lookup, io.Discard); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := os.WriteFile(list, []byte("not-a-uuid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := adoptCmd(ctx, []string{"-kind", "grant", "-tenant", tenant, "-list", list}, lookup, io.Discard); err == nil {
+		t.Error("malformed list accepted")
+	}
 }

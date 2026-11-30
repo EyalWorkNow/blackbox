@@ -76,6 +76,9 @@ type e2e struct {
 	ledgerDB string
 	ledger   ledger.Store // writer pool + verification key
 	rec      db.Reconciler
+
+	// operator-command environment (control adopt / close-adoption)
+	opEnv map[string]string
 }
 
 // testStepUp is the redemption requirement used by the suite (production
@@ -136,7 +139,9 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lkey), ledger.GrantWriter(ctx, lc, lgWriter)); err != nil {
+	skey := make([]byte, 32)
+	_, _ = rand.Read(skey)
+	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lkey), ledger.SetStateKey(ctx, lc, skey), ledger.GrantWriter(ctx, lc, lgWriter)); err != nil {
 		t.Fatal(err)
 	}
 	lc.Close(ctx)
@@ -145,7 +150,7 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	t.Cleanup(lp.Close)
-	e.ledger = ledger.Store{Pool: lp, Key: lkey}
+	e.ledger = ledger.Store{Pool: lp, Key: lkey, StateKey: skey}
 	oc, err := pgx.Connect(ctx, pgURL(t, dsn, dbName, ownerRole, ownerPass))
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +168,12 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	e.sc = db.Scoper{Key: key, TTL: 30 * time.Second}
+	kf := t.TempDir() + "/scope.key"
+	if err := os.WriteFile(kf, []byte(hex.EncodeToString(key)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.opEnv = map[string]string{"BLACKBOX_PG_OWNER_DSN": pgURL(t, dsn, dbName, ownerRole, ownerPass), "BLACKBOX_SCOPE_KEY_FILE": kf,
+		"BLACKBOX_LEDGER_DSN": pgURL(t, dsn, e.ledgerDB, lgWriter, lgWriterPass)}
 	if e.owner, err = pgxpool.New(ctx, pgURL(t, dsn, dbName, ownerRole, ownerPass)); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +206,7 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
-		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
+		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp, StateKey: skey}},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
 		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond}}

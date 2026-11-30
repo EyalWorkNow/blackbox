@@ -73,11 +73,24 @@ func TestMembershipRepointBeforeGrant(t *testing.T) {
 	}
 	ok, err := l.app.AccessAllowedAs(ctx, a.id, memIss, attackerSub, asset, victim, "view")
 	t.Logf("membership re-pointed before grant creation: DB alone ALLOW → AccessAllowedAs(attacker) allowed=%v err=%v", ok, err)
+	if err != nil {
+		t.Fatalf("the decision must answer (deny), not fail: %v", err)
+	}
 	if ok {
 		t.Fatal("F2(a): membership re-pointed BEFORE grant creation: AccessAllowedAs(attacker) ALLOW")
 	}
-	if ok, _ := l.app.AccessAllowedAs(ctx, a.id, memIss, victimSub, asset, victim, "view"); ok {
-		t.Fatal("the victim's identity must not be served by a grant bound to the attacker either")
+	if ok, err := l.app.AccessAllowedAs(ctx, a.id, memIss, victimSub, asset, victim, "view"); ok || err != nil {
+		t.Fatalf("the victim's identity must not be served by a grant bound to the attacker either (%v %v)", ok, err)
+	}
+	// Positive control in the same database and ledger: an untampered member is served.
+	cs := "control-" + randHex(4)
+	cm := l.mkMember(t, a.id, cs)
+	casset := l.bareAsset(t, a)
+	if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: casset, Membership: cm, Actions: []string{"view"}}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := l.app.AccessAllowedAs(ctx, a.id, memIss, cs, casset, cm, "view"); !ok || err != nil {
+		t.Fatalf("positive control: untampered member must be allowed (%v %v)", ok, err)
 	}
 }
 
@@ -233,6 +246,11 @@ func TestMembershipLifecycle(t *testing.T) {
 		var sqlD string
 		var seq int64
 		l.query(t, a.id, []any{&sqlD, &seq}, `SELECT bb.membership_row_digest($1), created_seq FROM bb.memberships WHERE id = $1`, m)
+		var kat string
+		l.query(t, a.id, []any{&kat}, `SELECT bb.membership_digest('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002', 'https://idp.test', 'alice', 'member')`)
+		if kat != membershipKAT {
+			t.Fatalf("SQL known-answer vector: got %s want %s", kat, membershipKAT)
+		}
 		if len(f) != 1 || f[0].Kind != ledger.MembershipCreate || f[0].Detail != sqlD || sqlD != membershipDigest(a.id, m, memIss, s, "member") || seq != f[0].Seq {
 			t.Fatalf("facts %+v sql %s seq %d", f, sqlD, seq)
 		}
@@ -315,7 +333,7 @@ func TestMembershipLifecycle(t *testing.T) {
 			if err := tx.QueryRow(ctx, `SELECT membership_id::text FROM bb.stage_membership($1, $2, 'member', NULL)`, memIss, "real-"+randHex(4)).Scan(&id); err != nil {
 				return err
 			}
-			_, err := l.app.LedgerStagedMembershipTx(ctx, tx, a.id, id, memIss, "intended-person")
+			_, err := l.app.LedgerStagedMembershipTx(ctx, tx, a.id, id, memIss, "intended-person", "member")
 			return err
 		})
 		if err == nil || errors.Is(err, ErrOutcomeUnknown) {
@@ -333,7 +351,7 @@ func TestMembershipLifecycle(t *testing.T) {
 			t.Fatalf("membership.create of A's membership in B: want ErrNotFound, got %v", err)
 		}
 		err := l.sc.InTenant(ctx, l.appPool, b.id, func(tx pgx.Tx) error {
-			_, err := l.app.LedgerStagedMembershipTx(ctx, tx, b.id, m, memIss, "x")
+			_, err := l.app.LedgerStagedMembershipTx(ctx, tx, b.id, m, memIss, "x", "")
 			return err
 		})
 		if !errors.Is(err, ErrNotFound) {
@@ -632,4 +650,124 @@ func TestMembershipLegacyMigration(t *testing.T) {
 		}
 	}
 	t.Log("0009 on a populated DB: existing membership legacy and pending, later insert not legacy; set unwritable even for the superuser (triggers on)")
+}
+
+// Review of PR #33, findings 1, 3, 4, 5: the acting membership is verified
+// against the ledger; a staged guest must be a guest; an already-ledgered
+// membership must belong to the token's person; a lost commit is not abandoned.
+func TestVerifyActor(t *testing.T) {
+	l := setupLifecycle(t)
+	ctx := context.Background()
+	a := l.a
+	l.fresh(t)
+	verify := func(sub, mem string) error { return l.app.VerifyActor(ctx, a.id, memIss, sub, mem) }
+
+	s := "actor-" + randHex(4)
+	m := l.mkMember(t, a.id, s)
+	if err := verify(s, m); err != nil {
+		t.Fatalf("control: a ledgered member verifies: %v", err)
+	}
+	if err := verify("someone-else", m); !errors.Is(err, ErrActorNotLedgered) {
+		t.Fatalf("token of another person: %v", err)
+	}
+
+	t.Run("forged: inserted then marked created by the DBA", func(t *testing.T) {
+		fs := "forged-" + randHex(4)
+		sid := l.subjectID(t, fs)
+		l.asSuper(t, fmt.Sprintf(`INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES('%s','%s','owner')`, a.id, sid),
+			fmt.Sprintf(`UPDATE bb.memberships SET created_seq = 1, version = version + 1 WHERE subject_id = '%s'`, sid))
+		var f string
+		l.query(t, a.id, []any{&f}, `SELECT id::text FROM bb.memberships WHERE subject_id = $1`, sid)
+		if err := verify(fs, f); !errors.Is(err, ErrActorNotLedgered) {
+			t.Fatalf("forged membership verified: %v", err)
+		}
+	})
+	t.Run("pending", func(t *testing.T) {
+		ps := "pending-" + randHex(4)
+		var p string
+		l.query(t, a.id, []any{&p}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'owner') RETURNING id::text`, a.id, l.subjectID(t, ps))
+		if err := verify(ps, p); !errors.Is(err, ErrActorNotLedgered) {
+			t.Fatalf("pending membership verified: %v", err)
+		}
+	})
+	t.Run("role escalated by the DBA", func(t *testing.T) {
+		es := "esc-" + randHex(4)
+		em := l.mkMember(t, a.id, es)
+		l.asSuper(t, `ALTER TABLE bb.memberships DISABLE TRIGGER USER`,
+			fmt.Sprintf(`UPDATE bb.memberships SET role = 'admin' WHERE id = '%s'`, em), `ALTER TABLE bb.memberships ENABLE TRIGGER USER`)
+		if err := verify(es, em); !errors.Is(err, ErrActorNotLedgered) {
+			t.Fatalf("escalated membership verified: %v", err)
+		}
+	})
+	t.Run("suspended and removed", func(t *testing.T) {
+		rs := "rm-" + randHex(4)
+		rm := l.mkMember(t, a.id, rs)
+		if _, err := l.app.SetMembershipStatus(ctx, a.id, rm, "suspended"); err != nil {
+			t.Fatal(err)
+		}
+		if err := verify(rs, rm); !errors.Is(err, ErrActorNotLedgered) {
+			t.Fatalf("suspended membership verified: %v", err)
+		}
+		if _, err := l.app.SetMembershipStatus(ctx, a.id, rm, "removed"); err != nil {
+			t.Fatal(err)
+		}
+		// the DBA reactivates the row: the ledger's removal still denies
+		l.asSuper(t, `ALTER TABLE bb.memberships DISABLE TRIGGER USER`,
+			fmt.Sprintf(`UPDATE bb.memberships SET status = 'active' WHERE id = '%s'`, rm), `ALTER TABLE bb.memberships ENABLE TRIGGER USER`)
+		if err := verify(rs, rm); !errors.Is(err, ErrActorNotLedgered) {
+			t.Fatalf("removed membership reactivated by the DBA verified: %v", err)
+		}
+	})
+	t.Run("staged guest must be a guest; ledgered membership must be the token's person", func(t *testing.T) {
+		before := l.kindCount(t, ledger.MembershipCreate)
+		gs := "notguest-" + randHex(4)
+		err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			var id string
+			if err := tx.QueryRow(ctx, `SELECT membership_id::text FROM bb.stage_membership($1, $2, 'admin', NULL)`, memIss, gs).Scan(&id); err != nil {
+				return err
+			}
+			_, err := l.app.LedgerStagedMembershipTx(ctx, tx, a.id, id, memIss, gs, "guest")
+			return err
+		})
+		if !errors.Is(err, ErrWrongState) || l.kindCount(t, ledger.MembershipCreate) != before {
+			t.Fatalf("an admin staged where a guest was expected must be refused before the ledger: %v", err)
+		}
+		err = l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			_, err := l.app.LedgerStagedMembershipTx(ctx, tx, a.id, m, memIss, "someone-else", "guest")
+			return err
+		})
+		if !errors.Is(err, ErrActorNotLedgered) {
+			t.Fatalf("existing membership of another person accepted: %v", err)
+		}
+		err = l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
+			created, err := l.app.LedgerStagedMembershipTx(ctx, tx, a.id, m, memIss, s, "guest")
+			if created {
+				return errors.New("an existing membership must not be re-created")
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatalf("existing membership of the token's person: %v", err)
+		}
+	})
+	t.Run("lost commit: a committed creation is not abandoned", func(t *testing.T) {
+		cs := "committed-" + randHex(4)
+		cm := l.mkMember(t, a.id, cs)
+		id, err := l.app.resolveLostMembership(ctx, a.id, cm, errors.New("simulated lost reply"))
+		if err != nil || id != cm {
+			t.Fatalf("committed creation must resolve to success: %q %v", id, err)
+		}
+		for _, f := range l.facts(t, cm) {
+			if f.Kind == ledger.MembershipState {
+				t.Fatalf("a committed membership was abandoned: %+v", f)
+			}
+		}
+		if err := verify(cs, cm); err != nil {
+			t.Fatalf("the person must keep the membership: %v", err)
+		}
+		gone := randUUID(t, l)
+		if _, err := l.app.resolveLostMembership(ctx, a.id, gone, errors.New("simulated")); !errors.Is(err, ErrOutcomeUnknown) || !strings.Contains(err.Error(), "abandoned") {
+			t.Fatalf("never-committed creation must be abandoned: %v", err)
+		}
+	})
 }

@@ -150,7 +150,7 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 		if err := s.Scoper.BindTenant(r.Context(), tx, *tenant); err != nil {
 			return err
 		}
-		if newMem, err = s.Life.LedgerStagedMembershipTx(r.Context(), tx, *tenant, *mem, p.Issuer, p.Subject); err != nil {
+		if newMem, err = s.Life.LedgerStagedMembershipTx(r.Context(), tx, *tenant, *mem, p.Issuer, p.Subject, "guest"); err != nil {
 			return err
 		}
 		grant, err = s.Life.CreateGrantTx(r.Context(), tx, *tenant, db.GrantSpec{Room: *room, Membership: *mem, Actions: []string{"metadata", "view"}})

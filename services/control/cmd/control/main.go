@@ -19,33 +19,18 @@ import (
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if len(os.Args) == 2 {
+	if len(os.Args) >= 2 {
 		ctx := context.Background()
 		var err error
-		switch os.Args[1] {
-		case "migrate":
-			if err = migrate(ctx, os.LookupEnv); err == nil {
-				log.Info("migrations applied, runtime grants refreshed")
-			}
-		case "ledger-init":
-			var id string
-			if id, err = ledgerInit(ctx, os.LookupEnv); err == nil {
-				log.Info("ledger ready", "ledger_id", id)
-			}
-		case "member-create":
-			var id string
-			if id, err = memberCreate(ctx, os.LookupEnv); err == nil {
-				log.Info("membership created through the ledger", "membership_id", id)
-			}
-		case "reconcile":
-			sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-			err = reconcileLoop(sctx, os.LookupEnv, log)
-			stop()
-			if errors.Is(err, context.Canceled) {
-				err = nil
-			}
+		switch cmd, args := os.Args[1], os.Args[2:]; {
+		case cmd == "adopt":
+			err = adoptCmd(ctx, args, os.LookupEnv, os.Stdout)
+		case cmd == "close-adoption":
+			err = closeAdoptionCmd(ctx, args, os.LookupEnv, os.Stdout)
+		case len(args) != 0:
+			err = errors.New(cmd + " takes no arguments")
 		default:
-			err = errors.New("unknown command (migrate | ledger-init | member-create | reconcile)")
+			err = simpleCmd(ctx, cmd, log)
 		}
 		if err != nil {
 			log.Error(os.Args[1]+" failed", "err", err)
@@ -143,4 +128,34 @@ func guard(mux *http.ServeMux, log *slog.Logger) http.Handler {
 		}()
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// simpleCmd runs the operator commands that take no arguments.
+func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
+	switch cmd {
+	case "migrate":
+		if err = migrate(ctx, os.LookupEnv); err == nil {
+			log.Info("migrations applied, runtime grants refreshed")
+		}
+	case "ledger-init":
+		var id string
+		if id, err = ledgerInit(ctx, os.LookupEnv); err == nil {
+			log.Info("ledger ready", "ledger_id", id)
+		}
+	case "member-create":
+		var id string
+		if id, err = memberCreate(ctx, os.LookupEnv); err == nil {
+			log.Info("membership created through the ledger", "membership_id", id)
+		}
+	case "reconcile":
+		sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		err = reconcileLoop(sctx, os.LookupEnv, log)
+		stop()
+		if errors.Is(err, context.Canceled) {
+			err = nil
+		}
+	default:
+		err = errors.New("unknown command (migrate | ledger-init | member-create | adopt | close-adoption | reconcile)")
+	}
+	return err
 }

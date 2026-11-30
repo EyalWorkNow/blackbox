@@ -41,3 +41,11 @@ BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_SCO
   BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" BLACKBOX_TENANT_ID="$tid" \
   BLACKBOX_MEMBER_ISSUER=http://127.0.0.1:18220/realms/blackbox BLACKBOX_MEMBER_SUBJECT="$sub" BLACKBOX_MEMBER_ROLE="$role" \
   BLACKBOX_MEMBER_DISPLAY_NAME="$sub" "$root/bin/control" member-create
+# A new tenant has no pre-0006/0009 rows: close both adoption windows now (one-shot ledger facts).
+if [ -n "$slug" ]; then
+  for k in grant membership; do
+    BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_SCOPE_KEY_FILE="$PWD/secrets/scope.key" \
+      BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" \
+      "$root/bin/control" close-adoption -kind "$k" -tenant "$tid"
+  done
+fi

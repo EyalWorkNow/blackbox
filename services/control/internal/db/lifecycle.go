@@ -37,6 +37,9 @@ var (
 	ErrWrongState     = errors.New("db: wrong lifecycle state")
 	ErrAuthzPending   = errors.New("db: authorization state not reconciled — failing closed")
 	ErrOutcomeUnknown = errors.New("db: recorded in the ledger but not committed; it will be applied by reconciliation — re-read state")
+	// ErrActorNotLedgered: the acting membership is not backed by a matching
+	// membership.create/adopt in the revocation ledger (DATA-06 review R1).
+	ErrActorNotLedgered = errors.New("db: actor membership is not backed by the revocation ledger")
 )
 
 var lifecycleCodes = map[string]error{"BB423": ErrLegalHold, "BB425": ErrRetained, "BB503": ErrAuthzPending, "BB422": ErrWrongState}
@@ -394,9 +397,34 @@ func (l Lifecycle) CreateMembership(ctx context.Context, tenant string, s Member
 		return err
 	})
 	if err != nil && appended {
-		return "", l.abandonMembership(ctx, tenant, id, err)
+		return l.resolveLostMembership(ctx, tenant, id, err)
 	}
 	return id, mapLifecycleErr(err)
+}
+
+// resolveLostMembership decides what an appended-but-unconfirmed creation
+// became (review R1 finding 3). Abandoning a membership that DID commit would
+// lock its person out for good (removal is permanent and the row keeps the
+// tenant's UNIQUE (tenant, subject) slot), so the main database is asked first:
+//   - row committed with created_seq = the ledger's create seq: success;
+//   - row absent: it never committed, abandon the id (nobody is locked out);
+//   - anything else (DB unreachable, unexpected state): NOT abandoned,
+//     ErrOutcomeUnknown; the orphan entry binds only the requested person.
+func (l Lifecycle) resolveLostMembership(ctx context.Context, tenant, id string, cause error) (string, error) {
+	ctx = context.WithoutCancel(ctx)
+	var seq *int64
+	qerr := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT created_seq FROM bb.memberships WHERE id = $1`, id).Scan(&seq)
+	})
+	switch {
+	case errors.Is(qerr, pgx.ErrNoRows):
+		return "", l.abandonMembership(ctx, tenant, id, cause)
+	case qerr == nil && seq != nil:
+		if prior, err := l.Ledger.Find(ctx, tenant, ledger.MembershipCreate, id); err == nil && len(prior) == 1 && prior[0].Seq == *seq {
+			return id, nil // the commit happened: the reply was lost
+		}
+	}
+	return "", fmt.Errorf("%w: %v; membership %s: outcome could not be established (%v), NOT abandoned; re-read before retrying", ErrOutcomeUnknown, cause, id, qerr)
 }
 
 // CreateMembershipTx is CreateMembership inside the caller's transaction,
@@ -423,26 +451,72 @@ func (l Lifecycle) createMembershipTx(ctx context.Context, tx pgx.Tx, tenant str
 
 // LedgerStagedMembershipTx ledgers a membership that owner-side SQL inserted
 // in THIS transaction (pool.redeem_invitation), for the identity the caller
-// authenticated (issuer, subject). created is false, with no error, when the
-// membership is already effective. A pending row staged in another
-// transaction is refused before the ledger (pre-0009 rows: AdoptMembership).
-// If the caller's transaction then does not commit, call AbandonMembership.
-func (l Lifecycle) LedgerStagedMembershipTx(ctx context.Context, tx pgx.Tx, tenant, membership, issuer, subject string) (created bool, err error) {
-	var pending bool
-	if err := tx.QueryRow(ctx, `SELECT created_seq IS NULL FROM bb.memberships WHERE id = $1`, membership).Scan(&pending); err != nil {
+// authenticated (issuer, subject). role, when not empty, must be the staged
+// row's role (refused before the ledger otherwise). For a membership that is
+// already effective, created is false and the ledger must bind it to the
+// same person (VerifyActorTx), else it is refused. A pending row staged in
+// another transaction (a pre-0009 row not adopted yet) is ErrWrongState. If
+// the caller's transaction then does not commit, call AbandonMembership.
+func (l Lifecycle) LedgerStagedMembershipTx(ctx context.Context, tx pgx.Tx, tenant, membership, issuer, subject, role string) (created bool, err error) {
+	var pending, here bool
+	var have string
+	if err := tx.QueryRow(ctx, `SELECT created_seq IS NULL, staged_xact IS NOT DISTINCT FROM pg_catalog.pg_current_xact_id(), role
+		FROM bb.memberships WHERE id = $1`, membership).Scan(&pending, &here, &have); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, ErrNotFound
 		}
 		return false, err
 	}
-	if !pending {
-		return false, nil
+	switch {
+	case !pending:
+		return false, l.VerifyActorTx(ctx, tx, tenant, issuer, subject, membership)
+	case !here:
+		return false, fmt.Errorf("%w: membership predates migration 0009 and is not adopted yet (AdoptMembership)", ErrWrongState)
+	case role != "" && have != role:
+		return false, fmt.Errorf("%w: staged membership has role %q, want %q", ErrWrongState, have, role)
 	}
 	appended, err := l.ledgerMembershipTx(ctx, tx, tenant, membership, issuer, subject, "")
 	if err != nil && appended {
 		return false, l.abandonMembership(ctx, tenant, membership, err)
 	}
 	return err == nil, mapLifecycleErr(err)
+}
+
+// VerifyActor checks, online against the revocation ledger, that membership
+// is backed by exactly one membership.create/adopt bound to (issuer, subject)
+// and its current role, and is not removed, suspended or offboarded. Every
+// API action taken AS a membership must pass it: the main database alone
+// (a DBA) can forge, leave pending or escalate a membership row.
+func (l Lifecycle) VerifyActor(ctx context.Context, tenant, issuer, subject, membership string) error {
+	return l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		return l.VerifyActorTx(ctx, tx, tenant, issuer, subject, membership)
+	})
+}
+
+// VerifyActorTx is VerifyActor inside a transaction scoped to tenant (the
+// role is read in that transaction). ErrActorNotLedgered denies; a ledger
+// that cannot answer authentically is ErrAuthzPending.
+func (l Lifecycle) VerifyActorTx(ctx context.Context, tx pgx.Tx, tenant, issuer, subject, membership string) error {
+	if !uuidRe.MatchString(tenant) || !uuidRe.MatchString(membership) {
+		return errors.New("db: ids must be canonical lowercase UUIDs")
+	}
+	var role string
+	var created bool
+	err := tx.QueryRow(ctx, `SELECT role, created_seq IS NOT NULL FROM bb.memberships WHERE id = $1`, membership).Scan(&role, &created)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !created) {
+		return ErrActorNotLedgered
+	}
+	if err != nil {
+		return err
+	}
+	_, facts, err := l.Ledger.TargetState(ctx, []string{tenant, membership})
+	if err != nil {
+		return fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
+	}
+	if !memberPermits(facts, tenant, membership, membershipDigest(tenant, membership, issuer, subject, role)) {
+		return ErrActorNotLedgered
+	}
+	return nil
 }
 
 // memberCols reads a membership's role and its person (bb.grantee).
@@ -680,13 +754,16 @@ type grantCandidate struct {
 // memberDigest is membershipDigest of the membership for the person decided
 // for. Anything unexpected denies.
 func ledgerPermits(facts []ledger.Fact, tenant, asset, membership, memberDigest string, grants []grantCandidate, now time.Time) bool {
+	// The membership: exactly one creation bound to this person, not removed,
+	// suspended or offboarded (DATA-06).
+	if !memberPermits(facts, tenant, membership, memberDigest) {
+		return false
+	}
 	revoked := map[string]bool{}
 	expiry := map[string]int64{}
 	created := map[string][]string{} // grant → details (digests) of its create/adopt entries
 	lateAdopt := map[string]bool{}   // adopted after the tenant closed adoption
 	adoptionClosed := false
-	var memberCreated []string                       // details of the membership's create/adopt entries
-	memberLate, memberAdoptionClosed := false, false // membership adopted after its tenant closed membership adoption
 	assetGone, purged, offboarded, removed := false, false, false, false
 	member := ""
 	for _, f := range facts {
@@ -711,13 +788,8 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership, memberDigest 
 				member = f.Detail
 				removed = removed || f.Detail == "removed" // permanent, whatever follows
 			}
-		case ledger.MembershipCreate, ledger.MembershipAdopt:
-			if f.TargetID == membership {
-				memberCreated = append(memberCreated, f.Detail)
-				memberLate = memberLate || (f.Kind == ledger.MembershipAdopt && memberAdoptionClosed)
-			}
-		case ledger.MembershipAdoptionClose:
-			memberAdoptionClosed = memberAdoptionClosed || f.TargetID == tenant
+		case ledger.MembershipCreate, ledger.MembershipAdopt, ledger.MembershipAdoptionClose:
+			// judged by memberPermits
 		case ledger.GrantCreate:
 			created[f.TargetID] = append(created[f.TargetID], f.Detail)
 		case ledger.GrantAdopt:
@@ -744,10 +816,6 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership, memberDigest 
 	if offboarded || assetGone || removed || (member != "" && member != "active") {
 		return false
 	}
-	// Exactly one creation of the membership, bound to this person (DATA-06).
-	if len(memberCreated) != 1 || memberCreated[0] != memberDigest || memberLate {
-		return false
-	}
 	for _, g := range grants {
 		// Exactly one create entry, for exactly this material: a row inserted or
 		// edited outside the ledger, or a duplicated creation, never authorizes.
@@ -763,4 +831,42 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership, memberDigest 
 		}
 	}
 	return false
+}
+
+// memberPermits evaluates the ledger's facts (seq order) for one membership:
+// exactly one membership.create/adopt with memberDigest (not adopted after
+// the tenant closed membership adoption), never removed, currently active (if
+// any status was recorded), tenant not offboarded. Unknown kinds and foreign
+// tenants deny.
+func memberPermits(facts []ledger.Fact, tenant, membership, memberDigest string) bool {
+	var created []string
+	late, closed, removed, offboarded := false, false, false, false
+	status := ""
+	for _, f := range facts {
+		if f.TenantID != tenant {
+			return false
+		}
+		switch f.Kind {
+		case ledger.TenantOffboard:
+			offboarded = true
+		case ledger.MembershipState:
+			if f.TargetID == membership {
+				status = f.Detail
+				removed = removed || f.Detail == "removed" // permanent, whatever follows
+			}
+		case ledger.MembershipCreate, ledger.MembershipAdopt:
+			if f.TargetID == membership {
+				created = append(created, f.Detail)
+				late = late || (f.Kind == ledger.MembershipAdopt && closed)
+			}
+		case ledger.MembershipAdoptionClose:
+			closed = closed || f.TargetID == tenant
+		case ledger.AssetTombstone, ledger.AssetRestore, ledger.AssetPurge, ledger.ObjectDeleted, ledger.AssetHold, ledger.AssetRetention,
+			ledger.GrantCreate, ledger.GrantAdopt, ledger.GrantRevoke, ledger.GrantExpiry, ledger.DeviceState, ledger.AdoptionClose:
+			// not about the membership
+		default:
+			return false
+		}
+	}
+	return !offboarded && !removed && (status == "" || status == "active") && len(created) == 1 && created[0] == memberDigest && !late
 }

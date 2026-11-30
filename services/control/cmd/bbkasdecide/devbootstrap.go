@@ -142,6 +142,13 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 			s.grant, err = life.CreateGrantTx(ctx, tx, tenant, db.GrantSpec{Asset: s.asset, Membership: s.owner, Actions: []string{"view"}})
 			return err
 		})
+		if err != nil {
+			return
+		}
+		// A new tenant has no legacy rows: close both adoption windows (owner pool).
+		if _, err = life.CloseAdoption(ctx, tenant); err == nil {
+			_, err = life.CloseMembershipAdoption(ctx, tenant)
+		}
 		return
 	}
 	a, err := seed(e["BB_TENANT_A"], "ent-tenant-a", e["BB_ALICE_SUB"], e["BB_BOB_SUB"])
