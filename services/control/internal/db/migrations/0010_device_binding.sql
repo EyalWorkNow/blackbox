@@ -60,7 +60,7 @@ AS $$
     FROM bb.devices d CROSS JOIN LATERAL bb.grantee(d.membership_id) i WHERE d.id = p_id
 $$;
 
-ALTER FUNCTION bb.apply_kind(text, uuid, text, timestamptz, boolean, boolean, bigint) RENAME TO apply_kind_0006;
+ALTER FUNCTION bb.apply_kind(text, uuid, text, timestamptz, boolean, boolean, bigint) RENAME TO apply_kind_0009;
 CREATE FUNCTION bb.apply_kind(p_kind text, p_target uuid, p_detail text, p_at timestamptz,
                               p_dry boolean, p_priv boolean, p_seq bigint) RETURNS text
   LANGUAGE plpgsql VOLATILE
@@ -75,10 +75,10 @@ BEGIN
       IF p_detail IS DISTINCT FROM bb.device_row_digest(p_target) THEN
         RAISE EXCEPTION 'device material does not match the approved digest' USING ERRCODE = '42501';
       END IF;
-      RETURN bb.apply_kind_0006(p_kind, p_target, 'approved', p_at, p_dry, p_priv, p_seq);
+      RETURN bb.apply_kind_0009(p_kind, p_target, 'approved', p_at, p_dry, p_priv, p_seq);
     END IF;
   END IF;
-  RETURN bb.apply_kind_0006(p_kind, p_target, p_detail, p_at, p_dry, p_priv, p_seq);
+  RETURN bb.apply_kind_0009(p_kind, p_target, p_detail, p_at, p_dry, p_priv, p_seq);
 END $$;
 
 REVOKE ALL ON FUNCTION bb.device_jkt(bytea), bb.device_digest(uuid, uuid, uuid, text, text, text), bb.device_row_digest(uuid),
