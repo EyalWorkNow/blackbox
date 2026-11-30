@@ -70,8 +70,16 @@ type DataPool struct {
 	// DPoP (RFC 9449) sender-constrained tokens: BLACKBOX_DPOP=required with
 	// BLACKBOX_PUBLIC_URL (the origin clients call, for htu). Only dev may set
 	// BLACKBOX_DPOP=disabled-dev-only (bearer tokens accepted).
-	DPoPRequired bool
-	PublicURL    string
+	// Protected uploads (optional): S3-compatible object store for ciphertext
+	// (BLACKBOX_OBJECT_STORE_ENDPOINT/_BUCKET/_REGION/_CREDENTIALS_FILE: a 0600 file with
+	// access_key_id=… and secret_access_key=… lines), the size cap
+	// (BLACKBOX_UPLOAD_MAX_BYTES, default 80 MiB) and the KAS URLs a container may
+	// name (BLACKBOX_TDF_KAS_URLS, comma-separated, required with the store).
+	ObjectStoreEndpoint, ObjectStoreBucket, ObjectStoreRegion, ObjectStoreCredentialsFile string
+	UploadMaxBytes                                                                        int64
+	TDFKASURLs                                                                            []string
+	DPoPRequired                                                                          bool
+	PublicURL                                                                             string
 }
 
 func list(v string) (out []string) {
@@ -170,6 +178,25 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 				errs = append(errs, errors.New("BLACKBOX_STEPUP_MAX_AGE must be a duration in (0, 30m] (dev: 24h)"))
 			}
 			d.ActionStepUpMaxAge = age
+		}
+		opt := func(k string) string { v, _ := lookup(k); return strings.TrimSpace(v) }
+		d.ObjectStoreEndpoint, d.ObjectStoreBucket = opt("BLACKBOX_OBJECT_STORE_ENDPOINT"), opt("BLACKBOX_OBJECT_STORE_BUCKET")
+		d.ObjectStoreRegion, d.ObjectStoreCredentialsFile = opt("BLACKBOX_OBJECT_STORE_REGION"), opt("BLACKBOX_OBJECT_STORE_CREDENTIALS_FILE")
+		if v := opt("BLACKBOX_TDF_KAS_URLS"); v != "" {
+			d.TDFKASURLs = list(v)
+		}
+		if v := opt("BLACKBOX_UPLOAD_MAX_BYTES"); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n < 1 || n > 1<<30 {
+				errs = append(errs, errors.New("BLACKBOX_UPLOAD_MAX_BYTES must be in [1, 1 GiB]"))
+			}
+			d.UploadMaxBytes = n
+		}
+		if d.ObjectStoreBucket != "" && (d.ObjectStoreCredentialsFile == "" || len(d.TDFKASURLs) == 0) {
+			errs = append(errs, errors.New("BLACKBOX_OBJECT_STORE_BUCKET needs BLACKBOX_OBJECT_STORE_CREDENTIALS_FILE and BLACKBOX_TDF_KAS_URLS"))
+		}
+		if d.ObjectStoreEndpoint != "" && c.Env != EnvDev && !strings.HasPrefix(d.ObjectStoreEndpoint, "https://") {
+			errs = append(errs, errors.New("BLACKBOX_OBJECT_STORE_ENDPOINT must be https outside dev"))
 		}
 		d.SupKillDSN, _ = lookup("BLACKBOX_SUP_KILL_DSN")
 		d.SupAuditDSN, _ = lookup("BLACKBOX_SUP_AUDIT_DSN")

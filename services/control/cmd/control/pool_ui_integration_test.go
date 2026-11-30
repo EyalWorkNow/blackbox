@@ -7,7 +7,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"slices"
@@ -282,6 +285,38 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 	e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+a+"/tombstone", nil, sel...), 200, "")
 	if p := e.do(t, "acme-admin", "POST", "/v1/assets/"+a+"/purge", nil, sel...); p.status != 200 || p.str("lifecycle") != "purged" {
 		t.Fatalf("purge %d %s", p.status, p.raw)
+	}
+	// a protected upload + download in the same tenant (so the audit check sees those actions too)
+	e.setupUploads(t)
+	e.opaque(t, nw)
+	pa := e.do(t, "acme-admin", "POST", "/v1/assets", map[string]any{"dataset_id": d, "name": "p.pdf", "content_type": "application/pdf",
+		"provenance": map[string]any{"source": "manual"}}, sel...).str("id")
+	ct := container(t, nw, pa, randUUID(), testKAS, nil)
+	sum := sha256.Sum256(ct)
+	up := e.do(t, "acme-admin", "POST", "/v1/assets/"+pa+"/uploads", map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"}, sel...)
+	e.want(t, up, 201, "")
+	for _, x := range []struct {
+		method, path, ctype string
+		body                []byte
+		want                int
+	}{
+		{"PUT", up.str("upload_url"), "application/vnd.blackbox+tdf", ct, 200},
+		{"GET", "/v1/assets/" + pa + "/versions/latest/content", "", nil, 200},
+	} {
+		req, _ := http.NewRequest(x.method, e.srv.URL+x.path, bytes.NewReader(x.body))
+		req.Header.Set("Authorization", "Bearer "+e.token(t, "acme-admin"))
+		req.Header.Set("X-BB-Tenant", nw)
+		if x.ctype != "" {
+			req.Header.Set("Content-Type", x.ctype)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != x.want {
+			t.Fatalf("%s %s: %d", x.method, x.path, res.StatusCode)
+		}
 	}
 	return nw
 }

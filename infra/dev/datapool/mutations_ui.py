@@ -15,6 +15,8 @@ IT = ["-tags", "integration", "-run", "TestPoolUIPurgeExpiryAndRoles"]
 E2E = ["-tags", "integration", "-run", "TestDataPoolE2E"]
 S = "services/control/internal/pool/security.go"
 D = "services/control/internal/pool/dpop.go"
+UP = "services/control/internal/pool/upload.go"
+UT = ["-tags", "integration", "-run", "TestPoolProtectedUpload"]
 M = "services/control/internal/db/migrations/0202_sup_tenant_roles.sql"
 DT = ["-tags", "integration", "-run", "TestPoolDPoP"]
 MUT = [
@@ -34,6 +36,14 @@ MUT = [
     ("S6 startup check ignores role memberships", S, "\"role membership\": member,", "\"role membership\": false,", [C] + E2E),
     ("S7 startup check allows extra EXECUTE", S, "\t\t\tbad = append(bad, \"EXECUTE on \"+h)", "\t\t\t_ = h", [C] + E2E),
     ("S8 step-up challenge not in the DPoP scheme", "services/control/internal/pool/service.go", "\t\tc = \"DPoP\" + strings.TrimPrefix(c, \"Bearer\")", "\t\t_ = c", [C] + IT),
+    ("P1 upload: policy tenant not checked", UP, "c.Tenant != a.TenantID || ", "", [C] + UT),
+    ("P2 upload: policy asset not checked", UP, " || c.Asset != asset {", " {", [C] + UT),
+    ("P3 upload: KAS allowlist ignored", UP, "tdfcheck.ValidateContainer(f, size, cfg.KASURLs)", "tdfcheck.ValidateContainer(f, size, append(cfg.KASURLs, \"https://evil.example/kas\"))", [C] + UT),
+    ("P4 upload: another admin's reservation accepted", UP, "if uploader != a.MembershipID || !live {", "if !live {", [C] + UT),
+    ("P5 upload: size/hash not checked", UP, "if err != nil || n != size || !bytesEqual(h.Sum(nil), sum) {", "if err != nil {", [C] + UT),
+    ("P6 download: no access decision for non-admins", UP, "\tif !a.IsAdmin() {\n\t\tok, err := s.Life.AccessAllowedAsTx", "\tif false {\n\t\tok, err := s.Life.AccessAllowedAsTx", [C] + UT),
+    ("P7 upload: workspace ingestion mode not checked", UP, "if lifecycle != \"active\" || mode != \"opaque\" {", "if lifecycle != \"active\" {", [C] + UT),
+    ("P8 upload: single use not enforced", UP, "if published || scan == \"quarantined\" {", "if false {", [C] + UT),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),

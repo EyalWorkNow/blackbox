@@ -89,9 +89,18 @@ func TestClientAddrTrustedProxies(t *testing.T) {
 
 func TestEveryMutatingRouteHasAnAuditAction(t *testing.T) {
 	s := &Service{}
+	// reads carry none, except the explicitly audited ones (ciphertext download)
+	auditedReads := map[string]string{"GET /v1/assets/{id}/versions/{seq}/content": "asset.download"}
 	for _, rt := range s.routes() {
-		if strings.HasPrefix(rt.pattern, "POST ") != (rt.action != "") {
-			t.Errorf("%s: audit action %q (every POST needs one, reads none)", rt.pattern, rt.action)
+		mutating := strings.HasPrefix(rt.pattern, "POST ") || strings.HasPrefix(rt.pattern, "PUT ")
+		if want, ok := auditedReads[rt.pattern]; ok {
+			if rt.action != want {
+				t.Errorf("%s: audited read needs action %q, has %q", rt.pattern, want, rt.action)
+			}
+			continue
+		}
+		if mutating != (rt.action != "") {
+			t.Errorf("%s: audit action %q (every POST/PUT needs one, reads none)", rt.pattern, rt.action)
 		}
 	}
 }

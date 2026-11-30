@@ -1,0 +1,277 @@
+//go:build integration
+
+// Protected uploads: the server accepts only ciphertext containers (profile
+// bbx-tdf3-v1) bound to this tenant, asset and reserved version, stores them in
+// real S3-compatible storage (RustFS) under a tenant-namespaced key, and serves
+// them back only to callers that pass the online access decision.
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/storage"
+)
+
+const testKAS = "https://kas.example.test/kas"
+
+// container builds a bbx-tdf3-v1-shaped container (structure only: the payload
+// is random bytes standing for ciphertext; no key material).
+func container(t *testing.T, tenant, asset, version, kas string, mutate func(m map[string]any)) []byte {
+	t.Helper()
+	pol, _ := json.Marshal(map[string]any{"uuid": randUUID(), "body": map[string]any{"dataAttributes": []map[string]string{
+		{"attribute": "https://blackbox.local/attr/tenant/value/" + tenant},
+		{"attribute": "https://blackbox.local/attr/asset/value/" + asset},
+		{"attribute": "https://blackbox.local/attr/classification/value/confidential"}}, "dissem": []string{}}})
+	meta, _ := json.Marshal(map[string]string{"profile": "bbx-tdf3-v1", "asset_id": asset, "version_id": version})
+	m := map[string]any{
+		"encryptionInformation": map[string]any{"type": "split", "policy": base64.StdEncoding.EncodeToString(pol),
+			"keyAccess": []map[string]string{{"type": "wrapped", "url": kas, "protocol": "kas", "kid": "r1"}}},
+		"payload":    map[string]any{"type": "reference", "url": "0.payload", "protocol": "zip", "mimeType": "application/pdf", "isEncrypted": true},
+		"assertions": []map[string]any{{"id": "bbx-meta", "statement": map[string]string{"format": "json", "value": string(meta)}}},
+	}
+	if mutate != nil {
+		mutate(m)
+	}
+	mj, _ := json.Marshal(m)
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	fw, _ := z.Create("0.manifest.json")
+	_, _ = fw.Write(mj)
+	pw, _ := z.Create("0.payload")
+	payload := make([]byte, 4096)
+	_, _ = rand.Read(payload)
+	_, _ = pw.Write(payload)
+	_ = z.Close()
+	return buf.Bytes()
+}
+
+func (e *e2e) setupUploads(t *testing.T) *s3.Client {
+	t.Helper()
+	ep, id := os.Getenv("BLACKBOX_TEST_S3_ENDPOINT"), os.Getenv("BLACKBOX_TEST_S3_ACCESS_KEY")
+	if ep == "" || id == "" {
+		t.Fatal("BLACKBOX_TEST_S3_* not set (integration tests never skip silently)")
+	}
+	cl := s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(ep), UsePathStyle: true,
+		Credentials: credentials.NewStaticCredentialsProvider(id, os.Getenv("BLACKBOX_TEST_S3_SECRET_KEY"), "")})
+	bucket := "bb-up-" + mustRand(4)
+	if _, err := cl.CreateBucket(context.Background(), &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Uploads = &pool.UploadConfig{Objects: storage.Objects{Client: cl, Bucket: bucket}, MaxBytes: 1 << 20, KASURLs: []string{testKAS}}
+	return cl
+}
+
+func (e *e2e) opaque(t *testing.T, tenant string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE bb.workspaces SET ingestion_mode = 'opaque'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// raw sends a non-JSON request as user (token from the suite's IdP).
+func (e *e2e) raw(t *testing.T, user, method, path, ctype string, body []byte) (*http.Response, []byte) {
+	t.Helper()
+	req, _ := http.NewRequest(method, e.srv.URL+path, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.token(t, user))
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	return res, b
+}
+
+func TestPoolProtectedUpload(t *testing.T) {
+	e := setupE2E(t)
+	ctx := context.Background()
+	cl := e.setupUploads(t)
+	acme, ws := e.provision(t, "acme", "acme-admin")
+	globex, gws := e.provision(t, "globex", "globex-admin")
+	analyst := e.addMember(t, acme, "acme-analyst", "member")
+	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
+	asset := e.newAsset(t, "acme-admin", ds, "deck.pdf", nil)["id"].(string)
+	start := func(user string, ct []byte) resp {
+		sum := sha256.Sum256(ct)
+		return e.do(t, user, "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
+	}
+	probe := container(t, acme, asset, randUUID(), testKAS, nil)
+
+	t.Run("only opaque-ingestion workspaces accept ciphertext versions", func(t *testing.T) {
+		e.want(t, start("acme-admin", probe), 409, "CONFLICT")
+		e.opaque(t, acme)
+		e.want(t, start("acme-analyst", probe), 403, "ACCESS_DENIED")
+		e.want(t, start("globex-admin", probe), 404, "NOT_FOUND")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": 2 << 20, "sha256": strings.Repeat("a", 64), "format": "tdf3-zip"}), 400, "INVALID_REQUEST")
+	})
+
+	put := func(user, path string, body []byte) (*http.Response, []byte) {
+		return e.raw(t, user, "PUT", path, "application/vnd.blackbox+tdf", body)
+	}
+	var ver string
+	good := container(t, acme, asset, randUUID(), testKAS, nil)
+	t.Run("upload: refused containers leave nothing; the bound container is stored and published", func(t *testing.T) {
+		for name, c := range map[string][]byte{
+			"other tenant in policy": container(t, globex, asset, randUUID(), testKAS, nil),
+			"other asset in policy":  container(t, acme, randUUID(), randUUID(), testKAS, nil),
+			"KAS not allowed":        container(t, acme, asset, randUUID(), "https://evil.example/kas", nil),
+			"plaintext payload flag": container(t, acme, asset, randUUID(), testKAS, func(m map[string]any) { m["payload"].(map[string]any)["isEncrypted"] = false }),
+			"not a zip":              []byte("%PDF-1.7 plaintext"),
+		} {
+			r := start("acme-admin", c)
+			e.want(t, r, 201, "")
+			if res, b := put("acme-admin", r.str("upload_url"), c); res.StatusCode != 400 {
+				t.Errorf("%s: %d %s", name, res.StatusCode, b)
+			}
+		}
+		r := start("acme-admin", good)
+		e.want(t, r, 201, "")
+		ver = r.str("upload_id")
+		path := r.str("upload_url")
+		if path != "/v1/uploads/"+ver || r.body["max_bytes"].(float64) != 1<<20 {
+			t.Fatalf("reservation %s", r.raw)
+		}
+		if res, _ := put("acme-admin", path, append(append([]byte{}, good...), 0)); res.StatusCode != 400 {
+			t.Fatalf("body longer than reserved: %d", res.StatusCode)
+		}
+		if res, _ := put("acme-analyst", path, good); res.StatusCode != 403 {
+			t.Fatalf("member PUT: %d", res.StatusCode)
+		}
+		if res, _ := put("globex-admin", path, good); res.StatusCode != 404 {
+			t.Fatalf("foreign PUT: %d", res.StatusCode)
+		}
+		pwd := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}})
+		req, _ := http.NewRequest("PUT", e.srv.URL+path, bytes.NewReader(good))
+		req.Header.Set("Authorization", "Bearer "+pwd)
+		req.Header.Set("Content-Type", "application/vnd.blackbox+tdf")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 401 || !strings.Contains(res.Header.Get("WWW-Authenticate"), "insufficient_user_authentication") {
+			t.Fatalf("PUT without MFA: %d %q", res.StatusCode, res.Header.Get("WWW-Authenticate"))
+		}
+		res2, b := put("acme-admin", path, good)
+		if res2.StatusCode != 200 {
+			t.Fatalf("upload: %d %s", res2.StatusCode, b)
+		}
+		if res3, _ := put("acme-admin", path, good); res3.StatusCode != 409 {
+			t.Fatalf("second PUT: %d", res3.StatusCode)
+		}
+		// stored under the tenant-namespaced key, byte-identical
+		var key string
+		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT object_key FROM bb.asset_versions WHERE id = $1`, ver).Scan(&key)
+		})
+		obj, err := cl.GetObject(ctx, &s3.GetObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String("t/" + acme + "/" + key + ".blackbox")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, _ := io.ReadAll(obj.Body)
+		obj.Body.Close()
+		if !bytes.Equal(stored, good) {
+			t.Fatal("stored object differs from the uploaded ciphertext")
+		}
+		vs := e.do(t, "acme-admin", "GET", "/v1/assets/"+asset+"/versions", nil)
+		if items := vs.items(); len(items) == 0 || items[0]["state"] != "available" {
+			t.Fatalf("versions %s", vs.raw)
+		}
+	})
+
+	t.Run("expired reservation and tombstoned asset", func(t *testing.T) {
+		r := start("acme-admin", good)
+		e.want(t, r, 201, "")
+		if err := e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE pool.uploads SET expires_at = now() - interval '1 second' WHERE version_id = $1`, r.str("upload_id"))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if res, _ := put("acme-admin", r.str("upload_url"), good); res.StatusCode != 404 {
+			t.Fatalf("expired reservation: %d", res.StatusCode)
+		}
+	})
+
+	t.Run("download: admins, and members/guests with a view grant on THIS asset only", func(t *testing.T) {
+		get := func(user string, hdr ...string) (*http.Response, []byte) {
+			req, _ := http.NewRequest("GET", e.srv.URL+"/v1/assets/"+asset+"/versions/latest/content", nil)
+			req.Header.Set("Authorization", "Bearer "+e.token(t, user))
+			for i := 0; i+1 < len(hdr); i += 2 {
+				req.Header.Set(hdr[i], hdr[i+1])
+			}
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(res.Body)
+			res.Body.Close()
+			return res, b
+		}
+		if res, b := get("acme-admin"); res.StatusCode != 200 || !bytes.Equal(b, good) || res.Header.Get("Content-Type") != "application/vnd.blackbox+tdf" {
+			t.Fatalf("admin download: %d %d bytes", res.StatusCode, len(b))
+		}
+		if res, _ := get("acme-analyst"); res.StatusCode != 404 {
+			t.Fatalf("member without grant: %d", res.StatusCode)
+		}
+		if res, _ := get("globex-admin"); res.StatusCode != 404 {
+			t.Fatalf("other tenant: %d", res.StatusCode)
+		}
+		g := e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/grants", map[string]any{"membership_id": analyst, "actions": []string{"metadata", "view"},
+			"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+		e.want(t, g, 201, "")
+		if res, b := get("acme-analyst"); res.StatusCode != 200 || !bytes.Equal(b, good) {
+			t.Fatalf("member with grant: %d", res.StatusCode)
+		}
+		// an external investor (guest) with a document-specific grant
+		room := e.do(t, "acme-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": ws, "name": "r", "template": "empty", "nda_required": false}).str("id")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/rooms/"+room+"/publish", nil), 200, "")
+		inv := e.do(t, "acme-admin", "POST", "/v1/rooms/"+room+"/invitations", map[string]any{"email": testUsers["investor-one"], "expires_in_hours": 1})
+		e.want(t, e.do(t, "investor-one", "POST", "/v1/invitations/redeem", map[string]any{"token": inv.str("token"), "accept_nda": true}), 200, "")
+		guest := membershipIn(t, e, "investor-one", acme)
+		if res, _ := get("investor-one"); res.StatusCode != 404 {
+			t.Fatalf("guest with a room grant only: %d (room grants are browse/metadata only)", res.StatusCode)
+		}
+		gg := e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/grants", map[string]any{"membership_id": guest, "actions": []string{"view"}})
+		e.want(t, gg, 201, "")
+		if res, b := get("investor-one"); res.StatusCode != 200 || !bytes.Equal(b, good) {
+			t.Fatalf("guest with an asset grant: %d", res.StatusCode)
+		}
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/grants/"+gg.str("id")+"/revoke", nil), 200, "")
+		if res, _ := get("investor-one"); res.StatusCode != 404 {
+			t.Fatalf("guest after revocation: %d", res.StatusCode)
+		}
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/tombstone", nil), 200, "")
+		if res, _ := get("acme-analyst"); res.StatusCode != 404 {
+			t.Fatalf("tombstoned asset: %d", res.StatusCode)
+		}
+		e.want(t, start("acme-admin", good), 409, "CONFLICT") // no new versions on a tombstoned asset
+	})
+	_ = gws
+}
