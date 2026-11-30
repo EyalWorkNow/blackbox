@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -46,6 +49,26 @@ func envGetter(lookup func(string) (string, bool)) func(string) (string, error) 
 	}
 }
 
+// oidcClient returns the HTTP client for OIDC discovery and JWKS: nil (the
+// verifier's default, system roots) without a CA file; otherwise a client that
+// trusts ONLY the CA certificates in caFile (TLS 1.2+).
+func oidcClient(caFile string) (*http.Client, error) {
+	if caFile == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("BLACKBOX_OIDC_CA_FILE: %w", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(b) {
+		return nil, errors.New("BLACKBOX_OIDC_CA_FILE: no PEM certificate")
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return &http.Client{Timeout: 10 * time.Second, Transport: tr}, nil
+}
+
 // subKey derives a purpose-specific key so one secret never serves two uses.
 func subKey(k []byte, purpose string) []byte {
 	m := hmac.New(sha256.New, k)
@@ -61,7 +84,11 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	v, err := auth.NewVerifier(cctx, auth.Config{Issuer: d.OIDCIssuer, Audience: d.OIDCAudience, AllowedAZP: d.AllowedAZP})
+	hc, err := oidcClient(d.OIDCCAFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	v, err := auth.NewVerifier(cctx, auth.Config{Issuer: d.OIDCIssuer, Audience: d.OIDCAudience, AllowedAZP: d.AllowedAZP, HTTPClient: hc})
 	if err != nil {
 		return nil, nil, err
 	}
