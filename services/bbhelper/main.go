@@ -20,6 +20,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -101,6 +103,21 @@ func config() (cfg, error) {
 			return c, usageError{err.Error()}
 		}
 	}
+	// The viewer passes the fingerprint of the CA the user confirmed; the file must still be
+	// exactly that certificate on every run (a replaced CA file is never used).
+	// The certificate that was checked is the one installed (no second read of the file).
+	if want := os.Getenv("BB_CA_SHA256"); want != "" {
+		got := checkCA(c.caFile, func(*x509.Certificate) bool { return false })
+		if !got.OK || !strings.EqualFold(got.SHA256, want) {
+			return c, usageError{"trust anchor changed since it was confirmed (BB_CA_SHA256 mismatch)"}
+		}
+		p := x509.NewCertPool()
+		p.AddCert(got.cert)
+		if err := devtls.InstallPool(p); err != nil {
+			return c, usageError{"trust anchor: " + err.Error()}
+		}
+		return c, nil
+	}
 	if err := devtls.InstallDefault(c.caFile); err != nil {
 		return c, usageError{"trust anchor: " + err.Error()}
 	}
@@ -134,6 +151,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdCatalog(ctx, args[1:], stdout)
 	case "upload":
 		err = cmdUpload(ctx, args[1:], stdout)
+	case "ca-check":
+		err = cmdCACheck(args[1:], stdout)
 	default:
 		err = usageError{"unknown command " + args[0]}
 	}
@@ -498,7 +517,7 @@ func cmdOpen(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if remote {
 		fetch := func() string {
-			b, code := download(ctx, &apiClient{base: base, key: key, tok: tok, hc: &http.Client{Timeout: 60 * time.Second}}, *rTenant, *rAsset)
+			b, code := download(ctx, &apiClient{base: base, key: key, tok: tok, hc: noRedirectClient(60 * time.Second)}, *rTenant, *rAsset)
 			if code == "" {
 				f, size = bytes.NewReader(b), int64(len(b))
 			}
@@ -600,7 +619,7 @@ func requestCapability(ctx context.Context, kasURL, tenant, asset string, key jw
 	}
 	req.Header.Set("Authorization", "DPoP "+tok.AccessToken)
 	req.Header.Set("DPoP", proof)
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := noRedirectClient(20 * time.Second).Do(req)
 	if err != nil {
 		return nil, transportCode(err)
 	}
@@ -636,6 +655,10 @@ func denyReason(r string) string {
 // transportCode maps an HTTP transport error (no response at all) to OFFLINE, except
 // certificate problems, which are never treated as a mere network outage.
 func transportCode(err error) string {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return errs.Internal // not a network failure (e.g. the DPoP proof could not be made)
+	}
 	s := strings.ToLower(err.Error())
 	if strings.Contains(s, "x509:") || strings.Contains(s, "tls:") || strings.Contains(s, "certificate") {
 		return errs.DependencyUnavailable

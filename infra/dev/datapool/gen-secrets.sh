@@ -3,7 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p secrets && chmod 700 secrets
-r() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-32}"; }
+# Random alphanumeric string of length $1 (default 32). Not `tr </dev/urandom | head`: under
+# `set -o pipefail` tr dies of SIGPIPE when head exits, which aborted this script at random.
+r() { local n=${1:-32}; openssl rand -base64 $((n * 2)) | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-"$n"; }
 [ -f secrets/pg.env ] || printf 'POSTGRES_USER=bb_super\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=blackbox\n' "$(r)" >secrets/pg.env
 [ -f secrets/kc.env ] || printf 'KC_BOOTSTRAP_ADMIN_USERNAME=bb-kc-admin\nKC_BOOTSTRAP_ADMIN_PASSWORD=%s\n' "$(r)" >secrets/kc.env
 [ -f secrets/users.env ] || printf 'ACME_ADMIN_PASSWORD=%s

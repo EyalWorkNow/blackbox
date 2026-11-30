@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -53,11 +54,16 @@ func TestDenyReasonAndTransport(t *testing.T) {
 			t.Errorf("denyReason(%q) = %s", in, got)
 		}
 	}
-	if transportCode(errors.New("dial tcp 127.0.0.1:1: connect: connection refused")) != errs.Offline {
+	// http.Client.Do reports transport failures as *url.Error.
+	ue := func(msg string) error { return &url.Error{Op: "Post", URL: "https://x", Err: errors.New(msg)} }
+	if transportCode(ue("dial tcp 127.0.0.1:1: connect: connection refused")) != errs.Offline {
 		t.Error("connection refused is OFFLINE")
 	}
-	if transportCode(errors.New("tls: failed to verify certificate: x509: unknown authority")) != errs.DependencyUnavailable {
+	if transportCode(ue("tls: failed to verify certificate: x509: unknown authority")) != errs.DependencyUnavailable {
 		t.Error("certificate failure must not be reported as offline")
+	}
+	if transportCode(errors.New("unsupported DPoP key algorithm")) != errs.Internal {
+		t.Error("a local failure (no request sent) must not be reported as offline")
 	}
 }
 

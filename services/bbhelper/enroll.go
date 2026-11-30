@@ -152,7 +152,7 @@ func postEnroll(ctx context.Context, kasURL, tenant string, key jwk.Key, tok *oa
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "DPoP "+tok.AccessToken)
 	req.Header.Set("DPoP", proof)
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := noRedirectClient(20 * time.Second).Do(req)
 	if err != nil {
 		return "", "", transportCode(err)
 	}

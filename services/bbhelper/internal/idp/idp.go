@@ -36,7 +36,10 @@ var (
 func NewDPoPKey() (jwk.Key, error) { return dpop.NewKey() }
 
 func dpopClient(key jwk.Key) (*http.Client, error) {
-	hc, err := sdk.NewDPoPValidationHTTPClient(&http.Client{Timeout: 15 * time.Second}, sdk.WithDPoPJWK(key))
+	// No redirects for the token endpoint either: a redirect would re-send the code,
+	// verifier and DPoP proof to another URL.
+	hc, err := sdk.NewDPoPValidationHTTPClient(&http.Client{Timeout: 15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, sdk.WithDPoPJWK(key))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}

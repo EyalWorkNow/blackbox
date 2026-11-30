@@ -277,7 +277,15 @@ fn unavailable_keystore_refuses_and_enrollment_records_the_tenant() {
 fn data_pool_catalog_upload_and_remote_open() {
     let c = cfg(Arc::default(), Arc::default());
     let tenants = helper::catalog_with_helper(&c).unwrap();
-    assert_eq!(tenants.len(), 1);
+    // Every role is listed (members/guests open; owners/admins also upload).
+    assert_eq!(tenants.len(), 3);
+    assert_eq!(tenants[1].role, "member");
+    // The server's can_open passes through (false greys out Open); absent stays absent.
+    assert_eq!(tenants[1].assets[0].can_open, Some(false));
+    assert_eq!(tenants[0].assets[0].can_open, None);
+    // One company that could not be listed carries a notice; the others are unaffected.
+    assert_eq!(tenants[2].notice, "DEPENDENCY_UNAVAILABLE");
+    assert!(tenants[0].notice.is_empty() && tenants[2].assets.is_empty());
     assert_eq!(tenants[0].tenant_slug, "acme");
     assert_eq!(tenants[0].assets.len(), 1);
     assert_eq!(
@@ -305,4 +313,17 @@ fn data_pool_catalog_upload_and_remote_open() {
     ));
     std::fs::remove_dir_all(&d).unwrap();
     std::fs::remove_dir_all(&d2).unwrap();
+}
+
+/// The real app runs the helper only when it is configured: a complete BB_* environment
+/// (development/CI, e.g. the DESKTOP-03 forensic run) or vetted saved settings. An
+/// unconfigured app never invokes it.
+#[test]
+fn helper_runs_only_when_configured() {
+    let p = std::path::PathBuf::from("/opt/bb/bbhelper");
+    assert!(blackbox_viewer_lib::select_helper_config(Some(p.clone()), true, None, None).is_some());
+    assert!(
+        blackbox_viewer_lib::select_helper_config(Some(p.clone()), false, None, None).is_none()
+    );
+    assert!(blackbox_viewer_lib::select_helper_config(None, true, None, None).is_none());
 }

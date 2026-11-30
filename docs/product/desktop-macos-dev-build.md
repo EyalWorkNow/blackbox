@@ -46,11 +46,15 @@ On first launch the app shows *Set up BLACKBOX*. Enter what the demo stack print
 | Sign-in authorization endpoint | `BB_AUTH_ENDPOINT` |
 | Sign-in token endpoint | `BB_TOKEN_ENDPOINT` |
 | Sign-in client id | the desktop client (`bb-desktop`; `bb-dev-cli` on the demo stack) |
-| CA certificate | *Choose CA certificate…* → the stack's `tls/ca.pem` |
+| CA certificate | *Choose CA certificate…* → the stack's `tls/ca.pem`. Accepted only if it is exactly one self-signed CA certificate that macOS does NOT trust (a private deployment CA); bundles and public roots are refused. Its SHA-256 fingerprint is shown — compare it with your administrator |
 
 The app stores these in `~/Library/Application Support/dev.blackbox.viewer/settings.json`
-(owner-only permissions). It contains only public configuration: no token, password or key.
-*Save and restart* restarts the app. Changing them later: *Connection settings* on the start
+(owner-only permissions). It contains only public configuration: no token, password or key —
+plus the SHA-256 of the CA you confirmed. On every start the app checks the CA file again; if it
+was replaced or edited, the app opens the settings screen instead of connecting.
+*Save and restart* first shows a **native macOS dialog** listing every endpoint (changed ones
+as old → new) and the CA's subject and fingerprint; nothing is saved unless you confirm there
+(the app's web view cannot draw or click that dialog). Then the app restarts. Changing them later: *Connection settings* on the start
 screen. The login session and the device key stay in the macOS Keychain, as before.
 
 ## Using it
@@ -62,8 +66,12 @@ screen. The login session and the device key stay in the macOS Keychain, as befo
   (OpenTDF, tenant/asset/classification attributes) and only the encrypted container is uploaded
   (`POST /v1/assets/{id}/uploads`, then `PUT /v1/uploads/{id}`, DPoP-bound to the device key).
   If the server demands a fresh strong sign-in (step-up), the browser opens again.
-- **Open from Data Pool**: *Open latest* downloads the newest version into memory and opens it
-  like a local file (key release still needs an approved device and a grant).
+- **Open from Data Pool**: lists every organization you belong to with the documents it lets you
+  see (members: granted documents; investors/guests: documents shared with them). *Open latest*
+  downloads the newest version into memory, checks it against the SHA-256 the server states
+  (`X-BB-SHA256`), and opens it like a local file (key release still needs an approved device and
+  a grant). *Upload new version…* appears only where you are owner or administrator.
+- The helper never follows HTTP redirects (a token or ciphertext is never re-sent elsewhere).
 
 ## Limits (honest)
 
