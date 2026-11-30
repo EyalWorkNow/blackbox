@@ -34,7 +34,7 @@ Roles: SEC,ARCH,BE · Prerequisites: FOUND,THREAT
 
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
-| OSS-01 | Qualify OpenTDF | Record source references and run actual encrypt decrypt interoperability tests. | INTEGRATION_TESTED (dev stack, Go SDK only; no cross-SDK interop) · merged #14/#24 | OSS-01.md, TDF-GW.md |
+| OSS-01 | Qualify OpenTDF | Record source references and run actual encrypt decrypt interoperability tests. | INTEGRATION_TESTED as recorded in OSS-01.md/TDF-GW.md (dev stack, Go SDK only; no cross-SDK interop; not re-run 2026-11-30) · merged #14/#24 | OSS-01.md, TDF-GW.md |
 | OSS-02 | Prove policy and revocation | Document actual behavior and any adapter gap; reject if core invariants fail. | NOT_STARTED | — |
 | OSS-03 | Qualify supporting components | SBOM and fit-gap matrix with pinned versions and alternatives. | IN_PROGRESS — storage+PG desk-qualified; identity/keys/desktop in progress | docs/oss/ |
 | OSS-04 | Decide build versus buy | SEC approves algorithm and library selection before production work. | NOT_STARTED | — |

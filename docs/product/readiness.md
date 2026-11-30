@@ -20,7 +20,7 @@
 | R8 | `cd services/bbhelper && go test -count=1 -v .` (new adversarial tests) | `--- PASS: TestMaliciousContainerRefusedBeforeNetwork`, `--- PASS: TestAuthorizationOrKeyServiceUnavailableFailsClosed` |
 | R9 | `go test -count=1 -v ./internal/gateway/` (bbhelper) | 4 new tests PASS (see matrix rows 16-18) |
 | R10 | `make integration … IT_ARGS='-run TestAdversarialAuditUnavailable -v'` | `--- PASS: TestAdversarialAuditUnavailable` |
-| R11 | ent stack `TestAdversarialStorageAndOutage` and `make ent-demo` (isolated `bb-f2`, ports 576xx) | see `ADVERSARIAL.md` §ent (status recorded there, not assumed here) |
+| R11 | ent stack `TestAdversarialStorageAndOutage` and `make ent-demo` (isolated `bb-f2`, ports 576xx) | **NOT RUN**: Keycloak could not be provisioned on the loaded host in 5 attempts (`ADVERSARIAL.md` §2.4) |
 
 Desktop Rust tests (`cargo test` in `apps/desktop/src-tauri`) were **not** run locally; only CI R7 covers them.
 
@@ -35,8 +35,8 @@ Platform keys: **L** = Linux (CI ubuntu-24.04 and/or the Colima Ubuntu VM), **W*
 
 | # | Component | Implementation | Integration | Security verification | Evidence (run) | Recorded elsewhere | Platforms | Known limitations | Release blockers |
 |---|---|---|---|---|---|---|---|---|---|
-| 1.1 | Container profile + `bbhelper protect/open` (`services/bbhelper/main.go`, `internal/profile/profile.go`) | IMPLEMENTED | wired to gateway/KAS in dev stack | ADVERSARIAL_TESTED (parser, pre-network refusal, fail-closed client) | R5, R8; mutations MA1, MA2b, MB1 killed | OSS-01.md, TDF-GW.md (demo 93 PASS lines) | L unit, W unit, M unit + local | RSA-2048 OAEP-SHA1 wrap (SEC-Q2); version not bound in policy (matrix row 11); `--file` FIFO blocks | B1 crypto approval of wrap; B2 version binding |
-| 1.2 | KAS gateway (`internal/gateway/gateway.go`, `cmd/bbkasgw`) | IMPLEMENTED | dev stack only | ADVERSARIAL_TESTED (unit: audit/authz/KAS outage) | R5, R9; mutations GA1, GA2 killed | TDF-GW.md G0-G8, M1-M11 | L/W/M unit | capability audit best-effort; in-memory replay cache; no rate limit | B3 HA + shared replay store |
+| 1.1 | Container profile + `bbhelper protect/open` (`services/bbhelper/main.go`, `internal/profile/profile.go`) | IMPLEMENTED | wired to gateway/KAS in dev stack (not run here) | UNIT_TESTED (adversarial unit tests: parser, pre-network refusal, fail-closed client) | R5, R8; mutations MA1, MA2b, MB1 killed | OSS-01.md, TDF-GW.md (demo 93 PASS lines) | L unit, W unit, M unit + local | RSA-2048 OAEP-SHA1 wrap (SEC-Q2); version not bound in policy (matrix row 11); `--file` FIFO blocks | B1 crypto approval of wrap; B2 version binding |
+| 1.2 | KAS gateway (`internal/gateway/gateway.go`, `cmd/bbkasgw`) | IMPLEMENTED | dev stack only (not run here) | UNIT_TESTED (adversarial unit tests: audit/authz/KAS outage) | R5, R9; mutations GA1, GA2 killed | TDF-GW.md G0-G8, M1-M11 | L/W/M unit | capability audit best-effort; in-memory replay cache; no rate limit | B3 HA + shared replay store |
 | 1.3 | Capability authority + decision (`internal/kascap`, `cmd/bbkasdecide`) | IMPLEMENTED | dev stack only | UNIT_TESTED (by R2); demo not re-run here unless R11 says so | R2 `ok …/kascap`, `ok …/bbkasdecide` | TDF-GW.md U1-U14, V1-V7, demo | L/W/M unit | signing key in memory, regenerated per start; rollback anchor disabled in dev (`main.go:478`) | B4 HSM/KMS key + rotation; B5 anchor wiring |
 | 1.4 | KAS key custody (KMS/HSM) | NOT_IMPLEMENTED (dev key under `infra/dev/opentdf/.state`, read `up.sh:1-6`) | — | — | read | `kas-ha-kms-design.md` (design) | — | — | B6 |
 | 1.5 | KAS / gateway / control-plane HA | NOT_IMPLEMENTED (single instances, `compose.yaml`) | — | — | read | — | — | — | B7 |
@@ -107,8 +107,8 @@ Rows counted: 35 rows minus 3.3 (search, not security-relevant) and 5.3 (design-
 
 | Criterion | Rows | Ratio |
 |---|---|---|
-| A. ≥ INTEGRATION_TESTED | 1.1, 1.2, 3.1, 4.1, 5.1, 6.1, 6.2, 6.3, 7.1, 7.2, 7.3, 7.4, 7.6, 7.9, 7.12 | **15 / 33** |
-| B. ADVERSARIAL_TESTED | the 13 rows of A without 7.6, 7.12 | **13 / 33** |
+| A. ≥ INTEGRATION_TESTED | 3.1, 4.1, 5.1, 6.1, 6.2, 6.3, 7.1, 7.2, 7.3, 7.4, 7.6, 7.9, 7.12 | **13 / 33** |
+| B. ADVERSARIAL_TESTED | the rows of A without 7.6, 7.12 | **11 / 33** |
 | C. NOT_IMPLEMENTED | 1.4, 1.5, 2.4, 2.5, 3.2, 4.2, 6.4, 6.5, 7.5, 7.8, 7.11 | **11 / 33** |
 | D. Products with every counted component ≥ INTEGRATION_TESTED | none (each product has at least one NOT_IMPLEMENTED or UNIT_TESTED component) | **0 / 7** |
 | E. HUMAN_REVIEWED / RELEASE_APPROVED | none | **0 / 33** |

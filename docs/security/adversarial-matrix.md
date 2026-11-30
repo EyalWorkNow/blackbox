@@ -20,7 +20,7 @@ make secrets-broker-it SB_IT=bb-f2-sb SB_BAO_PORT=57640 SB_PG_PORT=57641
 BB_ENT_NAME=bb-f2 BB_ENT_PORT_BASE=576 BB_ENT_WAIT_ITER=600 bash infra/dev/opentdf/up.sh
 source infra/dev/opentdf/.state/env
 (cd services/bbhelper && go test -count=1 -tags ent -run TestAdversarialStorageAndOutage -v -timeout 30m ./enttest/)
-BB_ENT_NAME=bb-f2 BB_ENT_PORT_BASE=576 BB_ENT_WAIT_ITER=600 make ent-demo     # TestEnterpriseDemo, clean stack
+BB_ENT_NAME=bb-f2 BB_ENT_PORT_BASE=576 BB_ENT_WAIT_ITER=600 make ent-demo     # TestEnterpriseDemo, clean stack (not re-run 2026-11-30)
 ```
 
 New tests written for this matrix (all FAIL when the protection they name is removed; mutations in the evidence file):
@@ -31,7 +31,7 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 | `TestAuthorizationOrKeyServiceUnavailableFailsClosed` | same file | capability endpoint 503/403/empty/4 MiB, KAS 503, unreachable, impersonated with an untrusted certificate |
 | `TestAuditUnavailableWithholdsKeyRelease`, `TestCapabilityAuditIsBestEffort`, `TestAuthorizationServiceUnavailableFailsClosed`, `TestKeyServiceUnavailableFailsClosed` | `services/bbhelper/internal/gateway/gateway_adversarial_test.go` | gateway with a failing audit sink, failing re-check, failing upstream KAS |
 | `TestAdversarialAuditUnavailable` | `services/control/cmd/control/adversarial_audit_integration_test.go` (tag `integration`) | Data Pool API with the audit store (bb.outbox) refusing writes, real PostgreSQL + ledger |
-| `TestAdversarialStorageAndOutage` | `services/bbhelper/enttest/adversarial_test.go` (tag `ent`) | real OpenTDF stack: segment reorder/drop, manifest splice, segment-hash edit, assertion edit, mime-type edit, stale-version substitution, payload bomb; KAS stopped; control plane stopped |
+| `TestAdversarialStorageAndOutage` (**written, not run**: stack could not be provisioned) | `services/bbhelper/enttest/adversarial_test.go` (tag `ent`) | real OpenTDF stack: segment reorder/drop, manifest splice, segment-hash edit, assertion edit, mime-type edit, stale-version substitution, payload bomb; KAS stopped; control plane stopped |
 
 ## Summary
 
@@ -47,7 +47,7 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 | 8 | Stolen access token | yes | RUN for KAS path (DPoP-bound); Pool API token is a bearer token | Pool bearer replay until expiry |
 | 9 | Replayed capability | yes | RUN: KAS capability, supervisor capability, broker capability | in-memory replay caches per process |
 | 10 | Malicious uploaded document | partly | RUN for the container parser (new test); content rendering NOT tested | PDF renderer (WebView) attack surface |
-| 11 | Compromised object storage | yes | RUN (new ent test): integrity failures detected | **stale version substitution not detected**; mime type unauthenticated (viewer refuses non-PDF) |
+| 11 | Compromised object storage | yes | NOT RUN here (ent test written, stack unavailable); recorded demo E6b/E6d/I3 | **stale version substitution not detected** (code reading); mime type unauthenticated (viewer refuses non-PDF) |
 | 12 | Database rollback | yes | RUN: detected via ledger | — |
 | 13 | Revocation-ledger rollback | yes | RUN: detected (gap → refuse) | — |
 | 14 | Combined DB + ledger rollback | yes | RUN in `internal/db` only with the anchor; **anchor NOT wired in `cmd/control` and disabled in `bbkasdecide` dev** | window after newest checkpoint; wiring in progress |
@@ -64,7 +64,7 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 - **Expected guarantee:** no key release, no metadata, no invitation redemption, no broker operation without a valid identity from the configured issuer.
 - **Enforcement boundary:** `services/bbhelper/internal/gateway/gateway.go:(*Gateway).authenticate`/`rewrap`; `services/control/internal/kascap/kascap.go:(*Authority).verifyToken`, `checkProof`; KAS itself (trusts only the control-plane issuer, ADR-0011); `services/control/internal/auth/auth.go:(*Verifier).Verify` (Pool API); `services/control/internal/pool/service.go` (tenant from membership only); TLS trust pinned to one CA (`services/bbhelper/internal/devtls/devtls.go:ClientConfig`).
 - **Tests:**
-  - `TestEnterpriseDemo` steps 10a-10c, G0, G5, E3-E5 (`make ent-demo`). NOT re-run for this document under its default name; see evidence for the isolated run status.
+  - `TestEnterpriseDemo` steps 10a-10c, G0, G5, E3-E5 (`make ent-demo`). NOT re-run on 2026-11-30 (dev stack could not be provisioned, `ADVERSARIAL.md` §2.4); results recorded in `TDF-GW.md`.
   - `TestDataPoolE2E/authentication:_no,_garbage,_foreign-key_and_wrong-claim_tokens_are_AUTH_REQUIRED` (RUN, `make integration … -v`).
   - `TestAuthorizationOrKeyServiceUnavailableFailsClosed` "impersonated endpoint" (NEW, RUN): a network attacker presenting a certificate not from the trusted CA never receives the bearer token.
 - **Observed:**
@@ -102,7 +102,7 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 - **Expected guarantee (ADR-0011):** it obtains no DEK share; capabilities it relays are unusable without the user's key; replays fail.
 - **Enforcement boundary:** `services/control/internal/kascap/kascap.go:(*Authority).verifyUser` (IdP signature, DPoP `htu`/`ath`/`jti`, azp allow-list), `bbkasdecide/main.go:capability` (gateway mTLS + end-user proof), KAS (capability `cnf.jkt` = user key, SRT signed by user key).
 - **Tests:** `TestEnterpriseDemo` steps G0-G8, U, T5 (`make ent-demo`); unit `TestVerifyUserAdversarial`, `TestHandler` (RUN in `make test`).
-- **Observed:** unit tests `ok …/internal/kascap`, `ok …/cmd/bbkasdecide` (RUN). Demo: see evidence file for the isolated run.
+- **Observed:** unit tests `ok …/internal/kascap`, `ok …/cmd/bbkasdecide` (RUN). Demo G0-G8: NOT re-run on 2026-11-30; recorded in `TDF-GW.md`.
 - **Residual risk (ADR-0011 R1-R6):** availability; re-check oracle for capabilities it relayed; withholding/forwarding genuine requests; skipping its own re-check (a pre-revocation capability stays usable by its user ≤ 60 s at KAS); asset-less policies on the direct-KAS path. NEW (this matrix): the `key.capability` audit event is best-effort — `TestCapabilityAuditIsBestEffort` (NEW, RUN): `RESIDUAL: audit sink failing on the capability relay -> HTTP 200 (capability relayed), sink attempts 1`.
 - **Required mitigation:** HSM/KMS capability key (CRYPTO-03); audit the capability in the control plane, not in the gateway.
 - **In threat model:** yes.
@@ -185,7 +185,7 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 - **Expected guarantee:** any modification of ciphertext, segment order or set, or the bound policy is detected (deny, no plaintext); the policy cannot be re-targeted.
 - **Enforcement boundary:** OpenTDF SDK integrity (segment GMAC/hash + root signature), KAS policy binding (HMAC with the DEK share), `profile.ValidateContainer`; viewer `parse_full`.
 - **Tests:** `TestAdversarialStorageAndOutage` S1-S8 (NEW, ent; results in `docs/work/evidence/ADVERSARIAL.md`); `TestEnterpriseDemo` E6b/E6d/I3.
-- **Observed:** see evidence §"ent stack" (filled from the run).
+- **Observed:** **NOT RUN** — the dev stack could not be provisioned on the loaded host (`ADVERSARIAL.md` §2.4). Existing recorded results (not re-run): demo E6b payload bit flip → `INVALID_REQUEST`, E6d truncation → `UNSUPPORTED_FORMAT`, I3 policy rewritten across tenants → KAS binding refuses (`TDF-GW.md`). The two residuals below are derived from code reading: the policy carries tenant/asset/classification only (`profile.go:CheckPolicy`; `main.go:cmdProtect` `WithDataAttributes`), and TDF3 integrity covers payload segments and the policy binding, not `payload.mimeType`.
 - **Residual risk:** **stale-version substitution is not detected** — the key-release policy binds tenant and asset, not version (S7, asserted as RESIDUAL); `payload.mimeType` is outside every integrity check (S6) — the viewer refuses non-PDF types, other consumers of `bbhelper open` must not trust `mime`; deletion = availability loss (Object Lock is used only for rollback checkpoints).
 - **Required mitigation:** bind the version (or a content digest) into the policy or into an authenticated assertion that the reader checks against the control plane's current version; derive the mime type from the authenticated plaintext.
 - **In threat model:** yes.
@@ -231,7 +231,7 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 - **Capabilities:** KAS (OpenTDF platform) down, erroring or dropping connections.
 - **Expected guarantee:** no plaintext, deny `DEPENDENCY_UNAVAILABLE`, deny audited; recovery without manual state repair.
 - **Enforcement boundary:** gateway `errorHandler`/`modifyResponse` (5xx → deny audited); `bbhelper/main.go:classify` (unknown → fail closed).
-- **Tests:** `TestKeyServiceUnavailableFailsClosed` (NEW, RUN); `TestAuthorizationOrKeyServiceUnavailableFailsClosed` "capability issued, key service (KAS) 503" (NEW, RUN); `TestAdversarialStorageAndOutage` K1/K2 (NEW, ent).
+- **Tests:** `TestKeyServiceUnavailableFailsClosed` (NEW, RUN); `TestAuthorizationOrKeyServiceUnavailableFailsClosed` "capability issued, key service (KAS) 503" (NEW, RUN); `TestAdversarialStorageAndOutage` K1/K2 (NEW, ent; **NOT RUN**).
 - **Observed:** `KAS 503 -> HTTP 503, KAS called 1, deny audited true`; `KAS connection dropped -> HTTP 502, KAS called 1, deny audited true`; `capability issued, key service (KAS) 503         -> rc=0 decision=deny reason=DEPENDENCY_UNAVAILABLE requests=2`.
 - **Residual risk:** availability only.
 - **In threat model:** yes.
@@ -240,7 +240,7 @@ New tests written for this matrix (all FAIL when the protection they name is rem
 - **Capabilities:** control plane (capability authority, re-check), revocation ledger or WORM anchor unreachable; reconciler stopped.
 - **Expected guarantee:** fail closed (no new capability, no release on re-check error); Pool requests 503 when stale; rate limiter DB down → redeem/guest 503.
 - **Enforcement boundary:** gateway `rewrap` (`decision.ErrPending`/err → 503); `bbhelper requestCapability` (non-200 → deny); `lifecycle.go` (`ErrAuthzPending`); `pool.authz_ready()`; `pool/limit.go`.
-- **Tests:** `TestAuthorizationServiceUnavailableFailsClosed` (NEW, RUN); `TestAuthorizationOrKeyServiceUnavailableFailsClosed` (NEW, RUN); `TestRevocationAuthority/authority_unreachable_or_not_authentic_→_deny`, `TestRollbackAnchor/checkpoint_not_verifiable_or_WORM_unreachable_→_deny`, `TestPoolLimiterFailsClosed`, `TestDataPoolE2E/fail_closed:_stale_or_missing_reconciliation_denies_every_pool_request`, `TestPGFailClosedWhenOffline` (RUN); demo step U; `TestAdversarialStorageAndOutage` A1/A2 (NEW, ent).
+- **Tests:** `TestAuthorizationServiceUnavailableFailsClosed` (NEW, RUN); `TestAuthorizationOrKeyServiceUnavailableFailsClosed` (NEW, RUN); `TestRevocationAuthority/authority_unreachable_or_not_authentic_→_deny`, `TestRollbackAnchor/checkpoint_not_verifiable_or_WORM_unreachable_→_deny`, `TestPoolLimiterFailsClosed`, `TestDataPoolE2E/fail_closed:_stale_or_missing_reconciliation_denies_every_pool_request`, `TestPGFailClosedWhenOffline` (RUN); demo step U (recorded, not re-run); `TestAdversarialStorageAndOutage` A1/A2 (NEW, ent; **NOT RUN**).
 - **Observed:** `control plane unreachable -> HTTP 503, re-check calls 1, KAS called 0`; `capability endpoint 503 (control plane down)     -> rc=0 decision=deny reason=DEPENDENCY_UNAVAILABLE requests=1`; `unreachable: DENY (… rollback anchor check failed — failing closed: operation error S3: ListObjectVersions …)`.
 - **Residual risk:** KAS honours an unexpired capability (≤ 60 s) without the re-check if reached directly (ADR-0011 R5, demo 10d); failed-auth limiter fails **open** by design (POOL.md).
 - **In threat model:** yes.

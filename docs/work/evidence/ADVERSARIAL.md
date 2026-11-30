@@ -121,7 +121,18 @@ adversarial_audit_integration_test.go:72: control: audit store back -> revoke HT
 (541 s is load on the shared host; the same test took 121 s in the mutation run.)
 
 ### 2.4 `services/bbhelper/enttest/adversarial_test.go` (tag ent, real OpenTDF stack)
-ENT_RESULTS_PLACEHOLDER
+**NOT RUN to completion.** The isolated stack (`BB_ENT_NAME=bb-f2 BB_ENT_PORT_BASE=576`) was started five times on the shared host (load average 30-145, several other Keycloak stacks booting):
+```
+[ent-up] waiting for keycloak (https)...
+curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to localhost:57680      (attempt 1, 20 min wait)
+… Quarkus augmentation completed in 2722160ms                                            (Keycloak log, ~54 min after start)
+keycloak admin call failed: HTTP 401 (role)                                               (attempt 2)
+keycloak admin call failed: HTTP 401 (user bob)                                           (attempt 3)
+{"status":"SERVING"}
+bbent-admin: identity provider unavailable: Post "https://localhost:57680/auth/realms/blackbox/protocol/openid-connect/token": net/http: request canceled (Client.Timeout exceeded while awaiting headers)   (attempt 4)
+keycloak admin call failed: HTTP 401 (user alice)                                         (attempt 5)
+```
+The 401s are the provisioning script's master-realm admin token expiring while the overloaded Keycloak answered slowly; nothing in BLACKBOX code was reached. Following the orchestrator's instruction (one Keycloak stack at a time, tear down when done) the stack was removed (`down.sh` with purge). `TestAdversarialStorageAndOutage` is committed, compiles (`go vet -tags ent ./enttest/` ok) and is **unverified**; `make ent-demo` was also **not** re-run. Rows 11, 16 (K1/K2) and 17 (A1/A2) of the matrix therefore rest on the unit/integration tests listed there plus the demo results recorded in `TDF-GW.md`/`DESKTOP.md` (not re-run). To run it: `BB_ENT_NAME=… BB_ENT_PORT_BASE=… bash infra/dev/opentdf/up.sh && source infra/dev/opentdf/.state/env && (cd services/bbhelper && go test -count=1 -tags ent -run TestAdversarialStorageAndOutage -v -timeout 30m ./enttest/)` on a fresh stack (it needs alice's grant on asset A, i.e. before `TestEnterpriseDemo` revokes it).
 
 ## 3. Mutations (each: one exact-match replacement applied by a script, `git diff --stat` = 1 file, test run, `git checkout` restore, `git status` clean)
 
@@ -146,5 +157,5 @@ ADV-1 … ADV-7 in `docs/security/review-package/README.md` §4 and `docs/securi
 ## 5. Not done / limitations
 - No independent AI review of the new tests or documents.
 - Desktop Rust tests not run locally (CI only). Keycloak mode of the Pool suite not re-run.
-- The ent-stack run depends on a heavily loaded shared host; see §2.4 for what actually ran.
+- The ent-stack adversarial test and `make ent-demo` were NOT run (Keycloak could not be provisioned on the loaded host, §2.4).
 - Rows that depend on work in progress elsewhere (DATA-05 F2(a), VAULT F1, rollback-anchor wiring) are referenced, not tested.
