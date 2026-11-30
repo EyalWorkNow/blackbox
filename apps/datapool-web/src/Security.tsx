@@ -1,0 +1,201 @@
+import { useState, type FormEvent } from "react";
+import { api, type Membership } from "./api";
+import { Badge, Button, Dialog, EmptyState, PageHeader, Table, useToast } from "./ds";
+import { ErrorBox, Field, fmtDate, Loading, NotAvailable, Section, useAction, useLoad } from "./ui";
+
+// Security administration console. Owners/admins act; auditors read. Every
+// action is a backend route that enforces the role itself.
+export function Security({ me }: { me: Membership }) {
+  const admin = me.role === "owner" || me.role === "admin";
+  return (
+    <>
+      <PageHeader title="Security administration" description="System health, devices, policies, agent controls and audit integrity for this company." />
+      <Health />
+      {admin && <Devices />}
+      {admin && <Policies />}
+      {admin && <KillSwitch />}
+      <AgentAudit />
+      <Section title="Other controls">
+        <NotAvailable what="Secret access approvals" why="The secrets broker runs as a separate service without a control-API route; approvals happen in the broker's own flow." />
+        <NotAvailable what="Approving agent capability requests" why="Approvals are signed with an approver's device key (Ed25519) outside the browser; the browser never holds approver keys." />
+        <NotAvailable what="Tenant offboarding and policy editing" why="These are privileged operations outside this application." />
+      </Section>
+    </>
+  );
+}
+
+function Health() {
+  const ov = useLoad(() => api.overview(), []);
+  const hz = useLoad(() => api.health(), []);
+  const o = ov.data;
+  return (
+    <Section title="System health">
+      {(ov.loading || hz.loading) && <Loading what="Checking" />}
+      <ErrorBox error={ov.error ?? hz.error} onRetry={() => (ov.reload(), hz.reload())} />
+      {o && (
+        <dl className="meta">
+          <dt>Control API</dt>
+          <dd>{hz.data?.status === "ok" ? <Badge tone="ok">up</Badge> : <Badge tone="bad">unreachable</Badge>}</dd>
+          <dt>Authorization state</dt>
+          <dd>{o.authz_ready ? <Badge tone="ok">reconciled with the revocation ledger</Badge> : <Badge tone="bad">not reconciled — requests fail closed</Badge>}</dd>
+          <dt>Rollback anchor</dt>
+          <dd>
+            {o.rollback_anchor === "ok" ? (
+              <Badge tone="ok">verified checkpoint</Badge>
+            ) : o.rollback_anchor === "disabled-dev-only" || o.rollback_anchor === "not_configured" ? (
+              <Badge tone="warn">{o.rollback_anchor === "disabled-dev-only" ? "disabled (development only)" : "not configured"}</Badge>
+            ) : (
+              <Badge tone="bad">{o.rollback_anchor} — decisions deny</Badge>
+            )}
+          </dd>
+          <dt>Company</dt>
+          <dd>
+            {o.tenant.slug} ({o.tenant.state}); bin period {Math.round(o.tenant.tombstone_retention_seconds / 86400)} days
+          </dd>
+          <dt>Members</dt>
+          <dd>
+            {o.counts.members_active ?? 0} active, {o.counts.members_removed ?? 0} removed
+          </dd>
+          <dt>Devices</dt>
+          <dd>
+            {o.counts.devices_pending ?? 0} pending, {o.counts.devices_approved ?? 0} approved, {o.counts.devices_revoked ?? 0} revoked
+          </dd>
+          <dt>Agent supervisor</dt>
+          <dd>
+            kill switch {o.supervisor.kill_switch ? "configured" : "not configured"}; audit chain {o.supervisor.audit_chain ? "configured" : "not configured"}
+          </dd>
+          <dt>Checked</dt>
+          <dd>{fmtDate(o.checked_at)}</dd>
+        </dl>
+      )}
+    </Section>
+  );
+}
+
+function Devices() {
+  const [after, setAfter] = useState<string | undefined>(undefined);
+  const list = useLoad(() => api.devices(after), [after]);
+  return (
+    <Section title="Devices">
+      <p className="muted">Devices are enrolled from the desktop application. The state shown is the effective one (database and revocation ledger agree).</p>
+      {list.loading && <Loading what="Loading devices" />}
+      <ErrorBox error={list.error} onRetry={list.reload} />
+      {list.data && list.data.items.length === 0 && <EmptyState title="No devices enrolled yet." />}
+      {list.data && list.data.items.length > 0 && (
+        <Table
+          caption="Devices"
+          rows={list.data.items}
+          rowKey={(d) => d.id}
+          columns={[
+            { key: "who", header: "Member", cell: (d) => d.membership_id.slice(0, 8) },
+            { key: "key", header: "Key", cell: (d) => d.key_thumbprint.slice(0, 16) },
+            { key: "state", header: "State", cell: (d) => <Badge tone={d.state === "approved" ? "ok" : d.state === "revoked" ? "bad" : "warn"}>{d.state}</Badge> },
+          ]}
+        />
+      )}
+      {list.data?.next_after && (
+        <p className="muted">
+          The list is truncated: more devices may exist.{" "}
+          <Button onClick={() => setAfter(list.data!.next_after)}>Show next page</Button>
+        </p>
+      )}
+      {after && <Button onClick={() => setAfter(undefined)}>Back to the first page</Button>}
+      <NotAvailable
+        what="Approving, suspending or revoking a device here"
+        why="Device state changes go through the device authority only (BLACKBOX admin tool: mutually authenticated admin client plus your sign-in), which binds the approval to the person and key."
+      />
+    </Section>
+  );
+}
+
+function Policies() {
+  const list = useLoad(() => api.policies(), []);
+  return (
+    <Section title="Document access policies">
+      {list.loading && <Loading what="Loading policies" />}
+      <ErrorBox error={list.error} onRetry={list.reload} />
+      {list.data && list.data.items.length === 0 && <EmptyState title="No policies defined.">Access is governed by roles and per-document grants.</EmptyState>}
+      {list.data && list.data.items.length > 0 && (
+        <Table caption="Policies" rows={list.data.items} rowKey={(p) => p.id} columns={[
+          { key: "n", header: "Name", cell: (p) => p.name },
+          { key: "v", header: "Version", cell: (p) => p.version },
+        ]} />
+      )}
+    </Section>
+  );
+}
+
+function KillSwitch() {
+  const [subject, setSubject] = useState("");
+  const [confirm, setConfirm] = useState(false);
+  const act = useAction();
+  const toast = useToast();
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    setConfirm(true);
+  };
+  const run = async () => {
+    setConfirm(false);
+    const s = subject.trim();
+    if (await act.run(() => api.kill(s))) toast(`Kill switch engaged for ${s || "every agent of this company"}.`);
+  };
+  return (
+    <Section title="Agent kill switch">
+      <p className="muted">Stops every agent capability at once: all later checks by the Supervisor are denied until an operator lifts the switch. Requires a recent sign-in with your authenticator.</p>
+      <form onSubmit={submit} className="inline">
+        <Field label="Agent subject (empty = all agents of this company)">
+          {(id) => <input id={id} value={subject} onChange={(e) => setSubject(e.target.value)} maxLength={200} pattern="[A-Za-z0-9._:@/\-]{1,200}" />}
+        </Field>
+        <Button type="submit" variant="danger" disabled={act.busy}>
+          Engage kill switch
+        </Button>
+      </form>
+      <NotAvailable what="Lifting the kill switch" why="An operator lifts it with the Supervisor's own admin tooling; this application can only engage it." />
+      <ErrorBox error={act.error} />
+      <Dialog open={confirm} title="Engage the kill switch?" onClose={() => setConfirm(false)}>
+        <p>Running agents lose every capability immediately. Scope: {subject.trim() || "all agents of this company"}. Your identity is recorded in the Supervisor's audit chain.</p>
+        <div className="actions">
+          <Button variant="danger" onClick={() => void run()}>
+            Confirm
+          </Button>
+          <Button onClick={() => setConfirm(false)}>Cancel</Button>
+        </div>
+      </Dialog>
+    </Section>
+  );
+}
+
+function AgentAudit() {
+  const a = useLoad(() => api.agentAudit(), []);
+  return (
+    <Section title="Agent audit chain">
+      {a.loading && <Loading what="Verifying the audit chain" />}
+      <ErrorBox error={a.error} onRetry={a.reload} />
+      {a.data && (
+        <>
+          <p>
+            {a.data.verified ? <Badge tone="ok">chain verified</Badge> : <Badge tone="bad">verification FAILED</Badge>} {a.data.entries} entries
+            {a.data.head && (
+              <span className="muted">
+                {" "}
+                — head {a.data.head.seq}:{a.data.head.hash.slice(0, 16)}…
+              </span>
+            )}
+          </p>
+          <p className="muted">Verified without an external anchor: truncation of the newest entries is not detectable here.</p>
+          {a.data.recent.length === 0 ? (
+            <EmptyState title="No agent activity recorded." />
+          ) : (
+            <Table caption="Recent agent audit events" rows={a.data.recent} rowKey={(e) => String(e.seq)} columns={[
+              { key: "s", header: "#", cell: (e) => e.seq },
+              { key: "k", header: "Event", cell: (e) => e.kind },
+              { key: "a", header: "Agent", cell: (e) => e.subject || "—" },
+              { key: "t", header: "When", cell: (e) => fmtDate(e.at) },
+            ]} />
+          )}
+          <Button onClick={a.reload}>Verify again</Button>
+        </>
+      )}
+    </Section>
+  );
+}

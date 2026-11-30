@@ -49,7 +49,10 @@ Upstream items this slice had to stand in for (and must be replaced when their o
 | Review of privileged functions | AI_REVIEWED, **HUMAN_REVIEWED pending** | [pool-privileged-functions.md](../../security/pool-privileged-functions.md) |
 | ROOM-04 private Q&A | INTEGRATION_TESTED, AI_REVIEWED | [ROOM-04](../evidence/ROOM-04.md) |
 | POOL-02 upload / ROOM-03 secure viewing | DESIGNED, BLOCKED (STORAGE, INGEST, TDF, VIEW) | [pool-upload-viewing-design.md](../../security/pool-upload-viewing-design.md) |
-| POOL-03 search | NOT_STARTED (metadata filters only) | - |
+| POOL-03 search | name search (`q`, tenant-scoped, escaped) INTEGRATION_TESTED; full-text NOT_STARTED | [DATAPOOL-UI](../evidence/DATAPOOL-UI.md) |
+| POOL-04 rest from the UI: legal hold (place), retention extension, purge, audit export | INTEGRATION_TESTED, ADVERSARIAL_TESTED | DATAPOOL-UI |
+| Web app `apps/datapool-web` (admin, employee, auditor, investor; security console) | UNIT_TESTED, INTEGRATION_TESTED (Playwright on the real stack) | DATAPOOL-UI |
+| ADV-6 DPoP sender-constrained tokens for the pool API + web app | INTEGRATION_TESTED, ADVERSARIAL_TESTED | DATAPOOL-UI |
 
 Nothing is HUMAN_REVIEWED, SECURITY_APPROVED or PRODUCTION_READY. CI has not run this branch since the rebase.
 

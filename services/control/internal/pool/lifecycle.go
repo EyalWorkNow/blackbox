@@ -87,6 +87,9 @@ func (s *Service) revokeGuest(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if len(grants) == 0 {
 		return errNotFound
 	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
 	if err := audit(ctx, tx, a, "room.guest_revoke", "membership", mem); err != nil {
 		return err
 	}
@@ -121,6 +124,9 @@ func (s *Service) removeMember(ctx context.Context, tx pgx.Tx, a actor, w http.R
 	}
 	if id == a.MembershipID || role == "owner" || (role == "admin" && a.Role != "owner") {
 		return errDenied
+	}
+	if err := requireStepUp(a); err != nil {
+		return err
 	}
 	if err := audit(ctx, tx, a, "membership.remove", "membership", id); err != nil {
 		return err

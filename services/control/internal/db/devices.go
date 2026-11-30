@@ -217,6 +217,29 @@ const MaxDevicePage = 200
 // ListDevices lists one page of the tenant's devices (ordered by device id, starting after
 // `after`, at most limit ≤ MaxDevicePage) with owner identity and effective state.
 func (l Lifecycle) ListDevices(ctx context.Context, tenant, after string, limit int) ([]DeviceInfo, error) {
+	var out []DeviceInfo
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
+		var err error
+		out, err = l.listDeviceRows(ctx, tx, tenant, after, limit)
+		return err
+	})
+	if err != nil {
+		return nil, mapLifecycleErr(err)
+	}
+	return l.deviceVerdicts(ctx, tenant, out)
+}
+
+// ListDevicesTx is ListDevices inside the caller's transaction (scoped to
+// tenant): no second database connection is taken from the pool.
+func (l Lifecycle) ListDevicesTx(ctx context.Context, tx pgx.Tx, tenant, after string, limit int) ([]DeviceInfo, error) {
+	out, err := l.listDeviceRows(ctx, tx, tenant, after, limit)
+	if err != nil {
+		return nil, mapLifecycleErr(err)
+	}
+	return l.deviceVerdicts(ctx, tenant, out)
+}
+
+func (l Lifecycle) listDeviceRows(ctx context.Context, tx pgx.Tx, tenant, after string, limit int) ([]DeviceInfo, error) {
 	if !uuidRe.MatchString(tenant) || (after != "" && !uuidRe.MatchString(after)) || limit < 1 || limit > MaxDevicePage {
 		return nil, errors.New("db: invalid device listing")
 	}
@@ -224,26 +247,28 @@ func (l Lifecycle) ListDevices(ctx context.Context, tenant, after string, limit 
 		after = "00000000-0000-0000-0000-000000000000"
 	}
 	var out []DeviceInfo
-	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		rs, err := tx.Query(ctx, `SELECT d.id::text, d.membership_id::text, i.issuer, i.subject, d.public_key, d.enrolled_at, d.state
-			FROM bb.devices d CROSS JOIN LATERAL bb.grantee(d.membership_id) i WHERE d.tenant_id = $1 AND d.id > $2::uuid ORDER BY d.id LIMIT $3`, tenant, after, limit)
-		if err != nil {
-			return err
+	rs, err := tx.Query(ctx, `SELECT d.id::text, d.membership_id::text, i.issuer, i.subject, d.public_key, d.enrolled_at, d.state
+		FROM bb.devices d CROSS JOIN LATERAL bb.grantee(d.membership_id) i WHERE d.tenant_id = $1 AND d.id > $2::uuid ORDER BY d.id LIMIT $3`, tenant, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	for rs.Next() {
+		var d DeviceInfo
+		var pub []byte
+		if err := rs.Scan(&d.ID, &d.Membership, &d.Issuer, &d.Subject, &pub, &d.EnrolledAt, &d.Row); err != nil {
+			return nil, err
 		}
-		defer rs.Close()
-		for rs.Next() {
-			var d DeviceInfo
-			var pub []byte
-			if err := rs.Scan(&d.ID, &d.Membership, &d.Issuer, &d.Subject, &pub, &d.EnrolledAt, &d.Row); err != nil {
-				return err
-			}
-			d.KeyID = KeyThumbprint(pub)
-			out = append(out, d)
-		}
-		return rs.Err()
-	})
-	if err != nil || len(out) == 0 {
-		return out, mapLifecycleErr(err)
+		d.KeyID = KeyThumbprint(pub)
+		out = append(out, d)
+	}
+	return out, rs.Err()
+}
+
+// deviceVerdicts sets each device's effective state from the revocation ledger.
+func (l Lifecycle) deviceVerdicts(ctx context.Context, tenant string, out []DeviceInfo) ([]DeviceInfo, error) {
+	if len(out) == 0 {
+		return out, nil
 	}
 	ids := make([]string, len(out))
 	for i, d := range out {

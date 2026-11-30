@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,6 +22,23 @@ import (
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if len(os.Args) == 3 && os.Args[1] == "config" && os.Args[2] == "check" {
+		msg, err := configCheck(os.LookupEnv)
+		if err != nil {
+			for _, line := range strings.Split(err.Error(), "\n") {
+				fmt.Fprintln(os.Stderr, "config error:", line)
+			}
+			os.Exit(2)
+		}
+		fmt.Println(msg)
+		return
+	}
+	// Production-unsafe settings are refused by EVERY command, not only by
+	// `control config check` (key-file modes, DSN TLS, dev-only escape hatches).
+	if err := config.Safety(os.LookupEnv); err != nil {
+		log.Error("unsafe configuration", "err", err)
+		os.Exit(2)
+	}
 	if len(os.Args) >= 2 {
 		ctx := context.Background()
 		var err error
@@ -43,6 +63,7 @@ func main() {
 		log.Error("invalid configuration", "err", err)
 		os.Exit(2)
 	}
+	ops := &Ops{Log: log}
 	var extra []func(*http.ServeMux)
 	if cfg.DataPool != nil {
 		svc, closeFn, err := dataPool(context.Background(), cfg, log)
@@ -52,10 +73,31 @@ func main() {
 		}
 		defer closeFn()
 		extra = append(extra, svc.Register)
+		if d := cfg.DataPool; d.WebDir != "" {
+			web, err := newWebApp(d.WebDir, d.OIDCIssuer, d.WebClientID)
+			if err != nil {
+				log.Error("web app unavailable", "err", err)
+				os.Exit(2)
+			}
+			extra = append(extra, web.Register)
+		}
+		ops.Checks = poolChecks(svc, cfg.Env, lifecycleAnchor(svc.Life))
+	}
+	if cfg.OpsListenAddr != "" {
+		osrv := &http.Server{Addr: cfg.OpsListenAddr, Handler: ops.OpsHandler(), ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8 << 10}
+		ln, err := net.Listen("tcp", cfg.OpsListenAddr)
+		if err != nil {
+			log.Error("ops listener failed", "err", err)
+			os.Exit(1)
+		}
+		go func() { _ = osrv.Serve(ln) }()
+		defer osrv.Close()
+		log.Info("ops listening (GET /readyz, GET /metrics)", "addr", cfg.OpsListenAddr)
 	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           Routes(log, extra...),
+		Handler:           ops.Count(Routes(log, extra...)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -157,7 +199,7 @@ func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
 			err = nil
 		}
 	default:
-		err = errors.New("unknown command (migrate | ledger-init | member-create | adopt | close-adoption | reconcile | anchor-bootstrap)")
+		err = errors.New("unknown command (migrate | ledger-init | member-create | adopt | close-adoption | reconcile | anchor-bootstrap | config check)")
 	}
 	return err
 }

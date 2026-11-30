@@ -24,6 +24,10 @@ const (
 	// (VAULT F1): a second enforcement point that may mint one identity per
 	// use the broker consumed. Bound to tenants like an enforcer.
 	RoleIdentity Role = "identity"
+	// Tenant-bound roles for an application (the Data Pool console), bound per
+	// tenant by an admin with sup.bind_tenant_role (migration 0202):
+	RoleTenantKill  Role = "tenant_kill"  // sup.tenant_kill only: no unkill, approver, enforcer or revoke powers
+	RoleTenantAudit Role = "tenant_audit" // sup.tenant_audit + sup.tenant_audit_verify only: non-secret fields, no table SELECT
 )
 
 var roleFuncs = map[Role][]string{
@@ -35,7 +39,10 @@ var roleFuncs = map[Role][]string{
 	RoleIdentity: {"sup.mint_identity(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
 		"sup.approver_key(uuid, text)"},
 	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.bind_enforcer_kind(name, uuid, text)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
-		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
+		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)",
+		"sup.bind_tenant_role(name, uuid, text)"},
+	RoleTenantKill:  {"sup.tenant_kill(uuid, text, text)"},
+	RoleTenantAudit: {"sup.tenant_audit(uuid, integer)", "sup.tenant_audit_verify(uuid)"},
 }
 
 var roleTables = map[Role]string{

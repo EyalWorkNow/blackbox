@@ -16,7 +16,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/EyalWorkNow/blackbox/services/internal/pgtls"
 )
 
 // Shipped OpenBao and PostgreSQL artifacts. The integration test provisions
@@ -494,14 +494,8 @@ func checkDSN(dsn string, allowInsecure bool) error {
 	if len(q["sslmode"]) != 1 || q.Get("sslmode") != "verify-full" || len(q["ssl"]) != 0 {
 		return ErrConfig
 	}
-	pc, err := pgconn.ParseConfig(dsn)
-	if err != nil || pc.TLSConfig == nil || pc.TLSConfig.InsecureSkipVerify || pc.TLSConfig.ServerName == "" {
+	if pgtls.VerifyFull(dsn) != nil { // shared with control (services/internal/pgtls)
 		return ErrConfig
-	}
-	for _, f := range pc.Fallbacks {
-		if f.TLSConfig == nil || f.TLSConfig.InsecureSkipVerify {
-			return ErrConfig
-		}
 	}
 	return nil
 }

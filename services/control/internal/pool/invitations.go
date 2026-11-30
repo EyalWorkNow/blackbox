@@ -82,6 +82,9 @@ func (s *Service) createInvitation(ctx context.Context, tx pgx.Tx, a actor, w ht
 	if err := roomAccess(ctx, tx, a, room); err != nil {
 		return err
 	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
 	tok, hash := newToken()
 	inv := Invitation{RoomID: room, Email: in.Email, Token: tok}
 	err = tx.QueryRow(ctx, `INSERT INTO bb.invitations(tenant_id, room_id, invited_email, token_sha256, expires_at)
@@ -183,7 +186,7 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 	case !strong:
 		s.Log.Info("redemption needs step-up", "correlation_id", corrID(w), "subject", sub)
-		w.Header().Set("WWW-Authenticate", s.StepUp.Challenge())
+		w.Header().Set("WWW-Authenticate", s.challenge(s.StepUp))
 		apierr.Write(w, apierr.AuthRequired, corrID(w))
 	case refused:
 		// unknown, expired, used, revoked, closed room, inactive membership, or another identity: indistinguishable
