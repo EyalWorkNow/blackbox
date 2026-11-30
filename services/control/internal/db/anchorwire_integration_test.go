@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,13 +53,17 @@ func TestAnchorWiring(t *testing.T) {
 	_, _ = rand.Read(seed)
 	pubDER, _ := x509.MarshalPKIXPublicKey(ed25519.NewKeyFromSeed(seed).Public())
 	bucket := "bb-wire-" + randHex(6)
+	credPath := filepath.Join(t.TempDir(), "worm.cred")
+	if err := os.WriteFile(credPath, []byte("access_key_id="+ak+"\nsecret_access_key="+sk+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	const maxAge = 6 * time.Second
 	base := map[string]string{
 		"BLACKBOX_ENV": "test", "BLACKBOX_ROLLBACK_ANCHOR": "worm", "BLACKBOX_LEDGER_ID": l.ledgerID,
 		"BLACKBOX_ANCHOR_WORM_ENDPOINT": ep, "BLACKBOX_ANCHOR_WORM_BUCKET": bucket,
-		"BLACKBOX_ANCHOR_WORM_ACCESS_KEY_ID": ak, "BLACKBOX_ANCHOR_WORM_SECRET_ACCESS_KEY": sk,
-		"BLACKBOX_ANCHOR_PUBLIC_KEY": base64.StdEncoding.EncodeToString(pubDER),
-		"BLACKBOX_ANCHOR_SIGNER":     "dev-ed25519", "BLACKBOX_ANCHOR_SIGNER_KEY_REF": hex.EncodeToString(seed),
+		"BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE": credPath,
+		"BLACKBOX_ANCHOR_PUBLIC_KEY":            base64.StdEncoding.EncodeToString(pubDER),
+		"BLACKBOX_ANCHOR_SIGNER":                "dev-ed25519", "BLACKBOX_ANCHOR_SIGNER_KEY_REF": hex.EncodeToString(seed),
 		"BLACKBOX_ANCHOR_MAX_AGE": maxAge.String(), "BLACKBOX_ANCHOR_REFRESH": "100ms", "BLACKBOX_ANCHOR_TIMEOUT": "3s",
 		"BLACKBOX_ANCHOR_COLD_START_TIMEOUT": "20s", "BLACKBOX_ANCHOR_INTERVAL": "1s", "BLACKBOX_ANCHOR_WATCH": "50ms",
 		"BLACKBOX_ANCHOR_RETAIN": "1h",

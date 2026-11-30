@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -116,7 +117,12 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 		c.Region = "us-east-1"
 	}
 	c.Bucket, c.Prefix = req("ANCHOR_WORM_BUCKET"), req("ANCHOR_WORM_PREFIX")
-	c.AccessKey, c.SecretKey = req("ANCHOR_WORM_ACCESS_KEY_ID"), req("ANCHOR_WORM_SECRET_ACCESS_KEY")
+	if f := req("ANCHOR_WORM_CREDENTIALS_FILE"); f != "" {
+		var err error
+		if c.AccessKey, c.SecretKey, err = readCredentials(f); err != nil {
+			errs = append(errs, fmt.Errorf("%sANCHOR_WORM_CREDENTIALS_FILE: %w", p, err))
+		}
+	}
 	c.LedgerID = req("LEDGER_ID")
 	if c.Prefix != "" && !strings.HasSuffix(c.Prefix, "/") {
 		errs = append(errs, fmt.Errorf("%sANCHOR_WORM_PREFIX must end with '/'", p))
@@ -187,6 +193,36 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 		return Config{}, err
 	}
 	return c, nil
+}
+
+// readCredentials reads the WORM credentials from a file that only its owner
+// can read (mode 0600 or stricter): two lines "access_key_id=…" and
+// "secret_access_key=…". Credentials are never taken from environment values.
+func readCredentials(path string) (id, secret string, err error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", "", err
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return "", "", fmt.Errorf("%s is readable by group/others (mode %o); chmod 600", path, st.Mode().Perm())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch strings.TrimSpace(k) {
+		case "access_key_id":
+			id = strings.TrimSpace(v)
+		case "secret_access_key":
+			secret = strings.TrimSpace(v)
+		}
+	}
+	if id == "" || secret == "" {
+		return "", "", errors.New("needs access_key_id=… and secret_access_key=… lines")
+	}
+	return id, secret, nil
 }
 
 // parsePub accepts a PEM block or the base64 of a DER SubjectPublicKeyInfo

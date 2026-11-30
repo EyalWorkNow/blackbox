@@ -29,7 +29,8 @@ if [ ! -f secrets/anchor.env ]; then
   ak=$(r 20); sk=$(r 40)
   printf 'RUSTFS_ACCESS_KEY=%s\nRUSTFS_SECRET_KEY=%s\n' "$ak" "$sk" >secrets/worm.env
   openssl genpkey -algorithm ed25519 -outform DER -out secrets/anchor-dev.der 2>/dev/null
-  printf 'BB_ANCHOR_S3_ACCESS_KEY=%s\nBB_ANCHOR_S3_SECRET_KEY=%s\nBB_ANCHOR_DEV_SEED=%s\nBB_ANCHOR_PUBLIC_KEY=%s\n' "$ak" "$sk" \
+  printf 'access_key_id=%s\nsecret_access_key=%s\n' "$ak" "$sk" >secrets/worm.cred
+  printf 'BB_ANCHOR_DEV_SEED=%s\nBB_ANCHOR_PUBLIC_KEY=%s\n' \
     "$(tail -c 32 secrets/anchor-dev.der | xxd -p -c 64)" \
     "$(openssl pkey -inform DER -in secrets/anchor-dev.der -pubout -outform DER | base64 | tr -d '\n')" >secrets/anchor.env
   rm -f secrets/anchor-dev.der

@@ -93,8 +93,7 @@ services:
       BBKD_ANCHOR_WORM_ENDPOINT: http://worm:9000
       BBKD_ANCHOR_WORM_BUCKET: bb-anchor
       BBKD_ANCHOR_WORM_PREFIX: ledger/${BB_LEDGER_ID:-unset}/
-      BBKD_ANCHOR_WORM_ACCESS_KEY_ID: ${BB_ANCHOR_S3_ACCESS_KEY:?}
-      BBKD_ANCHOR_WORM_SECRET_ACCESS_KEY: ${BB_ANCHOR_S3_SECRET_KEY:?}
+      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/anchor/worm.cred # 0400, baked into the local-only image by up.sh
       BBKD_ANCHOR_PUBLIC_KEY: ${BB_ANCHOR_PUBLIC_KEY:?}
       BBKD_ANCHOR_MAX_AGE: 60s
       BBKD_ANCHOR_REFRESH: 1s
@@ -134,8 +133,7 @@ services:
       BBKD_ANCHOR_WORM_ENDPOINT: http://worm:9000
       BBKD_ANCHOR_WORM_BUCKET: bb-anchor
       BBKD_ANCHOR_WORM_PREFIX: ledger/${BB_LEDGER_ID:-unset}/
-      BBKD_ANCHOR_WORM_ACCESS_KEY_ID: ${BB_ANCHOR_S3_ACCESS_KEY:?}
-      BBKD_ANCHOR_WORM_SECRET_ACCESS_KEY: ${BB_ANCHOR_S3_SECRET_KEY:?}
+      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/anchor/worm.cred
       BBKD_ANCHOR_PUBLIC_KEY: ${BB_ANCHOR_PUBLIC_KEY:?}
       BBKD_ANCHOR_MAX_AGE: 60s
       BBKD_ANCHOR_REFRESH: 1s
@@ -159,8 +157,8 @@ services:
     image: rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
     command: ["/data"]
     environment:
-      RUSTFS_ACCESS_KEY: ${BB_ANCHOR_S3_ACCESS_KEY:?}
-      RUSTFS_SECRET_KEY: ${BB_ANCHOR_S3_SECRET_KEY:?}
+      RUSTFS_ACCESS_KEY: ${BB_ANCHOR_WORM_ID:?}
+      RUSTFS_SECRET_KEY: ${BB_ANCHOR_WORM_PW:?}
     ports:
       - "127.0.0.1:${BB_ENT_WORM_PORT:-18105}:9000"
     mem_limit: 256m

@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -29,9 +31,26 @@ func base(t *testing.T, env string) map[string]string {
 	return map[string]string{
 		"X_ENV": env, "X_ROLLBACK_ANCHOR": "worm", "X_LEDGER_ID": "4b1f6c2e-0000-4000-8000-000000000001",
 		"X_ANCHOR_WORM_ENDPOINT": "http://worm:9000", "X_ANCHOR_WORM_BUCKET": "bb-anchor", "X_ANCHOR_WORM_PREFIX": "ledger/x/",
-		"X_ANCHOR_WORM_ACCESS_KEY_ID": "ak", "X_ANCHOR_WORM_SECRET_ACCESS_KEY": "sk", "X_ANCHOR_PUBLIC_KEY": pub,
+		"X_ANCHOR_WORM_CREDENTIALS_FILE": credFile(t, 0o600), "X_ANCHOR_PUBLIC_KEY": pub,
 		"X_ANCHOR_SIGNER": "dev-ed25519", "X_ANCHOR_SIGNER_KEY_REF": seed,
 	}
+}
+
+// credFile writes a WORM credentials file (values built at runtime, test only).
+func credFile(t *testing.T, mode os.FileMode) string {
+	return credFileBody(t, mode, "access_key_id="+strings.Repeat("a", 8)+"\nsecret_access_key="+strings.Repeat("b", 16)+"\n")
+}
+
+func credFileBody(t *testing.T, mode os.FileMode, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "worm.cred")
+	if err := os.WriteFile(p, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil { // umask-independent
+		t.Fatal(err)
+	}
+	return p
 }
 
 func load(m map[string]string, role Role) (Config, error) {
@@ -110,7 +129,10 @@ func TestMisconfigRefused(t *testing.T) {
 		"no prefix":               {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "<unset>"), Reader, "PREFIX is required"},
 		"prefix without slash":    {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "ledger/x"), Reader, "must end with '/'"},
 		"no ledger id":            {with(base(t, "dev"), "X_LEDGER_ID", ""), Reader, "LEDGER_ID is required"},
-		"no credentials":          {with(base(t, "dev"), "X_ANCHOR_WORM_SECRET_ACCESS_KEY", ""), Reader, "SECRET_ACCESS_KEY is required"},
+		"no credentials":          {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", ""), Reader, "CREDENTIALS_FILE is required"},
+		"credentials world-read":  {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", credFile(t, 0o644)), Reader, "readable by group/others"},
+		"credentials missing":     {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", "/nonexistent/worm.cred"), Reader, "CREDENTIALS_FILE"},
+		"credentials incomplete":  {with(base(t, "dev"), "X_ANCHOR_WORM_CREDENTIALS_FILE", credFileBody(t, 0o600, "access_key_id=a\n")), Reader, "needs access_key_id"},
 		"no pinned key":           {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", ""), Reader, "PUBLIC_KEY is required"},
 		"garbage pinned key":      {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", "bm90IGEga2V5"), Reader, "PUBLIC_KEY"},
 		"rsa-ish pem":             {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", strings.Replace(pemKey, "MCow", "MCox", 1)), Reader, "PUBLIC_KEY"},

@@ -45,7 +45,7 @@ Environment (`P` = `BBKD_` for bbkasdecide, `BLACKBOX_` for control):
 | `P`ANCHOR_WORM_ENDPOINT | AWS S3 | must be `https` outside dev/test |
 | `P`ANCHOR_WORM_REGION | us-east-1 | |
 | `P`ANCHOR_WORM_BUCKET, `P`ANCHOR_WORM_PREFIX | – | required; prefix ends in `/`. Start-up refuses a bucket without Object Lock |
-| `P`ANCHOR_WORM_ACCESS_KEY_ID, `…_SECRET_ACCESS_KEY` | – | required (static credentials; no AWS default credential chain is wired) |
+| `P`ANCHOR_WORM_CREDENTIALS_FILE | – | required; a file readable only by its owner (mode 0600 or stricter, else start-up is refused) with lines `access_key_id=…` and `secret_access_key=…`. Credentials are never read from environment values. No AWS default credential chain is wired |
 | `P`ANCHOR_PUBLIC_KEY | – | required; pinned Ed25519/P-256 key, PEM or base64 DER SPKI |
 | `P`ANCHOR_MAX_AGE / `_MAX_SKEW` / `_REFRESH` / `_TIMEOUT` / `_COLD_START_TIMEOUT` | 60s / 5s / 1s / 2s / 10m | `REFRESH` ≤ `MAX_AGE`/4 |
 | `P`ANCHOR_SIGNER (writer) | – | `openbao-transit`; `dev-ed25519` only in dev/test; `aws-kms`/`gcp-kms` refuse start-up (adapters compile-only, not wired) |
