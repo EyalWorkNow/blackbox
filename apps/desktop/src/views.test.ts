@@ -1,12 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KNOWN_REASON_CODES, reasonCopy } from "./reasons";
-import { captureLabel, renderAllowed, renderConfirmRotate, renderDenied, renderEnrolled, renderIdle } from "./views";
+import {
+  captureLabel,
+  renderAllowed,
+  renderCatalog,
+  renderConfirmRotate,
+  renderDenied,
+  renderEnrolled,
+  renderIdle,
+  renderSettings,
+  renderUploaded,
+} from "./views";
 import { nextPosition, startWatermark, watermarkText } from "./watermark";
 import { installHardening, isBlockedShortcut } from "./hardening";
 import css from "./style.css?raw";
 
 let root: HTMLElement;
-const actions = { pickFile: vi.fn(), signOut: vi.fn(), enrollDevice: vi.fn() };
+const actions = {
+  pickFile: vi.fn(),
+  signOut: vi.fn(),
+  enrollDevice: vi.fn(),
+  loadCatalog: vi.fn(),
+  uploadDocument: vi.fn(),
+  openRemote: vi.fn(),
+  showSettings: vi.fn(),
+};
 
 beforeEach(() => {
   document.body.innerHTML = "";
@@ -15,6 +33,10 @@ beforeEach(() => {
   actions.pickFile.mockReset();
   actions.signOut.mockReset();
   actions.enrollDevice.mockReset();
+  actions.loadCatalog.mockReset();
+  actions.uploadDocument.mockReset();
+  actions.openRemote.mockReset();
+  actions.showSettings.mockReset();
 });
 afterEach(() => vi.useRealTimers());
 
@@ -275,5 +297,58 @@ describe("clipboard and print restrictions", () => {
   it("stylesheet blanks every print path and disables selection", () => {
     expect(css).toMatch(/@media print \{ body \* \{ display: none !important; \} \}/);
     expect(css).toMatch(/body \{ user-select: none; -webkit-user-select: none; \}/);
+  });
+});
+
+describe("Data Pool upload and open (DESK protected upload)", () => {
+  const T = "a1a1a1a1-0000-4000-8000-00000000000a";
+  const A = "c3c3c3c3-0000-4000-8000-00000000000c";
+  it("idle view offers upload, Data Pool and settings", () => {
+    renderIdle(root, { capture: "unsupported" }, actions);
+    (root.querySelector('[data-testid="upload"]') as HTMLButtonElement).click();
+    (root.querySelector('[data-testid="settings"]') as HTMLButtonElement).click();
+    expect(actions.loadCatalog).toHaveBeenCalledOnce();
+    expect(actions.showSettings).toHaveBeenCalledOnce();
+  });
+
+  it("catalog lists documents per tenant; buttons pass tenant + asset ids only", () => {
+    renderCatalog(root, { tenants: [{ tenant_id: T, tenant_slug: "acme", role: "admin", assets: [{ id: A, name: '<img src=x onerror="1">', classification: "confidential" }] }] }, actions);
+    expect(root.querySelector("img")).toBeNull();
+    expect(root.textContent).toContain("acme");
+    (root.querySelector(`[data-testid="upload-${A}"]`) as HTMLButtonElement).click();
+    (root.querySelector(`[data-testid="open-${A}"]`) as HTMLButtonElement).click();
+    expect(actions.uploadDocument).toHaveBeenCalledWith(T, A);
+    expect(actions.openRemote).toHaveBeenCalledWith(T, A);
+    expect(root.textContent).toMatch(/encrypted on this device/);
+  });
+
+  it("upload result names the version", () => {
+    renderUploaded(root, { asset_id: A, version_seq: 4 }, actions);
+    expect(root.querySelector('[data-testid="uploaded"]')!.textContent).toContain("version 4");
+  });
+
+  it("settings screen saves the five public fields; the CA comes from the native picker", async () => {
+    const save = vi.fn(async () => undefined);
+    const pickCa = vi.fn(async () => "ca.pem");
+    renderSettings(root, { configured: false, control_url: "", gateway_url: "", auth_endpoint: "", token_endpoint: "", client_id: "", ca_file_name: "" }, { save, pickCa });
+    const set = (n: string, v: string) => ((root.querySelector(`input[name="${n}"]`) as HTMLInputElement).value = v);
+    set("control_url", "https://localhost:18090");
+    set("gateway_url", "https://localhost:18100");
+    set("auth_endpoint", "https://localhost:18180/auth");
+    set("token_endpoint", "https://localhost:18180/token");
+    set("client_id", "bb-desktop");
+    (root.querySelector('[data-testid="pick-ca"]') as HTMLButtonElement).click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(root.querySelector('[data-testid="ca-name"]')!.textContent).toBe("CA certificate: ca.pem");
+    root.querySelector("form")!.dispatchEvent(new Event("submit", { cancelable: true }));
+    expect(save).toHaveBeenCalledWith({
+      control_url: "https://localhost:18090",
+      gateway_url: "https://localhost:18100",
+      auth_endpoint: "https://localhost:18180/auth",
+      token_endpoint: "https://localhost:18180/token",
+      client_id: "bb-desktop",
+    });
+    expect(root.querySelectorAll("input[type=password]").length).toBe(0);
   });
 });

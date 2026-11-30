@@ -11,6 +11,12 @@
     "allow-take-document",
     "allow-pick-file",
     "allow-sign-out",
-    "allow-enroll-device"
+    "allow-enroll-device",
+    "allow-load-catalog",
+    "allow-upload-document",
+    "allow-open-remote",
+    "allow-get-settings",
+    "allow-pick-ca-file",
+    "allow-save-settings"
   ]
 }

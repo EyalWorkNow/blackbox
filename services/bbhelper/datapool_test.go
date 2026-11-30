@@ -1,0 +1,266 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lestrrat-go/jwx/v2/jwk"
+	"golang.org/x/oauth2"
+
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/dpop"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/errs"
+	"github.com/EyalWorkNow/blackbox/services/bbhelper/internal/idp"
+)
+
+const (
+	tA     = "a1a1a1a1-0000-4000-8000-00000000000a"
+	tB     = "b2b2b2b2-0000-4000-8000-00000000000b"
+	assetA = "c3c3c3c3-0000-4000-8000-00000000000c"
+	upID   = "e5e5e5e5-0000-4000-8000-00000000000e"
+	marker = "BBUPLOADPLAINMARKER-71c0"
+)
+
+// mockAPI is a stand-in for the control API endpoints the Data Pool agent builds
+// (shapes only; tests). It verifies the DPoP proof of every request.
+type mockAPI struct {
+	t        *testing.T
+	srv      *httptest.Server
+	key      jwk.Key
+	mu       sync.Mutex
+	posted   map[string]any
+	put      []byte
+	putCT    string
+	stepUp   int  // number of PUTs answered with a step-up challenge
+	evilURL  bool // reserve answers an upload_url on another origin
+	proofErr []string
+	calls    []string
+}
+
+func newMockAPI(t *testing.T, key jwk.Key) *mockAPI {
+	m := &mockAPI{t: t, key: key}
+	m.srv = httptest.NewTLSServer(http.HandlerFunc(m.serve))
+	t.Cleanup(m.srv.Close)
+	return m
+}
+
+func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, r.Method+" "+r.URL.Path)
+	scheme, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	jkt, _ := dpop.Thumbprint(m.key)
+	if scheme != "DPoP" || tok == "" {
+		m.proofErr = append(m.proofErr, r.URL.Path+": no DPoP authorization")
+		w.WriteHeader(401)
+		return
+	}
+	if _, err := dpop.Verify(r.Header.Get("DPoP"), r.Method, m.srv.URL+r.URL.Path, tok, jkt, "", time.Minute, dpop.NewReplay()); err != nil {
+		m.proofErr = append(m.proofErr, r.URL.Path+": "+err.Error())
+		w.WriteHeader(401)
+		return
+	}
+	switch {
+	case r.Method == "GET" && r.URL.Path == "/v1/me":
+		_ = json.NewEncoder(w).Encode(map[string]any{"memberships": []map[string]string{
+			{"tenant_id": tA, "tenant_slug": "acme", "membership_id": upID, "role": "admin"},
+			{"tenant_id": tB, "tenant_slug": "other", "membership_id": upID, "role": "member"},
+		}})
+	case r.Method == "GET" && r.URL.Path == "/v1/assets":
+		if r.Header.Get("X-BB-Tenant") != tA {
+			w.WriteHeader(404)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total": 3, "items": []map[string]string{
+			{"id": assetA, "name": "Board deck Q4", "classification": "confidential", "lifecycle": "active"},
+			{"id": "d4d4d4d4-0000-4000-8000-00000000000d", "name": "old", "classification": "internal", "lifecycle": "tombstoned"},
+			{"id": "not-a-uuid", "name": "x", "classification": "internal", "lifecycle": "active"},
+		}})
+	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA:
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": assetA, "name": "Board deck Q4", "classification": "confidential", "lifecycle": "active"})
+	case r.Method == "POST" && r.URL.Path == "/v1/assets/"+assetA+"/uploads":
+		_ = json.NewDecoder(r.Body).Decode(&m.posted)
+		u := m.srv.URL + "/v1/uploads/" + upID
+		if m.evilURL {
+			u = "https://evil.example/v1/uploads/" + upID
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"upload_id": upID, "version_seq": 3, "max_bytes": 1 << 20, "expires_at": "2026-12-01T00:00:00Z", "upload_url": u})
+	case r.Method == "PUT" && r.URL.Path == "/v1/uploads/"+upID:
+		if m.stepUp > 0 {
+			m.stepUp--
+			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="mfa", max_age=300`)
+			w.WriteHeader(401)
+			return
+		}
+		m.put, _ = io.ReadAll(r.Body)
+		m.putCT = r.Header.Get("Content-Type")
+		w.WriteHeader(201)
+	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA+"/versions/latest/content":
+		_, _ = w.Write([]byte("PK-container-bytes"))
+	default:
+		w.WriteHeader(404)
+	}
+}
+
+// fakeTDF "encrypts" by reversing the bytes: enough to prove what reaches the server.
+func fakeTDF(t *testing.T) {
+	old := newTDFWriter
+	newTDFWriter = func(cfg, jwk.Key, *oauth2.Token) (tdfWriter, func(), error) {
+		return func(_ context.Context, w io.Writer, r io.Reader, _ int64, tenant, asset, class, _ string) error {
+			b, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
+				b[i], b[j] = b[j], b[i]
+			}
+			_, err = w.Write(append([]byte("TDF:"+tenant+":"+asset+":"+class+":"), b...))
+			return err
+		}, func() {}, nil
+	}
+	t.Cleanup(func() { newTDFWriter = old })
+}
+
+func testSession(t *testing.T, m *mockAPI) *userSession {
+	return &userSession{c: cfg{}, key: m.key, tok: &oauth2.Token{AccessToken: "user-at"}, reused: true}
+}
+
+func pdfFile(t *testing.T) string {
+	p := filepath.Join(t.TempDir(), "doc.pdf")
+	if err := os.WriteFile(p, []byte("%PDF-1.4\n% "+marker+"\n%%EOF\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestCatalogListsOnlyAdministeredActiveAssets(t *testing.T) {
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	u := testSession(t, m)
+	a := u.client(m.srv.URL)
+	a.hc = m.srv.Client()
+	ts, code := catalog(context.Background(), a)
+	if code != "" || len(ts) != 1 || ts[0].TenantID != tA || len(ts[0].Assets) != 1 || ts[0].Assets[0].ID != assetA {
+		t.Fatalf("catalog: %+v code=%s", ts, code)
+	}
+	if len(m.proofErr) != 0 {
+		t.Fatalf("proofs: %v", m.proofErr)
+	}
+}
+
+func TestUploadSendsOnlyCiphertextWithDPoP(t *testing.T) {
+	fakeTDF(t)
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	u := testSession(t, m)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	res, code := uploadWith(t, m, u, pdfFile(t))
+	if code != "" || res.Result != "uploaded" || res.VersionSeq != 3 {
+		t.Fatalf("upload: %+v %s calls=%v proofs=%v", res, code, m.calls, m.proofErr)
+	}
+	if bytes.Contains(m.put, []byte(marker)) {
+		t.Fatal("plaintext reached the server")
+	}
+	if !bytes.HasPrefix(m.put, []byte("TDF:"+tA+":"+assetA+":confidential:")) {
+		t.Fatalf("not the encrypted container with the server's classification: %q", m.put[:40])
+	}
+	sum := sha256.Sum256(m.put)
+	if m.posted["sha256"] != hex.EncodeToString(sum[:]) || m.posted["size_bytes"] != float64(len(m.put)) || m.posted["format"] != "tdf3-zip" {
+		t.Fatalf("reserve body %v", m.posted)
+	}
+	if m.putCT != TDFContentType {
+		t.Fatalf("content type %q", m.putCT)
+	}
+	if len(m.proofErr) != 0 {
+		t.Fatalf("every call must carry a valid DPoP proof for its method+URL: %v", m.proofErr)
+	}
+	// Nothing was written to the temp directory (no plaintext or ciphertext spill).
+	if ents, _ := os.ReadDir(tmp); len(ents) != 0 {
+		t.Fatalf("files written to TMPDIR: %v", ents)
+	}
+}
+
+func uploadWith(t *testing.T, m *mockAPI, u *userSession, file string) (dpResult, string) {
+	t.Helper()
+	old := http.DefaultTransport
+	http.DefaultTransport = m.srv.Client().Transport // the mock's self-signed CA
+	defer func() { http.DefaultTransport = old }()
+	return upload(context.Background(), u, m.srv.URL, tA, assetA, file)
+}
+
+func TestUploadRefusesForeignUploadURLAndNonPDF(t *testing.T) {
+	fakeTDF(t)
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	m.evilURL = true
+	if _, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code != errs.DependencyUnavailable || m.put != nil {
+		t.Fatalf("foreign upload_url: code=%s put=%d", code, len(m.put))
+	}
+	m.evilURL = false
+	np := filepath.Join(t.TempDir(), "x.pdf")
+	_ = os.WriteFile(np, []byte("MZ not a pdf"), 0o600)
+	if _, code := uploadWith(t, m, testSession(t, m), np); code != errs.UnsupportedFormat {
+		t.Fatalf("non-PDF: %s", code)
+	}
+	if _, ok := checkUploadURL("https://api.test", uploadSlot{UploadID: upID, UploadURL: "https://api.test/v1/uploads/" + upID + "/../x"}); ok {
+		t.Fatal("path trick accepted")
+	}
+}
+
+func TestUploadStepUpLogsInAgainWithTheSameKey(t *testing.T) {
+	fakeTDF(t)
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	m.stepUp = 1
+	var got []string
+	old := pkceLogin
+	pkceLogin = func(_ context.Context, _, _, _ string, k jwk.Key, agent idp.Agent, opts ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
+		a, _ := dpop.Thumbprint(k)
+		b, _ := dpop.Thumbprint(key)
+		if a != b {
+			t.Error("step-up must keep the device key")
+		}
+		cfg := oauth2.Config{Endpoint: oauth2.Endpoint{AuthURL: "https://idp.test/auth"}}
+		got = append(got, cfg.AuthCodeURL("s", opts...))
+		return &oauth2.Token{AccessToken: "stepped-up"}, nil
+	}
+	defer func() { pkceLogin = old }()
+	res, code := uploadWith(t, m, testSession(t, m), pdfFile(t))
+	if code != "" || res.Result != "uploaded" || len(got) != 1 {
+		t.Fatalf("step-up: %+v %s logins=%d", res, code, len(got))
+	}
+	for _, p := range []string{"prompt=login", "max_age=0", "acr_values=mfa"} {
+		if !strings.Contains(got[0], p) {
+			t.Errorf("step-up login URL lacks %s: %s", p, got[0])
+		}
+	}
+	// A second refusal after the step-up is not retried forever.
+	m.stepUp = 5
+	m.put = nil
+	if _, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code != errs.AuthRequired || m.put != nil {
+		t.Fatalf("repeated step-up: %s", code)
+	}
+}
+
+func TestDownloadIsBoundedAndDPoP(t *testing.T) {
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	a := testSession(t, m).client(m.srv.URL)
+	a.hc = m.srv.Client()
+	b, code := download(context.Background(), a, tA, assetA)
+	if code != "" || string(b) != "PK-container-bytes" || len(m.proofErr) != 0 {
+		t.Fatalf("download: %q %s %v", b, code, m.proofErr)
+	}
+}

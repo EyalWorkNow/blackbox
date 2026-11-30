@@ -59,3 +59,34 @@ describe("isolation hook (DESKTOP-01)", () => {
     expect(w.__TAURI_ISOLATION_HOOK__).toBe(hook);
   });
 });
+
+describe("isolation hook: Data Pool and settings commands", () => {
+  const T = "a1a1a1a1-0000-4000-8000-00000000000a";
+  const A = "c3c3c3c3-0000-4000-8000-00000000000c";
+  const S = { control_url: "https://a", gateway_url: "https://b", auth_endpoint: "https://c/x", token_endpoint: "https://c/y", client_id: "bb-desktop" };
+  it("passes well-formed calls", () => {
+    for (const m of [
+      msg("load_catalog", {}),
+      msg("get_settings", {}),
+      msg("pick_ca_file", {}),
+      msg("upload_document", { tenant_id: T, asset_id: A }),
+      msg("open_remote", { tenant_id: T, asset_id: A }),
+      msg("save_settings", S),
+    ]) {
+      expect(hook(m)).toBe(m);
+    }
+  });
+  it("blocks paths, extra keys and malformed ids", () => {
+    for (const m of [
+      msg("upload_document", { tenant_id: T, asset_id: A, path: "/etc/passwd" }),
+      msg("upload_document", { tenant_id: T }),
+      msg("open_remote", { tenant_id: T.toUpperCase(), asset_id: A }),
+      msg("open_remote", { tenant_id: T, asset_id: 5 }),
+      msg("save_settings", { ...S, ca_file: "/tmp/evil.pem" }),
+      msg("save_settings", { ...S, client_id: "x".repeat(600) }),
+      msg("load_catalog", { tenant_id: T }),
+    ]) {
+      expect(() => hook(m)).toThrow(/blocked/);
+    }
+  });
+});

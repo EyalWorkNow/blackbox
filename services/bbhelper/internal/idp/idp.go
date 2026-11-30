@@ -61,7 +61,7 @@ type Agent func(ctx context.Context, authURL string) error
 // loopback redirect (RFC 8252 §7.3) on 127.0.0.1 with an ephemeral port. state is
 // random and checked; the code is exchanged once, with the verifier, in a token request
 // carrying a DPoP proof signed by key, so the token is bound (cnf.jkt) to key.
-func PKCELogin(ctx context.Context, authEndpoint, tokenEndpoint, clientID string, key jwk.Key, agent Agent) (*oauth2.Token, error) {
+func PKCELogin(ctx context.Context, authEndpoint, tokenEndpoint, clientID string, key jwk.Key, agent Agent, opts ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("%w: loopback listener: %v", ErrUnavailable, err)
@@ -115,7 +115,7 @@ func PKCELogin(ctx context.Context, authEndpoint, tokenEndpoint, clientID string
 	})}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
-	authURL := cfg.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+	authURL := cfg.AuthCodeURL(state, append([]oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier)}, opts...)...)
 	if err := agent(ctx, authURL); err != nil {
 		return nil, fmt.Errorf("%w: login agent: %v", ErrRejected, err)
 	}

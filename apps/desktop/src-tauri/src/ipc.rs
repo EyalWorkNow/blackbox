@@ -71,6 +71,70 @@ pub fn take_document_args(body: &InvokeBody) -> Result<String, ArgError> {
     Ok(token.to_string())
 }
 
+fn uuid_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    k: &str,
+) -> Result<&'a str, ArgError> {
+    let v = obj
+        .get(k)
+        .ok_or(ArgError::UnexpectedKeys)?
+        .as_str()
+        .ok_or(ArgError::BadValue)?;
+    if crate::helper::valid_uuid(v) {
+        Ok(v)
+    } else {
+        Err(ArgError::BadValue)
+    }
+}
+
+/// `upload_document` / `open_remote`: exactly `{"tenant_id": uuid, "asset_id": uuid}`.
+pub fn asset_args(body: &InvokeBody) -> Result<(String, String), ArgError> {
+    let obj = object(body)?;
+    if obj.len() != 2 {
+        return Err(ArgError::UnexpectedKeys);
+    }
+    Ok((
+        uuid_field(obj, "tenant_id")?.to_string(),
+        uuid_field(obj, "asset_id")?.to_string(),
+    ))
+}
+
+/// Upper bound on the `save_settings` body (four URLs + client id).
+pub const MAX_SETTINGS_BYTES: usize = 3 * 1024;
+
+/// `save_settings`: exactly the five public connection fields, strings. Their format is
+/// checked by `settings::Settings::validate`; the CA bundle path never comes from the
+/// WebView (`pick_ca_file` keeps it natively).
+pub fn settings_args(body: &InvokeBody) -> Result<[String; 5], ArgError> {
+    let InvokeBody::Json(v) = body else {
+        return Err(ArgError::NotJsonObject);
+    };
+    let obj = v.as_object().ok_or(ArgError::NotJsonObject)?;
+    if serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX) > MAX_SETTINGS_BYTES {
+        return Err(ArgError::TooLarge);
+    }
+    const KEYS: [&str; 5] = [
+        "control_url",
+        "gateway_url",
+        "auth_endpoint",
+        "token_endpoint",
+        "client_id",
+    ];
+    if obj.len() != KEYS.len() {
+        return Err(ArgError::UnexpectedKeys);
+    }
+    let mut out: [String; 5] = Default::default();
+    for (i, k) in KEYS.iter().enumerate() {
+        out[i] = obj
+            .get(*k)
+            .ok_or(ArgError::UnexpectedKeys)?
+            .as_str()
+            .ok_or(ArgError::BadValue)?
+            .to_string();
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +203,39 @@ mod tests {
         ] {
             assert_eq!(String::from(e), INVALID_REQUEST);
         }
+    }
+
+    #[test]
+    fn asset_and_settings_args_are_exact() {
+        let (t, a) = (
+            "a1a1a1a1-0000-4000-8000-00000000000a",
+            "c3c3c3c3-0000-4000-8000-00000000000c",
+        );
+        assert_eq!(
+            asset_args(&j(json!({"tenant_id": t, "asset_id": a}))).unwrap(),
+            (t.to_string(), a.to_string())
+        );
+        for b in [
+            json!({"tenant_id": t}),
+            json!({"tenant_id": t, "asset_id": a, "path": "/etc/passwd"}),
+            json!({"tenant_id": t.to_uppercase(), "asset_id": a}),
+            json!({"tenant_id": t, "asset_id": 5}),
+            json!({"tenant": t, "asset_id": a}),
+        ] {
+            assert!(asset_args(&j(b.clone())).is_err(), "{b}");
+        }
+        let ok = json!({"control_url": "https://a", "gateway_url": "https://b", "auth_endpoint": "https://c/x",
+            "token_endpoint": "https://c/y", "client_id": "bb-desktop"});
+        assert!(settings_args(&j(ok.clone())).is_ok());
+        let mut extra = ok.clone();
+        extra["ca_file"] = json!("/tmp/evil.pem");
+        assert_eq!(
+            settings_args(&j(extra)),
+            Err(ArgError::UnexpectedKeys),
+            "CA path must not come from the WebView"
+        );
+        let mut big = ok;
+        big["client_id"] = json!("x".repeat(MAX_SETTINGS_BYTES));
+        assert_eq!(settings_args(&j(big)), Err(ArgError::TooLarge));
     }
 }

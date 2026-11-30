@@ -79,6 +79,8 @@ pub struct HelperConfig {
     pub login: Option<LoginPolicy>,
     /// The enrolled device key (OS keystore). `None`: the helper makes a new key per login.
     pub device: Option<Arc<dyn DeviceKeyStore>>,
+    /// Extra environment for the helper (the app's connection settings). Empty: inherited.
+    pub env: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for HelperConfig {
@@ -104,6 +106,7 @@ impl HelperConfig {
             session_epoch: Arc::new(AtomicU64::new(0)),
             login: None,
             device: None,
+            env: Vec::new(),
         }
     }
 }
@@ -304,6 +307,7 @@ pub fn run_helper_args(cfg: &HelperConfig, args: &[OsString]) -> Result<Vec<u8>,
     check_helper_path(&cfg.path)?;
     let mut cmd = Command::new(&cfg.path);
     cmd.args(args);
+    cmd.envs(cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let stdin_used = cfg.session.is_some() || cfg.device.is_some();
     if stdin_used {
         cmd.arg("--session-stdin");
@@ -482,11 +486,33 @@ fn try_open_login(line: &[u8], policy: &LoginPolicy, nonce: &str) -> bool {
 /// `AUTH_REQUIRED`) is deleted; a session handed back after a fresh login is stored. A
 /// store failure is reported with one fixed, non-sensitive line.
 pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
+    open_args(cfg, &["open".into(), "--file".into(), file.into()])
+}
+
+/// Opens the latest version of a Data Pool asset: the helper downloads the container into
+/// its memory (DPoP-bound request), validates it like a local file and decrypts it.
+pub fn open_remote_with_helper(cfg: &HelperConfig, tenant: &str, asset: &str) -> Outcome {
+    if !valid_uuid(tenant) || !valid_uuid(asset) {
+        return deny(DEPENDENCY_UNAVAILABLE);
+    }
+    open_args(
+        cfg,
+        &[
+            "open".into(),
+            "--tenant".into(),
+            tenant.into(),
+            "--asset".into(),
+            asset.into(),
+        ],
+    )
+}
+
+fn open_args(cfg: &HelperConfig, args: &[OsString]) -> Outcome {
     if let Some(code) = device_key_problem(cfg) {
         return deny(code);
     }
     let epoch = cfg.session_epoch.load(Ordering::SeqCst);
-    let stdout = match run_helper(cfg, file) {
+    let stdout = match run_helper_args(cfg, args) {
         Ok(s) => Zeroizing::new(s),
         Err(_) => return deny(DEPENDENCY_UNAVAILABLE),
     };
@@ -498,6 +524,171 @@ pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
         return deny(SESSION_EXPIRED);
     }
     p.outcome
+}
+
+/// Lowercase canonical UUID.
+pub fn valid_uuid(t: &str) -> bool {
+    t.len() == 36
+        && t.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+}
+
+/// One asset of the Data Pool catalog (names are display labels only).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CatalogAsset {
+    pub id: String,
+    pub name: String,
+    pub classification: String,
+}
+
+/// A tenant where the user may upload (owner/admin), with its active assets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CatalogTenant {
+    pub tenant_id: String,
+    pub tenant_slug: String,
+    pub role: String,
+    pub assets: Vec<CatalogAsset>,
+}
+
+const CLASSES: [&str; 4] = ["public", "internal", "confidential", "restricted"];
+
+fn display_label(s: &str) -> bool {
+    (1..=200).contains(&s.chars().count())
+        && s.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '.' | '_' | '(' | ')' | '+' | ',' | '\'' | '&' | '-'
+                )
+        })
+}
+
+/// Runs a Data Pool helper command (`catalog`, `upload`), handling the session like an open,
+/// and returns the result object, or a denial code.
+fn data_pool(
+    cfg: &HelperConfig,
+    args: &[OsString],
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if let Some(code) = device_key_problem(cfg) {
+        return Err(code.into());
+    }
+    let epoch = cfg.session_epoch.load(Ordering::SeqCst);
+    let Ok(stdout) = run_helper_args(cfg, args).map(Zeroizing::new) else {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    };
+    if stdout.len() > 4 * 1024 * 1024 {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    }
+    let Ok(serde_json::Value::Object(mut obj)) =
+        serde_json::from_slice::<serde_json::Value>(&stdout)
+    else {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    };
+    let session = obj.remove("session").and_then(|s| sanitize_session(&s));
+    let rejected = obj.remove("session_rejected") == Some(serde_json::Value::Bool(true));
+    let reason = obj
+        .get("reason_code")
+        .and_then(|c| c.as_str())
+        .map(str::to_string);
+    let deny_code = match obj.get("result").and_then(|r| r.as_str()) {
+        Some("deny") => Some(
+            reason
+                .filter(|c| sane_reason_code(c))
+                .unwrap_or_else(|| DEPENDENCY_UNAVAILABLE.into()),
+        ),
+        Some("ok" | "uploaded") => None,
+        _ => Some(DEPENDENCY_UNAVAILABLE.into()),
+    };
+    let auth_required = deny_code.as_deref() == Some(AUTH_REQUIRED);
+    keep_session(cfg, epoch, session, rejected, auth_required);
+    match deny_code {
+        Some(c) if c == AUTH_REQUIRED && rejected => Err(SESSION_EXPIRED.into()),
+        Some(c) => Err(c),
+        None => Ok(obj),
+    }
+}
+
+/// Tenants (owner/admin) and their active assets, strictly re-validated.
+pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, String> {
+    let obj = data_pool(cfg, &["catalog".into()])?;
+    let mut out = Vec::new();
+    for t in obj
+        .get("tenants")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .take(50)
+    {
+        let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        if !valid_uuid(s("tenant_id")) || !matches!(s("role"), "owner" | "admin") {
+            continue;
+        }
+        let mut assets = Vec::new();
+        for a in t
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .take(200)
+        {
+            let g = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            if valid_uuid(g("id")) && CLASSES.contains(&g("classification")) {
+                assets.push(CatalogAsset {
+                    id: g("id").into(),
+                    name: if display_label(g("name")) {
+                        g("name").into()
+                    } else {
+                        "(unnamed)".into()
+                    },
+                    classification: g("classification").into(),
+                });
+            }
+        }
+        out.push(CatalogTenant {
+            tenant_id: s("tenant_id").into(),
+            tenant_slug: if display_label(s("tenant_slug")) {
+                s("tenant_slug").into()
+            } else {
+                String::new()
+            },
+            role: s("role").into(),
+            assets,
+        });
+    }
+    Ok(out)
+}
+
+/// Encrypts `file` (PDF) in the helper and uploads the ciphertext as a new version.
+pub fn upload_with_helper(
+    cfg: &HelperConfig,
+    tenant: &str,
+    asset: &str,
+    file: &Path,
+) -> Result<i64, String> {
+    if !valid_uuid(tenant) || !valid_uuid(asset) {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    }
+    let obj = data_pool(
+        cfg,
+        &[
+            "upload".into(),
+            "--tenant".into(),
+            tenant.into(),
+            "--asset".into(),
+            asset.into(),
+            "--file".into(),
+            file.into(),
+        ],
+    )?;
+    match (
+        obj.get("result").and_then(|v| v.as_str()),
+        obj.get("version_seq").and_then(|v| v.as_i64()),
+    ) {
+        (Some("uploaded"), Some(v)) if v > 0 => Ok(v),
+        _ => Err(DEPENDENCY_UNAVAILABLE.into()),
+    }
 }
 
 /// Session/device-key bookkeeping after a helper run. A session the server rejected (or an

@@ -19,6 +19,8 @@ export type ViewState =
       device: string;
     }
   | { status: "confirm_rotate"; generation: number; capture: CaptureStatus; tenants: string[] }
+  | { status: "catalog"; generation: number; capture: CaptureStatus; tenants: CatalogTenant[] }
+  | { status: "uploaded"; generation: number; capture: CaptureStatus; asset_id: string; version_seq: number }
   | {
       status: "enrolled";
       generation: number;
@@ -28,10 +30,30 @@ export type ViewState =
       device_id: string;
     };
 
+export interface CatalogAsset {
+  id: string;
+  name: string;
+  classification: string;
+}
+export interface CatalogTenant {
+  tenant_id: string;
+  tenant_slug: string;
+  role: string;
+  assets: CatalogAsset[];
+}
+
 export interface ViewActions {
   pickFile: () => void;
   signOut: () => void;
   enrollDevice: () => void;
+  /** Signs in if needed and shows the Data Pool catalog. */
+  loadCatalog: () => void;
+  /** Native PDF picker → encrypt in the helper → upload as a new version. */
+  uploadDocument: (tenantId: string, assetId: string) => void;
+  /** Opens the latest version of a Data Pool document. */
+  openRemote: (tenantId: string, assetId: string) => void;
+  /** Shows the connection settings screen. */
+  showSettings: () => void;
 }
 
 /** Renders the PDF into `target`; returns a cleanup function. */
@@ -90,6 +112,14 @@ function openButton(actions: ViewActions, label: string): HTMLButtonElement {
   return b;
 }
 
+function actionButton(label: string, testid: string, fn: () => void, secondary = false): HTMLButtonElement {
+  const b = el("button", secondary ? "bb-button bb-secondary" : "bb-button", label);
+  b.type = "button";
+  b.dataset.testid = testid;
+  b.addEventListener("click", fn);
+  return b;
+}
+
 export function renderIdle(root: HTMLElement, state: { capture: CaptureStatus }, actions: ViewActions): void {
   reset(root);
   const wrap = el("section", "bb-center");
@@ -97,6 +127,9 @@ export function renderIdle(root: HTMLElement, state: { capture: CaptureStatus },
     el("h1", undefined, "BLACKBOX Viewer"),
     el("p", undefined, "Open a .blackbox file, or drop one onto this window."),
     openButton(actions, "Open file…"),
+    actionButton("Upload protected document…", "upload", () => actions.loadCatalog()),
+    actionButton("Open from Data Pool…", "data-pool", () => actions.loadCatalog()),
+    actionButton("Connection settings", "settings", () => actions.showSettings(), true),
     signOutButton(actions),
     captureBadge(state.capture),
   );
@@ -170,6 +203,143 @@ export function renderConfirmRotate(
   ok.dataset.testid = "confirm-rotate-button";
   ok.addEventListener("click", () => actions.enrollDevice());
   wrap.append(h, msg, list, ok, openButton(actions, "Cancel: open another file…"));
+  root.appendChild(wrap);
+  h.focus();
+}
+
+/** Data Pool catalog: per tenant the documents the user administers, each with "Upload new
+ * version" (PDF, encrypted on this device) and "Open latest". Names are text only. */
+export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant[] }, actions: ViewActions): void {
+  reset(root);
+  const wrap = el("section", "bb-center bb-catalog");
+  wrap.dataset.testid = "catalog";
+  const h = el("h1", undefined, "Data Pool");
+  h.tabIndex = -1;
+  wrap.append(
+    h,
+    el("p", "bb-note", "Documents are encrypted on this device before upload; the server never receives the plaintext or the keys."),
+  );
+  if (state.tenants.length === 0) {
+    wrap.append(el("p", "bb-reason", "You are not an owner or administrator of any organization's documents."));
+  }
+  for (const t of state.tenants) {
+    const sec = el("section", "bb-tenant");
+    sec.append(el("h2", undefined, t.tenant_slug || t.tenant_id));
+    if (t.assets.length === 0) sec.append(el("p", "bb-note", "No documents yet."));
+    const list = el("ul", "bb-assets");
+    for (const a of t.assets) {
+      const li = el("li");
+      li.dataset.asset = a.id;
+      li.append(
+        el("span", "bb-asset-name", a.name),
+        el("span", "bb-code", ` (${a.classification})`),
+        actionButton("Upload new version…", "upload-" + a.id, () => actions.uploadDocument(t.tenant_id, a.id)),
+        actionButton("Open latest", "open-" + a.id, () => actions.openRemote(t.tenant_id, a.id), true),
+      );
+      list.appendChild(li);
+    }
+    sec.append(list);
+    wrap.append(sec);
+  }
+  wrap.append(openButton(actions, "Open a local file…"));
+  root.appendChild(wrap);
+  h.focus();
+}
+
+export function renderUploaded(
+  root: HTMLElement,
+  state: { asset_id: string; version_seq: number },
+  actions: ViewActions,
+): void {
+  reset(root);
+  const wrap = el("section", "bb-center");
+  wrap.dataset.testid = "uploaded";
+  const h = el("h1", undefined, "Protected document uploaded");
+  h.tabIndex = -1;
+  const msg = el("p", "bb-reason", `Stored as version ${state.version_seq}. Only the encrypted container left this device.`);
+  msg.setAttribute("role", "status");
+  wrap.append(h, msg, actionButton("Back to Data Pool", "back", () => actions.loadCatalog()));
+  root.appendChild(wrap);
+  h.focus();
+}
+
+export interface SettingsData {
+  configured: boolean;
+  control_url: string;
+  gateway_url: string;
+  auth_endpoint: string;
+  token_endpoint: string;
+  client_id: string;
+  ca_file_name: string;
+}
+
+export interface SettingsActions {
+  pickCa: () => Promise<string>;
+  save: (v: Omit<SettingsData, "configured" | "ca_file_name">) => Promise<void>;
+  cancel?: () => void;
+}
+
+const SETTINGS_FIELDS: [keyof Omit<SettingsData, "configured" | "ca_file_name">, string][] = [
+  ["control_url", "Control API (https://host:port)"],
+  ["gateway_url", "Key gateway (https://host:port)"],
+  ["auth_endpoint", "Sign-in authorization endpoint (https URL)"],
+  ["token_endpoint", "Sign-in token endpoint (https URL)"],
+  ["client_id", "Sign-in client id"],
+];
+
+/** First-run / connection settings. Only public configuration; no secret is entered here. */
+export function renderSettings(root: HTMLElement, data: SettingsData, act: SettingsActions): void {
+  reset(root);
+  const wrap = el("section", "bb-center bb-settings");
+  wrap.dataset.testid = "settings-screen";
+  const h = el("h1", undefined, data.configured ? "Connection settings" : "Set up BLACKBOX");
+  h.tabIndex = -1;
+  wrap.append(h, el("p", "bb-note", "Enter the addresses your administrator gave you. Nothing secret is stored here; the CA certificate pins every connection."));
+  const form = el("form");
+  const inputs: Record<string, HTMLInputElement> = {};
+  for (const [k, label] of SETTINGS_FIELDS) {
+    const l = el("label", "bb-field", label);
+    const i = el("input");
+    i.name = k;
+    i.value = data[k];
+    i.required = true;
+    i.maxLength = 512;
+    i.autocomplete = "off";
+    i.spellcheck = false;
+    // The viewer blocks text selection globally; inputs must stay editable.
+    i.style.userSelect = "text";
+    inputs[k] = i;
+    l.append(i);
+    form.append(l);
+  }
+  const ca = el("p", "bb-code", `CA certificate: ${data.ca_file_name || "not chosen"}`);
+  ca.dataset.testid = "ca-name";
+  const pick = actionButton("Choose CA certificate…", "pick-ca", () => {
+    void act.pickCa().then((n) => {
+      if (n) ca.textContent = `CA certificate: ${n}`;
+    });
+  }, true);
+  const err = el("p", "bb-reason");
+  err.setAttribute("role", "alert");
+  const save = el("button", "bb-button", "Save and restart");
+  save.type = "submit";
+  save.dataset.testid = "save-settings";
+  form.append(ca, pick, err, save);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = {
+      control_url: inputs.control_url!.value.trim(),
+      gateway_url: inputs.gateway_url!.value.trim(),
+      auth_endpoint: inputs.auth_endpoint!.value.trim(),
+      token_endpoint: inputs.token_endpoint!.value.trim(),
+      client_id: inputs.client_id!.value.trim(),
+    };
+    act.save(v).catch((e: unknown) => {
+      err.textContent = `Not saved: check ${typeof e === "string" ? e.replace(/[^a-z_]/g, "") : "the fields"} (https only, CA certificate required).`;
+    });
+  });
+  wrap.append(form);
+  if (act.cancel) wrap.append(actionButton("Cancel", "cancel-settings", act.cancel, true));
   root.appendChild(wrap);
   h.focus();
 }
@@ -265,6 +435,12 @@ export function render(
       return;
     case "confirm_rotate":
       renderConfirmRotate(root, state, actions);
+      return;
+    case "catalog":
+      renderCatalog(root, state, actions);
+      return;
+    case "uploaded":
+      renderUploaded(root, state, actions);
       return;
     case "allowed":
       // handled by main.ts (needs bytes from the native side)

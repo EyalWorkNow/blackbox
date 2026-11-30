@@ -8,11 +8,18 @@
     pick_file: ["{}"],
     sign_out: ["{}"],
     enroll_device: ["{}"],
+    load_catalog: ["{}"],
+    get_settings: ["{}"],
+    pick_ca_file: ["{}"],
     take_document: ["token"],
+    upload_document: ["tenant_id", "asset_id"],
+    open_remote: ["tenant_id", "asset_id"],
+    save_settings: ["auth_endpoint", "client_id", "control_url", "gateway_url", "token_endpoint"],
     "plugin:event|listen": null,
     "plugin:event|unlisten": null,
   });
   const TOKEN = /^[0-9a-f]{32}$/;
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
   function isPlainObject(v) {
     return v !== null && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype;
@@ -27,7 +34,10 @@
     if (!isPlainObject(p)) return false;
     const keys = Object.keys(p);
     if (spec[0] === "{}") return keys.length === 0;
-    return keys.length === 1 && keys[0] === "token" && typeof p.token === "string" && TOKEN.test(p.token);
+    if (keys.length !== spec.length || !spec.every((k) => Object.prototype.hasOwnProperty.call(p, k) && typeof p[k] === "string")) return false;
+    if (msg.cmd === "take_document") return TOKEN.test(p.token);
+    if (msg.cmd === "save_settings") return spec.every((k) => p[k].length <= 512);
+    return UUID.test(p.tenant_id) && UUID.test(p.asset_id);
   }
 
   Object.defineProperty(window, "__TAURI_ISOLATION_HOOK__", {

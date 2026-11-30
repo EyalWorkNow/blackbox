@@ -11,6 +11,7 @@ pub mod ipc;
 pub mod path;
 pub mod persistence;
 pub mod session;
+pub mod settings;
 pub mod state;
 
 use helper::{HelperConfig, Outcome};
@@ -45,16 +46,53 @@ pub struct Ctx {
     /// Last validated file path (native side only; never sent to the WebView). Device
     /// enrollment uses its tenant.
     last_path: std::sync::Mutex<Option<PathBuf>>,
+    /// Picker for the PDF to upload (native dialog; injected in tests).
+    pdf_picker: Picker,
+    /// Picker for the CA bundle in the settings screen.
+    ca_picker: Picker,
+    /// Where `settings.json` lives (None: settings cannot be saved).
+    settings_dir: Option<PathBuf>,
+    /// The connection settings in force (None: not configured yet).
+    settings: Option<settings::Settings>,
+    /// CA bundle picked in the settings screen, not saved yet (native only).
+    pending_ca: std::sync::Mutex<Option<PathBuf>>,
+    /// The last catalog shown: uploads and Data Pool opens are limited to its entries.
+    catalog: std::sync::Mutex<Vec<helper::CatalogTenant>>,
 }
 
 impl Ctx {
     pub fn new(helper: Option<HelperConfig>, picker: Picker) -> Arc<Self> {
+        Self::with_config(helper, picker, native_pdf_picker, None, None)
+    }
+
+    pub fn with_config(
+        helper: Option<HelperConfig>,
+        picker: Picker,
+        pdf_picker: Picker,
+        settings_dir: Option<PathBuf>,
+        settings: Option<settings::Settings>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: AppState::default(),
             helper,
             picker,
             last_path: std::sync::Mutex::new(None),
+            pdf_picker,
+            ca_picker: native_ca_picker,
+            settings_dir,
+            settings,
+            pending_ca: std::sync::Mutex::new(None),
+            catalog: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Whether (tenant, asset) is an entry of the last catalog the user saw.
+    fn in_catalog(&self, tenant: &str, asset: &str) -> bool {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|t| t.tenant_id == tenant && t.assets.iter().any(|a| a.id == asset))
     }
 
     fn last_path(&self) -> Option<PathBuf> {
@@ -63,6 +101,22 @@ impl Ctx {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+}
+
+/// PDF picker for uploads (native dialog).
+pub fn native_pdf_picker() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("PDF document", &["pdf"])
+        .set_title("Choose a PDF to protect and upload")
+        .pick_file()
+}
+
+/// CA bundle picker for the settings screen.
+pub fn native_ca_picker() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("CA certificate (PEM)", &["pem", "crt", "cer"])
+        .set_title("Choose the BLACKBOX CA certificate")
+        .pick_file()
 }
 
 /// Real picker: native dialog, filtered to `.blackbox`.
@@ -266,6 +320,239 @@ fn enroll_device<R: Runtime>(
     Ok(())
 }
 
+/// Runs a Data Pool step on a worker thread and publishes its view.
+fn spawn_step<R: Runtime>(
+    app: AppHandle<R>,
+    ctx: Arc<Ctx>,
+    step: impl FnOnce(&Ctx) -> state::View + Send + 'static,
+) {
+    let Some(generation) = ctx.state.begin_open() else {
+        let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
+        return;
+    };
+    let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
+    std::thread::spawn(move || {
+        let view = step(&ctx);
+        if ctx.state.finish_view(generation, view) {
+            let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
+        }
+    });
+}
+
+fn denied(code: &str) -> state::View {
+    state::View::Denied {
+        reason_code: code.to_string(),
+    }
+}
+
+/// Signs in if needed and lists the tenants the user administers with their documents.
+#[tauri::command]
+fn load_catalog<R: Runtime>(
+    app: AppHandle<R>,
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    ipc::no_args(request.body())?;
+    spawn_step(app, ctx.inner().clone(), |ctx| {
+        let Some(h) = ctx.helper.as_ref() else {
+            return denied(helper::DEPENDENCY_UNAVAILABLE);
+        };
+        match helper::catalog_with_helper(h) {
+            Ok(tenants) => {
+                *ctx.catalog.lock().unwrap_or_else(|p| p.into_inner()) = tenants.clone();
+                event(&format!("catalog {} tenant(s)", tenants.len()));
+                state::View::Catalog { tenants }
+            }
+            Err(code) => denied(&code),
+        }
+    });
+    Ok(())
+}
+
+/// Picks a PDF (native dialog; the path never reaches the WebView), encrypts it in the
+/// helper and uploads the ciphertext as a new version of a catalog asset.
+#[tauri::command]
+fn upload_document<R: Runtime>(
+    app: AppHandle<R>,
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let (tenant, asset) = ipc::asset_args(request.body())?;
+    if !ctx.in_catalog(&tenant, &asset) {
+        return Err(ipc::INVALID_REQUEST.into());
+    }
+    let picker = ctx.pdf_picker;
+    let ctx = ctx.inner().clone();
+    std::thread::spawn(move || {
+        let Some(file) = picker() else { return };
+        spawn_step(app, ctx, move |ctx| {
+            let Some(h) = ctx.helper.as_ref() else {
+                return denied(helper::DEPENDENCY_UNAVAILABLE);
+            };
+            // A regular local file the user picked; the helper checks it is a PDF.
+            if !file.is_absolute() || !file.is_file() {
+                return denied(INVALID_PATH);
+            }
+            match helper::upload_with_helper(h, &tenant, &asset, &file) {
+                Ok(v) => {
+                    event("upload ok");
+                    state::View::Uploaded {
+                        asset_id: asset,
+                        version_seq: v,
+                    }
+                }
+                Err(code) => {
+                    event(&format!("upload deny {code}"));
+                    denied(&code)
+                }
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Opens the latest version of a catalog asset from the Data Pool.
+#[tauri::command]
+fn open_remote<R: Runtime>(
+    app: AppHandle<R>,
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let (tenant, asset) = ipc::asset_args(request.body())?;
+    if !ctx.in_catalog(&tenant, &asset) {
+        return Err(ipc::INVALID_REQUEST.into());
+    }
+    let ctx = ctx.inner().clone();
+    let Some(generation) = ctx.state.begin_open() else {
+        let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
+        return Ok(());
+    };
+    let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
+    std::thread::spawn(move || {
+        let outcome = match ctx.helper.as_ref() {
+            Some(h) => helper::open_remote_with_helper(h, &tenant, &asset),
+            None => helper::deny(helper::DEPENDENCY_UNAVAILABLE),
+        };
+        match &outcome {
+            Outcome::Allow { .. } => event("open remote allow"),
+            Outcome::Deny { reason_code } => event(&format!("open remote deny {reason_code}")),
+        }
+        if ctx.state.finish_open(generation, outcome) {
+            let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
+        }
+    });
+    Ok(())
+}
+
+/// Public connection settings for the settings screen (the CA path is shown by file name).
+#[derive(serde::Serialize)]
+struct SettingsView {
+    configured: bool,
+    control_url: String,
+    gateway_url: String,
+    auth_endpoint: String,
+    token_endpoint: String,
+    client_id: String,
+    ca_file_name: String,
+}
+
+#[tauri::command]
+fn get_settings(
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<SettingsView, String> {
+    ipc::no_args(request.body())?;
+    let s = ctx.settings.clone();
+    let pending = ctx
+        .pending_ca
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let ca = pending.or_else(|| s.as_ref().map(|s| s.ca_file.clone()));
+    let name = ca
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(match s {
+        Some(s) => SettingsView {
+            configured: ctx.helper.is_some(),
+            control_url: s.control_url,
+            gateway_url: s.gateway_url,
+            auth_endpoint: s.auth_endpoint,
+            token_endpoint: s.token_endpoint,
+            client_id: s.client_id,
+            ca_file_name: name,
+        },
+        None => SettingsView {
+            configured: false,
+            control_url: String::new(),
+            gateway_url: String::new(),
+            auth_endpoint: String::new(),
+            token_endpoint: String::new(),
+            client_id: String::new(),
+            ca_file_name: name,
+        },
+    })
+}
+
+/// Native CA-bundle picker; returns only the file name.
+#[tauri::command]
+fn pick_ca_file(
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    ipc::no_args(request.body())?;
+    let Some(p) = (ctx.ca_picker)() else {
+        return Ok(String::new());
+    };
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    *ctx.pending_ca.lock().unwrap_or_else(|p| p.into_inner()) = Some(p);
+    Ok(name)
+}
+
+/// Validates and stores the connection settings, then restarts the app so every part
+/// (helper environment, keystore scope, login policy) uses them.
+#[tauri::command]
+fn save_settings<R: Runtime>(
+    app: AppHandle<R>,
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let [
+        control_url,
+        gateway_url,
+        auth_endpoint,
+        token_endpoint,
+        client_id,
+    ] = ipc::settings_args(request.body())?;
+    let ca_file = ctx
+        .pending_ca
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .or_else(|| ctx.settings.as_ref().map(|s| s.ca_file.clone()))
+        .ok_or_else(|| "ca_file".to_string())?;
+    let s = settings::Settings {
+        control_url,
+        gateway_url,
+        auth_endpoint,
+        token_endpoint,
+        client_id,
+        ca_file,
+    };
+    let dir = ctx
+        .settings_dir
+        .clone()
+        .ok_or_else(|| "settings".to_string())?;
+    s.save(&dir).map_err(|f| f.to_string())?;
+    event("settings saved");
+    app.restart()
+}
+
 /// Registers state and the command allowlist on any runtime (the real one in
 /// `run`, Tauri's mock runtime in tests/ipc_acl.rs).
 pub fn configure<R: Runtime>(builder: Builder<R>, ctx: Arc<Ctx>) -> Builder<R> {
@@ -274,7 +561,13 @@ pub fn configure<R: Runtime>(builder: Builder<R>, ctx: Arc<Ctx>) -> Builder<R> {
         take_document,
         pick_file,
         sign_out,
-        enroll_device
+        enroll_device,
+        load_catalog,
+        upload_document,
+        open_remote,
+        get_settings,
+        pick_ca_file,
+        save_settings
     ])
 }
 
@@ -292,9 +585,26 @@ pub fn is_local_url(u: &tauri::Url) -> bool {
 /// environment it inherits (BB_AUTH_ENDPOINT, BB_CLIENT_ID, ...); the viewer uses the same
 /// two values to scope the login-URL policy and the keystore entry.
 pub fn helper_config_from_env(path: PathBuf) -> HelperConfig {
+    helper_config(path, None, None)
+}
+
+/// Helper configuration from the app's settings (or, when `s` is None, the inherited
+/// `BB_*` environment). `audit_log` is where the helper appends its JSONL audit events.
+pub fn helper_config(
+    path: PathBuf,
+    s: Option<&settings::Settings>,
+    audit_log: Option<&Path>,
+) -> HelperConfig {
     let mut cfg = HelperConfig::new(path);
-    let ep = std::env::var("BB_AUTH_ENDPOINT").unwrap_or_default();
-    let client = std::env::var("BB_CLIENT_ID").unwrap_or_default();
+    if let (Some(s), Some(a)) = (s, audit_log) {
+        cfg.env = s.helper_env(a);
+    }
+    let ep = s
+        .map(|s| s.auth_endpoint.clone())
+        .unwrap_or_else(|| std::env::var("BB_AUTH_ENDPOINT").unwrap_or_default());
+    let client = s
+        .map(|s| s.client_id.clone())
+        .unwrap_or_else(|| std::env::var("BB_CLIENT_ID").unwrap_or_default());
     if !ep.is_empty() && !client.is_empty() {
         cfg.login = Some(session::LoginPolicy {
             auth_endpoint: ep.clone(),
@@ -374,10 +684,27 @@ pub fn opened_url_path(u: &tauri::Url) -> Option<PathBuf> {
 pub fn run() {
     install_panic_hook(true);
     persistence::disable_core_dumps();
+    // Connection settings: a complete BB_* environment (development) or settings.json in
+    // the app's config directory (installed app; first-run screen). Without either, the
+    // viewer starts on the settings screen and every open fails closed.
+    let config_dir = settings::config_dir();
+    let env_settings = settings::Settings::from_env();
+    let saved = config_dir.as_deref().and_then(settings::Settings::load);
+    let audit = config_dir.as_ref().map(|d| d.join("client-audit.jsonl"));
     let helper_cfg = helper::sidecar_path()
         .filter(|p| helper::check_helper_path(p).is_ok())
-        .map(helper_config_from_env);
-    let ctx = Ctx::new(helper_cfg, native_picker);
+        .and_then(|p| match (&env_settings, &saved) {
+            (Some(_), _) => Some(helper_config_from_env(p)),
+            (None, Some(s)) => Some(helper_config(p, Some(s), audit.as_deref())),
+            (None, None) => None,
+        });
+    let ctx = Ctx::with_config(
+        helper_cfg,
+        native_picker,
+        native_pdf_picker,
+        config_dir,
+        env_settings.or(saved),
+    );
     let session_dir = persistence::session_data_dir();
 
     let app = configure(single_instance(tauri::Builder::default()), ctx)
