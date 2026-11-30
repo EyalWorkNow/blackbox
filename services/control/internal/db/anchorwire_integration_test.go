@@ -333,7 +333,11 @@ func TestAnchorWiring(t *testing.T) {
 		if _, err := x.c.Bootstrap(ctx, l.ledger, "empty"); err == nil {
 			t.Fatal("bootstrap as empty accepted a ledger with entries")
 		}
-		t.Log("empty prefix: DENY; writer: refuses; wrong bootstrap heads: refused")
+		y := mk(t, "boot2-"+randHex(3)+"/", true, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
+		if _, err := y.c.Bootstrap(ctx, l.ledger, headHex()); err == nil || !strings.Contains(err.Error(), "not empty") {
+			t.Fatalf("second bootstrap on a prefix with a chain: %v", err)
+		}
+		t.Log("empty prefix: DENY; writer: refuses; wrong bootstrap heads: refused; re-bootstrap of an existing chain: refused")
 	})
 
 	t.Run("invalid or forged checkpoint injected into WORM denies (sticky)", func(t *testing.T) {
@@ -509,7 +513,7 @@ func TestAnchorWiring(t *testing.T) {
 		if ok, err := allowed(x, a.asset); !ok {
 			t.Fatal(err)
 		}
-		lead := 7 * time.Second
+		lead := 30 * time.Second // well beyond MaxSkew even when the refresh runs seconds later (host load)
 		x.w.Now = func() time.Time { return time.Now().Add(lead) }
 		if _, err := x.w.Write(ctx); err != nil {
 			t.Fatal(err)
