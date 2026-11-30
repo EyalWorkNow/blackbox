@@ -16,6 +16,7 @@
 //! truthful Origin header per frame, that CSP blocks frames). That part is the
 //! WebView2/WKWebView's job and is covered only by config tests + upstream.
 
+use blackbox_viewer_lib::session::SessionStore;
 use blackbox_viewer_lib::{Ctx, MAIN_WINDOW, configure};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,7 +47,13 @@ fn app() -> App<MockRuntime> {
 
 fn app_with(picker: blackbox_viewer_lib::Picker) -> App<MockRuntime> {
     // No helper: any open would deny DEPENDENCY_UNAVAILABLE.
-    configure(mock_builder(), Ctx::new(None, picker))
+    build(Ctx::new(None, picker))
+}
+
+// The only generate_context! call: on macOS it embeds Info.plist, so a second
+// expansion in this binary would define the embedded symbol twice.
+fn build(ctx: std::sync::Arc<Ctx>) -> App<MockRuntime> {
+    configure(mock_builder(), ctx)
         .build(tauri::generate_context!())
         .expect("mock app")
 }
@@ -158,6 +165,7 @@ fn remote_and_foreign_origins_cannot_call_any_command() {
             ("get_state", json!({})),
             ("take_document", json!({"token": "0".repeat(32)})),
             ("pick_file", json!({})),
+            ("sign_out", json!({})),
         ] {
             assert_acl_denied(call(&w, cmd, o, body), &format!("{cmd} from {o}"));
         }
@@ -169,7 +177,7 @@ fn other_windows_get_no_ipc() {
     let app = app_with(forbidden_picker);
     let _main = window(&app, MAIN_WINDOW);
     let other = window(&app, "popup");
-    for cmd in ["get_state", "take_document", "pick_file"] {
+    for cmd in ["get_state", "take_document", "pick_file", "sign_out"] {
         assert_acl_denied(
             call(&other, cmd, local_origin(), json!({})),
             &format!("{cmd} from window 'popup'"),
@@ -234,6 +242,11 @@ fn malformed_arguments_are_rejected_with_fixed_error() {
             invalid,
             "pick_file {body}"
         );
+        assert_eq!(
+            call(&w, "sign_out", local_origin(), body.clone()).unwrap_err(),
+            invalid,
+            "sign_out {body}"
+        );
     }
     for body in [
         json!({}),
@@ -272,7 +285,7 @@ fn requests_without_the_invoke_key_are_dropped() {
     let w = window(&app, MAIN_WINDOW);
 
     for key in ["", "wrong", "__TAURI_INVOKE_KEY__"] {
-        for cmd in ["get_state", "pick_file"] {
+        for cmd in ["get_state", "pick_file", "sign_out"] {
             let (tx, rx) = mpsc::channel();
             w.as_ref().clone().on_message(
                 req(cmd, local_origin(), json!({}), key),
@@ -291,5 +304,52 @@ fn requests_without_the_invoke_key_are_dropped() {
         FORBIDDEN_PICKS.load(Ordering::SeqCst),
         0,
         "keyless pick_file must not run"
+    );
+}
+
+/// Session store that records clears (sign_out must reach the OS keystore entry).
+#[derive(Default)]
+struct RecStore {
+    value: std::sync::Mutex<Option<String>>,
+}
+impl SessionStore for RecStore {
+    fn load(&self) -> Option<zeroize::Zeroizing<String>> {
+        self.value
+            .lock()
+            .unwrap()
+            .clone()
+            .map(zeroize::Zeroizing::new)
+    }
+    fn save(&self, s: &str) -> bool {
+        *self.value.lock().unwrap() = Some(s.into());
+        true
+    }
+    fn clear(&self) {
+        *self.value.lock().unwrap() = None;
+    }
+}
+
+#[test]
+fn sign_out_deletes_the_cached_session() {
+    let store = std::sync::Arc::new(RecStore::default());
+    store.save("cached");
+    let mut cfg =
+        blackbox_viewer_lib::helper::HelperConfig::new(std::path::PathBuf::from("/nonexistent"));
+    cfg.session = Some(store.clone());
+    let app = build(Ctx::new(Some(cfg), forbidden_picker));
+    let w = window(&app, MAIN_WINDOW);
+    // Malformed request: refused, session kept.
+    assert!(call(&w, "sign_out", local_origin(), json!({"x": 1})).is_err());
+    assert!(store.load().is_some());
+    // Foreign origin: ACL refuses, session kept.
+    assert_acl_denied(
+        call(&w, "sign_out", "https://evil.example", json!({})),
+        "sign_out remote",
+    );
+    assert!(store.load().is_some());
+    assert!(call(&w, "sign_out", local_origin(), json!({})).is_ok());
+    assert!(
+        store.load().is_none(),
+        "sign_out must clear the keystore entry"
     );
 }

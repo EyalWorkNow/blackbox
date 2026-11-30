@@ -26,7 +26,8 @@ fn capability_is_minimal() {
             "core:event:allow-unlisten",
             "allow-get-state",
             "allow-take-document",
-            "allow-pick-file"
+            "allow-pick-file",
+            "allow-sign-out"
         ]
     );
     assert_eq!(c["windows"], serde_json::json!(["main"]));
@@ -97,7 +98,12 @@ fn only_one_capability_file_and_it_is_the_enabled_one() {
     autogen.sort();
     assert_eq!(
         autogen,
-        ["get_state.toml", "pick_file.toml", "take_document.toml"]
+        [
+            "get_state.toml",
+            "pick_file.toml",
+            "sign_out.toml",
+            "take_document.toml"
+        ]
     );
 }
 

@@ -2,7 +2,7 @@
 //!
 //! Trust split: this process validates paths, runs the `bbhelper` sidecar and
 //! shows its decision. All cryptography and authorization live in the helper.
-//! The WebView gets three commands only (see capabilities/default.json) and
+//! The WebView gets four commands only (see capabilities/default.json) and
 //! never supplies a filesystem path.
 
 pub mod capture;
@@ -10,6 +10,7 @@ pub mod helper;
 pub mod ipc;
 pub mod path;
 pub mod persistence;
+pub mod session;
 pub mod state;
 
 use helper::{HelperConfig, Outcome};
@@ -35,7 +36,7 @@ fn event(msg: &str) {
 /// Native file picker. Injected so tests never open a real dialog.
 pub type Picker = fn() -> Option<PathBuf>;
 
-/// Shared native state. The WebView can only reach it through the three
+/// Shared native state. The WebView can only reach it through the four
 /// commands below.
 pub struct Ctx {
     pub state: AppState,
@@ -142,13 +143,30 @@ fn pick_file<R: Runtime>(
     Ok(())
 }
 
+/// Deletes the cached login session from the OS keystore. The next open asks the user
+/// to sign in again in the system browser (the IdP's own browser SSO session is not
+/// ended by this; see docs/security/desktop-plaintext-leakage.md).
+#[tauri::command]
+fn sign_out(
+    ctx: tauri::State<'_, Arc<Ctx>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    ipc::no_args(request.body())?;
+    if let Some(h) = ctx.helper.as_ref() {
+        helper::sign_out(h);
+    }
+    event("sign_out");
+    Ok(())
+}
+
 /// Registers state and the command allowlist on any runtime (the real one in
 /// `run`, Tauri's mock runtime in tests/ipc_acl.rs).
 pub fn configure<R: Runtime>(builder: Builder<R>, ctx: Arc<Ctx>) -> Builder<R> {
     builder.manage(ctx).invoke_handler(tauri::generate_handler![
         get_state,
         take_document,
-        pick_file
+        pick_file,
+        sign_out
     ])
 }
 
@@ -162,10 +180,35 @@ pub fn is_local_url(u: &tauri::Url) -> bool {
     }
 }
 
+/// Helper configuration for the real app. The helper reads its IdP/KAS settings from the
+/// environment it inherits (BB_AUTH_ENDPOINT, BB_CLIENT_ID, ...); the viewer uses the same
+/// two values to scope the login-URL policy and the keystore entry.
+pub fn helper_config_from_env(path: PathBuf) -> HelperConfig {
+    let mut cfg = HelperConfig::new(path);
+    let ep = std::env::var("BB_AUTH_ENDPOINT").unwrap_or_default();
+    let client = std::env::var("BB_CLIENT_ID").unwrap_or_default();
+    if !ep.is_empty() && !client.is_empty() {
+        cfg.login = Some(session::LoginPolicy {
+            auth_endpoint: ep.clone(),
+            client_id: client.clone(),
+            opener: session::system_browser(),
+        });
+        if session::KeyringStore::available() {
+            cfg.session = Some(Arc::new(session::KeyringStore::new(
+                session::KeyringStore::SERVICE,
+                &ep,
+                &client,
+            )));
+        }
+    }
+    cfg
+}
+
 pub fn run() {
+    persistence::disable_core_dumps();
     let helper_cfg = helper::sidecar_path()
         .filter(|p| helper::check_helper_path(p).is_ok())
-        .map(HelperConfig::new);
+        .map(helper_config_from_env);
     let ctx = Ctx::new(helper_cfg, native_picker);
     let session_dir = persistence::session_data_dir();
 

@@ -7,28 +7,60 @@
 //! Fail closed: every parse/limit/timeout problem becomes a deny. The helper
 //! is launched from an explicit absolute path with no shell and no PATH lookup.
 
+use crate::session::{LoginPolicy, SessionStore, sanitize_session, valid_login_url};
 use base64::Engine as _;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Budget for an open that needs no interactive login (key release + decrypt).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Extra budget counted from the moment a login URL is opened: the helper waits up to
+/// 5 minutes for the browser, then still needs the key release + decrypt.
+pub const DEFAULT_LOGIN_BUDGET: Duration = Duration::from_secs(300 + 60);
+/// Longest helper stderr line that is inspected for a login URL.
+const MAX_STDERR_LINE: usize = 16 * 1024;
+const LOGIN_PREFIX: &[u8] = b"BB_LOGIN_URL ";
+/// Environment variable carrying the per-run nonce the helper must echo in its login line.
+pub const LOGIN_NONCE_ENV: &str = "BB_LOGIN_NONCE";
 /// Bound on helper stdout (base64 of the document plus JSON framing).
 pub const DEFAULT_MAX_STDOUT: usize = 96 * 1024 * 1024;
 pub const SUPPORTED_MIME: &str = "application/pdf";
 
 pub const DEPENDENCY_UNAVAILABLE: &str = "DEPENDENCY_UNAVAILABLE";
 pub const UNSUPPORTED_FORMAT: &str = "UNSUPPORTED_FORMAT";
+pub const AUTH_REQUIRED: &str = "AUTH_REQUIRED";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HelperConfig {
     pub path: PathBuf,
     pub timeout: Duration,
+    /// Deadline extension after a login URL was opened (see [`DEFAULT_LOGIN_BUDGET`]).
+    pub login_budget: Duration,
     pub max_stdout: usize,
+    /// Login session cache (OS keystore). `None`: the helper logs in on every open.
+    pub session: Option<Arc<dyn SessionStore>>,
+    /// Bumped by [`sign_out`]; an open that started before a sign-out never stores the
+    /// session it gets back.
+    pub session_epoch: Arc<AtomicU64>,
+    /// Which login URLs may be opened in the system browser. `None`: none are.
+    pub login: Option<LoginPolicy>,
+}
+
+impl std::fmt::Debug for HelperConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperConfig")
+            .field("path", &self.path)
+            .field("timeout", &self.timeout)
+            .field("session", &self.session.is_some())
+            .field("login", &self.login)
+            .finish()
+    }
 }
 
 impl HelperConfig {
@@ -36,7 +68,11 @@ impl HelperConfig {
         Self {
             path,
             timeout: DEFAULT_TIMEOUT,
+            login_budget: DEFAULT_LOGIN_BUDGET,
             max_stdout: DEFAULT_MAX_STDOUT,
+            session: None,
+            session_epoch: Arc::new(AtomicU64::new(0)),
+            login: None,
         }
     }
 }
@@ -74,16 +110,51 @@ fn sane_reason_code(s: &str) -> bool {
 
 /// Parses exactly one JSON object from helper stdout. Fail closed.
 pub fn parse_output(stdout: &[u8], max_stdout: usize) -> Outcome {
+    parse_full(stdout, max_stdout).outcome
+}
+
+/// Everything the viewer takes from one helper result.
+pub struct Parsed {
+    pub outcome: Outcome,
+    /// A well-formed session handed back after a fresh login.
+    pub session: Option<Zeroizing<String>>,
+    /// The helper reused the cached session and the server rejected it.
+    pub session_rejected: bool,
+}
+
+/// Like [`parse_output`], also returning the session fields. The base64 copy of the
+/// plaintext is zeroed after decoding (its final buffer; see the leakage doc).
+pub fn parse_full(stdout: &[u8], max_stdout: usize) -> Parsed {
+    let fail = |session_rejected| Parsed {
+        outcome: deny(DEPENDENCY_UNAVAILABLE),
+        session: None,
+        session_rejected,
+    };
     if stdout.len() > max_stdout {
-        return deny(DEPENDENCY_UNAVAILABLE);
+        return fail(false);
     }
-    let v: serde_json::Value = match serde_json::from_slice(stdout) {
+    let mut v: serde_json::Value = match serde_json::from_slice(stdout) {
         Ok(v) => v,
-        Err(_) => return deny(DEPENDENCY_UNAVAILABLE),
+        Err(_) => return fail(false),
     };
-    let Some(obj) = v.as_object() else {
-        return deny(DEPENDENCY_UNAVAILABLE);
+    let Some(obj) = v.as_object_mut() else {
+        return fail(false);
     };
+    let session = obj.remove("session").and_then(|s| sanitize_session(&s));
+    let session_rejected = obj.remove("session_rejected") == Some(serde_json::Value::Bool(true));
+    let b64 = match obj.remove("content_b64") {
+        Some(serde_json::Value::String(s)) => Some(Zeroizing::new(s)),
+        Some(_) => return fail(session_rejected),
+        None => None,
+    };
+    Parsed {
+        outcome: decide(obj, b64.as_deref().map(String::as_str)),
+        session,
+        session_rejected,
+    }
+}
+
+fn decide(obj: &serde_json::Map<String, serde_json::Value>, b64: Option<&str>) -> Outcome {
     match obj.get("decision").and_then(|d| d.as_str()) {
         Some("deny") => {
             let code = obj
@@ -98,7 +169,6 @@ pub fn parse_output(stdout: &[u8], max_stdout: usize) -> Outcome {
         }
         Some("allow") => {
             let mime = obj.get("mime").and_then(|m| m.as_str());
-            let b64 = obj.get("content_b64").and_then(|c| c.as_str());
             let (Some(mime), Some(b64)) = (mime, b64) else {
                 return deny(DEPENDENCY_UNAVAILABLE);
             };
@@ -111,6 +181,8 @@ pub fn parse_output(stdout: &[u8], max_stdout: usize) -> Outcome {
             };
             // Sniff: must actually be a PDF.
             if !content.starts_with(b"%PDF-") {
+                let mut content = content;
+                content.zeroize();
                 return deny(UNSUPPORTED_FORMAT);
             }
             Outcome::Allow {
@@ -148,17 +220,60 @@ pub fn run_helper(cfg: &HelperConfig, file: &Path) -> Result<Vec<u8>, RunError> 
     check_helper_path(&cfg.path)?;
     let mut cmd = Command::new(&cfg.path);
     cmd.arg("open").arg("--file").arg(file);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    if cfg.session.is_some() {
+        cmd.arg("--session-stdin");
+    }
+    cmd.stdin(if cfg.session.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(if cfg.login.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    // Per-run nonce: only a login line echoing it is considered (watch_stderr).
+    let nonce = crate::state::random_hex(16);
+    if cfg.login.is_some() {
+        cmd.env(LOGIN_NONCE_ENV, &nonce);
+    } else {
+        cmd.env_remove(LOGIN_NONCE_ENV);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    let start = Instant::now();
     let mut child = cmd.spawn().map_err(|_| RunError::Spawn)?;
     let mut stdout = child.stdout.take().ok_or(RunError::Spawn)?;
+    if let (Some(store), Some(mut stdin)) = (cfg.session.clone(), child.stdin.take()) {
+        // Cached session (or nothing) on stdin, then EOF.
+        std::thread::spawn(move || {
+            if let Some(s) = store.load() {
+                let _ = stdin.write_all(s.as_bytes());
+            }
+        });
+    }
+    // Milliseconds after `start` at which a login URL was opened (0 = none yet).
+    let login_at = Arc::new(AtomicU64::new(0));
+    let stderr_done = match (cfg.login.clone(), child.stderr.take()) {
+        (Some(policy), Some(stderr)) => {
+            let (dtx, drx) = mpsc::channel::<()>();
+            let la = login_at.clone();
+            std::thread::spawn(move || {
+                watch_stderr(stderr, &policy, &nonce, || {
+                    la.store(start.elapsed().as_millis().max(1) as u64, Ordering::SeqCst)
+                });
+                let _ = dtx.send(());
+            });
+            Some(drx)
+        }
+        _ => None,
+    };
 
     let overflow = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -182,7 +297,6 @@ pub fn run_helper(cfg: &HelperConfig, file: &Path) -> Result<Vec<u8>, RunError> 
         let _ = tx.send(buf);
     });
 
-    let start = Instant::now();
     let status = loop {
         if overflow.load(Ordering::SeqCst) {
             let _ = child.kill();
@@ -198,7 +312,14 @@ pub fn run_helper(cfg: &HelperConfig, file: &Path) -> Result<Vec<u8>, RunError> 
                 return Err(RunError::Spawn);
             }
         }
-        if start.elapsed() >= cfg.timeout {
+        let la = login_at.load(Ordering::SeqCst);
+        let deadline = if la == 0 {
+            cfg.timeout
+        } else {
+            cfg.timeout
+                .max(Duration::from_millis(la) + cfg.login_budget)
+        };
+        if start.elapsed() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Err(RunError::Timeout);
@@ -212,17 +333,99 @@ pub fn run_helper(cfg: &HelperConfig, file: &Path) -> Result<Vec<u8>, RunError> 
     if overflow.load(Ordering::SeqCst) {
         return Err(RunError::Oversized);
     }
+    // Finish handling stderr (a pending login URL) before returning.
+    if let Some(d) = stderr_done {
+        let _ = d.recv_timeout(Duration::from_secs(2));
+    }
     if status.code() != Some(0) {
         return Err(RunError::ExitCode(status.code()));
     }
     Ok(out)
 }
 
+/// Reads helper stderr and opens at most one login URL: the line must be exactly
+/// `BB_LOGIN_URL <this run's nonce> <url>` and the URL must pass the policy. Every other
+/// line is discarded unread by anyone (it is never logged).
+fn watch_stderr(mut r: impl Read, policy: &LoginPolicy, nonce: &str, on_open: impl Fn()) {
+    let mut line: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let mut too_long = false;
+    let mut opened = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                if !too_long && !opened {
+                    opened = try_open_login(&line, policy, nonce);
+                    if opened {
+                        on_open();
+                    }
+                }
+                line.clear();
+                too_long = false;
+            } else if line.len() < MAX_STDERR_LINE {
+                line.push(b);
+            } else {
+                too_long = true;
+            }
+        }
+    }
+}
+
+fn try_open_login(line: &[u8], policy: &LoginPolicy, nonce: &str) -> bool {
+    let Some(rest) = line.strip_prefix(LOGIN_PREFIX) else {
+        return false;
+    };
+    let Ok(rest) = std::str::from_utf8(rest) else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('\r');
+    let Some((n, u)) = rest.split_once(' ') else {
+        return false;
+    };
+    crate::state::ct_eq(n.as_bytes(), nonce.as_bytes())
+        && valid_login_url(u, policy)
+        && (policy.opener)(u)
+}
+
 /// Full open: run helper, parse, fail closed. Does not touch `file` itself.
+/// Session cache: a session the server rejected (`session_rejected`, or the open ended in
+/// `AUTH_REQUIRED`) is deleted; a session handed back after a fresh login is stored. A
+/// store failure is reported with one fixed, non-sensitive line.
 pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
-    match run_helper(cfg, file) {
-        Ok(stdout) => parse_output(&stdout, cfg.max_stdout),
-        Err(_) => deny(DEPENDENCY_UNAVAILABLE),
+    let epoch = cfg.session_epoch.load(Ordering::SeqCst);
+    let stdout = match run_helper(cfg, file) {
+        Ok(s) => Zeroizing::new(s),
+        Err(_) => return deny(DEPENDENCY_UNAVAILABLE),
+    };
+    let p = parse_full(&stdout, cfg.max_stdout);
+    if let Some(store) = &cfg.session {
+        let auth_required =
+            matches!(&p.outcome, Outcome::Deny { reason_code } if reason_code == AUTH_REQUIRED);
+        if p.session_rejected || auth_required {
+            store.clear();
+        }
+        // A sign-out happened while this open ran: drop the returned session.
+        let signed_out = cfg.session_epoch.load(Ordering::SeqCst) != epoch;
+        if let Some(s) = p.session
+            && !signed_out
+            && !store.save(&s)
+        {
+            eprintln!("bbviewer: session cache unavailable; next open will ask to sign in");
+        }
+    }
+    p.outcome
+}
+
+/// Deletes the cached session and invalidates any open still in flight, so a session it
+/// returns later is not stored.
+pub fn sign_out(cfg: &HelperConfig) {
+    cfg.session_epoch.fetch_add(1, Ordering::SeqCst);
+    if let Some(store) = &cfg.session {
+        store.clear();
     }
 }
 

@@ -6,6 +6,7 @@
   const ALLOWED = Object.freeze({
     get_state: ["{}"],
     pick_file: ["{}"],
+    sign_out: ["{}"],
     take_document: ["token"],
     "plugin:event|listen": null,
     "plugin:event|unlisten": null,
