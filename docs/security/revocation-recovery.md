@@ -213,6 +213,11 @@ Status: **ADVERSARIAL_TESTED** (local PostgreSQL 18.7) · AI-authored, not human
 - **Legacy** memberships (existing when 0009 runs): recorded once in `bb.membership_legacy_ids` (unwritable for every role while triggers are on). `AdoptMembership` (idempotent, same helper as `AdoptGrant`) while the **membership** adoption window is open; `CloseMembershipAdoption` (owner pool, `tenant.membership_adoption_close`) closes it as a ledger fact. The window is separate from the grant window of 0006, so a tenant that already closed grant adoption can still adopt its memberships once.
 - **Abandon**: an unknown outcome on creation (append error or lost commit) appends `membership.status removed` for the id. Removal is permanent in the decision, so a DBA who rebuilds the row is denied.
 
+#### API for other workstreams (desktop device enrollment, web app, IAM)
+- Create a membership: `Lifecycle.CreateMembership(ctx, tenant, MembershipSpec{Issuer, Subject, Role, DisplayName})`, or `CreateMembershipTx(ctx, tx, tenant, spec)` inside a transaction scoped to `tenant` (then nothing fallible but COMMIT; if it does not commit, `AbandonMembership(ctx, tenant, id)`). Issuer and subject are the IdP identity, never a client-supplied display value. Errors before the ledger: duplicate person in the tenant, inactive tenant, invalid role.
+- SQL functions that must insert a membership (owner side): leave the row pending and call `LedgerStagedMembershipTx(ctx, tx, tenant, membership, issuer, subject)` in the same transaction with the verified token identity.
+- Do not INSERT into `bb.memberships` directly: as `bb_app` it is 42501; as the owner the row stays pending and no grant can be created for it.
+
 #### Tests (`TestMembershipRepointBeforeGrant`, `TestMembershipTampering`, `TestMembershipLifecycle`, `TestMembershipAdoption`, `TestMembershipLegacyMigration`, `TestLedgerPermits`, `TestMembershipDigest`)
 | Attack / property | Result |
 |---|---|

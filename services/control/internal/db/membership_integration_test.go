@@ -239,7 +239,8 @@ func TestMembershipLifecycle(t *testing.T) {
 	})
 
 	t.Run("direct writes are refused or never effective", func(t *testing.T) {
-		sid := l.subjectID(t, "direct-"+randHex(4))
+		ds := "direct-" + randHex(4)
+		sid := l.subjectID(t, ds)
 		err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member')`, a.id, sid)
 			return err
@@ -265,7 +266,8 @@ func TestMembershipLifecycle(t *testing.T) {
 			t.Fatal("a post-0009 pending row must not be adoptable by the owner either")
 		}
 		// staged in another transaction: refused before the ledger
-		if _, err := l.app.Op(ctx, a.id, ledger.MembershipCreate, pending, membershipDigest(a.id, pending, memIss, "x", "member")); err == nil {
+		// (with the row's true digest: only the staging-transaction rule refuses it)
+		if _, err := l.app.Op(ctx, a.id, ledger.MembershipCreate, pending, membershipDigest(a.id, pending, memIss, ds, "member")); err == nil {
 			t.Fatal("membership.create for a row staged elsewhere must be refused")
 		}
 		if n := len(l.facts(t, pending)); n != 0 {
@@ -274,10 +276,10 @@ func TestMembershipLifecycle(t *testing.T) {
 		m := l.mkMember(t, a.id, "imm-"+randHex(4))
 		other := l.subjectID(t, "other-"+randHex(4))
 		for name, q := range map[string]string{
-			"owner re-points subject_id": fmt.Sprintf(`UPDATE bb.memberships SET subject_id = '%s' WHERE id = '%s'`, other, m),
-			"owner changes role":         fmt.Sprintf(`UPDATE bb.memberships SET role = 'owner' WHERE id = '%s'`, m),
-			"owner rewrites created_seq": fmt.Sprintf(`UPDATE bb.memberships SET created_seq = created_seq + 1 WHERE id = '%s'`, m),
-			"owner rewrites staged_xact": fmt.Sprintf(`UPDATE bb.memberships SET staged_xact = NULL WHERE id = '%s'`, m),
+			"owner re-points subject_id": fmt.Sprintf(`UPDATE bb.memberships SET subject_id = '%s', version = version + 1 WHERE id = '%s'`, other, m),
+			"owner changes role":         fmt.Sprintf(`UPDATE bb.memberships SET role = 'owner', version = version + 1 WHERE id = '%s'`, m),
+			"owner rewrites created_seq": fmt.Sprintf(`UPDATE bb.memberships SET created_seq = created_seq + 1, version = version + 1 WHERE id = '%s'`, m),
+			"owner rewrites staged_xact": fmt.Sprintf(`UPDATE bb.memberships SET staged_xact = NULL, version = version + 1 WHERE id = '%s'`, m),
 		} {
 			err := l.sc.InTenant(ctx, l.owner.Pool, a.id, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, q); return err })
 			if pgCode(err) != "42501" {
@@ -285,7 +287,7 @@ func TestMembershipLifecycle(t *testing.T) {
 			}
 		}
 		err = l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `UPDATE bb.memberships SET subject_id = $2 WHERE id = $1`, m, other)
+			_, err := tx.Exec(ctx, `UPDATE bb.memberships SET subject_id = $2, version = version + 1 WHERE id = $1`, m, other)
 			return err
 		})
 		if pgCode(err) != "42501" {
