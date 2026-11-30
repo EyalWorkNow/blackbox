@@ -449,8 +449,13 @@ func TestAnchorWiring(t *testing.T) {
 		replay := oldWORM{S3: worm, name: old}
 		// A warm reader never goes backwards.
 		sw.set(replay)
-		time.Sleep(150 * time.Millisecond)
-		ok, err := allowed(x, a.asset)
+		var ok bool
+		var err error
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			if ok, err = allowed(x, a.asset); !ok || time.Now().After(deadline) {
+				break // a warm caller uses the cache while the refresh it started runs
+			}
+		}
 		if ok || !errors.Is(err, checkpoint.ErrInvalid) {
 			t.Fatalf("warm reader accepted an older checkpoint: %v %v", ok, err)
 		}

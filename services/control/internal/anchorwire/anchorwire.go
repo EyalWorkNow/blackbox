@@ -79,11 +79,11 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 	get := func(k string) string { v, _ := lookup(p + k); return strings.TrimSpace(v) }
 	c := Config{Env: get("ENV")}
 	switch c.Env {
-	case "production":
+	case "", "production": // unset means production (fail-safe, shared BBKD_ENV/BLACKBOX_ENV contract)
 		c.Env = "prod"
 	case "dev", "test", "staging", "prod":
 	default:
-		return Config{}, fmt.Errorf("%sENV must be one of dev|test|staging|prod (the rollback anchor needs to know the environment)", p)
+		return Config{}, fmt.Errorf("%sENV must be one of dev|test|staging|prod|production (unset = production)", p)
 	}
 	switch mode := get("ROLLBACK_ANCHOR"); {
 	case mode == Disabled && isDev(c.Env):

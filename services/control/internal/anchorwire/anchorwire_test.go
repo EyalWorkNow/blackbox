@@ -123,7 +123,8 @@ func TestMisconfigRefused(t *testing.T) {
 		role Role
 		want string
 	}{
-		"no env":                  {with(base(t, "dev"), "X_ENV", "<unset>"), Reader, "ENV must be"},
+		"unknown env":             {with(base(t, "dev"), "X_ENV", "devel"), Reader, "ENV must be"},
+		"unset env is production": {with(base(t, "dev"), "X_ENV", "<unset>"), Writer, "refused outside dev/test"},
 		"unknown mode":            {with(base(t, "dev"), "X_ROLLBACK_ANCHOR", "on"), Reader, "ROLLBACK_ANCHOR must be"},
 		"no bucket":               {with(base(t, "dev"), "X_ANCHOR_WORM_BUCKET", ""), Reader, "BUCKET is required"},
 		"no prefix":               {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "<unset>"), Reader, "PREFIX is required"},
