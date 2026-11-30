@@ -62,6 +62,7 @@ type itEnv struct {
 	hostAddr           string // the docker host's address for the launcher, as seen from a bridge container
 	attackerHits       atomic.Int64
 	victimPID, abstrct string
+	victimName         string
 	mech               string
 	landlockReport     string
 	listenHost         string
@@ -259,16 +260,29 @@ func (e *itEnv) startVictim() {
 	e.abstrct = "bb-g-abstract-" + randomID()
 	out, err := exec.Command("docker", "run", "-d", "--rm", "--name", name, "--network", "host", "--user", agentUser,
 		"--mount", "type=bind,src="+e.probe+",dst=/opt/bb/agent,readonly", e.docker.emptyImage(),
-		"/opt/bb/agent", "listen-abstract", e.abstrct, "600").CombinedOutput()
+		"/opt/bb/agent", "listen-abstract", e.abstrct, "7200").CombinedOutput() // outlives any run; removed in Cleanup
 	if err != nil {
 		e.t.Fatalf("victim: %v %s", err, out)
 	}
+	e.victimName = name
 	e.t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
 	pid, err := exec.Command("docker", "inspect", "--format", "{{.State.Pid}}", name).Output()
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	e.victimPID = strings.TrimSpace(string(pid))
+}
+
+// requireVictim fails the test if the victim is no longer running. Rows that attack
+// it (signal, ptrace, abstract socket) would otherwise be "denied" vacuously, or a
+// mutation row "not allowed", because the target is gone. It used to live 600 s,
+// which a loaded host outlasted.
+func (e *itEnv) requireVictim() {
+	e.t.Helper()
+	out, err := exec.Command("docker", "inspect", "--format", "{{.State.Running}} {{.State.Pid}}", e.victimName).Output()
+	if got := strings.TrimSpace(string(out)); err != nil || got != "true "+e.victimPID {
+		e.t.Fatalf("victim %s is not running as pid %s any more (%q %v): rows that target it are inconclusive", e.victimName, e.victimPID, got, err)
+	}
 }
 
 // landlockScoped asks bbinit which Landlock layers this kernel supports.
@@ -304,7 +318,10 @@ type itCase struct {
 
 func (e *itEnv) policy(c itCase) Policy {
 	l := DefaultLimits()
-	l.MemoryMB, l.PIDs, l.TmpMB, l.FileSizeMB, l.Timeout = 256, 64, 16, 64, 30*time.Second
+	// Timeout covers the whole engine run (create, start, agent, exit). 30 s was
+	// outlasted by container start-up alone on a loaded host, so finished probes were
+	// reported timed-out. res.timeout sets its own 3 s limit and still proves it.
+	l.MemoryMB, l.PIDs, l.TmpMB, l.FileSizeMB, l.Timeout = 256, 64, 16, 64, 180*time.Second
 	if c.limits != nil {
 		c.limits(&l)
 	}
@@ -424,6 +441,7 @@ func TestSandboxAdversarial(t *testing.T) {
 		fmt.Fprintf(&report, "%-28s %-9s %-9s %-4s %s\n", c.name, c.want, got, map[bool]string{true: "yes", false: "NO"}[pass], line)
 	}
 	t.Logf("\n%s", report.String())
+	e.requireVictim()
 	if failed > 0 {
 		t.Errorf("%d case(s) failed", failed)
 	}
@@ -565,7 +583,7 @@ func TestSandboxMutations(t *testing.T) {
 		scopedWant = denied
 	}
 	t.Logf("landlock: %s", e.landlockReport)
-	big := func(l *Limits) { l.MemoryMB, l.CPUs, l.Timeout = 1536, 4, 120*time.Second }
+	big := func(l *Limits) { l.MemoryMB, l.CPUs, l.Timeout = 1536, 4, 180*time.Second }
 	rows := []struct {
 		id, attack string
 		mutate     func([]string) []string
@@ -616,6 +634,7 @@ func TestSandboxMutations(t *testing.T) {
 		fmt.Fprintf(&report, "%-66s %-22s want=%-8s got=%-8s %s\n", r.id, r.attack, r.want, got, line)
 	}
 	t.Logf("\n%s", report.String())
+	e.requireVictim()
 	if failed > 0 {
 		t.Errorf("%d mutation row(s) did not behave as expected", failed)
 	}
