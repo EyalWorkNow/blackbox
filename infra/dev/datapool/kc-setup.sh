@@ -9,10 +9,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 c=${1:-bb-pool-kc}
 set -a; . secrets/kc.env; . secrets/users.env; set +a
-# Every call authenticates itself (--no-config): on a loaded host the 60 s admin token of a
-# stored session expires between calls (HTTP 401 mid-setup). DEV ONLY credentials.
-kc() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@" --no-config --server http://127.0.0.1:8080 --realm master \
-  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"; }
+kc() { # fresh admin login before every call: a stored 60 s session expires between calls on slow hosts
+  docker exec -i "$c" /opt/keycloak/bin/kcadm.sh config credentials --server http://127.0.0.1:8080 --realm master \
+    --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null 2>&1
+  docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"; }
 if ! kc get realms/blackbox >/dev/null 2>&1; then
   kc create realms -f - <keycloak/realm-blackbox.json
 fi
