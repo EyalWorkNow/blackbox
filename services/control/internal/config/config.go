@@ -87,8 +87,8 @@ type DataPool struct {
 	// Device state relay to bbkasdecide (optional; all or none): BLACKBOX_DEVICE_ADMIN_URL (https),
 	// _HTU_BASE (gateway URL of the administrator's proof), _CA_FILE, _CERT_FILE, _KEY_FILE (mTLS bb-ent-admin).
 	DeviceAdminURL, DeviceAdminHTUBase, DeviceAdminCA, DeviceAdminCert, DeviceAdminKey string
-	DPoPRequired                                                                          bool
-	PublicURL                                                                             string
+	DPoPRequired                                                                       bool
+	PublicURL                                                                          string
 }
 
 func list(v string) (out []string) {

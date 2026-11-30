@@ -318,6 +318,7 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 			t.Fatalf("%s %s: %d", x.method, x.path, res.StatusCode)
 		}
 	}
+	relayOnce(t, e, acme, membershipIn(t, e, "acme-analyst", acme)) // device approval relay (POST /v1/devices/{id}/state/{state})
 	return nw
 }
 

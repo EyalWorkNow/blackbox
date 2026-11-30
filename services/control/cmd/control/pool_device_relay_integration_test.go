@@ -161,3 +161,48 @@ func TestPoolDeviceStateRelay(t *testing.T) {
 		t.Errorf("unknown state: %d", st)
 	}
 }
+
+// relayOnce: one successful device approval through the relay (stand-in
+// device authority over mTLS, DPoP session), for the every-route audit check
+// of the E2E run; restores the service's DPoP and relay settings.
+func relayOnce(t *testing.T, e *e2e, tenant, member string) {
+	t.Helper()
+	ctx := t.Context()
+	dev, _, err := e.svc.Life.EnrollDevice(ctx, tenant, member, []byte(`{"crv":"P-256","kty":"EC","x":"`+mustRand(16)+`","y":"`+mustRand(16)+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, caKey, _ := testCert(t, "test CA", nil, nil, true)
+	_, _, srvCert := testCert(t, "127.0.0.1", ca, caKey, false)
+	_, _, cliCert := testCert(t, "bb-ent-admin", ca, caKey, false)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	kd := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"result":"approved"}`)
+	}))
+	kd.TLS = &tls.Config{Certificates: []tls.Certificate{srvCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, MinVersion: tls.VersionTLS12}
+	kd.StartTLS()
+	defer kd.Close()
+	oldDA, oldDP := e.svc.DeviceAdmin, e.svc.DPoP
+	defer func() { e.svc.DeviceAdmin, e.svc.DPoP = oldDA, oldDP }()
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cliCert}, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}}
+	e.svc.DeviceAdmin = &pool.DeviceAdmin{URL: kd.URL, HTUBase: "https://gateway.test", Client: &http.Client{Transport: tr, Timeout: 10 * time.Second}}
+	e.svc.DPoP = &pool.DPoP{PublicURL: e.srv.URL, Replay: kascap.NewReplay(), MaxAge: time.Minute, Skew: 5 * time.Second}
+	key := dpopKey(t)
+	tok := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"typ": "DPoP", "cnf": map[string]any{"jkt": jktOf(key)}, "amr": []string{"pwd", "otp"}})
+	path := "/v1/devices/" + dev + "/state/approved"
+	b, _ := json.Marshal(map[string]any{"gateway_proof": dpopProof(t, key, "POST", "https://gateway.test/bb/v1/admin/devices/"+tenant+"/"+dev+"/state/approved", tok)})
+	req, _ := http.NewRequest("POST", e.srv.URL+path, strings.NewReader(string(b)))
+	req.Header.Set("Authorization", "DPoP "+tok)
+	req.Header.Set("DPoP", dpopProof(t, key, "POST", e.srv.URL+path, tok))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(pool.TenantHeader, tenant)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("device relay: %d", res.StatusCode)
+	}
+}

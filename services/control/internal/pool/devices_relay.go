@@ -64,7 +64,7 @@ func (s *Service) setDeviceState(ctx context.Context, tx pgx.Tx, a actor, w http
 	if err := requireStepUp(a); err != nil {
 		return err
 	}
-	if err := audit(ctx, tx, a, "device."+state, "device", device); err != nil {
+	if err := audit(ctx, tx, a, "device.state_change", "device", device); err != nil {
 		return err
 	}
 	body, _ := json.Marshal(map[string]string{"access_token": tok, "dpop": in.GatewayProof})
