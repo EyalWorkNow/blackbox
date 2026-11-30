@@ -15,5 +15,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     include: ["src/**/*.test.ts"],
+    // Tests read style.css?raw (print/selection rules); keep CSS content in tests.
+    css: { include: [/style\.css/] },
   },
 });

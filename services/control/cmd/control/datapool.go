@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/config"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
@@ -82,14 +83,6 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, fmt.Errorf("ledger: %w", err)
 	}
-	// The acting-membership check (VerifyActorTx) uses the rollback anchor like
-	// every decision. control has no anchor wiring yet (F-anchor), so, as for
-	// `control reconcile`, the server runs only with the explicit dev opt-out.
-	if d.RollbackAnchor != "disabled-dev-only" {
-		p.Close()
-		lp.Close()
-		return nil, nil, errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in control (joint DB+ledger rollback is NOT detected)")
-	}
 	sk, err := readKey(d.LedgerStateKeyFile)
 	if err != nil {
 		p.Close()
@@ -99,6 +92,14 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 	sc := db.Scoper{Key: key, TTL: 30 * time.Second}
 	su := auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.StepUpMaxAge}
 	if err := su.Valid(); err != nil {
+		p.Close()
+		lp.Close()
+		return nil, nil, err
+	}
+	// ROLLBACK anchor (ADR-0010) for the Data Pool decisions that consult the
+	// Lifecycle (see readerAnchor). Mandatory unless BLACKBOX_ENV=dev|test opts out.
+	an, off, err := readerAnchor(ctx, os.LookupEnv, log, checkpoint.HashChain{Pool: lp})
+	if err != nil {
 		p.Close()
 		lp.Close()
 		return nil, nil, err
@@ -140,7 +141,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		dp = &pool.DPoP{PublicURL: d.PublicURL, Replay: kascap.NewReplay(), MaxAge: 60 * time.Second, Skew: 5 * time.Second}
 	}
 	return &pool.Service{Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
-			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, DisableAnchor: true}},
+			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, Anchor: an, DisableAnchor: off}},
 		func() {
 			p.Close()
 			lp.Close()
@@ -298,12 +299,13 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 		return err
 	}
 	defer lp.Close()
-	// The ROLLBACK anchor (ADR-0010) is not wired into this worker yet: refuse
-	// to run unless the operator states that joint rollback detection is off.
-	if v, _ := lookup("BLACKBOX_ROLLBACK_ANCHOR"); v != "disabled-dev-only" {
-		return errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in `control reconcile` (joint DB+ledger rollback is NOT detected)")
+	// ROLLBACK anchor (ADR-0010): mandatory; this worker also runs the checkpoint writer.
+	st := ledger.Store{Pool: lp, Key: lkey}
+	an, off, err := writerAnchor(ctx, lookup, log, st)
+	if err != nil {
+		return err
 	}
-	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: ledger.Store{Pool: lp, Key: lkey}, LedgerID: lid, DisableAnchor: true}
+	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: st, LedgerID: lid, Anchor: an, DisableAnchor: off}
 	t := time.NewTicker(d)
 	defer t.Stop()
 	for {

@@ -32,10 +32,11 @@ Only through `db.Scoper.InTenant` on a pool from `db.NewPool`, as the runtime ro
 ## 5. Revocation semantics
 - Revoking = `grants.revoked_at` set (or entitlement removed for key release); rows are never deleted.
 - Effect: **no new** key release, view, download or page fetch after revocation. Already-extracted plaintext and keys held in a running process are **not** recalled; exposure window = lease/session bound (OPEN-006).
-- API response for revoked/never-granted/foreign resources: `NOT_FOUND` (no enumeration). Desktop open of a held file: `ACCESS_DENIED`. Expired grant: `POLICY_EXPIRED`.
+- API response for revoked/never-granted/foreign resources: `NOT_FOUND` (no enumeration). Desktop open of a held file: `ACCESS_DENIED`. Expired grant: `POLICY_EXPIRED`. Desktop open after the user's own grant was revoked: `ACCESS_REVOKED` (key-release path only; the control API keeps `NOT_FOUND`). Device revoked: `DEVICE_REVOKED`.
 
 ## 6. Errors
-`packages/contracts/openapi.yaml` `ErrorCode` + `services/control/internal/apierr` only. Public messages are fixed per code. Desktop helper JSON uses the same codes.
+Control API: `packages/contracts/openapi.yaml` `ErrorCode` + `services/control/internal/apierr` only. Public messages are fixed per code.
+Key release and desktop: `packages/contracts/kas-openapi.yaml` — `KeyReleaseReason` (bbkasdecide denials, incl. `ACCESS_REVOKED`, `POLICY_EXPIRED`, `DEVICE_NOT_ENROLLED`, `DEVICE_UNAPPROVED`, `DEVICE_REVOKED`, `DEVICE_LIMIT`, `AUTHZ_PENDING`) and `DesktopReasonCode` (bbhelper/viewer `reason_code`; adds the client-only `OFFLINE`, `SESSION_EXPIRED`, `INVALID_PATH`). `contracts.TestKeyReleaseContract` checks the producers and the viewer's denial copy against both enums.
 
 ## 7. Audit
 - Schema: `packages/contracts/audit-event.schema.json` v1. Additive fields need a schema change + fixtures.
@@ -43,10 +44,11 @@ Only through `db.Scoper.InTenant` on a pool from `db.NewPool`, as the runtime ro
 - Action names: `asset.protect`, `asset.open`, `asset.view`, `asset.download`, `asset.upload`, `key.release`, `grant.create`, `grant.revoke`, `room.create`, `room.publish`, `invitation.create`, `invitation.redeem`, `membership.create`, `device.enroll`, `device.approve`. Denials are audited with `decision: deny` and a `reason_code`.
 
 ## 8. Desktop helper contract
-`bbhelper open --file <path>` → one JSON object on stdout: `{"decision":"allow","mime":"…","content_b64":"…"}` or `{"decision":"deny","reason_code":"<ErrorCode>","message":"<fixed text>"}`; exit 0 for both, exit 2 for errors (viewer treats as `DEPENDENCY_UNAVAILABLE`). Never writes plaintext to disk; never modifies the input file.
+`bbhelper open --file <path>` → one JSON object on stdout: `{"decision":"allow","mime":"…","content_b64":"…","viewer":{"user":"…","device":"…"}}` or `{"decision":"deny","reason_code":"<DesktopReasonCode>","message":"<fixed text>"}`; exit 0 for both, exit 2 for errors (viewer treats as `DEPENDENCY_UNAVAILABLE`). Never writes plaintext to disk; never modifies the input file.
 
 ## 9. API versioning
 All routes under `/v1`, one OpenAPI document. Breaking changes ⇒ `/v2` alongside; no silent changes. Every served response validates against the contract (tests).
 
 ## Changelog
 - v1 (2026-11-29): initial.
+- v1.1 (2026-11-30, DESKTOP-PRODUCT): `kas-openapi.yaml` (key-release endpoints incl. device enrollment), key-release/desktop reason codes; `bbhelper enroll`.

@@ -44,9 +44,9 @@ make lint && make test
 make integration IT=bb-pui-it IT_PG_PORT=57501 IT_S3_PORT=57502 IT_BAO_PORT=57503 IT_ARGS='-timeout 60m -v -run "TestDataPoolE2E|TestPoolUI|TestPoolDPoP"'
 cd apps/datapool-web && npm ci && npm run build && npm test
 # real stack (one Keycloak), then the journeys:
-cd infra/dev/datapool && BB_POOL_DPOP=required BB_POOL_PREFIX=bb-pui BB_POOL_PG_PORT=57510 BB_POOL_KC_PORT=57520 BB_POOL_API_PORT=57530 BB_POOL_KC_WAIT=600 \
+cd infra/dev/datapool && BB_POOL_DPOP=required BB_POOL_NAME=bb-pui BB_POOL_PORT_BASE=575 BB_POOL_KC_WAIT=600 \
   BLACKBOX_WEB_DIR="$PWD/../../../apps/datapool-web/dist" ./up.sh
-cd apps/datapool-web && npx playwright install chromium && BB_POOL_PREFIX=bb-pui BB_POOL_PG_PORT=57510 BB_POOL_KC_PORT=57520 npx playwright test
+cd apps/datapool-web && npx playwright install chromium && BB_POOL_NAME=bb-pui BB_POOL_PORT_BASE=575 npx playwright test
 # mutations (PG only):
 BLACKBOX_TEST_PG_OWNER_DSN=... BLACKBOX_TEST_PG_EXEC='docker exec -i <pg>' python3 -I infra/dev/datapool/mutations_ui.py "$PWD"
 ```
@@ -115,6 +115,11 @@ Runs after the re-review fixes (`-run "TestDataPool|TestPool"`): all 15 PASS, e.
 ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	82.844s
 ```
 Mutations (re-review): S1 tenant binding (SQL), S3 device SoD, S4 step-up never required, S5 SQL chain check always ok, S6 startup check ignores role membership, S7 startup check allows extra EXECUTE, S8 challenge not in the DPoP scheme, U10 kill open to every role: **all KILLED**.
+
+## Merge of main ca0e6c9 (#30 anchor, #33, #34 device binding, #35, #36)
+- **Device state changes removed from control** (security-relevant): `POST /v1/devices/{id}/state` is gone. #34 makes device approval a digest bound to membership, identity and key thumbprint, applied through the device authority (bbkasdecide `POST /v1/admin/devices/{tenant}/{device}/state/{state}`, mTLS admin client + administrator token + DPoP, self-approval refused). That is now the ONE authoritative path; the console lists devices read only with their effective state (`Lifecycle.ListDevices`: row and ledger agree). The SoD checks of the earlier control route (and mutations U9/S3) went with it.
+- control's pool service now uses main's rollback-anchor wiring (`readerAnchor`); the earlier dev-only opt-out check in `dataPool` was dropped in favour of main's.
+- Dev stack: main's naming (`BB_POOL_NAME`, `BB_POOL_PORT_BASE`) replaces this branch's `env.sh`; up.sh keeps the web app, DPoP and Keycloak-wait options.
 
 ## Merge of `origin/sec/membership-binding` (#33, DATA-06)
 Merged (no rebase). Every pool request now passes `Lifecycle.VerifyActorTx`; `POST /v1/members` creates the membership with `Lifecycle.CreateMembershipTx` (ledgered `membership.create` bound to the IdP identity). Account codes therefore name the IdP identity (issuer, subject) instead of the internal subject id; a membership created in a request that fails is abandoned in the ledger (`AbandonMembership`), like grants. Test fixtures create memberships through the ledger (`e.spec`).

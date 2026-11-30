@@ -20,6 +20,10 @@ const (
 	RoleEnforcer   Role = "enforcer"   // consume, log_deny, read approver keys
 	RoleAdmin      Role = "admin"      // approver registry, lift a kill, revoke, kill
 	RoleAuditor    Role = "auditor"    // read the audit chain only
+	// RoleIdentity is the workload-identity issuer of the secrets broker
+	// (VAULT F1): a second enforcement point that may mint one identity per
+	// use the broker consumed. Bound to tenants like an enforcer.
+	RoleIdentity Role = "identity"
 	// Tenant-bound roles for an application (the Data Pool console), bound per
 	// tenant by an admin with sup.bind_tenant_role (migration 0202):
 	RoleTenantKill  Role = "tenant_kill"  // sup.tenant_kill only: no unkill, approver, enforcer or revoke powers
@@ -32,7 +36,9 @@ var roleFuncs = map[Role][]string{
 	// Enforcers act only for tenants an admin bound them to (sup.bind_enforcer).
 	RoleEnforcer: {"sup.consume(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
 		"sup.approver_key(uuid, text)"},
-	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
+	RoleIdentity: {"sup.mint_identity(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
+		"sup.approver_key(uuid, text)"},
+	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.bind_enforcer_kind(name, uuid, text)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
 		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)",
 		"sup.bind_tenant_role(name, uuid, text)"},
 	RoleTenantKill:  {"sup.tenant_kill(uuid, text, text)"},
@@ -143,6 +149,29 @@ func (p PGEnforcer) Consume(ctx context.Context, c *Capability, tokenSHA []byte,
 	return nil
 }
 
+// PGIdentity is the workload-identity issuer's online check (Online): its
+// pool logs in as a RoleIdentity role bound to the tenant with BindIdentity.
+// Consume calls sup.mint_identity, which pairs the identity with one use that
+// a BindSecretsBroker role consumed for exactly this resource and that has no
+// identity yet.
+type PGIdentity struct{ Pool *pgxpool.Pool }
+
+func (p PGIdentity) Consume(ctx context.Context, c *Capability, tokenSHA []byte, resource string) error {
+	var res string
+	if err := p.Pool.QueryRow(ctx, `SELECT sup.mint_identity($1,$2,$3,$4,$5,$6,$7)`,
+		c.ID, c.Tenant, c.Subject, string(c.Operation), nullable(c.ApprovalRef), tokenSHA, resource).Scan(&res); err != nil {
+		return deny("online check unavailable or refused: %v", err) // fail closed
+	}
+	if res != "ok" {
+		return deny("%s", res)
+	}
+	return nil
+}
+
+func (p PGIdentity) Deny(ctx context.Context, tenant, capID, subject, reason string) {
+	PGEnforcer(p).Deny(ctx, tenant, capID, subject, reason)
+}
+
 func (p PGEnforcer) Deny(ctx context.Context, tenant, capID, subject, reason string) {
 	if !uuidRe.MatchString(capID) {
 		capID = ""
@@ -193,6 +222,21 @@ func (p PGAdmin) RevokeApprover(ctx context.Context, tenant, keyID string) error
 // BindEnforcer lets login role act as the enforcement point of tenant.
 func (p PGAdmin) BindEnforcer(ctx context.Context, role, tenant string) error {
 	_, err := p.Pool.Exec(ctx, `SELECT sup.bind_enforcer($1, $2)`, role, tenant)
+	return err
+}
+
+// Binding kinds (migration 0201). sup.mint_identity requires its caller to be
+// bound as BindIdentity and pairs each identity with a use consumed by a role
+// bound as BindSecretsBroker for the same tenant.
+const (
+	BindEnforcer      = "enforcer"
+	BindSecretsBroker = "secrets-broker"
+	BindIdentity      = "identity"
+)
+
+// BindEnforcerKind binds login role to tenant with a kind (insert or change).
+func (p PGAdmin) BindEnforcerKind(ctx context.Context, role, tenant, kind string) error {
+	_, err := p.Pool.Exec(ctx, `SELECT sup.bind_enforcer_kind($1, $2, $3)`, role, tenant, kind)
 	return err
 }
 

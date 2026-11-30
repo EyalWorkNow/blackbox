@@ -16,7 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/apierr"
-	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 )
 
 // Security administration (the web app's admin console). Thin routes over
@@ -152,81 +152,31 @@ func (s *Service) securityOverview(ctx context.Context, tx pgx.Tx, a actor, w ht
 	return nil
 }
 
-type Device struct {
-	ID           string `json:"id"`
-	MembershipID string `json:"membership_id"`
-	DisplayName  string `json:"display_name"`
-	KeyAssurance string `json:"key_assurance"`
-	State        string `json:"state"`
-}
-
-// GET /v1/devices (owner/admin)
+// GET /v1/devices (owner/admin): read only. The EFFECTIVE state (row and
+// revocation ledger agree, identity- and key-bound digest, #34) comes from
+// Lifecycle.ListDevices. Approving, suspending or revoking a device is NOT
+// offered here: the one authoritative path is the device authority
+// (bbkasdecide POST /v1/admin/devices/{tenant}/{device}/state/{state}: mTLS
+// admin client + administrator token + DPoP).
 func (s *Service) listDevices(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireAdmin(a); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT d.id::text, d.membership_id::text, coalesce(m.display_name, ''), d.key_assurance, d.state
-		FROM bb.devices d JOIN bb.memberships m ON m.tenant_id = d.tenant_id AND m.id = d.membership_id ORDER BY d.state, d.id LIMIT 1000`)
+	items, err := s.Life.ListDevices(ctx, a.TenantID, "", db.MaxDevicePage)
 	if err != nil {
 		return err
 	}
-	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Device])
-	if err != nil {
-		return err
+	type device struct {
+		ID           string `json:"id"`
+		MembershipID string `json:"membership_id"`
+		KeyID        string `json:"key_thumbprint"`
+		State        string `json:"state"`
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
-	return nil
-}
-
-// POST /v1/devices/{id}/state {state}: approve, suspend or revoke a device
-// (owner/admin) through the ledger (device.state); bb.apply_entry decides
-// which transitions are allowed (CONFLICT otherwise).
-func (s *Service) setDeviceState(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-	if err := requireAdmin(a); err != nil {
-		return err
+	out := []device{}
+	for _, d := range items {
+		out = append(out, device{d.ID, d.Membership, d.KeyID, d.State})
 	}
-	id, err := pathID(r, "id")
-	if err != nil {
-		return err
-	}
-	var in struct {
-		State string `json:"state"`
-	}
-	if err := decode(r, &in); err != nil || !slices.Contains([]string{"approved", "suspended", "revoked"}, in.State) {
-		return errInvalid
-	}
-	var cur, holder, holderRole string
-	if err := tx.QueryRow(ctx, `SELECT d.state, d.membership_id::text, m.role FROM bb.devices d
-		JOIN bb.memberships m ON m.tenant_id = d.tenant_id AND m.id = d.membership_id WHERE d.id = $1`, id).Scan(&cur, &holder, &holderRole); err != nil {
-		return err
-	}
-	// Separation of duties: nobody changes the state of their own device, and
-	// only an owner changes an owner's device.
-	// TODO(desktop #34): call the Lifecycle device-approval function that binds
-	// membership, identity and key thumbprint once it is on main.
-	if holder == a.MembershipID || (holderRole == "owner" && a.Role != "owner") {
-		return errDenied
-	}
-	if cur == in.State || cur == "revoked" {
-		return errConflict
-	}
-	if err := requireStepUp(a); err != nil {
-		return err
-	}
-	if err := audit(ctx, tx, a, "device.state", "device", id); err != nil {
-		return err
-	}
-	a.track(ledger.DeviceState, id, in.State)
-	a.andThen(func(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-		var d Device
-		if err := tx.QueryRow(ctx, `SELECT d.id::text, d.membership_id::text, coalesce(m.display_name, ''), d.key_assurance, d.state
-			FROM bb.devices d JOIN bb.memberships m ON m.tenant_id = d.tenant_id AND m.id = d.membership_id WHERE d.id = $1`, id).
-			Scan(&d.ID, &d.MembershipID, &d.DisplayName, &d.KeyAssurance, &d.State); err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, d)
-		return nil
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 	return nil
 }
 

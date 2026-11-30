@@ -26,7 +26,6 @@ MUT = [
     ("U6 admin may add admins (owner-only check dropped)", P, 'if in.Role == "admin" && a.Role != "owner" {', "if false {", [C] + IT),
     ("U7 LIKE metacharacters not escaped", "services/control/internal/pool/catalog.go", 'strings.NewReplacer(`\\`, `\\\\`, `%`, `\\%`, `_`, `\\_`).Replace(name)', "name", [C] + IT),
     ("U8 guest expiry may be lengthened (pre-check dropped)", P, "if x.Exp != nil && in.ExpiresAt.After(*x.Exp) {", "if false {", [C] + IT),
-    ("U9 device state change without admin check", S, "if err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tid, err := pathID(r, \"id\")\n\tif err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tState", "id, err := pathID(r, \"id\")\n\tif err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tState", [C] + E2E),
     ("D1 DPoP proof replay not checked", D, "if err := d.Replay.Use(p.Issuer+\"\\x00\"+p.Subject, p.JKT, jti, exp, now); err != nil {", "if false {", [C] + DT),
     ("D2 DPoP proof optional (stolen token alone accepted)", D, "\tproofs := r.Header.Values(\"DPoP\")\n", "\tproofs := r.Header.Values(\"DPoP\")\n\tif len(proofs) == 0 {\n\t\treturn nil\n\t}\n", [C] + DT),
     ("D3 DPoP key not bound to cnf.jkt (kascap.CheckProof)", "services/control/internal/kascap/kascap.go", "err != nil || wantJKT == \"\" || base64.RawURLEncoding.EncodeToString(tp) != wantJKT", "err != nil", [C] + DT),
@@ -38,7 +37,6 @@ MUT = [
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),
-    ("S3 device SoD dropped", S, "if holder == a.MembershipID || (holderRole == \"owner\" && a.Role != \"owner\") {", "if false {", [C] + IT),
 ]
 only = os.environ.get("ONLY", "")
 for name, f, old, new, args in MUT:

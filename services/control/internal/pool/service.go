@@ -154,7 +154,6 @@ func (s *Service) routes() []route {
 		{"GET /v1/audit/events", s.listAudit, "", "", ""},
 		{"GET /v1/security/overview", s.securityOverview, "", "", ""},
 		{"GET /v1/devices", s.listDevices, "", "", ""},
-		{"POST /v1/devices/{id}/state", s.setDeviceState, "device.state", "device", "id"},
 		{"GET /v1/policies", s.listPolicies, "", "", ""},
 		{"POST /v1/security/kill", s.killSwitch, "agent.kill", "tenant", ""},
 		{"GET /v1/security/agent-audit", s.agentAudit, "", "", ""},

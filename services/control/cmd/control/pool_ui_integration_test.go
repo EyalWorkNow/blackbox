@@ -401,21 +401,6 @@ func TestPoolUIPurgeExpiryAndRoles(t *testing.T) {
 		code2 := e.do(t, "globex-admin", "GET", "/v1/me", nil).str("account_code")
 		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "admin", "display_name": "x"}), 403, "ACCESS_DENIED")
 		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/members", map[string]any{"account_code": code2, "role": "member", "display_name": "x"}), 201, "")
-		// device separation of duties: an admin cannot change an owner's device; the owner can change the admin's
-		dev := func(user string) string {
-			var id string
-			if err := e.sc.InTenant(context.Background(), e.app, tenant, func(tx pgx.Tx) error {
-				return tx.QueryRow(context.Background(), `INSERT INTO bb.devices(tenant_id, membership_id, public_key, key_assurance) VALUES ($1, $2, '\x03', 'software') RETURNING id::text`,
-					tenant, membershipIn(t, e, user, tenant)).Scan(&id)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			return id
-		}
-		ownerDev, adminDev := dev("acme-admin"), dev("acme-analyst")
-		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/devices/"+ownerDev+"/state", map[string]any{"state": "approved"}), 403, "ACCESS_DENIED")
-		e.want(t, e.do(t, "acme-analyst+mfa", "POST", "/v1/devices/"+adminDev+"/state", map[string]any{"state": "approved"}), 403, "ACCESS_DENIED") // own
-		e.want(t, e.do(t, "acme-admin", "POST", "/v1/devices/"+adminDev+"/state", map[string]any{"state": "approved"}), 200, "")
 	})
 }
 
@@ -433,44 +418,18 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	e.want(t, e.do(t, "acme-admin", "GET", "/v1/policies", nil), 200, "")
 	e.want(t, e.do(t, "outsider", "GET", "/v1/policies", nil), 403, "ACCESS_DENIED")
 
-	// a pending device of the analyst (enrolment itself is the desktop path)
+	// devices: read only here (state changes are the device authority's, #34);
+	// enrolment itself is the desktop path (Lifecycle.EnrollDevice)
 	analyst := membershipIn(t, e, "acme-analyst", acme)
-	var dev string
-	if err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `INSERT INTO bb.devices(tenant_id, membership_id, public_key, key_assurance) VALUES ($1, $2, '\x01', 'software') RETURNING id::text`, acme, analyst).Scan(&dev)
-	}); err != nil {
-		t.Fatal(err)
+	dev, st, err := e.svc.Life.EnrollDevice(ctx, acme, analyst, []byte(`{"crv":"P-256","kty":"EC","x":"`+mustRand(16)+`","y":"`+mustRand(16)+`"}`))
+	if err != nil || st != "pending" {
+		t.Fatalf("enroll: %v %s", err, st)
 	}
-	if l := e.do(t, "acme-admin", "GET", "/v1/devices", nil); len(l.items()) != 1 || l.items()[0]["state"] != "pending" {
+	if l := e.do(t, "acme-admin", "GET", "/v1/devices", nil); len(l.items()) != 1 || l.items()[0]["id"] != dev || l.items()[0]["key_thumbprint"] == "" {
 		t.Fatalf("devices %s", l.raw)
 	}
-	set := func(user, state string) resp {
-		if user != "acme-admin" {
-			user += "+mfa" // step-up satisfied: the role check is what is tested
-		}
-		return e.do(t, user, "POST", "/v1/devices/"+dev+"/state", map[string]any{"state": state})
-	}
-	e.want(t, set("acme-analyst", "approved"), 403, "ACCESS_DENIED")
-	e.want(t, set("globex-admin", "approved"), 404, "NOT_FOUND")
-	e.want(t, set("acme-admin", "pending"), 400, "INVALID_REQUEST")
-	if r := set("acme-admin", "approved"); r.status != 200 || r.str("state") != "approved" {
-		t.Fatalf("approve %d %s", r.status, r.raw)
-	}
-	if r := set("acme-admin", "revoked"); r.status != 200 || r.str("state") != "revoked" {
-		t.Fatalf("revoke %d %s", r.status, r.raw)
-	}
-	e.want(t, set("acme-admin", "approved"), 409, "CONFLICT") // revocation is final
-	if k := e.ledgerKinds(t, dev); !slices.Equal(k, []string{"device.state:approved", "device.state:revoked"}) {
-		t.Fatalf("device ledger %v", k)
-	}
-	var own string
-	if err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `INSERT INTO bb.devices(tenant_id, membership_id, public_key, key_assurance) VALUES ($1, $2, '\x02', 'software') RETURNING id::text`,
-			acme, membershipIn(t, e, "acme-admin", acme)).Scan(&own)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	e.want(t, e.do(t, "acme-admin", "POST", "/v1/devices/"+own+"/state", map[string]any{"state": "approved"}), 403, "ACCESS_DENIED") // own device
+	e.want(t, e.do(t, "acme-analyst", "GET", "/v1/devices", nil), 403, "ACCESS_DENIED")
+	e.want(t, e.do(t, "acme-admin+mfa", "POST", "/v1/devices/"+dev+"/state", map[string]any{"state": "approved"}), 404, "NOT_FOUND") // no second path
 	if e.do(t, "globex-admin", "GET", "/v1/devices", nil).items() != nil {
 		t.Fatal("globex sees acme devices")
 	}

@@ -4,12 +4,11 @@
 # users whose passwords come from secrets/users.env, enrols investor-one and
 # investor-two in TOTP (secrets/users.env *_OTP_SECRET) and adds the AMR mapper
 # so access tokens carry amr (pwd, otp). Idempotent.
-# Usage: kc-setup.sh [container [web-origin]]   (default $BB_POOL_PREFIX-kc; the web origin
+# Usage: kc-setup.sh [container [web-origin]]   (default ${BB_POOL_NAME:-bb-pool}-kc; the web origin
 # is added to the bb-portal client's redirect URIs and web origins)
 set -euo pipefail
 cd "$(dirname "$0")"
-. ./env.sh
-c=${1:-"$BB_POOL_PREFIX-kc"} web=${2:-}
+c=${1:-"${BB_POOL_NAME:-bb-pool}-kc"} web=${2:-}
 set -a; . secrets/kc.env; . secrets/users.env; set +a
 login() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh config credentials --server http://127.0.0.1:8080 --realm master \
   --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD" >/dev/null; }

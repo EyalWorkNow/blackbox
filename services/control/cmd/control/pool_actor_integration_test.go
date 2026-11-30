@@ -136,7 +136,8 @@ func TestLegacyAdoptionTooling(t *testing.T) {
 	// legacy guest, not adopted, redeems a new invitation: clear CONFLICT
 	room := e.do(t, "outsider", "POST", "/v1/rooms", map[string]any{"workspace_id": ws, "name": "r", "template": "empty", "nda_required": false}, hdr...)
 	e.want(t, room, 201, "")
-	inv := e.do(t, "outsider", "POST", "/v1/rooms/"+room.str("id")+"/invitations", map[string]any{"email": "investor-one@example.test", "expires_in_hours": 72}, hdr...)
+	// invitation.create requires a recent MFA (step-up, DATAPOOL-UI): same person, MFA token
+	inv := e.do(t, "outsider+mfa", "POST", "/v1/rooms/"+room.str("id")+"/invitations", map[string]any{"email": "investor-one@example.test", "expires_in_hours": 72}, hdr...)
 	e.want(t, inv, 201, "")
 	e.want(t, e.do(t, "investor-one", "POST", "/v1/invitations/redeem", map[string]any{"token": inv.str("token"), "accept_nda": true}), 409, "CONFLICT")
 

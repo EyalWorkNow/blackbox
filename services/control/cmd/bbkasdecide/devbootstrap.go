@@ -33,7 +33,7 @@ func dsnFor(base, dbName, user, pass string) (string, error) {
 
 func devBootstrap(ctx context.Context, out io.Writer) error {
 	e, err := need("BBKD_SUPER_DSN", "BBKD_OWNER_PASSWORD", "BBKD_APP_PASSWORD", "BBKD_LEDGER_OWNER_PASSWORD", "BBKD_LEDGER_WRITER_PASSWORD",
-		"BBKD_SCOPE_KEY", "BBKD_LEDGER_KEY", "BBKD_LEDGER_STATE_KEY", "BBKD_IDP_ISSUER", "BB_TENANT_A", "BB_TENANT_B", "BB_ALICE_SUB", "BB_BOB_SUB", "BB_CAROL_SUB")
+		"BBKD_SCOPE_KEY", "BBKD_LEDGER_KEY", "BBKD_LEDGER_STATE_KEY", "BBKD_IDP_ISSUER", "BB_TENANT_A", "BB_TENANT_B", "BB_ALICE_SUB", "BB_BOB_SUB", "BB_CAROL_SUB", "BB_DAVE_SUB")
 	if err != nil {
 		return err
 	}
@@ -111,8 +111,8 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 	defer lw.Close()
 	life := db.Lifecycle{Sc: sc, Pool: owner, Ledger: ledger.Store{Pool: lw}} // memberships and grants are created through the ledger (DATA-05, DATA-06)
 	iss := e["BBKD_IDP_ISSUER"]
-	type seeded struct{ ws, owner, member, asset, grant string }
-	seed := func(tenant, slug, ownerSub, memberSub string) (s seeded, err error) {
+	type seeded struct{ ws, owner, member, admin, asset, grant string }
+	seed := func(tenant, slug, ownerSub, memberSub, adminSub string) (s seeded, err error) {
 		err = sc.InTenant(ctx, owner, tenant, func(tx pgx.Tx) error {
 			q := func(dst *string, sql string, args ...any) error {
 				if err := tx.QueryRow(ctx, sql, args...).Scan(dst); err != nil {
@@ -136,6 +136,11 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 					return err
 				}
 			}
+			if adminSub != "" { // a tenant administrator (approves devices; no grant), ledgered with its role
+				if s.admin, err = life.CreateMembershipTx(ctx, tx, tenant, db.MembershipSpec{Issuer: iss, Subject: adminSub, Role: "admin"}); err != nil {
+					return err
+				}
+			}
 			if err := q(&s.asset, `INSERT INTO bb.assets(tenant_id,workspace_id,owner_id,classification) VALUES($1,$2,$3,'confidential') RETURNING id::text`, tenant, s.ws, s.owner); err != nil {
 				return err
 			}
@@ -151,11 +156,11 @@ func devBootstrap(ctx context.Context, out io.Writer) error {
 		}
 		return
 	}
-	a, err := seed(e["BB_TENANT_A"], "ent-tenant-a", e["BB_ALICE_SUB"], e["BB_BOB_SUB"])
+	a, err := seed(e["BB_TENANT_A"], "ent-tenant-a", e["BB_ALICE_SUB"], e["BB_BOB_SUB"], e["BB_DAVE_SUB"])
 	if err != nil {
 		return err
 	}
-	b, err := seed(e["BB_TENANT_B"], "ent-tenant-b", e["BB_CAROL_SUB"], "")
+	b, err := seed(e["BB_TENANT_B"], "ent-tenant-b", e["BB_CAROL_SUB"], "", e["BB_DAVE_SUB"])
 	if err != nil {
 		return err
 	}

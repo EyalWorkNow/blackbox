@@ -150,6 +150,8 @@ func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
 		if id, err = ledgerInit(ctx, os.LookupEnv); err == nil {
 			log.Info("ledger ready", "ledger_id", id)
 		}
+	case "anchor-bootstrap":
+		err = anchorBootstrap(ctx, os.LookupEnv, log)
 	case "member-create":
 		var id string
 		if id, err = memberCreate(ctx, os.LookupEnv); err == nil {
@@ -163,7 +165,7 @@ func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
 			err = nil
 		}
 	default:
-		err = errors.New("unknown command (migrate | ledger-init | member-create | adopt | close-adoption | reconcile)")
+		err = errors.New("unknown command (migrate | ledger-init | member-create | adopt | close-adoption | reconcile | anchor-bootstrap)")
 	}
 	return err
 }

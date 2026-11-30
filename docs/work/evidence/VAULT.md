@@ -75,7 +75,7 @@ Over-scope probes must return exactly **403**, not just any error code. That way
 - Prototype and its tests are untouched.
 
 ## Open findings
-- **F1 (Med):** the `IdentitySource` signs any valid workload the broker asks for. A compromised broker can therefore get JWTs for every agent it serves. The issuer must bind each JWT to a capability it has just verified (Supervisor side).
+- **F1 (Med):** the `IdentitySource` signs any valid workload the broker asks for. A compromised broker can therefore get JWTs for every agent it serves. The issuer must bind each JWT to a capability it has just verified (Supervisor side). **Update 2026-11-30:** addressed on branch `sec/vault-capability-binding` (IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED, not yet AI_REVIEWED); see `VAULT-F1.md` and `docs/security/vault.md` §9.
 - **F2 (Low):** redaction is exact-value only (encoded reflections pass).
 - **F3 (Low):** entity disable only covers scopes that have logged in at least once. A terminated agent id must never be reused.
 - **F4 (Info):** OpenBao JWT auth has no `jti` replay protection inside the 60 s JWT lifetime.

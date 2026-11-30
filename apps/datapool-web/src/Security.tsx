@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { api, type Device, type Membership } from "./api";
+import { api, type Membership } from "./api";
 import { Badge, Button, Dialog, EmptyState, PageHeader, Table, useToast } from "./ds";
 import { ErrorBox, Field, fmtDate, Loading, NotAvailable, Section, useAction, useLoad } from "./ui";
 
@@ -68,19 +68,11 @@ function Health() {
 
 function Devices() {
   const list = useLoad(() => api.devices(), []);
-  const act = useAction();
-  const toast = useToast();
-  const set = async (d: Device, state: string) => {
-    if (await act.run(() => api.setDevice(d.id, state))) {
-      toast(`Device ${state}.`);
-      list.reload();
-    }
-  };
   return (
     <Section title="Devices">
-      <p className="muted">Devices are enrolled from the desktop application. Approve, suspend or revoke them here; revocation is final and recorded in the revocation ledger.</p>
+      <p className="muted">Devices are enrolled from the desktop application. The state shown is the effective one (database and revocation ledger agree).</p>
       {list.loading && <Loading what="Loading devices" />}
-      <ErrorBox error={list.error ?? act.error} onRetry={list.reload} />
+      <ErrorBox error={list.error} onRetry={list.reload} />
       {list.data && list.data.items.length === 0 && <EmptyState title="No devices enrolled yet." />}
       {list.data && list.data.items.length > 0 && (
         <Table
@@ -88,36 +80,16 @@ function Devices() {
           rows={list.data.items}
           rowKey={(d) => d.id}
           columns={[
-            { key: "who", header: "Member", cell: (d) => d.display_name || d.membership_id.slice(0, 8) },
-            { key: "key", header: "Key", cell: (d) => d.key_assurance },
+            { key: "who", header: "Member", cell: (d) => d.membership_id.slice(0, 8) },
+            { key: "key", header: "Key", cell: (d) => d.key_thumbprint.slice(0, 16) },
             { key: "state", header: "State", cell: (d) => <Badge tone={d.state === "approved" ? "ok" : d.state === "revoked" ? "bad" : "warn"}>{d.state}</Badge> },
-            {
-              key: "act",
-              header: "Actions",
-              cell: (d) =>
-                d.state === "revoked" ? (
-                  <span className="muted">final</span>
-                ) : (
-                  <span className="actions">
-                    {d.state !== "approved" && (
-                      <Button disabled={act.busy} onClick={() => void set(d, "approved")}>
-                        Approve
-                      </Button>
-                    )}
-                    {d.state === "approved" && (
-                      <Button disabled={act.busy} onClick={() => void set(d, "suspended")}>
-                        Suspend
-                      </Button>
-                    )}
-                    <Button variant="danger" disabled={act.busy} onClick={() => void set(d, "revoked")}>
-                      Revoke device
-                    </Button>
-                  </span>
-                ),
-            },
           ]}
         />
       )}
+      <NotAvailable
+        what="Approving, suspending or revoking a device here"
+        why="Device state changes go through the device authority only (BLACKBOX admin tool: mutually authenticated admin client plus your sign-in), which binds the approval to the person and key."
+      />
     </Section>
   );
 }

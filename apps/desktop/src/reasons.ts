@@ -10,13 +10,49 @@ const COPY: Record<string, ReasonCopy> = {
     title: "Sign-in required",
     message: "You need to sign in to BLACKBOX before this file can be opened.",
   },
+  SESSION_EXPIRED: {
+    title: "Your session has expired",
+    message: "Your sign-in is no longer valid and a new sign-in was not completed. Open the file again to sign in.",
+  },
   ACCESS_DENIED: {
-    title: "Access denied",
+    title: "No access",
     message: "You do not have permission to open this file. Ask its owner for access.",
+  },
+  ACCESS_REVOKED: {
+    title: "Access revoked",
+    message: "Your access to this file was revoked. Ask its owner if you still need it.",
+  },
+  DEVICE_NOT_ENROLLED: {
+    title: "This device is not enrolled",
+    message: "Protected files open only on enrolled, approved devices. Enroll this device, then ask your administrator to approve it.",
   },
   DEVICE_UNAPPROVED: {
     title: "This device is not approved",
-    message: "This file can only be opened on an approved device. Ask your administrator to approve this device.",
+    message: "This device is enrolled but not approved (or its approval was suspended). Ask your administrator to approve it.",
+  },
+  DEVICE_REVOKED: {
+    title: "This device key was revoked",
+    message: "Your administrator revoked this device's key. You can generate a new device key and enroll it; an administrator has to approve it before files open again.",
+  },
+  DEVICE_KEY_UNAVAILABLE: {
+    title: "Your system keychain is not available",
+    message: "BLACKBOX keeps this device's key in your system keychain, which could not be opened. Unlock or set up the keychain (on Linux: a Secret Service such as GNOME Keyring), then try again.",
+  },
+  DEVICE_KEY_CORRUPT: {
+    title: "This device's key is damaged",
+    message: "The device key stored in your system keychain cannot be read. Generate a new device key and enroll it; an administrator has to approve it.",
+  },
+  DEVICE_LIMIT: {
+    title: "Too many devices",
+    message: "Your account has reached its device limit. Ask your administrator to remove an old device.",
+  },
+  MEMBERSHIP_INACTIVE: {
+    title: "Your membership is not active",
+    message: "Your account in this organization is suspended or was removed, so this device cannot be enrolled.",
+  },
+  OFFLINE: {
+    title: "You are offline",
+    message: "BLACKBOX cannot reach the access service. Check your network connection and try again. Nothing is stored for offline use.",
   },
   POLICY_EXPIRED: {
     title: "Access has expired",
@@ -49,5 +85,10 @@ export function reasonCopy(code: string | undefined | null): ReasonCopy {
   if (typeof code !== "string") return FALLBACK;
   return Object.prototype.hasOwnProperty.call(COPY, code) ? COPY[code]! : FALLBACK;
 }
+
+/** Codes for which the denial screen offers device enrollment. */
+export const ENROLLABLE = Object.freeze(["DEVICE_NOT_ENROLLED"]);
+/** Codes for which the denial screen offers a NEW device key + enrollment (rotation). */
+export const ROTATABLE = Object.freeze(["DEVICE_REVOKED", "DEVICE_KEY_CORRUPT"]);
 
 export const KNOWN_REASON_CODES = Object.freeze(Object.keys(COPY));

@@ -5,6 +5,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"golang.org/x/oauth2"
 )
@@ -27,27 +28,33 @@ const (
 	sessionSkew = 30 * time.Second
 )
 
-// readSession parses the caller's session. Anything unexpected (empty input, bad JSON,
-// public-only or non-EC key, expired or near-expiry token) means "no session".
+// readSession parses the caller's input: a session, or only {"dpop_jwk": <device key>}.
+// The private EC key is returned whenever it is well-formed: it is the DEVICE key (the
+// key the control plane enrolled), so a fresh login binds its token to the same key.
+// The token is reused (ok=true) only when present and not expired or near expiry.
+// Anything unexpected means "no key, no session".
 func readSession(r io.Reader, now time.Time) (jwk.Key, *oauth2.Token, bool) {
 	b, err := io.ReadAll(io.LimitReader(r, maxSessionBytes+1))
 	if err != nil || len(b) == 0 || len(b) > maxSessionBytes {
 		return nil, nil, false
 	}
 	var s session
-	if err := json.Unmarshal(b, &s); err != nil || s.AccessToken == "" || s.ExpiresAt == 0 {
-		return nil, nil, false
-	}
-	exp := time.Unix(s.ExpiresAt, 0)
-	if !now.Add(sessionSkew).Before(exp) {
+	if err := json.Unmarshal(b, &s); err != nil {
 		return nil, nil, false
 	}
 	key, err := jwk.ParseKey(s.DPoPJWK)
 	if err != nil {
 		return nil, nil, false
 	}
-	if _, ok := key.(jwk.ECDSAPrivateKey); !ok {
+	if ec, ok := key.(jwk.ECDSAPrivateKey); !ok || ec.Crv() != jwa.P256 {
 		return nil, nil, false
+	}
+	if s.AccessToken == "" || s.ExpiresAt == 0 {
+		return key, nil, false
+	}
+	exp := time.Unix(s.ExpiresAt, 0)
+	if !now.Add(sessionSkew).Before(exp) {
+		return key, nil, false
 	}
 	return key, &oauth2.Token{AccessToken: s.AccessToken, TokenType: "DPoP", Expiry: exp}, true
 }

@@ -45,7 +45,8 @@ func Call(ctx context.Context, hc *http.Client, addr, method, tok, path string, 
 	return resp.StatusCode, nil
 }
 
-// LoginJWT exchanges a workload JWT for a vault token at auth/jwt/login.
+// LoginJWT exchanges a workload JWT for a vault token at the login endpoint
+// of role's auth mount (JWTMount).
 func LoginJWT(ctx context.Context, hc *http.Client, addr, role, jwt string) (token, accessor string, err error) {
 	var out struct {
 		Auth struct {
@@ -53,7 +54,7 @@ func LoginJWT(ctx context.Context, hc *http.Client, addr, role, jwt string) (tok
 			Accessor    string `json:"accessor"`
 		} `json:"auth"`
 	}
-	code, err := Call(ctx, hc, addr, http.MethodPost, "", "auth/jwt/login", map[string]string{"role": role, "jwt": jwt}, &out)
+	code, err := Call(ctx, hc, addr, http.MethodPost, "", "auth/"+JWTMount(role)+"/login", map[string]string{"role": role, "jwt": jwt}, &out)
 	if err != nil {
 		return "", "", err
 	}

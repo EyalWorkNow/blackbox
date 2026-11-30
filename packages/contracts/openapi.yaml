@@ -762,7 +762,7 @@ paths:
   /devices:
     get:
       operationId: listDevices
-      summary: "Devices of the tenant (owner/admin)."
+      summary: "Devices of the tenant with their EFFECTIVE state (row and revocation ledger agree; Lifecycle.ListDevices), read only (owner/admin). State changes: the device authority (bbkasdecide /v1/admin/devices/...), not this API."
       parameters:
         - $ref: "#/components/parameters/Tenant"
       responses:
@@ -776,31 +776,6 @@ paths:
                 required: [items]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Device" } }
-        default:
-          $ref: "#/components/responses/Error"
-  /devices/{id}/state:
-    post:
-      operationId: setDeviceState
-      summary: "Approve, suspend or revoke a device (owner/admin, recent MFA) through the ledger (device.state). Not your own device; an owner's device only by an owner (ACCESS_DENIED). Same state or already revoked = CONFLICT."
-      parameters:
-        - $ref: "#/components/parameters/Id"
-        - $ref: "#/components/parameters/Tenant"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [state]
-              properties:
-                state: { type: string, enum: [approved, suspended, revoked] }
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Device" }
         default:
           $ref: "#/components/responses/Error"
   /policies:
@@ -1051,13 +1026,12 @@ components:
     Device:
       type: object
       additionalProperties: false
-      required: [id, membership_id, display_name, key_assurance, state]
+      required: [id, membership_id, key_thumbprint, state]
       properties:
         id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
-        display_name: { type: string }
-        key_assurance: { type: string, enum: [tpm_attested, tpm_unattested, software] }
-        state: { type: string, enum: [pending, approved, suspended, revoked] }
+        key_thumbprint: { type: string }
+        state: { type: string }
     KillRequest:
       type: object
       additionalProperties: false

@@ -73,6 +73,7 @@ type e2e struct {
 	errSchema *openapi3.Schema
 	appRole   string
 	tokens    map[string]string
+	minted    map[string]time.Time
 
 	// DATA-04: separate ledger database, writer store and the reconciler.
 	super    *pgx.Conn
@@ -114,7 +115,7 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &e2e{tokens: map[string]string{}, super: super}
+	e := &e2e{tokens: map[string]string{}, minted: map[string]time.Time{}, super: super}
 	ownerRole, appRole, dbName := "bb_mig_"+mustRand(4), "bb_app_"+mustRand(4), "bb_e2e_"+mustRand(6)
 	lgOwner, lgWriter := "bb_lgown_"+mustRand(4), "bb_lgw_"+mustRand(4)
 	ownerPass, appPass, lgOwnerPass, lgWriterPass := mustRand(16), mustRand(16), mustRand(16), mustRand(16)
@@ -241,10 +242,10 @@ func setupE2E(t *testing.T) *e2e {
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
 		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
-		// the shared limiter's 2 s default timeout fails closed (503) on an overloaded
-		// host; the scenarios test authorization, not limiter latency (the fail-closed
-		// behaviour itself is TestPoolLimiterFailsClosed, on its own server)
-		Limiter: pool.PGLimiter{DB: e.app, Timeout: 20 * time.Second}}
+		// The product default bounds one limiter decision at 2 s and then fails
+		// closed (503). On a loaded host a cold pool connection can take longer;
+		// this suite tests decisions, not latency (as pool_concurrency does).
+		Limiter: pool.PGLimiter{DB: e.app, Timeout: 30 * time.Second}}
 	e.srv = httptest.NewServer(Routes(quiet, e.svc.Register))
 	t.Cleanup(e.srv.Close)
 
@@ -302,10 +303,11 @@ func (e *e2e) outboxEvents(t *testing.T, tenant string) []map[string]any {
 // token returns a cached access token, minted again when it is within a
 // minute of expiry (tokens live 5 minutes; a slow machine runs the suite longer).
 func (e *e2e) token(t *testing.T, user string) string {
-	if tok, ok := e.tokens[user]; ok {
-		if exp, _ := claims(t, tok)["exp"].(float64); time.Until(time.Unix(int64(exp), 0)) > time.Minute {
-			return tok
-		}
+	// Cached, but re-minted after 2 minutes: the IdP's tokens live 5 minutes
+	// and on a loaded host the suite outlives them (an expired cached token
+	// then fails a request with 401 that has nothing to do with expiry).
+	if tok, ok := e.tokens[user]; ok && time.Since(e.minted[user]) < 2*time.Minute {
+		return tok
 	}
 	var tok string
 	if base, ok := strings.CutSuffix(user, "+mfa"); ok && e.local != nil {
@@ -313,7 +315,7 @@ func (e *e2e) token(t *testing.T, user string) string {
 	} else {
 		tok = e.idp.Token(t, user)
 	}
-	e.tokens[user] = tok
+	e.tokens[user], e.minted[user] = tok, time.Now()
 	return tok
 }
 
@@ -1167,15 +1169,38 @@ func TestDataPoolE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		svc := &pool.Service{DB: e.svc.DB, Scoper: e.svc.Scoper, Verifier: v, CursorKey: e.svc.CursorKey, Log: e.svc.Log, StepUp: e.svc.StepUp, Life: e.svc.Life}
+		svc := &pool.Service{DB: e.svc.DB, Scoper: e.svc.Scoper, Verifier: v, CursorKey: e.svc.CursorKey, Log: e.svc.Log, StepUp: e.svc.StepUp, Life: e.svc.Life,
+			Limiter: pool.PGLimiter{DB: e.svc.DB, Timeout: 30 * time.Second}} // default limits, latency bound as above
 		srv := httptest.NewServer(Routes(quiet, svc.Register))
 		defer srv.Close()
 		main := e.srv
 		e.srv = srv
 		defer func() { e.srv = main }()
+		// Buckets refill on the DATABASE clock (one token per Every). Under host
+		// load a burst of Burst requests can outlast Every, a token refills
+		// mid-burst and the over-limit request is rightly allowed. So the test
+		// controls the bucket clock: reset() starts from empty buckets and
+		// freeze() moves every bucket's refill reference an hour ahead, so no
+		// token refills during the burst. Burst sizes, keys (per subject / per
+		// address), the 429 and Retry-After are asserted exactly as before.
+		bucketSQL := func(sql string) {
+			t.Helper()
+			if _, err := e.owner.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reset := func() { bucketSQL(`DELETE FROM pool.rate_buckets`) }
+		freeze := func() {
+			bucketSQL(`UPDATE pool.rate_buckets SET at = greatest(at, clock_timestamp()) + interval '1 hour'`)
+		}
+		reset()
+		defer reset() // as if the buckets had refilled: later subtests start unthrottled
 		bogus := func(i int) string { return fmt.Sprintf("bbi1_%043d", i) }
 		for i := range pool.DefaultRedeemPerSubject.Burst {
 			e.want(t, redeem("investor-one", bogus(i), true), 404, "NOT_FOUND")
+			if i == 0 {
+				freeze() // the first request created the buckets
+			}
 		}
 		r := redeem("investor-one", bogus(99), true)
 		e.want(t, r, 429, "QUOTA_EXCEEDED")
@@ -1183,8 +1208,11 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatal("no Retry-After")
 		}
 		e.want(t, redeem("globex-admin", bogus(1), true), 401, "AUTH_REQUIRED") // another subject on the same address is not blocked
-		for range pool.DefaultAuthFailPerAddr.Burst {
+		for i := range pool.DefaultAuthFailPerAddr.Burst {
 			e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 401, "AUTH_REQUIRED")
+			if i == 0 {
+				freeze()
+			}
 		}
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 429, "QUOTA_EXCEEDED")
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/me", nil), 429, "QUOTA_EXCEEDED")

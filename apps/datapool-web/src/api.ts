@@ -140,7 +140,7 @@ const q = (params: Record<string, string | undefined>) => {
   return s ? `?${s}` : "";
 };
 
-export type Device = { id: string; membership_id: string; display_name: string; key_assurance: string; state: "pending" | "approved" | "suspended" | "revoked" };
+export type Device = { id: string; membership_id: string; key_thumbprint: string; state: string };
 export type SecurityOverview = {
   tenant: { id: string; slug: string; state: string; tombstone_retention_seconds: number };
   authz_ready: boolean;
@@ -197,7 +197,6 @@ export const api = {
   health: () => call<{ status: string }>("/v1/healthz"),
   overview: () => call<SecurityOverview>("/v1/security/overview"),
   devices: () => call<{ items: Device[] }>("/v1/devices"),
-  setDevice: (id: string, state: string) => call<Device>(`/v1/devices/${id}/state`, { body: { state } }),
   policies: () => call<{ items: { id: string; name: string; version: number }[] }>("/v1/policies"),
   kill: (subject: string) => call<{ killed: boolean }>("/v1/security/kill", { body: subject ? { subject } : {} }),
   agentAudit: () => call<AgentAudit>("/v1/security/agent-audit"),
