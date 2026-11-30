@@ -68,7 +68,7 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${BB_ENT_KC_ADMIN_PASSWORD:?run make ent-up}
       JAVA_OPTS_APPEND: "-Xms128m -Xmx512m"
     ports:
-      - "127.0.0.1:${BB_ENT_KC_PORT:-18180}:${BB_ENT_KC_PORT:-18180}"
+      - "127.0.0.1:${BB_ENT_KC_PUBLISH_PORT:-18180}:${BB_ENT_KC_PORT:-18180}"
     mem_limit: 900m
 
   control:
@@ -190,7 +190,7 @@ services:
     volumes:
       - gw-state:/state
     ports:
-      - "127.0.0.1:${BB_ENT_GW_PORT:-18100}:${BB_ENT_GW_PORT:-18100}"
+      - "127.0.0.1:${BB_ENT_GW_PUBLISH_PORT:-18100}:${BB_ENT_GW_PORT:-18100}"
       - "127.0.0.1:${BB_ENT_KAS_PORT:-18101}:8080" # platform (bypass probe, see header)
     mem_limit: 64m
 
