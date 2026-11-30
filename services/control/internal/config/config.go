@@ -39,6 +39,9 @@ type DataPool struct {
 	// Ledger STATE key file (hex, >= 32 bytes): authenticates the ledger's
 	// online answers when the API verifies the acting membership (DATA-06).
 	LedgerStateKeyFile string
+	// BLACKBOX_ROLLBACK_ANCHOR (optional here; the server refuses anything but
+	// "disabled-dev-only" until the anchor is wired, see cmd/control).
+	RollbackAnchor string
 	// Step-up for invitation redemption (RFC 9470): an amr value in StepUpAMR
 	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
 	StepUpAMR, StepUpACR []string
@@ -88,6 +91,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			OIDCAudience:       req("BLACKBOX_OIDC_AUDIENCE"),
 			LedgerDSN:          req("BLACKBOX_LEDGER_DSN"),
 			LedgerStateKeyFile: req("BLACKBOX_LEDGER_STATE_KEY_FILE"),
+			RollbackAnchor:     strings.TrimSpace(func() string { v, _ := lookup("BLACKBOX_ROLLBACK_ANCHOR"); return v }()),
 			AllowedAZP:         list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
 		}
 		amr, _ := lookup("BLACKBOX_REDEEM_STEPUP_AMR")

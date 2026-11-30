@@ -750,24 +750,87 @@ func TestVerifyActor(t *testing.T) {
 			t.Fatalf("existing membership of the token's person: %v", err)
 		}
 	})
-	t.Run("lost commit: a committed creation is not abandoned", func(t *testing.T) {
-		cs := "committed-" + randHex(4)
-		cm := l.mkMember(t, a.id, cs)
-		id, err := l.app.resolveLostMembership(ctx, a.id, cm, errors.New("simulated lost reply"))
-		if err != nil || id != cm {
-			t.Fatalf("committed creation must resolve to success: %q %v", id, err)
-		}
-		for _, f := range l.facts(t, cm) {
-			if f.Kind == ledger.MembershipState {
-				t.Fatalf("a committed membership was abandoned: %+v", f)
+	t.Run("lost commit: settled by the database's transaction status, never abandoned blindly", func(t *testing.T) {
+		removals := func(id string) (n int) {
+			for _, f := range l.facts(t, id) {
+				if f.Kind == ledger.MembershipState && f.Detail == "removed" {
+					n++
+				}
 			}
+			return
+		}
+		create := func(sub string, commit bool) (id, xid string) {
+			t.Helper()
+			err := l.sc.InTenant(ctx, l.appPool, a.id, func(tx pgx.Tx) (err error) {
+				if err = tx.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&xid); err != nil {
+					return err
+				}
+				if id, err = l.app.CreateMembershipTx(ctx, tx, a.id, MembershipSpec{Issuer: memIss, Subject: sub, Role: "member"}); err != nil {
+					return err
+				}
+				if !commit {
+					return errors.New("caller fails after the append")
+				}
+				return nil
+			})
+			if (err == nil) != commit {
+				t.Fatalf("setup: %v", err)
+			}
+			return
+		}
+		// committed, reply lost: success, nothing abandoned, the person keeps access
+		cs := "committed-" + randHex(4)
+		cm, cx := create(cs, true)
+		if err := l.app.SettleLost(ctx, a.id, cx, []string{cm}, nil, errors.New("simulated lost COMMIT reply")); err != nil {
+			t.Fatalf("committed transaction must settle to success: %v", err)
+		}
+		if n := removals(cm); n != 0 {
+			t.Fatalf("a committed membership was abandoned (%d removals)", n)
 		}
 		if err := verify(cs, cm); err != nil {
 			t.Fatalf("the person must keep the membership: %v", err)
 		}
-		gone := randUUID(t, l)
-		if _, err := l.app.resolveLostMembership(ctx, a.id, gone, errors.New("simulated")); !errors.Is(err, ErrOutcomeUnknown) || !strings.Contains(err.Error(), "abandoned") {
-			t.Fatalf("never-committed creation must be abandoned: %v", err)
+		// aborted: abandoned, and a DBA rebuild is denied
+		am, ax := create("aborted-"+randHex(4), false)
+		if err := l.app.SettleLost(ctx, a.id, ax, []string{am}, nil, errors.New("simulated")); !errors.Is(err, ErrOutcomeUnknown) || !strings.Contains(err.Error(), "abandoned") || removals(am) != 1 {
+			t.Fatalf("aborted transaction must be abandoned: %v (%d removals)", err, removals(am))
+		}
+		// in progress when asked (a backend still finishing its COMMIT): waits, then sees it committed
+		ps := "inflight-" + randHex(4)
+		tx, err := l.appPool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var px string
+		if err := l.sc.BindTenant(ctx, tx, a.id); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&px); err != nil {
+			t.Fatal(err)
+		}
+		pm, err := l.app.CreateMembershipTx(ctx, tx, a.id, MembershipSpec{Issuer: memIss, Subject: ps, Role: "member"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled := make(chan error, 1)
+		go func() { settled <- l.app.SettleLost(ctx, a.id, px, []string{pm}, nil, errors.New("simulated")) }()
+		time.Sleep(500 * time.Millisecond)
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-settled; err != nil || removals(pm) != 0 {
+			t.Fatalf("in-flight commit must settle to success after waiting: %v (%d removals)", err, removals(pm))
+		}
+		// status not established: nothing is abandoned
+		if err := l.app.SettleLost(ctx, a.id, "", []string{cm}, nil, errors.New("simulated")); !errors.Is(err, ErrOutcomeUnknown) || !strings.Contains(err.Error(), "NOT abandoned") || removals(cm) != 0 {
+			t.Fatalf("unknown outcome must not abandon: %v", err)
+		}
+	})
+	t.Run("anchor: the actor check fails closed without an anchor (like every decision)", func(t *testing.T) {
+		strict := l.app
+		strict.DisableAnchor = false
+		if err := strict.VerifyActor(ctx, a.id, memIss, s, m); !errors.Is(err, ErrAuthzPending) || !errors.Is(err, ErrAnchor) {
+			t.Fatalf("no anchor configured: want ErrAuthzPending/ErrAnchor, got %v", err)
 		}
 	})
 }

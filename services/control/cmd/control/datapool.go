@@ -81,6 +81,14 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, fmt.Errorf("ledger: %w", err)
 	}
+	// The acting-membership check (VerifyActorTx) uses the rollback anchor like
+	// every decision. control has no anchor wiring yet (F-anchor), so, as for
+	// `control reconcile`, the server runs only with the explicit dev opt-out.
+	if d.RollbackAnchor != "disabled-dev-only" {
+		p.Close()
+		lp.Close()
+		return nil, nil, errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in control (joint DB+ledger rollback is NOT detected)")
+	}
 	sk, err := readKey(d.LedgerStateKeyFile)
 	if err != nil {
 		p.Close()
@@ -95,7 +103,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		return nil, nil, err
 	}
 	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
-			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}}},
+			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, DisableAnchor: true}},
 		func() { p.Close(); lp.Close() }, nil
 }
 

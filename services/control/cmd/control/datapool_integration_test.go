@@ -206,7 +206,7 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
-		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp, StateKey: skey}},
+		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp, StateKey: skey}, DisableAnchor: true},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
 		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond}}

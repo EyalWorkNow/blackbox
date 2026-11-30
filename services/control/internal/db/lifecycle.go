@@ -392,39 +392,95 @@ type MembershipSpec struct {
 func (l Lifecycle) CreateMembership(ctx context.Context, tenant string, s MembershipSpec) (string, error) {
 	var id string
 	appended := false
+	var xid string
 	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) (err error) {
+		if err = tx.QueryRow(ctx, `SELECT pg_catalog.pg_current_xact_id()::text`).Scan(&xid); err != nil {
+			return err
+		}
 		id, appended, err = l.createMembershipTx(ctx, tx, tenant, s)
 		return err
 	})
 	if err != nil && appended {
-		return l.resolveLostMembership(ctx, tenant, id, err)
+		if serr := l.SettleLost(ctx, tenant, xid, []string{id}, nil, err); serr != nil {
+			return "", serr
+		}
+		return id, nil // the transaction committed: only the reply was lost
 	}
 	return id, mapLifecycleErr(err)
 }
 
-// resolveLostMembership decides what an appended-but-unconfirmed creation
-// became (review R1 finding 3). Abandoning a membership that DID commit would
-// lock its person out for good (removal is permanent and the row keeps the
-// tenant's UNIQUE (tenant, subject) slot), so the main database is asked first:
-//   - row committed with created_seq = the ledger's create seq: success;
-//   - row absent: it never committed, abandon the id (nobody is locked out);
-//   - anything else (DB unreachable, unexpected state): NOT abandoned,
-//     ErrOutcomeUnknown; the orphan entry binds only the requested person.
-func (l Lifecycle) resolveLostMembership(ctx context.Context, tenant, id string, cause error) (string, error) {
-	ctx = context.WithoutCancel(ctx)
-	var seq *int64
-	qerr := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT created_seq FROM bb.memberships WHERE id = $1`, id).Scan(&seq)
-	})
-	switch {
-	case errors.Is(qerr, pgx.ErrNoRows):
-		return "", l.abandonMembership(ctx, tenant, id, cause)
-	case qerr == nil && seq != nil:
-		if prior, err := l.Ledger.Find(ctx, tenant, ledger.MembershipCreate, id); err == nil && len(prior) == 1 && prior[0].Seq == *seq {
-			return id, nil // the commit happened: the reply was lost
+// settleWait bounds how long SettleLost waits for a transaction that the
+// database still reports in progress (a backend finishing a commit after its
+// client connection dropped).
+var settleWait = 15 * time.Second
+
+// TxStatus returns the database's definitive status of transaction xid
+// (pg_current_xact_id() text): "committed" or "aborted". It waits up to
+// settleWait while the transaction is "in progress"; after that, or if the
+// status is no longer known (xid too old), it returns an error.
+func (l Lifecycle) TxStatus(ctx context.Context, xid string) (string, error) {
+	deadline := time.Now().Add(settleWait)
+	for {
+		var st *string
+		if err := l.Pool.QueryRow(ctx, `SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8)`, xid).Scan(&st); err != nil {
+			return "", err
+		}
+		switch {
+		case st == nil:
+			return "", fmt.Errorf("db: status of transaction %s is no longer known", xid)
+		case *st == "committed" || *st == "aborted":
+			return *st, nil
+		case time.Now().After(deadline):
+			return "", fmt.Errorf("db: transaction %s still %s after %s", xid, *st, settleWait)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return "", fmt.Errorf("%w: %v; membership %s: outcome could not be established (%v), NOT abandoned; re-read before retrying", ErrOutcomeUnknown, cause, id, qerr)
+}
+
+// SettleLost resolves a transaction (xid, captured inside it) that appended
+// creation entries for memberships and/or grants and then failed, possibly
+// with its COMMIT reply lost (review R1/R2 finding 3). Abandoning a creation
+// that DID commit would lock its person out for good: removal is permanent,
+// and the row keeps the tenant's UNIQUE (tenant, subject) slot. So the
+// database is asked first (pg_xact_status, definitive):
+//   - committed: everything stands, returns nil (the caller reports success);
+//   - aborted: no row exists; every id is abandoned in the ledger, returns
+//     ErrOutcomeUnknown ("abandoned");
+//   - unknown (still in progress after settleWait, too old, DB unreachable):
+//     nothing is abandoned, returns ErrOutcomeUnknown; orphan entries bind
+//     only the requested material.
+func (l Lifecycle) SettleLost(ctx context.Context, tenant, xid string, memberships, grants []string, cause error) error {
+	ctx = context.WithoutCancel(ctx)
+	st, err := "", errors.New("transaction id not captured")
+	if xid != "" {
+		st, err = l.TxStatus(ctx, xid)
+	}
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %v; outcome of transaction %s could not be established (%v): memberships %v and grants %v NOT abandoned; re-read before retrying",
+			ErrOutcomeUnknown, cause, xid, err, memberships, grants)
+	case st == "committed":
+		return nil
+	}
+	var failed []string
+	for _, m := range memberships {
+		if err := l.AbandonMembership(ctx, tenant, m); err != nil {
+			failed = append(failed, m)
+		}
+	}
+	for _, g := range grants {
+		if err := l.AbandonGrant(ctx, tenant, g); err != nil {
+			failed = append(failed, g)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%w: %v; transaction aborted; abandoning %v FAILED: their create entries stay in the ledger", ErrOutcomeUnknown, cause, failed)
+	}
+	return fmt.Errorf("%w: %v; transaction aborted; memberships %v and grants %v abandoned (recorded in the ledger)", ErrOutcomeUnknown, cause, memberships, grants)
 }
 
 // CreateMembershipTx is CreateMembership inside the caller's transaction,
@@ -509,9 +565,27 @@ func (l Lifecycle) VerifyActorTx(ctx context.Context, tx pgx.Tx, tenant, issuer,
 	if err != nil {
 		return err
 	}
-	_, facts, err := l.Ledger.TargetState(ctx, []string{tenant, membership})
+	// Same anchor discipline as accessAllowed: snapshot BEFORE the ledger head
+	// is read, verify after, so a joint rollback of the main DB and the ledger
+	// to before the newest checkpoint fails closed here too.
+	var snap checkpoint.Snapshot
+	if !l.DisableAnchor {
+		if l.Anchor == nil {
+			return fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, errNoAnchor)
+		}
+		if snap, err = l.Anchor.Snapshot(ctx); err != nil {
+			return fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
+	}
+	targets := []string{tenant, membership}
+	head, facts, err := l.Ledger.TargetState(ctx, targets)
 	if err != nil {
 		return fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
+	}
+	if !l.DisableAnchor {
+		if err := snap.Verify(head, targets, facts); err != nil {
+			return fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
 	}
 	if !memberPermits(facts, tenant, membership, membershipDigest(tenant, membership, issuer, subject, role)) {
 		return ErrActorNotLedgered
@@ -833,7 +907,11 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership, memberDigest 
 	return false
 }
 
-// memberPermits evaluates the ledger's facts (seq order) for one membership:
+// memberPermits evaluates the ledger's facts (seq order) for one membership.
+// Its known-kind list (like ledgerPermits') is an allowlist: a NEW ledger kind
+// that can target a tenant or membership denies every decision and every API
+// action until it is added here (fail closed; integration-registry.md §5).
+// Rules:
 // exactly one membership.create/adopt with memberDigest (not adopted after
 // the tenant closed membership adoption), never removed, currently active (if
 // any status was recorded), tenant not offboarded. Unknown kinds and foreign

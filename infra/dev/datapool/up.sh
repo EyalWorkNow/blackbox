@@ -45,6 +45,6 @@ env BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR=127.0.0.1:18230 BLACKBOX_DATAPOOL=enab
   BLACKBOX_PG_DSN="$(pg bb_app "$BB_APP_PASSWORD" bb_pool)" \
   BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" \
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key" \
-  BLACKBOX_OIDC_ISSUER=http://127.0.0.1:18220/realms/blackbox BLACKBOX_OIDC_AUDIENCE=bb-control \
+  BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only BLACKBOX_OIDC_ISSUER=http://127.0.0.1:18220/realms/blackbox BLACKBOX_OIDC_AUDIENCE=bb-control \
   BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop \
   BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m "$root/bin/control"

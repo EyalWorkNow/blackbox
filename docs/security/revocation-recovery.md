@@ -215,14 +215,17 @@ Status: **ADVERSARIAL_TESTED** (local PostgreSQL 18.7) · AI-authored, not human
   - Now `auth.Load` requires `created_seq`.
   - `pool.Service.tenant` calls `Lifecycle.VerifyActorTx(tenant, token issuer, token subject, membership)` for **every** tenant request, inside the request transaction. It reads the role there, then queries the ledger (`TargetState`, authenticated with the state key) and applies `memberPermits`, the same membership rules as `ledgerPermits`.
   - control therefore needs `BLACKBOX_LEDGER_STATE_KEY_FILE`, and `control ledger-init` installs the state key.
-  - Cost: one ledger round trip per API request. The anchor (joint rollback) check is **not** applied to the actor check.
+  - The rollback-anchor snapshot is verified as in `accessAllowed` (review R2). control has no anchor wiring yet (F-anchor), so the Data Pool server starts only with `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only`, the same opt-out `control reconcile` already requires. Until it is wired, a joint rollback of the main DB and the ledger is not detected here.
+  - **Availability coupling**: one ledger round trip per API request. If the ledger is unreachable or its answer is not authentic, every tenant request fails closed (503 DEPENDENCY_UNAVAILABLE), not only key releases.
+  - `memberPermits` and `ledgerPermits` allowlist the ledger kinds they know. A **new** kind that can target a tenant, membership, asset or grant denies every decision and every API action until it is added there (fail closed). Registry §5 records this rule.
 - **Redemption (R1 items 4, 5)**: `LedgerStagedMembershipTx(…, role)` refuses a staged row whose role is not the expected one (guest). For an existing membership it runs `VerifyActorTx` with the token identity. A pre-0009 pending row gives `ErrWrongState` (API 409) until adopted.
-- **Abandon**: an unknown outcome on creation (append error or lost commit) appends `membership.status removed` for the id, but only after `resolveLostMembership` has asked the main DB (review R1 item 3):
-  - row absent → it never committed → abandon (nobody is locked out);
-  - row committed with `created_seq` = the create entry's seq → success, no abandon;
-  - anything else → **not** abandoned, `ErrOutcomeUnknown` (the orphan entry binds only the requested person).
+- **Lost replies are settled, never abandoned blindly** (review R1/R2 finding 3). Every path that appends a creation (`CreateMembership`, invitation redemption with its guest membership and room grant) captures `pg_current_xact_id()` first. On a failure after an append, `Lifecycle.SettleLost` asks `pg_xact_status(xid)`, which is definitive:
+  - `committed`: success; nothing is abandoned (the redemption returns 200);
+  - `aborted`: the rows cannot exist, so each id is abandoned in the ledger (`membership.status removed`, `grant.revoke`), and a DBA who rebuilds a row is denied;
+  - `in progress`: waits up to 15 s for a backend still finishing a COMMIT after its client connection dropped;
+  - still unknown (too old, DB unreachable): **nothing** is abandoned and `ErrOutcomeUnknown` is returned (the orphan entry binds only the requested person).
 
-  Removal is permanent in the decision, so a DBA who rebuilds an abandoned row is denied. The `CreateMembershipTx` variants still abandon on an unknown outcome: the caller's transaction is rolling back, so the row cannot exist.
+  `CreateMembershipTx` and `CreateGrantTx` called inside a caller's transaction still abandon on an error before the caller's COMMIT (that transaction is rolling back). The pool tenant wrapper still abandons grants on any request error: no lock-out there, the grant can be re-created. Not changed.
 - **Upgrade tooling**: `control adopt -kind membership|grant -tenant <id> -list <reviewed file>` and `control close-adoption -kind …`; runbook `docs/ops/upgrade-adoption.md`. New tenants close both windows at provisioning (`provision.sh`, `bbkasdecide bootstrap`).
 - **Encoding**: 0009 refuses a non-UTF8 database. Digests hash UTF-8 bytes in both SQL and Go. Known-answer vector `btwf47hluid3vjc4n2lb6mytj436k7u2`, checked in Go and SQL.
 

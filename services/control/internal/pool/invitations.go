@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -124,7 +123,7 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	h := sha256.Sum256([]byte(in.Token))
 	var status, tenant, room, mem *string
 	refused, newMem := false, false
-	grant := ""
+	grant, xid := "", ""
 	// A refusal is zero rows, not an error: the transaction must COMMIT so the
 	// deny event the function wrote into the inviting tenant is kept.
 	err := pgx.BeginFunc(r.Context(), s.DB, func(tx pgx.Tx) error {
@@ -150,21 +149,34 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 		if err := s.Scoper.BindTenant(r.Context(), tx, *tenant); err != nil {
 			return err
 		}
+		// captured before anything is appended: settles a failed or lost COMMIT
+		if err := tx.QueryRow(r.Context(), `SELECT pg_catalog.pg_current_xact_id()::text`).Scan(&xid); err != nil {
+			return err
+		}
 		if newMem, err = s.Life.LedgerStagedMembershipTx(r.Context(), tx, *tenant, *mem, p.Issuer, p.Subject, "guest"); err != nil {
 			return err
 		}
 		grant, err = s.Life.CreateGrantTx(r.Context(), tx, *tenant, db.GrantSpec{Room: *room, Membership: *mem, Actions: []string{"metadata", "view"}})
 		return err
 	})
-	if err != nil && newMem {
-		if aerr := s.Life.AbandonMembership(context.WithoutCancel(r.Context()), *tenant, *mem); aerr != nil {
-			s.Log.Error("abandoning membership failed: its create entry stays in the ledger", "correlation_id", corrID(w), "membership", *mem, "err", aerr)
+	// Something was appended (a new guest membership and/or the room grant):
+	// ask the database what the transaction became before abandoning. A
+	// COMMIT whose reply was lost is a successful redemption; abandoning it
+	// would lock the guest out for good (review R2 finding 3).
+	if err != nil && (newMem || grant != "") {
+		var ms, gs []string
+		if newMem {
+			ms = []string{*mem}
 		}
-		err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
-	}
-	if err != nil && grant != "" {
-		s.abandon(r.Context(), *tenant, []string{grant}, corrID(w))
-		err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
+		if grant != "" {
+			gs = []string{grant}
+		}
+		if serr := s.Life.SettleLost(r.Context(), *tenant, xid, ms, gs, err); serr != nil {
+			s.Log.Error("redemption failed after ledger appends", "correlation_id", corrID(w), "err", serr)
+			err = serr
+		} else {
+			err = nil // committed: the redemption succeeded, only the reply was lost
+		}
 	}
 	switch {
 	case err != nil:
