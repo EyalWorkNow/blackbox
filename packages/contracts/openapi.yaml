@@ -189,7 +189,7 @@ paths:
           $ref: "#/components/responses/Error"
     get:
       operationId: listAssets
-      summary: "POOL-01 caller-visible assets; total uses the same authorization predicate."
+      summary: "POOL-01 caller-visible assets; total uses the same authorization predicate. Guests and auditors: exactly the assets they can open (asset grant with view passing the online access decision), no filters or cursor (400), at most 200 checked."
       parameters:
         - { name: dataset_id, in: query, schema: { type: string, format: uuid } }
         - { name: folder_id, in: query, schema: { type: string, format: uuid } }

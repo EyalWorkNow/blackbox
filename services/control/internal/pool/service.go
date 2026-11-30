@@ -473,31 +473,42 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		// then run the handler in the request transaction as usual.
 		if newPhase := s.preBody(rt.pattern); newPhase != nil {
 			pre := newPhase()
+			var claimer *actor
 			err := s.Scoper.InTenant(ctx, s.DB, tid, func(tx pgx.Tx) error {
 				a, err := s.loadActor(ctx, tx, tid, sub, p, corrID(w), &effects{}, strong)
 				if err != nil {
 					return err
 				}
+				claimer = &a
 				return pre.claim(ctx, tx, a, r)
 			})
 			if err != nil {
+				// The body was not read: close the connection deliberately rather
+				// than draining up to 80 MiB (the client sees the answer, then
+				// a closed connection; it must not retry the same transfer blindly).
+				w.Header().Set("Connection", "close")
 				if errors.Is(err, errStepUp) {
 					w.Header().Set("WWW-Authenticate", s.challenge(s.actionStepUp()))
 					apierr.Write(w, apierr.AuthRequired, corrID(w))
 					return
 				}
+				s.auditDenial(ctx, rt, tid, claimer, r, err)
 				s.writeErr(w, r, err)
 				return
 			}
 			nr, release, err := pre.spool(w, r)
 			if err != nil {
 				pre.release(context.WithoutCancel(ctx), tid)
+				w.Header().Set("Connection", "close")
 				s.writeErr(w, r, err)
 				return
 			}
 			defer release()
 			r = nr
 			defer pre.release(context.WithoutCancel(ctx), tid) // no-op once the upload completed
+			// The transfer may have taken minutes: step-up freshness is judged
+			// again at publish time (role and client are re-read by the handler).
+			strong = s.actionStepUp().Satisfied(p, time.Now())
 		}
 		var resp *buffered
 		var who *actor

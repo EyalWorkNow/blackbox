@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/storage"
 )
@@ -220,6 +222,17 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res0.StatusCode != 404 {
 			t.Fatalf("other admin's PUT: %d", res0.StatusCode)
 		}
+		// claim-phase refusals are audited like any other refusal
+		denied := false
+		for _, ev := range e.outboxEvents(t, acme) {
+			denied = denied || (ev["decision"] == "deny" && ev["action"] == "asset.version_upload")
+		}
+		if !denied {
+			t.Fatal("refused PUT (claim phase) not audited")
+		}
+		if res0.Header.Get("Connection") != "close" && !res0.Close {
+			t.Error("refused PUT (body unread) does not close the connection")
+		}
 		pwd := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}, "azp": "bb-desktop"})
 		req, _ := http.NewRequest("PUT", e.srv.URL+path, bytes.NewReader(good))
 		req.Header.Set("Authorization", "Bearer "+pwd)
@@ -252,6 +265,24 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res, _ := put("acme-admin", other.str("upload_url"), good); res.StatusCode != 429 {
 			t.Fatalf("over the concurrency limit: %d", res.StatusCode)
 		}
+		// one admin holds at most half of the slots (4 here: 2 per admin)
+		e.svc.Uploads.MaxConcurrent = 4
+		if res, _ := put("acme-admin", other.str("upload_url"), good); res.StatusCode != 200 {
+			t.Fatalf("second slot of this admin: %d", res.StatusCode)
+		}
+		third := start("acme-admin", good)
+		e.want(t, third, 201, "")
+		setState2 := func(v, st string) {
+			_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = $2, claimed_at = now() WHERE version_id = $1`, v, st)
+				return err
+			})
+		}
+		setState2(other.str("upload_id"), "uploading") // pretend still in flight (2 of this admin's)
+		if res, _ := put("acme-admin", third.str("upload_url"), good); res.StatusCode != 429 {
+			t.Fatalf("one admin over half of the slots: %d", res.StatusCode)
+		}
+		setState2(other.str("upload_id"), "done")
 		e.svc.Uploads.MaxConcurrent = 0
 		setState("reserved")
 		res2, b := put("acme-admin", path, good)
@@ -413,14 +444,55 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res, _ := get("investor-one"); res.StatusCode != 404 {
 			t.Fatalf("guest with a room grant only: %d (room grants are browse/metadata only)", res.StatusCode)
 		}
+		// the guest catalog lists exactly what the guest can open (visibility == openability)
+		listed := func() []string {
+			r := e.do(t, "investor-one", "GET", "/v1/assets", nil)
+			e.want(t, r, 200, "")
+			var ids []string
+			for _, it := range r.items() {
+				ids = append(ids, it["id"].(string))
+			}
+			return ids
+		}
+		if ids := listed(); len(ids) != 0 {
+			t.Fatalf("guest lists assets it cannot open: %v", ids)
+		}
+		e.want(t, e.do(t, "investor-one", "GET", "/v1/assets?q=deck", nil), 400, "INVALID_REQUEST")
 		gg := e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/grants", map[string]any{"membership_id": guest, "actions": []string{"view"}})
 		e.want(t, gg, 201, "")
 		if res, b := get("investor-one"); res.StatusCode != 200 || !bytes.Equal(b, good) {
 			t.Fatalf("guest with an asset grant: %d", res.StatusCode)
 		}
+		if ids := listed(); len(ids) != 1 || ids[0] != asset {
+			t.Fatalf("guest catalog with a view grant: %v", ids)
+		}
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/grants/"+gg.str("id")+"/revoke", nil), 200, "")
 		if res, _ := get("investor-one"); res.StatusCode != 404 {
 			t.Fatalf("guest after revocation: %d", res.StatusCode)
+		}
+		if ids := listed(); len(ids) != 0 {
+			t.Fatalf("guest catalog after revocation: %v", ids)
+		}
+		// a DBA rewinds the revocation in the main database: the ledger still says revoked,
+		// so the catalog (same online decision as the download) does not list it
+		su, _ := url.Parse(os.Getenv("BLACKBOX_TEST_PG_OWNER_DSN"))
+		su.Path = "/" + e.dbName
+		dba, err := pgx.Connect(ctx, su.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{`ALTER TABLE bb.grants DISABLE TRIGGER USER`, `UPDATE bb.grants SET revoked_at = NULL WHERE id = '` + gg.str("id") + `'`,
+			`ALTER TABLE bb.grants ENABLE TRIGGER USER`} {
+			if _, err := dba.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dba.Close(ctx)
+		if ids := listed(); len(ids) != 0 {
+			t.Fatalf("guest catalog follows a rewound DB row: %v", ids)
+		}
+		if res, _ := get("investor-one"); res.StatusCode != 404 {
+			t.Fatalf("download after a rewound revocation: %d", res.StatusCode)
 		}
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+asset+"/tombstone", nil), 200, "")
 		if res, _ := get("acme-analyst"); res.StatusCode != 404 {
@@ -474,5 +546,91 @@ func TestPoolUploadPurgeDeletesCiphertext(t *testing.T) {
 	}
 	if r2 := e.do(t, "acme-admin", "GET", "/v1/assets/"+asset, nil); r2.status != 404 {
 		t.Fatalf("purged asset still visible: %d", r2.status)
+	}
+}
+
+// The role, client and step-up are re-checked at publish time: an admin removed
+// while the body is in transit publishes nothing.
+func TestPoolUploadRecheckAtPublish(t *testing.T) {
+	e := setupE2E(t)
+	ctx := context.Background()
+	cl := e.setupUploads(t)
+	acme, ws := e.provision(t, "acme", "acme-admin")
+	second := e.addMember(t, acme, "investor-one", "admin")
+	e.opaque(t, acme)
+	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
+	asset := e.newAsset(t, "acme-admin", ds, "x.pdf", nil)["id"].(string)
+	c := container(t, acme, asset, randUUID(), testKAS, nil)
+	sum := sha256.Sum256(c)
+	r := e.do(t, "investor-one+desktop", "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(c), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
+	e.want(t, r, 201, "")
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write(c[:100])
+		// mid-transfer: the owner removes this admin
+		if rr := e.do(t, "acme-admin+mfa", "POST", "/v1/members/"+second+"/remove", nil); rr.status != 200 {
+			t.Errorf("remove: %d %s", rr.status, rr.raw)
+		}
+		_, _ = pw.Write(c[100:])
+		_ = pw.Close()
+	}()
+	req, _ := http.NewRequest("PUT", e.srv.URL+r.str("upload_url"), pr)
+	req.ContentLength = int64(len(c))
+	req.Header.Set("Authorization", "Bearer "+e.token(t, "investor-one+desktop"))
+	req.Header.Set("Content-Type", "application/vnd.blackbox+tdf")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 403 && res.StatusCode != 404 {
+		t.Fatalf("PUT by an admin removed mid-transfer: %d", res.StatusCode)
+	}
+	var published bool
+	var key string
+	_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT published_at IS NOT NULL, object_key FROM bb.asset_versions WHERE id = $1`, r.str("upload_id")).Scan(&published, &key)
+	})
+	k := acme + "/" + key
+	if _, err := cl.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: &k}); published || err == nil {
+		t.Fatalf("published=%v, object stored=%v", published, err == nil)
+	}
+}
+
+// Step-up freshness is judged again at publish time: a transfer that outlasts
+// the step-up window publishes nothing.
+func TestPoolUploadStepUpExpiresDuringTransfer(t *testing.T) {
+	e := setupE2E(t)
+	e.setupUploads(t)
+	acme, ws := e.provision(t, "acme", "acme-admin")
+	e.opaque(t, acme)
+	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
+	asset := e.newAsset(t, "acme-admin", ds, "x.pdf", nil)["id"].(string)
+	c := container(t, acme, asset, randUUID(), testKAS, nil)
+	sum := sha256.Sum256(c)
+	old := e.svc.ActionStepUp
+	e.svc.ActionStepUp = auth.StepUp{AMR: []string{"otp"}, MaxAge: 3 * time.Second}
+	defer func() { e.svc.ActionStepUp = old }()
+	tok := e.token(t, "acme-admin+desktop") // auth_time now
+	r := e.do(t, "raw:"+tok, "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(c), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
+	e.want(t, r, 201, "")
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write(c[:100])
+		time.Sleep(4 * time.Second) // the step-up window ends mid-transfer
+		_, _ = pw.Write(c[100:])
+		_ = pw.Close()
+	}()
+	req, _ := http.NewRequest("PUT", e.srv.URL+r.str("upload_url"), pr)
+	req.ContentLength = int64(len(c))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/vnd.blackbox+tdf")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 401 {
+		t.Fatalf("PUT whose step-up expired during the transfer: %d", res.StatusCode)
 	}
 }

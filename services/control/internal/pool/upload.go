@@ -8,12 +8,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -46,6 +49,65 @@ type UploadConfig struct {
 	MaxConcurrent int           // uploads in progress per tenant (default 4)
 	Transfer      time.Duration // read/write deadline for one transfer (default 15 min)
 	MaxOpen       int           // open reservations per admin and asset (default 3)
+	MaxDownloads  [2]int        // concurrent downloads: all tenants, one tenant (default 16, 4)
+
+	mu        sync.Mutex
+	downloads map[string]int // in progress per tenant ("" = all)
+}
+
+// acquireDownload bounds concurrent downloads (each spools up to MaxBytes to
+// disk) per process and per tenant; the release func is idempotent.
+func (u *UploadConfig) acquireDownload(tenant string) (func(), bool) {
+	all, one := u.MaxDownloads[0], u.MaxDownloads[1]
+	if all <= 0 {
+		all = 16
+	}
+	if one <= 0 {
+		one = 4
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.downloads == nil {
+		u.downloads = map[string]int{}
+	}
+	if u.downloads[""] >= all || u.downloads[tenant] >= one {
+		return nil, false
+	}
+	u.downloads[""]++
+	u.downloads[tenant]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u.mu.Lock()
+			u.downloads[""]--
+			u.downloads[tenant]--
+			u.mu.Unlock()
+		})
+	}, true
+}
+
+// PrepareTempDir checks BLACKBOX_UPLOAD_TMP_DIR (when set: an existing
+// directory, mode 0700: not group/world accessible) and removes the spool
+// files a previous run left behind. One directory per control process.
+func PrepareTempDir(dir string) error {
+	if dir != "" {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("BLACKBOX_UPLOAD_TMP_DIR: %w", err)
+		}
+		if !fi.IsDir() || fi.Mode().Perm()&0o077 != 0 {
+			return errors.New("BLACKBOX_UPLOAD_TMP_DIR must be a directory with mode 0700")
+		}
+	} else {
+		dir = os.TempDir()
+	}
+	for _, pat := range []string{"bb-upload-*", "bb-download-*"} {
+		old, _ := filepath.Glob(filepath.Join(dir, pat))
+		for _, f := range old {
+			_ = os.Remove(f)
+		}
+	}
+	return nil
 }
 
 // DefaultUploadMaxBytes matches the desktop client's download cap.
@@ -55,6 +117,7 @@ const (
 	tdfContentType       = "application/vnd.blackbox+tdf"
 	maxOpenReservations  = 3 // per admin and asset
 	defaultMaxConcurrent = 4
+	maxManifest          = 96 << 10 // policy (≤ 64 KiB base64) + key access + integrity
 )
 
 var sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -119,6 +182,9 @@ func (s *Service) startUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	}
 	if !cfg.clientAllowed(a.AZP) {
 		return errDenied // uploads come from the desktop client only
+	}
+	if err := requireStepUp(a); err != nil {
+		return err // asked at reservation, so the PUT (body not read on refusal) rarely meets it
 	}
 	var lifecycle, mode string
 	if err := tx.QueryRow(ctx, `SELECT s.lifecycle, w.ingestion_mode FROM bb.assets s
@@ -246,12 +312,18 @@ func (u *uploadPhase) claim(ctx context.Context, tx pgx.Tx, a actor, r *http.Req
 	if limit <= 0 {
 		limit = defaultMaxConcurrent
 	}
-	var busy int
-	if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM pool.uploads WHERE state = 'uploading' AND claimed_at > now() - make_interval(secs => $1)`,
-		cfg.transfer().Seconds()).Scan(&busy); err != nil {
+	// Serialized per tenant (advisory transaction lock), so two claims cannot
+	// both see a free slot; one admin may hold at most half of the slots.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(727291, hashtext(bb.current_tenant()::text))`); err != nil {
 		return err
 	}
-	if busy >= limit {
+	var busy, mine int
+	if err := tx.QueryRow(ctx, `SELECT count(*)::int, count(*) FILTER (WHERE uploader = $2)::int FROM pool.uploads
+		WHERE state = 'uploading' AND claimed_at > now() - make_interval(secs => $1)`,
+		cfg.transfer().Seconds(), a.MembershipID).Scan(&busy, &mine); err != nil {
+		return err
+	}
+	if busy >= limit || mine >= max(1, limit/2) {
 		return fail(apierr.QuotaExceeded)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'uploading', claimed_at = now() WHERE version_id = $1`, ver); err != nil {
@@ -262,7 +334,9 @@ func (u *uploadPhase) claim(ctx context.Context, tx pgx.Tx, a actor, r *http.Req
 }
 
 func (u *uploadPhase) spool(w http.ResponseWriter, r *http.Request) (*http.Request, func(), error) {
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(u.cfg.transfer()))
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(u.cfg.transfer())); err != nil {
+		return nil, nil, err // the server's 30 s ReadTimeout would cut the transfer: refuse instead
+	}
 	f, err := os.CreateTemp(u.cfg.TempDir, "bb-upload-*")
 	if err != nil {
 		return nil, nil, err
@@ -304,6 +378,17 @@ func (s *Service) putUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	ver, err := pathID(r, "id")
 	if err != nil || f == nil {
 		return errInvalid
+	}
+	// Re-checked at publish time (the claim may be minutes old): the CURRENT
+	// role, the desktop client and a step-up that is still fresh.
+	if err := requireAdmin(a); err != nil {
+		return err
+	}
+	if !cfg.clientAllowed(a.AZP) {
+		return errDenied
+	}
+	if err := requireStepUp(a); err != nil {
+		return err
 	}
 	var asset, uploader, state, objectKey string
 	var sum []byte
@@ -373,9 +458,11 @@ var plaintextMagic = [][]byte{[]byte("%PDF"), []byte("PK\x03\x04"), []byte("\x89
 	[]byte("{\\rtf"), []byte("\xd0\xcf\x11\xe0"), []byte("<?xml"), []byte("<!DOCTYPE"), []byte("<html")}
 
 // checkCiphertext: the container starts at offset 0 with a zip local header
-// (no prepended data: no polyglot), has no zip comment, and its payload does
-// not look like plaintext (known magic numbers, or mostly printable text).
-// Best effort: the server cannot prove encryption.
+// (no prepended data: no polyglot), has no zip comment, a manifest of at most
+// 96 KiB, and a payload that does not START like plaintext (known magic
+// numbers, or mostly printable ASCII). Best effort, does NOT prove
+// encryption: magic at an offset, UTF-16 text, compressed or otherwise
+// encoded plaintext pass.
 func checkCiphertext(f *os.File, size int64) error {
 	head := make([]byte, 4)
 	if _, err := f.ReadAt(head, 0); err != nil || !bytes.Equal(head, []byte("PK\x03\x04")) {
@@ -384,6 +471,12 @@ func checkCiphertext(f *os.File, size int64) error {
 	zr, err := zip.NewReader(f, size)
 	if err != nil || zr.Comment != "" {
 		return errors.New("zip comment or unreadable")
+	}
+	for _, e := range zr.File {
+		// a real manifest is a few KiB: no room for a plaintext copy in unknown fields
+		if e.Name == "0.manifest.json" && e.UncompressedSize64 > maxManifest {
+			return errors.New("manifest too large")
+		}
 	}
 	for _, e := range zr.File {
 		if e.Name != "0.payload" {
@@ -500,6 +593,11 @@ func (s *Service) downloadContent(ctx context.Context, tx pgx.Tx, a actor, w htt
 	if err != nil {
 		return err
 	}
+	release, ok := cfg.acquireDownload(a.TenantID)
+	if !ok {
+		return fail(apierr.QuotaExceeded)
+	}
+	a.fx.onFail = append(a.fx.onFail, release)
 	if err := audit(ctx, tx, a, "asset.download", "asset_version", ver); err != nil {
 		return err
 	}
@@ -512,7 +610,11 @@ func (s *Service) downloadContent(ctx context.Context, tx pgx.Tx, a actor, w htt
 	w.WriteHeader(http.StatusOK)
 	key, tenant := objectPath(a.TenantID, objectKey), a.TenantID
 	a.fx.after = func(w http.ResponseWriter) {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(cfg.transfer()))
+		defer release()
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(cfg.transfer())); err != nil {
+			s.Log.Error("protected download: write deadline not supported", "correlation_id", a.Corr, "err", err)
+			panic(http.ErrAbortHandler)
+		}
 		bg := context.WithoutCancel(ctx)
 		body, n, err := cfg.Objects.Get(bg, key)
 		if err != nil || n != size {
