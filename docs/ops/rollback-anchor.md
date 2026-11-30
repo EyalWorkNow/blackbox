@@ -31,7 +31,7 @@ Wiring rule: set **both** `Lifecycle.Anchor` and `Reconciler.Anchor`. Without on
 | `bbkasdecide reconcile` | yes, every reconcile | **yes**: interval + ledger-head watch | `ledger.Store` with the MAC key |
 | `control reconcile` (Data Pool) | yes, every reconcile | **yes** | `ledger.Store` with the MAC key |
 | `bbkasdecide anchor-bootstrap` / `control anchor-bootstrap` | – | first checkpoint only (one-time human action) | `ledger.Store` |
-| `control` API (Data Pool) | none: it appends to the ledger but makes no `AccessAllowed` decision in Go (see open finding in `ROLLBACK-WIRING.md`) | – | – |
+| `control` API (Data Pool) | yes, reader (`checkpoint.HashChain`), in `Lifecycle.Anchor`. Effective once `Lifecycle.VerifyActorTx` (A1, PR #33) checks it on every pool request; until then the pool read path still decides in SQL only | no | `checkpoint.HashChain` |
 
 The writer notices appends from **any** process: it polls `max(seq)` on the ledger every `ANCHOR_WATCH` and writes a checkpoint when it moves (plus every `ANCHOR_INTERVAL`).
 
@@ -39,20 +39,24 @@ Environment (`P` = `BBKD_` for bbkasdecide, `BLACKBOX_` for control):
 
 | Variable | Default | Rule |
 |---|---|---|
-| `P`ENV | prod | Only exactly `dev` or `test` is development. **Anything else (unset, `prod`, `staging`, typos) is production** (shared rule for every dev escape hatch; canonical value `prod`) |
+| `P`ENV | prod | Only exactly `dev` or `test` is development. **Anything else (unset, `prod`, `staging`, typos) is production** (shared rule for every dev escape hatch; canonical value `prod`). Note: `control serve` also validates `BLACKBOX_ENV` through `config.Load` (dev\|staging\|prod); `staging` counts as production for every escape hatch |
 | `P`ROLLBACK_ANCHOR | – (required) | `worm`. `disabled-dev-only` is accepted **only** with ENV `dev`/`test`, and logs an ERROR at start-up |
 | `P`LEDGER_ID | – | required; the checkpoint's ledger identity |
 | `P`ANCHOR_WORM_ENDPOINT | AWS S3 | must be `https` outside dev/test |
 | `P`ANCHOR_WORM_REGION | us-east-1 | |
-| `P`ANCHOR_WORM_BUCKET, `P`ANCHOR_WORM_PREFIX | – | required; prefix ends in `/`. Start-up refuses a bucket without Object Lock |
+| `P`ANCHOR_WORM_BUCKET, `P`ANCHOR_WORM_PREFIX | – | required; the prefix must be `<base>/<LEDGER_ID>/`, which binds it to the signed ledger identity. Start-up refuses a bucket without Object Lock |
 | `P`ANCHOR_WORM_CREDENTIALS_FILE | – | required; a file readable only by its owner (mode 0600 or stricter, else start-up is refused) with lines `access_key_id=…` and `secret_access_key=…`. Credentials are never read from environment values. No AWS default credential chain is wired |
 | `P`ANCHOR_PUBLIC_KEY | – | required; pinned Ed25519/P-256 key, PEM or base64 DER SPKI |
-| `P`ANCHOR_MAX_AGE / `_MAX_SKEW` / `_REFRESH` / `_TIMEOUT` / `_COLD_START_TIMEOUT` | 60s / 5s / 1s / 2s / 10m | `REFRESH` ≤ `MAX_AGE`/4 |
+| `P`ANCHOR_MAX_AGE / `_MAX_SKEW` / `_REFRESH` / `_TIMEOUT` / `_COLD_START_TIMEOUT` | 60s / 5s / 1s / 2s / 10m | `REFRESH` ≤ `MAX_AGE`/4. Outside dev/test: `MAX_AGE` ≤ 15m, `MAX_SKEW` ≤ 2m, `COLD_START_TIMEOUT` ≤ 30m |
 | `P`ANCHOR_SIGNER (writer) | – | `openbao-transit`; `dev-ed25519` only in dev/test; `aws-kms`/`gcp-kms` refuse start-up (adapters compile-only, not wired) |
 | `P`ANCHOR_SIGNER_KEY_REF (writer) | – | transit key name, or the 32-byte hex seed (dev only) |
-| `P`ANCHOR_BAO_ADDR / `_BAO_TOKEN` / `_BAO_MOUNT` (writer) | mount `transit` | addr must be `https` outside dev/test |
-| `P`ANCHOR_RETAIN / `_INTERVAL` / `_WATCH` (writer) | 720h / 10s / 1s | `RETAIN` > `MAX_AGE`; `INTERVAL` < `MAX_AGE` |
-| `P`ANCHOR_BOOTSTRAP_HEAD (bootstrap only) | – | the inspected ledger head hash (hex) or `empty`; any other head is refused, and a non-empty prefix is refused |
+| `P`ANCHOR_BAO_ADDR / `_BAO_TOKEN_FILE` / `_BAO_MOUNT` (writer) | mount `transit` | addr must be `https` outside dev/test; the token comes only from a file with the same rules as the credentials file |
+| `P`ANCHOR_RETAIN / `_RETAIN_MIN` / `_INTERVAL` / `_WATCH` (writer) | 720h / 720h / 10s / 1s | `RETAIN` > `MAX_AGE`; outside dev/test `RETAIN` ≥ max(720h, `RETAIN_MIN`) (the floor can be raised to the backup retention, never lowered); `INTERVAL` < `MAX_AGE`/2. The reader's `MAX_AGE` (in `serve`) is configured in another process and cannot be cross-checked: keep it ≥ 2 × the writer `INTERVAL` + `WATCH` |
+| `P`ANCHOR_BOOTSTRAP_HEAD (bootstrap only) | – | the inspected ledger head hash (hex) or `empty`; any other head is refused. Bootstrap (trust on first use) also refuses if any object exists under the base prefix, or if checkpoints of this ledger id exist anywhere else in the bucket |
+
+Secret files (`…_WORM_CREDENTIALS_FILE`, `…_BAO_TOKEN_FILE`) are opened once without following symlinks; the opened file must be a regular file owned by the process user with no group/other permission bits.
+
+`bbkasdecide serve` exposes `GET /v1/readyz` (mTLS, any verified client): `{"anchor":"ok"|"stale"|"denied"|"disabled"}`, 200 only for ok/disabled; no hashes or counters. Each decision is bounded by 10 s, including a wait for the anchor's refresh; each checkpoint write by 30 s.
 
 At start-up a reader waits up to 2 min for the WORM bucket (`GetObjectLockConfiguration`) and refuses to start if it stays unreachable or has no Object Lock. Decisions deny until the first checkpoint verifies (warm-up runs in the background).
 

@@ -69,7 +69,7 @@ The DATA-04 revocation ledger is an online authority, so a restore of the main d
 
 **Required, not optional (review M2).** `Lifecycle` and `Reconciler` refuse to decide or reconcile without an `Anchor` unless `DisableAnchor` is set explicitly. That flag is for tests and dev tools only.
 
-**Wired into the running services (ROLLBACK-WIRING, `internal/anchorwire`).**
+**Wired into the running services (ROLLBACK-WIRING, `internal/anchorwire`).** Bootstrap is trust on first use: the operator approves the inspected head once; the checks (empty base prefix, no checkpoints of the ledger elsewhere in the bucket) reduce but do not remove the risk of approving an already rolled-back ledger at that moment.
 - `bbkasdecide serve` checks the anchor on every key-release decision; `bbkasdecide reconcile` and `control reconcile` check it on every reconcile and run the checkpoint **writer** (interval + a ledger-head watch, so appends from any process are checkpointed).
 - Configuration comes from the environment (`docs/ops/rollback-anchor.md` §1a). Any missing, malformed or environment-forbidden setting **refuses start-up**: no WORM bucket/prefix/credentials, no pinned key, a bucket without Object Lock, an `http` WORM or OpenBao endpoint outside dev/test, the DEV Ed25519 signer outside dev/test, the not-wired AWS/GCP KMS signers, inconsistent durations.
 - `ROLLBACK_ANCHOR=disabled-dev-only` is accepted **only** when `ENV` is explicitly `dev` or `test`, and logs an ERROR at start-up. Any other `ENV` value (unset, `prod`, `staging`, typos) counts as production and the process refuses to start.
@@ -91,7 +91,7 @@ All of these are shown in `TestRollbackAnchor`.
 **It does not hold, by design, in these cases:**
 1. **The window.** The rollback target is at or after the newest checkpoint the reader has seen. Revocations after it can be undone.
    - **Normal case:** append → `Notify` → one WORM write, and then up to `Refresh` until a reader picks the checkpoint up. Never zero: `RevokeGrant` returns before the checkpoint lands.
-   - **Worst case with a healthy writer:** writer `interval` + `Refresh`. Appends from another process are not `Notify`-ed.
+   - **Worst case with a healthy writer:** appends from another process are picked up by the writer's ledger-head watch: `Watch` + one write (ledger checks, KMS sign, WORM put; bounded by the 30 s write timeout) + `Refresh`. If the watch misses (ledger read error), the periodic `interval` + `Refresh` still bounds it. Dev stack: 1 s + write + 1 s, at most 10 s + write + 1 s.
    - **During a writer, WORM or KMS outage:** up to `MaxAge`, then decisions close.
    - `TestRollbackAnchor/RESIDUAL_WINDOW` asserts the window.
 2. **Recent-but-not-newest checkpoint.** A cold reader shown an older but valid checkpoint younger than `MaxAge` (e.g. a WORM listing rewritten on the network path) accepts it. The window then grows to ≤ `MaxAge`. Use TLS to the WORM endpoint.
@@ -105,7 +105,7 @@ All of these are shown in `TestRollbackAnchor`.
 5. **Anchor infrastructure.** An attacker who controls the WORM account (can delete locked objects or the whole account) or can use the signing key, **and** can roll back the databases.
 6. **Control-plane compromise.** The writer's credential can use the KMS key, and the control plane makes the decisions. Protection is against **DB and backup operators**, not against the control plane.
 7. **Dev tools** that set `DisableAnchor`, and processes started with `disabled-dev-only` (dev/test only).
-10. **Data Pool API reads.** The Data Pool `control` API appends to the ledger but its read paths decide in SQL (`bb.access_allowed`, DATA-04 staleness) without the Go anchor check. A joint rollback is caught there only indirectly: the anchored reconciler refuses and decisions close at `max_staleness`. Open finding (ROLLBACK-WIRING).
+10. **Data Pool API reads.** `control serve` now builds the reader anchor into its `Lifecycle`, but until `Lifecycle.VerifyActorTx` checks it (A1, PR #33) the pool read paths decide in SQL only (`bb.access_allowed`, DATA-04 staleness). A joint restore is caught there only through the anchored reconciler refusing; **a joint restore combined with a forged `bb.authz_state` (marked freshly reconciled) is NOT detected on the Data Pool read path** until #33 lands. Key releases (`bbkasdecide serve`) do detect it (enterprise demo step R).
 8. **Every anchor at once.** A rollback of DB, ledger, WORM and KMS together. Never claimed.
 9. **Already released.** Keys or plaintext already released stay released.
 

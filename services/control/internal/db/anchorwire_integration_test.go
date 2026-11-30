@@ -781,8 +781,12 @@ func TestAnchorWiring(t *testing.T) {
 		pj, _ := json.Marshal(map[string]string{"policy": `path "` + mount + `/sign/checkpoint" { capabilities = ["update"] }`})
 		call(root, "PUT", "sys/policies/acl/cp-"+mount, string(pj))
 		tok := call(root, "POST", "auth/token/create", `{"policies":["cp-`+mount+`"],"no_default_policy":true,"ttl":"10m"}`)["auth"].(map[string]any)["client_token"].(string)
+		tokFile := filepath.Join(t.TempDir(), "bao.token")
+		if err := os.WriteFile(tokFile, []byte(tok+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		x := mk(t, "bao/", true, false, "BLACKBOX_ANCHOR_SIGNER", "openbao-transit", "BLACKBOX_ANCHOR_SIGNER_KEY_REF", "checkpoint",
-			"BLACKBOX_ANCHOR_BAO_ADDR", addr, "BLACKBOX_ANCHOR_BAO_TOKEN", tok, "BLACKBOX_ANCHOR_BAO_MOUNT", mount, "BLACKBOX_ANCHOR_PUBLIC_KEY", pemKey)
+			"BLACKBOX_ANCHOR_BAO_ADDR", addr, "BLACKBOX_ANCHOR_BAO_TOKEN_FILE", tokFile, "BLACKBOX_ANCHOR_BAO_MOUNT", mount, "BLACKBOX_ANCHOR_PUBLIC_KEY", pemKey)
 		if ok, err := allowed(x, a.asset); !ok {
 			t.Fatalf("transit-signed chain: %v", err)
 		}
