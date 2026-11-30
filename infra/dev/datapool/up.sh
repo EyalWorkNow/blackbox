@@ -56,4 +56,12 @@ run_env=(BLACKBOX_ENV=dev BLACKBOX_LISTEN_ADDR=127.0.0.1:$api_port BLACKBOX_OPS_
   BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop
   BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m)
 env "${run_env[@]}" "$root/bin/control" config check
-env "${run_env[@]}" "$root/bin/control"
+# Warm the realm's discovery endpoint (first hit is slow on a loaded host). control exits 2 when a
+# dependency is unreachable at start (config already checked above): restart it a few times (dev only).
+curl -fsS -m 120 -o /dev/null "http://127.0.0.1:$BB_POOL_KC_PORT/realms/blackbox/.well-known/openid-configuration" || true
+for attempt in 1 2 3 4 5 6; do
+  rc=0; env "${run_env[@]}" "$root/bin/control" || rc=$?
+  [ "$rc" = 2 ] || exit "$rc"
+  echo "control exited 2 (dependency unavailable at start); retry $attempt" >&2; sleep 10
+done
+exit 2
