@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Env string
@@ -21,6 +24,35 @@ const (
 type Config struct {
 	Env        Env
 	ListenAddr string
+	DataPool   *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
+}
+
+// DataPool configures the Data Pool / data room API (workstream D). When
+// enabled, every value is required; nothing falls back to a default.
+type DataPool struct {
+	PGDSN        string   // runtime role (bb_app), never the owner
+	ScopeKeyFile string   // hex, >= 32 bytes; same key as bb.scope_key
+	OIDCIssuer   string   // exact issuer URL
+	OIDCAudience string   // resource-server client id (bb-control)
+	AllowedAZP   []string // client ids allowed to call the API
+	LedgerDSN    string   // revocation ledger (DATA-04), ledger WRITER role
+	// Step-up for invitation redemption (RFC 9470): an amr value in StepUpAMR
+	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
+	StepUpAMR, StepUpACR []string
+	StepUpMaxAge         time.Duration
+	// Reverse proxies whose X-Forwarded-For is trusted for the client address
+	// of rate limits (BLACKBOX_TRUSTED_PROXY_CIDRS, comma-separated CIDRs).
+	// Empty: the TCP peer is the client.
+	TrustedProxies []netip.Prefix
+}
+
+func list(v string) (out []string) {
+	for _, z := range strings.Split(v, ",") {
+		if z = strings.TrimSpace(z); z != "" {
+			out = append(out, z)
+		}
+	}
+	return out
 }
 
 // Load reads from lookup (os.LookupEnv in production, a map in tests).
@@ -42,6 +74,45 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if c.ListenAddr != "" {
 		errs = append(errs, checkAddr(c.Env, c.ListenAddr))
+	}
+	switch v, _ := lookup("BLACKBOX_DATAPOOL"); strings.TrimSpace(v) {
+	case "", "disabled":
+	case "enabled":
+		d := &DataPool{
+			PGDSN:        req("BLACKBOX_PG_DSN"),
+			ScopeKeyFile: req("BLACKBOX_SCOPE_KEY_FILE"),
+			OIDCIssuer:   req("BLACKBOX_OIDC_ISSUER"),
+			OIDCAudience: req("BLACKBOX_OIDC_AUDIENCE"),
+			LedgerDSN:    req("BLACKBOX_LEDGER_DSN"),
+			AllowedAZP:   list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
+		}
+		amr, _ := lookup("BLACKBOX_REDEEM_STEPUP_AMR")
+		acr, _ := lookup("BLACKBOX_REDEEM_STEPUP_ACR")
+		d.StepUpAMR, d.StepUpACR = list(amr), list(acr)
+		if len(d.StepUpAMR) == 0 && len(d.StepUpACR) == 0 {
+			errs = append(errs, errors.New("BLACKBOX_REDEEM_STEPUP_AMR or BLACKBOX_REDEEM_STEPUP_ACR is required (redemption requires MFA)"))
+		}
+		if v := req("BLACKBOX_REDEEM_STEPUP_MAX_AGE"); v != "" {
+			age, err := time.ParseDuration(v)
+			if err != nil || age <= 0 || age > 24*time.Hour {
+				errs = append(errs, errors.New("BLACKBOX_REDEEM_STEPUP_MAX_AGE must be a duration in (0, 24h]"))
+			}
+			d.StepUpMaxAge = age
+		}
+		if v, _ := lookup("BLACKBOX_TRUSTED_PROXY_CIDRS"); strings.TrimSpace(v) != "" {
+			for _, c := range list(v) {
+				p, err := netip.ParsePrefix(c)
+				if err != nil || p != p.Masked() {
+					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is not a canonical CIDR", c))
+					continue
+				}
+				d.TrustedProxies = append(d.TrustedProxies, p)
+			}
+		}
+		errs = append(errs, checkDataPool(c.Env, d))
+		c.DataPool = d
+	default:
+		errs = append(errs, errors.New("BLACKBOX_DATAPOOL must be enabled|disabled"))
 	}
 	return c, errors.Join(errs...)
 }
@@ -70,4 +141,27 @@ func checkAddr(env Env, addr string) error {
 		return errors.New("BLACKBOX_LISTEN_ADDR must bind a loopback IP in dev")
 	}
 	return nil
+}
+
+func checkDataPool(env Env, d *DataPool) error {
+	var errs []error
+	if d.OIDCIssuer != "" {
+		u, err := url.Parse(d.OIDCIssuer)
+		switch {
+		case err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "":
+			errs = append(errs, errors.New("BLACKBOX_OIDC_ISSUER must be an absolute URL"))
+		case u.Scheme != "https" && !(env == EnvDev && u.Scheme == "http"):
+			errs = append(errs, errors.New("BLACKBOX_OIDC_ISSUER must be https outside dev"))
+		}
+	}
+	if len(d.AllowedAZP) == 0 && d.OIDCAudience != "" {
+		errs = append(errs, errors.New("BLACKBOX_OIDC_ALLOWED_AZP must list at least one client"))
+	}
+	if d.PGDSN != "" && env != EnvDev && !strings.Contains(d.PGDSN, "sslmode=verify-full") {
+		errs = append(errs, errors.New("BLACKBOX_PG_DSN must use sslmode=verify-full outside dev"))
+	}
+	if d.LedgerDSN != "" && env != EnvDev && !strings.Contains(d.LedgerDSN, "sslmode=verify-full") {
+		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
+	}
+	return errors.Join(errs...)
 }
