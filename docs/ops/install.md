@@ -32,6 +32,12 @@ make demo-up      # stack + ledger + reconciler + control in the background; wai
 make demo-down    # stops it and removes containers + volumes (DEMO_PURGE=1 also deletes generated dev secrets)
 DEMO_WITH_ENT=1 make demo-up   # also the enterprise slice (make ent-up) — not exercised by workstream E
 ```
+Not in `make demo-up`: the Secrets Broker + `bbidissuer` (VAULT F1). There is no dev compose stack for
+OpenBao + broker + issuer yet (only the test target `make secrets-broker-it`); the issuer additionally needs a
+second OS user (broker uid ≠ issuer uid), which a single-user demo cannot provide without the dev escape hatch.
+Gap OPS-D2.
+```
+```
 Synthetic data only; passwords/TOTP secrets are random per install (`infra/dev/datapool/secrets/users.env`).
 
 ## dev-demo installation, step by step (tested)

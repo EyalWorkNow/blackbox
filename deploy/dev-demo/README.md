@@ -1,6 +1,6 @@
 # dev-demo
 
-**Status: IMPLEMENTED + INTEGRATION_TESTED** (local Docker/Colima, loopback only). DEV ONLY: plain HTTP,
+**Status: IMPLEMENTED; acceptance run not yet green** on the shared, heavily loaded workstation (Keycloak start latency; see docs/work/evidence/OPS.md §dev-demo). Loopback only. DEV ONLY: plain HTTP,
 `start-dev` Keycloak, generated throwaway credentials, rollback anchor explicitly disabled (`disabled-dev-only`).
 Never expose it beyond 127.0.0.1 and never load real data into it.
 

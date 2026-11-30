@@ -16,6 +16,7 @@ where one exists).
 | S8 | Rollback anchor (WORM + KMS) | when wired: one bucket + one KMS key | decisions close after `MaxAge` (60 s) without a fresh checkpoint | full decision outage | multi-region WORM (DESIGNED); not wired today |
 | S9 | Scope key / ledger keys | one key each, no key ids | loss = no tenant-scoped query possible / ledger unverifiable | total outage; ledger key loss is unrecoverable without re-founding | key escrow procedure (gap OPS-K1/K2) |
 | S10 | Single operator / human approver | release environment approvals, anchor bootstrap, restores all assume a named human; none defined | blocked releases / recoveries | procedural | define owners (human action) |
+| S12 | `bbidissuer` (Secrets Broker identity issuer) | single process, only holder of the agent JWT key; broker reaches it over one Unix socket | no new agent-op credentials | agents cannot obtain secrets (existing leases run out) | no HA design yet (VAULT track) |
 | S11 | GitHub Actions (CI, release, attestations) | only build and signing path | no releases, no provenance | release delay only | none needed short-term |
 
 Notes: S2/S3/S8 are fail-closed by design; that converts a security failure into an availability failure.

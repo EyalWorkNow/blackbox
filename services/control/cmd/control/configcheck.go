@@ -20,12 +20,17 @@ func configCheck(lookup func(string) (string, bool)) (string, error) {
 	env := config.Env(strings.TrimSpace(get(lookup, "BLACKBOX_ENV")))
 	// Every key file named anywhere: must parse, and outside dev must not be
 	// readable by group/other (POSIX only; Windows ACLs are not inspected).
-	for _, k := range []string{"BLACKBOX_SCOPE_KEY_FILE", "BLACKBOX_LEDGER_KEY_FILE"} {
+	for _, k := range []string{"BLACKBOX_SCOPE_KEY_FILE", "BLACKBOX_LEDGER_KEY_FILE", "BLACKBOX_IDISSUER_AGENT_KEY_FILE", "BLACKBOX_IDISSUER_OPS_KEY_FILE"} {
 		p := get(lookup, k)
 		if p == "" {
 			continue
 		}
-		if _, err := readKey(p); err != nil {
+		if strings.HasPrefix(k, "BLACKBOX_IDISSUER_") { // PEM keys: existence + mode only
+			if _, err := os.Stat(p); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", k, err))
+				continue
+			}
+		} else if _, err := readKey(p); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", k, err))
 			continue
 		}
@@ -34,7 +39,12 @@ func configCheck(lookup func(string) (string, bool)) (string, error) {
 		}
 	}
 	errs = append(errs, anchorSetting(lookup))
-	for _, k := range []string{"BLACKBOX_PG_OWNER_DSN", "BLACKBOX_LEDGER_OWNER_DSN", "BLACKBOX_LEDGER_READER_DSN"} {
+	// bbidissuer's dev escape hatch (broker uid == issuer uid removes the OS boundary). bbidissuer itself
+	// refuses it only for BLACKBOX_ENV=production, a value control does not accept (OPS finding).
+	if _, set := lookup("BLACKBOX_IDISSUER_ALLOW_SAME_UID"); set && env != config.EnvDev {
+		errs = append(errs, errors.New("BLACKBOX_IDISSUER_ALLOW_SAME_UID is a dev-only escape hatch: refused outside BLACKBOX_ENV=dev"))
+	}
+	for _, k := range []string{"BLACKBOX_PG_OWNER_DSN", "BLACKBOX_LEDGER_OWNER_DSN", "BLACKBOX_LEDGER_READER_DSN", "BLACKBOX_IDISSUER_PG_DSN"} {
 		if v := get(lookup, k); v != "" && env != config.EnvDev && !strings.Contains(v, "sslmode=verify-full") {
 			errs = append(errs, fmt.Errorf("%s must use sslmode=verify-full outside dev", k))
 		}

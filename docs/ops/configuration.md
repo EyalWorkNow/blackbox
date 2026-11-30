@@ -31,6 +31,8 @@ finding OPS-F1).
 
 ## Configuration variables — full table (source of truth for docs/work/integration-registry.md §6)
 
+Prefix note: bbidissuer uses `BLACKBOX_IDISSUER_*` (same `BLACKBOX_` prefix).
+
 Legend: **R** required, **O** optional, **C** required when its feature is enabled. "Default" is used only for
 optional values; required values never default. "prod" = `BLACKBOX_ENV` staging/prod (control) or the
 equivalent production deployment. Prefixes: `BLACKBOX_` (control plane), `BBKD_` (bbkasdecide),
@@ -62,6 +64,20 @@ equivalent production deployment. Prefixes: `BLACKBOX_` (control plane), `BBKD_`
 | `BLACKBOX_RECONCILE_EVERY` | reconcile | R | — | duration in [1s, 30m] |
 | `BLACKBOX_ROLLBACK_ANCHOR` | reconcile, config check | R (reconcile) | — | only `disabled-dev-only`, only with `BLACKBOX_ENV=dev` (escape hatch refused in prod) |
 | `BLACKBOX_AUDIT_DSN` | `bbauditverify` | R | — | read-only access to the audit tables |
+
+### bbidissuer (`services/control/cmd/bbidissuer`; Secrets Broker workload-identity issuer, VAULT F1)
+| Variable | Req | Constraint / production rule |
+|---|---|---|
+| `BLACKBOX_IDISSUER_SOCKET` | R | Unix socket path; directory owned by the issuer, no access for others |
+| `BLACKBOX_IDISSUER_SOCKET_GROUP` | R | group shared with the broker; socket 0660 |
+| `BLACKBOX_IDISSUER_BROKER_UID` | R | broker uid; never 0, never the issuer's uid |
+| `BLACKBOX_IDISSUER_ALLOW_SAME_UID` | O | `dev-only` removes the OS boundary. **bbidissuer refuses it only when `BLACKBOX_ENV=production`, a value `control` rejects (it uses `prod`) — finding OPS-C2.** `control config check` refuses it whenever `BLACKBOX_ENV` ≠ `dev` |
+| `BLACKBOX_IDISSUER_AGENT_KEY_FILE` | R | PKCS#8 PEM Ed25519, mode 0600 (config check: exists, not group/other readable outside dev) |
+| `BLACKBOX_IDISSUER_OPS_KEY_FILE` | O | operator key for lease-admin; must differ from the agent key |
+| `BLACKBOX_IDISSUER_PG_DSN` | R | supervisor DB role bound as `identity`; config check: `verify-full` outside dev |
+| `BLACKBOX_IDISSUER_TENANTS_FILE` | R | JSON tenant → id + issuer key PEM |
+| `BLACKBOX_IDISSUER_POLICY_VERSION` | R | current Supervisor policy version |
+| `BLACKBOX_IDISSUER_ISSUER` | R | JWT `iss` (OpenBao `bound_issuer`) |
 
 ### bbkasdecide (`services/control/cmd/bbkasdecide`; enterprise slice control plane)
 | Variable | Req | Constraint |

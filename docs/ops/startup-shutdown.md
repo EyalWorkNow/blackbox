@@ -15,6 +15,9 @@ closed until step 5 has reconciled within `max_staleness`.
 Exit codes of `control`: 2 = invalid configuration or a dependency (OIDC discovery, database, ledger) unreachable
 at start; 1 = listener failure; 0 = graceful stop.
 
+Secrets Broker (VAULT F1, separate track): OpenBao → `bbidissuer` (own OS user; socket ready) → broker (its uid
+must equal `BLACKBOX_IDISSUER_BROKER_UID`). Not part of the data-pool order above and not in `make demo-up`.
+
 ## Shutdown
 1. Remove the instance from the load balancer (readiness), or rely on the orchestrator.
 2. `SIGTERM` `control`: stops accepting, drains in-flight requests up to 10 s, exits 0 (`scripts/smoke.sh`

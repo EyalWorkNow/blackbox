@@ -2,7 +2,7 @@
 
 - Date: 2026-11-30 · Author: Claude (workstream E) · Branch `ops/readiness` (from main 42c0448) · PR #27 (draft)
 - Evidence level: code items **INTEGRATION_TESTED** (local PostgreSQL 18.7 + RustFS 1.0.6, own containers `bb-e2-*`,
-  ports 57550–57572); runbooks DOCUMENTED; deployment packages: dev-demo INTEGRATION_TESTED, others
+  ports 57550–57572); runbooks DOCUMENTED; deployment packages: dev-demo IMPLEMENTED (acceptance not yet green on this host), others
   DOCUMENTED-ONLY / BLOCKED. Not AI_REVIEWED (no independent reviewer ran), not HUMAN_REVIEWED.
 - Host note: the shared workstation ran at load averages 30–200 during this work; several timeouts were raised
   for tests on purpose (readiness check timeout in the integration test only, Keycloak wait in `up.sh`). The
@@ -11,7 +11,7 @@
 ## Status per item
 | # | Item | Status | Where |
 |---|---|---|---|
-| 1a | Fresh installation runbook + dev-demo | INTEGRATION_TESTED (dev-demo) | docs/ops/install.md, deploy/dev-demo |
+| 1a | Fresh installation runbook, `make demo-up/down` | clean-env install INTEGRATION_TESTED; dev-demo compose acceptance NOT yet green | docs/ops/install.md, deploy/dev-demo |
 | 1b | `control config check` (refuses unsafe prod settings) | UNIT_TESTED + mutation-tested | cmd/control/configcheck.go |
 | 1c | Startup/shutdown | INTEGRATION_TESTED (dev) | docs/ops/startup-shutdown.md |
 | 1d | `/v1/readyz` (db, ledger, authz_ready, anchor) | INTEGRATION_TESTED + mutation-tested | cmd/control/ops.go |
@@ -26,7 +26,7 @@
 | 2 | Clean-environment installation test | see §Clean environment | infra/ops/clean-env-test.sh |
 | 3 | SPOF table | DOCUMENTED | docs/ops/spof.md |
 | 4 | Supply chain | IMPLEMENTED; local parts run; CI job runs on the PR | docs/ops/supply-chain.md |
-| 5 | Deployment packages | dev-demo INTEGRATION_TESTED; single-tenant DOCUMENTED-ONLY/BLOCKED; enterprise + multi-tenant BLOCKED | deploy/ |
+| 5 | Deployment packages | dev-demo IMPLEMENTED (acceptance run not yet green on this host, see §dev-demo); single-tenant DOCUMENTED-ONLY/BLOCKED; enterprise + multi-tenant BLOCKED | deploy/ |
 
 ## Commands
 ```
@@ -88,7 +88,23 @@ ok  github.com/EyalWorkNow/blackbox/services/control/internal/db    294.703s
 The drill also asserts (silently on success): restore over an existing DB is refused; a tampered `main.dump`
 is refused with `checksum mismatch` before anything is created; the backup directory is mode 0700.
 
-__DEMO__
+### dev-demo acceptance (`deploy/dev-demo/smoke.sh` → `make demo-up` … `make demo-down`)
+**Not yet passed end to end on this host.** Ten attempts, each with its own `bb-e2-demo` stack (one Keycloak at
+a time, torn down after every attempt — A7 `no containers/volumes left` passed every time). Failures, in order:
+| Run | Failure | Fix |
+|---|---|---|
+| 1–2 | smoke's 600 s health wait fell through while Keycloak was still booting (reported as A1) | waits now explicit and long (`BB_POOL_KC_WAIT`, `DEMO_WAIT`) |
+| 3 | `chmod 600 secrets/*` in gen-secrets.sh made the demo state dir untraversable | chmod files only |
+| 4 | `keycloak not ready after 600s` | wait configurable (orchestrator: boots take up to 40 min) |
+| 5 | kcadm `HTTP 401` mid-setup: the 60 s master-realm admin token expired between kcadm JVM starts | several attempts (6–9: `--no-config`, re-login per call — which consumed stdin, see 7) |
+| 7 | progressed through Keycloak setup, `control migrate`, **`config OK: env=dev listen=127.0.0.1:57562 ops_listen="127.0.0.1:57563" datapool=enabled`**, then `data pool unavailable … openid-configuration: context deadline exceeded` | up.sh warms discovery and restarts control on exit 2 |
+| 8 | `HTTP 401` again | raise the dev master-realm `accessTokenLifespan` via REST before kcadm |
+| 9 | `curl: (28) Operation timed out after 30005 ms` on the Keycloak token endpoint | 600 s + retries |
+| 10 | __RUN10__ | |
+All failures are Keycloak start/latency on a host at load 20–200, not control-plane behaviour; but the A0–A6
+assertions (readyz, metrics, 401 shape, backup/restore against the stack) have therefore **not** run against
+the compose stack. The same endpoints and scripts ARE covered by the integration tests and the clean-env run above.
+
 
 ### Clean environment (`infra/ops/clean-env-test.sh`, commit f978c2a)
 Fresh `debian:bookworm@sha256:1d04200c…` container, committed tree via `git archive`, only the prerequisites in

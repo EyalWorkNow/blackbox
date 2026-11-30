@@ -6,7 +6,7 @@ cloud environment. No item is HUMAN_REVIEWED or RELEASE_APPROVED.
 
 | Runbook | Scope | Script / command | Status |
 |---|---|---|---|
-| [install.md](install.md) | Fresh installation, prerequisites, clean-environment test | `deploy/dev-demo/smoke.sh`, `infra/ops/clean-env-test.sh` | INTEGRATION_TESTED (dev-demo only) |
+| [install.md](install.md) | Fresh installation, prerequisites, clean-environment test | `deploy/dev-demo/smoke.sh`, `infra/ops/clean-env-test.sh` | clean-env INTEGRATION_TESTED; dev-demo acceptance not yet green |
 | [configuration.md](configuration.md) | Every setting, `control config check`, unsafe-prod refusals | `control config check` | UNIT_TESTED |
 | [startup-shutdown.md](startup-shutdown.md) | Order of processes, graceful stop | `scripts/smoke.sh`, `deploy/dev-demo/smoke.sh` | INTEGRATION_TESTED (dev) |
 | [health-monitoring.md](health-monitoring.md) | `/v1/healthz`, `/v1/readyz`, `/metrics`, alert rules | `infra/ops/healthcheck.sh` | INTEGRATION_TESTED (endpoints); alert rules DESIGNED |
@@ -22,4 +22,4 @@ cloud environment. No item is HUMAN_REVIEWED or RELEASE_APPROVED.
 | [code-signing.md](code-signing.md) | Desktop release signing (DESKTOP track) | — | existing |
 
 Deployment packages: `deploy/` (dev-demo, single-tenant, enterprise-onprem, multi-tenant-hosted).
-Only `deploy/dev-demo` is tested; the others are DOCUMENTED-ONLY or BLOCKED and are not supported.
+Only `deploy/dev-demo` is runnable (its acceptance run is not yet green); the others are DOCUMENTED-ONLY or BLOCKED and are not supported.

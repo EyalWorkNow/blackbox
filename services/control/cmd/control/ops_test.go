@@ -136,6 +136,10 @@ func TestConfigCheck(t *testing.T) {
 		{"dev public bind refused", with(pool("dev"), "BLACKBOX_LISTEN_ADDR", "0.0.0.0:8080"), "loopback"},
 		{"no MFA refused", with(pool("prod"), "BLACKBOX_REDEEM_STEPUP_AMR", ""), "MFA"},
 		{"missing env refused", map[string]string{}, "BLACKBOX_ENV is required"},
+		{"dev issuer same-uid tolerated", with(pool("dev"), "BLACKBOX_IDISSUER_ALLOW_SAME_UID", "dev-only"), ""},
+		{"prod issuer same-uid refused", with(pool("prod"), "BLACKBOX_IDISSUER_ALLOW_SAME_UID", "dev-only"), "BLACKBOX_IDISSUER_ALLOW_SAME_UID"},
+		{"prod issuer DSN plaintext refused", with(pool("prod"), "BLACKBOX_IDISSUER_PG_DSN", "postgres://i@db/sup?sslmode=disable"), "BLACKBOX_IDISSUER_PG_DSN"},
+		{"missing issuer key refused", with(pool("dev"), "BLACKBOX_IDISSUER_AGENT_KEY_FILE", filepath.Join(dir, "none.pem")), "BLACKBOX_IDISSUER_AGENT_KEY_FILE"},
 	}
 	if runtime.GOOS != "windows" {
 		cases = append(cases, struct {
