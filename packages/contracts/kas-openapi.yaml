@@ -15,8 +15,8 @@ info:
 
     Denials carry `{"reason": <KeyReleaseReason>}`. With BBKD_DEVICE_BINDING=required a
     capability is minted only for an APPROVED device whose key is the DPoP key the capability
-    binds (cnf.jkt). BBKD_DEVICE_BINDING=disabled-dev-only is refused unless BBKD_ENV is dev or
-    test (unset BBKD_ENV = production).
+    binds (cnf.jkt). BBKD_DEVICE_BINDING=disabled-dev-only is accepted only when BBKD_ENV is
+    exactly "dev" or "test"; any other value (unset, "prod", typos) is production and refuses it.
 servers:
   - url: https://control.example.invalid
     description: bbkasdecide (mTLS)
@@ -131,7 +131,7 @@ paths:
         "503": { $ref: "#/components/responses/Denied" }
   /v1/admin/devices/state:
     post:
-      summary: "Approve, suspend or revoke a device through the revocation ledger (db.Lifecycle.SetDeviceState). Revocation is permanent. mTLS client bb-ent-admin only."
+      summary: "Approve, suspend or revoke a device. Two factors: mTLS client bb-ent-admin AND an administrator's own IdP token + DPoP proof over POST {gateway}/bb/v1/admin/devices/state; the person must be an active owner/admin of the tenant (ledger: membership not suspended/removed) and must not own the device. Approval ledgers a digest of (tenant, device, membership, owner identity, key thumbprint); suspension/revocation the state word. Revocation is permanent. The approver is logged (structured audit line)."
       requestBody:
         required: true
         content:
@@ -139,14 +139,41 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [tenant, device, state]
+              required: [access_token, dpop, tenant, device, state]
               properties:
+                access_token: { type: string, maxLength: 8192 }
+                dpop: { type: string, maxLength: 4096 }
                 tenant: { $ref: "#/components/schemas/UUID" }
                 device: { $ref: "#/components/schemas/UUID" }
                 state: { type: string, enum: [approved, suspended, revoked] }
       responses:
         "200": { $ref: "#/components/responses/Result" }
         "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "404": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/Denied" }
+  /v1/admin/devices:
+    get:
+      summary: "List the tenant's devices for an administrator (same two factors; proof over GET {gateway}/bb/v1/admin/devices, sent as Authorization: DPoP <token> + DPoP header). For the web admin console."
+      parameters:
+        - { name: tenant, in: query, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: Authorization, in: header, required: true, schema: { type: string } }
+        - { name: DPoP, in: header, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Devices (at most 1000).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: "#/components/schemas/DeviceInfo" }
+        "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
         "403": { $ref: "#/components/responses/Denied" }
         "503": { $ref: "#/components/responses/Denied" }
   /.well-known/openid-configuration:
@@ -236,6 +263,18 @@ components:
         crv: { type: string, enum: [P-256] }
         x: { type: string }
         y: { type: string }
+    DeviceInfo:
+      type: object
+      required: [device_id, membership_id, issuer, subject, key_thumbprint, enrolled_at, row_state, state]
+      properties:
+        device_id: { $ref: "#/components/schemas/UUID" }
+        membership_id: { $ref: "#/components/schemas/UUID" }
+        issuer: { type: string }
+        subject: { type: string }
+        key_thumbprint: { type: string, description: "RFC 7638 thumbprint; the viewer shows the same value on its enrollment screen for out-of-band comparison." }
+        enrolled_at: { type: string, format: date-time }
+        row_state: { type: string, enum: [pending, approved, suspended, revoked] }
+        state: { type: string, enum: [pending, approved, suspended, revoked], description: "Effective: approved only when the row and the ledgered approval digest agree." }
     KeyReleaseReason:
       description: "Denial reasons of bbkasdecide (body {\"reason\": <code>})."
       type: string
@@ -248,6 +287,8 @@ components:
         - DEVICE_UNAPPROVED
         - DEVICE_REVOKED
         - DEVICE_LIMIT
+        - MEMBERSHIP_INACTIVE
+        - NOT_FOUND
         - AUTHZ_PENDING
         - INVALID_REQUEST
         - DEPENDENCY_UNAVAILABLE
@@ -256,7 +297,7 @@ components:
       description: |
         `reason_code` of a bbhelper deny result and of the viewer's denial state
         (SHARED-CONTRACTS §8). OFFLINE is produced by the client only (no response from the
-        key-release path); SESSION_EXPIRED and INVALID_PATH by the viewer only.
+        key-release path); SESSION_EXPIRED, DEVICE_KEY_CORRUPT and INVALID_PATH by the viewer only.
       type: string
       enum:
         - AUTH_REQUIRED
@@ -268,6 +309,8 @@ components:
         - DEVICE_UNAPPROVED
         - DEVICE_REVOKED
         - DEVICE_LIMIT
+        - MEMBERSHIP_INACTIVE
+        - DEVICE_KEY_CORRUPT
         - OFFLINE
         - UNSUPPORTED_FORMAT
         - QUARANTINED

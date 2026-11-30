@@ -210,6 +210,25 @@ pub trait DeviceKeyStore: Send + Sync {
     fn load(&self) -> Option<Zeroizing<String>>;
     fn save(&self, jwk: &serde_json::Value) -> bool;
     fn clear(&self);
+    /// Missing vs present vs corrupt: a corrupt entry is never silently replaced.
+    fn status(&self) -> KeyStatus {
+        if self.load().is_some() {
+            KeyStatus::Present
+        } else {
+            KeyStatus::Missing
+        }
+    }
+}
+
+/// State of the device-key entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStatus {
+    Missing,
+    Present,
+    /// An entry exists but is not a well-formed device key.
+    Corrupt,
+    /// The keystore itself failed.
+    Unavailable,
 }
 
 /// Validates a private EC P-256 JWK and re-serialises only `crv, d, kty, x, y`.
@@ -278,6 +297,19 @@ impl<B: SecretBackend> DeviceKeyStore for DeviceKeyEntry<B> {
     }
     fn clear(&self) {
         self.backend.delete(&self.account);
+    }
+    fn status(&self) -> KeyStatus {
+        match self.backend.get(&self.account) {
+            Err(_) => KeyStatus::Unavailable,
+            Ok(None) => KeyStatus::Missing,
+            Ok(Some(raw)) => match serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| sanitize_device_key(&v))
+            {
+                Some(_) => KeyStatus::Present,
+                None => KeyStatus::Corrupt,
+            },
+        }
     }
 }
 
@@ -613,5 +645,10 @@ mod tests {
         assert!(k.load().is_some());
         k.clear();
         assert!(k.load().is_none());
+        assert_eq!(k.status(), KeyStatus::Missing);
+        (&b).set("device acct", b"{not json").unwrap();
+        assert_eq!(k.status(), KeyStatus::Corrupt);
+        assert!(k.save(&good));
+        assert_eq!(k.status(), KeyStatus::Present);
     }
 }

@@ -47,10 +47,10 @@ Windows desktop.
 | # | Step | Expected |
 |---|---|---|
 | 3.1 | Open the file as alice (first run). | The system browser (not the viewer) shows the Keycloak login page at the configured URL. After login: denial screen with the cat, title **"This device is not enrolled"** and an **Enroll this device** button. **[security]** |
-| 3.2 | Click **Enroll this device**. | Screen "Device enrollment requested" with a Device ID (UUID) and `state: pending`. No second browser login. |
+| 3.2 | Click **Enroll this device**. | Screen "Device enrollment requested" with a Device ID (UUID), the full key thumbprint and `State: pending`. No second browser login. |
 | 3.3 | Open the file again. | Cat + **"This device is not approved"**. **[security]** |
 | 3.4 | Start the viewer from Explorer without the `BB_*` environment. | Cat + "Cannot check access right now". **[security]** |
-| 3.5 | Admin: `bbent-admin device-state --tenant <t> --device <Device ID> --state approved`. Open again. | The PDF renders (canvas). Watermark visible (step 6). |
+| 3.5 | A tenant administrator (not alice) runs `bbent-admin device-list --tenant <t>` and compares the key thumbprint with the one on alice's screen (by phone/in person), then `bbent-admin device-state --tenant <t> --device <Device ID> --state approved` (each logs the administrator in through the browser). Alice opens again. | The listing shows alice, the same thumbprint and `pending`; approval prints `{"result":"change"}`; the PDF renders. A non-administrator's or alice's own approval attempt is refused. **[security]** |
 | 3.6 | Credential Manager → Windows Credentials. | Entries for `dev.blackbox.viewer.session` (one or more `#N` chunks) and one `dev.blackbox.viewer.device` entry. No file under `%APPDATA%`/`%LOCALAPPDATA%` contains the token (search for `eyJ`). **[security]** |
 | 3.7 | Close and restart the viewer within 10 minutes; open. | Opens without a browser login (session reused). |
 | 3.8 | Wait > 10 minutes (or change the clock forward 11 min), restart, open. | Browser login again (client-side reuse cap); same device (no enrollment prompt). |
@@ -62,7 +62,7 @@ Windows desktop.
 | # | Step | Expected |
 |---|---|---|
 | 4.1 | Alice viewing; admin revokes alice's grant (`bbent-admin revoke`). Open the file again. | **"Access revoked"**. The document that was already on screen stays until the window shows another state (documented limitation: revocation applies at the next key release). **[security]** |
-| 4.2 | Admin revokes the device (`--state revoked`). Open any file. | **"This device was revoked"**; no Enroll button. Re-enrolling the same key keeps it revoked. **[security]** |
+| 4.2 | Admin revokes the device (`--state revoked`). Open any file. | **"This device key was revoked"** with **Generate a new device key and enroll**. Clicking it creates a NEW key (new thumbprint, pending) that needs a new approval; the old key stays revoked. **[security]** |
 | 4.3 | Disconnect the network (Wi-Fi off / unplug), open the file. | **"You are offline"**. No plaintext appears anywhere (step 8). **[security]** |
 | 4.4 | Reconnect, open. | Opens normally (if still authorized). |
 | 4.5 | Cancel the browser login (close the tab) during a login. | After the timeout: "Sign-in required" or, if a cached session had been rejected, **"Your session has expired"**. |

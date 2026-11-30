@@ -173,12 +173,51 @@ fn describe(o: &Outcome) -> String {
 
 /// Runs bbent-admin (mTLS admin client of the control plane) and returns its stdout.
 fn admin(args: &[&str]) -> String {
-    let out = Command::new(env("BB_E2E_ADMIN"))
+    admin_as("dave", &env("BB_DAVE_PASSWORD"), args)
+}
+
+/// Runs bbent-admin; device administration logs the given person in (PKCE): the login
+/// line on its stderr is handed to the test browser with that person's password.
+fn admin_as(user: &str, password: &str, args: &[&str]) -> String {
+    use std::io::BufRead;
+    let who = user.to_string();
+    let mut child = Command::new(env("BB_E2E_ADMIN"))
         .args(args)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("bbent-admin");
+    let stderr = child.stderr.take().unwrap();
+    let (browser, user, password) = (
+        env("BB_E2E_BROWSER"),
+        user.to_string(),
+        password.to_string(),
+    );
+    let t = std::thread::spawn(move || {
+        let mut errs = Vec::new();
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some(u) = line.strip_prefix("BB_LOGIN_URL ") {
+                let _ = Command::new(&browser)
+                    .arg(u)
+                    .env("BB_E2E_USER", &user)
+                    .env("BB_E2E_PASSWORD", &password)
+                    .status();
+            } else {
+                errs.push(line);
+            }
+        }
+        errs
+    });
+    let out = child.wait_with_output().expect("bbent-admin");
+    let errs = t.join().unwrap_or_default();
     let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    println!("    bbent-admin: {txt}");
+    println!("    bbent-admin ({who}): {txt}");
+    if !out.status.success() {
+        println!("    bbent-admin stderr: {}", errs.join(" | "));
+    }
     txt
 }
 
@@ -320,7 +359,58 @@ fn main() {
         "open with a pending device: deny DEVICE_UNAPPROVED",
     );
 
-    println!("\n=== E2E-3: administrator approves the device (ledgered) -> alice opens");
+    println!(
+        "\n=== E2E-3: a tenant administrator (dave) approves the device (ledgered digest) -> alice opens"
+    );
+    let bob_try = admin_as(
+        "bob",
+        &env("BB_BOB_PASSWORD"),
+        &[
+            "device-state",
+            "--tenant",
+            &tenant,
+            "--device",
+            &alice_dev,
+            "--state",
+            "approved",
+        ],
+    );
+    check(
+        "3",
+        !bob_try.contains("result"),
+        "bob (member, not an administrator) cannot approve",
+    );
+    let self_try = admin_as(
+        "alice",
+        &env("BB_ALICE_PASSWORD"),
+        &["device-list", "--tenant", &tenant],
+    );
+    check(
+        "3",
+        !self_try.contains("devices"),
+        "alice (not an administrator) cannot list devices",
+    );
+    let listed = admin(&["device-list", "--tenant", &tenant]);
+    let thumb = {
+        let k: serde_json::Value = serde_json::from_str(&alice.device.load().unwrap()).unwrap();
+        // RFC 7638 thumbprint of the device key (P-256): sha256 of {"crv","kty","x","y"}.
+        let c = format!(
+            r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+            k["x"].as_str().unwrap(),
+            k["y"].as_str().unwrap()
+        );
+        base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            Sha256::digest(c.as_bytes()),
+        )
+    };
+    check(
+        "3",
+        listed.contains(&alice_dev)
+            && listed.contains(&thumb)
+            && listed.contains(r#""state":"pending""#),
+        "administrator listing shows the device, its key thumbprint (as on the user's screen) and pending",
+    );
     check(
         "3",
         admin(&[

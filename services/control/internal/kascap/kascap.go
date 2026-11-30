@@ -51,6 +51,10 @@ const (
 	CapabilityPath = "/bb/v1/kas-capability"
 	// DeviceEnrollPath is the gateway path an enrollment proof must name: DeviceEnrollPath/{tenant}.
 	DeviceEnrollPath = "/bb/v1/device-enroll"
+	// AdminDevicesPath names the device administration endpoints in an administrator's DPoP
+	// proof (htu = GatewayURL + AdminDevicesPath[/state]). The requests themselves go to the
+	// control plane over the admin mTLS identity; the gateway does not serve this path.
+	AdminDevicesPath = "/bb/v1/admin/devices"
 	// AdminTokenPath is the gateway path the admin's DPoP proof must name.
 	AdminTokenPath = "/bb/v1/admin-token"
 	// AdminClient and AdminRole identify the policy-admin service account.
@@ -141,15 +145,20 @@ func New(cfg Config) (*Authority, error) {
 // VerifyUser verifies the user's IdP access token (azp in the end-user client allow-list)
 // and the user's DPoP proof for POST {GatewayURL}{path}. Every failure is ErrAuth.
 func (a *Authority) VerifyUser(ctx context.Context, token, proof, path string) (*User, error) {
-	return a.verifyUser(ctx, token, proof, path, a.cfg.Clients)
+	return a.verifyUser(ctx, token, proof, http.MethodPost, path, a.cfg.Clients)
+}
+
+// VerifyUserMethod is VerifyUser for a proof over method + {GatewayURL}{path}.
+func (a *Authority) VerifyUserMethod(ctx context.Context, token, proof, method, path string) (*User, error) {
+	return a.verifyUser(ctx, token, proof, method, path, a.cfg.Clients)
 }
 
 // VerifyAdmin is VerifyUser for the policy-admin service account (azp bb-ent-admin only).
 func (a *Authority) VerifyAdmin(ctx context.Context, token, proof string) (*User, error) {
-	return a.verifyUser(ctx, token, proof, AdminTokenPath, []string{AdminClient})
+	return a.verifyUser(ctx, token, proof, http.MethodPost, AdminTokenPath, []string{AdminClient})
 }
 
-func (a *Authority) verifyUser(ctx context.Context, token, proof, path string, clients []string) (*User, error) {
+func (a *Authority) verifyUser(ctx context.Context, token, proof, method, path string, clients []string) (*User, error) {
 	u, err := a.verifyToken(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
@@ -157,7 +166,7 @@ func (a *Authority) verifyUser(ctx context.Context, token, proof, path string, c
 	if !slices.Contains(clients, u.ClientID) {
 		return nil, fmt.Errorf("%w: client %q not allowed here", ErrAuth, u.ClientID)
 	}
-	jti, exp, err := a.verifyProof(proof, http.MethodPost, a.cfg.GatewayURL+path, token, u.JKT)
+	jti, exp, err := a.verifyProof(proof, method, a.cfg.GatewayURL+path, token, u.JKT)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}

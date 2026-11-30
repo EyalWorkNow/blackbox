@@ -1,5 +1,5 @@
 import catSvg from "./assets/cat.svg?raw";
-import { ENROLLABLE, reasonCopy } from "./reasons";
+import { ENROLLABLE, ROTATABLE, reasonCopy } from "./reasons";
 import { startWatermark } from "./watermark";
 
 export type CaptureStatus = "active" | "unsupported" | "failed";
@@ -133,10 +133,11 @@ export function renderDenied(
   const code = el("p", "bb-code", `Reason code: ${state.reason_code}`);
   wrap.setAttribute("aria-labelledby", h.id);
   wrap.append(art, h, msg, code, el("p", "bb-note", "The file was not changed."));
-  if (ENROLLABLE.includes(state.reason_code)) {
-    const b = el("button", "bb-button", "Enroll this device");
+  if (ENROLLABLE.includes(state.reason_code) || ROTATABLE.includes(state.reason_code)) {
+    const rotate = ROTATABLE.includes(state.reason_code);
+    const b = el("button", "bb-button", rotate ? "Generate a new device key and enroll" : "Enroll this device");
     b.type = "button";
-    b.dataset.testid = "enroll";
+    b.dataset.testid = rotate ? "rotate" : "enroll";
     b.addEventListener("click", () => actions.enrollDevice());
     wrap.append(b);
   }
@@ -167,7 +168,16 @@ export function renderEnrolled(
   msg.setAttribute("role", "status");
   const id = el("p", "bb-code bb-device-id", `Device ID: ${state.device_id || "unknown"}`);
   id.dataset.testid = "device-id";
-  wrap.append(h, msg, id, el("p", "bb-code", `Key: ${state.device || "unknown"} · state: ${state.device_state}`));
+  const key = el("p", "bb-code bb-key-id", `Key thumbprint: ${state.device || "unknown"}`);
+  key.dataset.testid = "key-thumbprint";
+  wrap.append(
+    h,
+    msg,
+    id,
+    key,
+    el("p", "bb-note", "Your administrator sees the same key thumbprint; compare it with them (by phone or in person) before they approve."),
+    el("p", "bb-code", `State: ${state.device_state}`),
+  );
   wrap.append(openButton(actions, "Open file…"), signOutButton(actions));
   root.appendChild(wrap);
   h.focus();

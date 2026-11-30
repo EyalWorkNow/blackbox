@@ -16,15 +16,21 @@
 //	POST /v1/devices/enroll      mTLS client "bb-ent-gateway" only (relayed end-user proof)
 //	     {"access_token","dpop","tenant","public_jwk"} -> {"device_id","state"}: registers the
 //	     user's DPoP public key as a PENDING device of their membership (db.Lifecycle.EnrollDevice)
-//	POST /v1/admin/devices/state mTLS client "bb-ent-admin" only
-//	     {"tenant","device","state"} -> {"result"} via db.Lifecycle.SetDeviceState (ledgered)
+//	POST /v1/admin/devices/state mTLS client "bb-ent-admin" AND an administrator's IdP token +
+//	     DPoP proof (htu {gateway}/bb/v1/admin/devices/state): the person must be an active
+//	     owner/admin of that tenant (db.Lifecycle.TenantAdmin) and not the device's owner.
+//	     {"access_token","dpop","tenant","device","state"} -> {"result"}; approval ledgers the
+//	     device digest (db.Lifecycle.ApproveDevice), suspend/revoke via SetDeviceState
+//	GET  /v1/admin/devices?tenant=  same two factors (proof over GET {gateway}/bb/v1/admin/devices,
+//	     Authorization: DPoP + DPoP headers) -> {"devices":[...]} with owner, key thumbprint, state
 //
 // Device binding (BBKD_DEVICE_BINDING=required): a capability is minted, and a recheck
 // allows, only when the DPoP key it is bound to is an APPROVED device of the user's
 // membership (row and ledger agree; db.Lifecycle.DeviceState). Denials carry
 // DEVICE_NOT_ENROLLED, DEVICE_UNAPPROVED (pending/suspended) or DEVICE_REVOKED.
-// BBKD_ENV (dev | test | production; unset = production) gates dev-only escape hatches:
-// BBKD_DEVICE_BINDING=disabled-dev-only is refused in production.
+// BBKD_ENV gates dev-only escape hatches: only exactly "dev" or "test" is non-production;
+// anything else (unset, "prod", typos) is production, where BBKD_DEVICE_BINDING=disabled-dev-only
+// is refused.
 // Contract: packages/contracts/kas-openapi.yaml.
 //
 //	GET  /v1/healthz             any verified client
@@ -141,7 +147,11 @@ type Decider interface {
 	// Device returns the effective db.Device* state of the user's device with key jkt.
 	Device(ctx context.Context, issuer, subject, tenant, jkt string) (string, error)
 	Enroll(ctx context.Context, issuer, subject, tenant string, canonicalJWK []byte) (id, state string, err error)
-	SetDevice(ctx context.Context, tenant, device, state string) (string, error)
+	// Admin returns the administrator membership of (issuer, subject) in tenant, "" if none.
+	Admin(ctx context.Context, issuer, subject, tenant string) (string, error)
+	// SetDevice: "approved" ledgers the device digest (approver may not own it); else the state.
+	SetDevice(ctx context.Context, tenant, device, state, approver string) (string, error)
+	ListDevices(ctx context.Context, tenant string) ([]db.DeviceInfo, error)
 }
 
 type dbDecider struct {
@@ -196,10 +206,21 @@ func (d dbDecider) DenyReason(ctx context.Context, issuer, subject, tenant, asse
 
 func (d dbDecider) Device(ctx context.Context, issuer, subject, tenant, jkt string) (string, error) {
 	mem, err := d.member(ctx, issuer, subject, tenant)
-	if err != nil || mem == "" {
-		return db.DeviceUnknown, err
+	if err != nil {
+		return "", err
 	}
-	return d.lc.DeviceState(ctx, tenant, mem, jkt)
+	if mem == "" {
+		return noMembership, nil // not a member of this tenant: a plain ACCESS_DENIED
+	}
+	return d.lc.DeviceState(ctx, tenant, mem, issuer, subject, jkt)
+}
+
+func (d dbDecider) Admin(ctx context.Context, issuer, subject, tenant string) (string, error) {
+	return d.lc.TenantAdmin(ctx, tenant, issuer, subject)
+}
+
+func (d dbDecider) ListDevices(ctx context.Context, tenant string) ([]db.DeviceInfo, error) {
+	return d.lc.ListDevices(ctx, tenant)
 }
 
 func (d dbDecider) Enroll(ctx context.Context, issuer, subject, tenant string, canonicalJWK []byte) (string, string, error) {
@@ -213,11 +234,17 @@ func (d dbDecider) Enroll(ctx context.Context, issuer, subject, tenant string, c
 	return d.lc.EnrollDevice(ctx, tenant, mem, canonicalJWK)
 }
 
-func (d dbDecider) SetDevice(ctx context.Context, tenant, device, state string) (string, error) {
+func (d dbDecider) SetDevice(ctx context.Context, tenant, device, state, approver string) (string, error) {
+	if state == db.DeviceApproved {
+		return d.lc.ApproveDevice(ctx, tenant, device, approver)
+	}
 	return d.lc.SetDeviceState(ctx, tenant, device, state)
 }
 
 var errNoMembership = errors.New("no membership in this tenant")
+
+// noMembership is the device "state" of a person who is not a member of the tenant.
+const noMembership = "no_membership"
 
 // Classification returns the asset's registered classification (the capability's bb_clearance).
 func (d dbDecider) Classification(ctx context.Context, tenant, asset string) (string, error) {
@@ -271,6 +298,8 @@ func deviceReason(state string) string {
 	switch state {
 	case db.DeviceApproved:
 		return ""
+	case noMembership:
+		return "ACCESS_DENIED"
 	case db.DeviceRevoked:
 		return "DEVICE_REVOKED"
 	case db.DeviceUnknown:
@@ -534,6 +563,9 @@ func devices(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer stri
 		case errors.Is(err, errNoMembership):
 			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
 			return
+		case errors.Is(err, db.ErrMembershipInactive):
+			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "MEMBERSHIP_INACTIVE"})
+			return
 		case errors.Is(err, db.ErrTooManyDevices):
 			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "DEVICE_LIMIT"})
 			return
@@ -545,24 +577,93 @@ func devices(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer stri
 		log.Info("device enrolled", "tenant", v.Tenant, "subject", u.Subject, "device", id, "state", st, "cnf_jkt", u.JKT)
 		writeJSON(w, http.StatusOK, map[string]string{"device_id": id, "state": st})
 	})
-	mux.HandleFunc("POST /v1/admin/devices/state", func(w http.ResponseWriter, r *http.Request) {
-		if clientID(r) != AdminClient {
+	// admin verifies both factors of a device-administration request: the bb-ent-admin mTLS
+	// identity and an administrator's own token + proof for method + htu; returns the
+	// verified person and their administrator membership in tenant.
+	admin := func(w http.ResponseWriter, r *http.Request, tenant, token, proof, method, path string) (*kascap.User, string, bool) {
+		if clientID(r) != AdminClient || ca == nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
-			return
+			return nil, "", false
 		}
-		var in struct{ Tenant, Device, State string }
-		if err := decode(r, &in); err != nil || !uuidRe.MatchString(in.Tenant) || !uuidRe.MatchString(in.Device) || !slices.Contains(deviceStates, in.State) {
+		if !uuidRe.MatchString(tenant) || token == "" || len(token) > 8192 || proof == "" || len(proof) > 4096 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
+			return nil, "", false
+		}
+		u, err := ca.VerifyUserMethod(r.Context(), token, proof, method, path)
+		if err != nil {
+			log.Warn("device admin refused: administrator proof", "tenant", tenant, "error", err.Error())
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return nil, "", false
+		}
+		mem, err := d.Admin(r.Context(), idpIssuer, u.Subject, tenant)
+		if !decisionOK(w, log, tenant, err) {
+			return nil, "", false
+		}
+		if mem == "" {
+			log.Warn("device admin refused: not an administrator of the tenant", "tenant", tenant, "subject", u.Subject)
+			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
+			return nil, "", false
+		}
+		if err := ca.Commit(u); err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return nil, "", false
+		}
+		return u, mem, true
+	}
+	mux.HandleFunc("POST /v1/admin/devices/state", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			AccessToken string `json:"access_token"`
+			DPoP        string `json:"dpop"`
+			Tenant      string `json:"tenant"`
+			Device      string `json:"device"`
+			State       string `json:"state"`
+		}
+		if err := decode(r, &in); err != nil || !uuidRe.MatchString(in.Device) || !slices.Contains(deviceStates, in.State) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
 			return
 		}
-		res, err := d.SetDevice(r.Context(), in.Tenant, in.Device, in.State)
-		if err != nil {
+		u, mem, ok := admin(w, r, in.Tenant, in.AccessToken, in.DPoP, http.MethodPost, kascap.AdminDevicesPath+"/state")
+		if !ok {
+			return
+		}
+		res, err := d.SetDevice(r.Context(), in.Tenant, in.Device, in.State, mem)
+		switch {
+		case errors.Is(err, db.ErrSelfApproval):
+			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
+			return
+		case errors.Is(err, db.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"reason": "NOT_FOUND"})
+			return
+		case err != nil:
 			log.Error("device state change failed", "error", err.Error())
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "DEPENDENCY_UNAVAILABLE"})
 			return
 		}
-		log.Info("device state via ledger", "tenant", in.Tenant, "device", in.Device, "state", in.State, "result", res)
+		// Audit record of the approver (bbkasdecide has no audit sink: structured log line).
+		log.Info("audit", "action", "device."+in.State, "tenant", in.Tenant, "device", in.Device, "result", res,
+			"actor_subject", u.Subject, "actor_membership", mem, "actor_cnf_jkt", u.JKT)
 		writeJSON(w, http.StatusOK, map[string]string{"result": res})
+	})
+	mux.HandleFunc("GET /v1/admin/devices", func(w http.ResponseWriter, r *http.Request) {
+		scheme, tok, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		if !strings.EqualFold(scheme, "DPoP") || len(r.Header.Values("DPoP")) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return
+		}
+		tenant := r.URL.Query().Get("tenant")
+		u, _, ok := admin(w, r, tenant, tok, r.Header.Get("DPoP"), http.MethodGet, kascap.AdminDevicesPath)
+		if !ok {
+			return
+		}
+		list, err := d.ListDevices(r.Context(), tenant)
+		if !decisionOK(w, log, tenant, err) {
+			return
+		}
+		if list == nil {
+			list = []db.DeviceInfo{}
+		}
+		log.Info("audit", "action", "device.list", "tenant", tenant, "actor_subject", u.Subject, "count", len(list))
+		writeJSON(w, http.StatusOK, map[string]any{"devices": list})
 	})
 }
 
@@ -630,11 +731,7 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	env, err := deployEnv(os.Getenv("BBKD_ENV"))
-	if err != nil {
-		return err
-	}
-	opt, err := deviceBinding(os.Getenv("BBKD_DEVICE_BINDING"), env)
+	opt, err := deviceBinding(os.Getenv("BBKD_DEVICE_BINDING"), deployEnv(os.Getenv("BBKD_ENV")))
 	if err != nil {
 		return err
 	}
@@ -711,30 +808,27 @@ func newAuthority(ctx context.Context, e map[string]string) (*kascap.Authority, 
 	})
 }
 
-// deployEnv parses BBKD_ENV: dev | test | production. Unset means production (fail-safe:
-// dev escape hatches are refused unless the operator says this is not production).
-func deployEnv(v string) (string, error) {
-	switch v {
-	case "":
-		return "production", nil
-	case "dev", "test", "production":
-		return v, nil
+// deployEnv reads BBKD_ENV (OPS-C2): exactly "dev" or "test" names a non-production
+// environment; every other value (unset, "prod", "production", typos) is production ("prod").
+func deployEnv(v string) string {
+	if v == "dev" || v == "test" {
+		return v
 	}
-	return "", errors.New("BBKD_ENV must be dev, test or production")
+	return "prod"
 }
 
 // deviceBinding parses BBKD_DEVICE_BINDING: "required" or the explicit dev-only opt-out,
-// which is accepted only when BBKD_ENV is dev or test. Anything else (including unset)
+// which is accepted only when env is exactly dev or test. Anything else (including unset)
 // refuses to start.
 func deviceBinding(v, env string) (Options, error) {
 	switch v {
 	case "required":
 		return Options{}, nil
 	case "disabled-dev-only":
-		if env != "dev" && env != "test" {
-			return Options{}, errors.New("BBKD_DEVICE_BINDING=disabled-dev-only is refused unless BBKD_ENV is dev or test")
+		if env == "dev" || env == "test" {
+			return Options{DeviceBindingDisabled: true}, nil
 		}
-		return Options{DeviceBindingDisabled: true}, nil
+		return Options{}, errors.New("BBKD_DEVICE_BINDING=disabled-dev-only is refused unless BBKD_ENV is exactly dev or test")
 	}
 	return Options{}, errors.New("BBKD_DEVICE_BINDING must be required or disabled-dev-only")
 }

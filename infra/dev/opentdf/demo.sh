@@ -5,10 +5,10 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/../../.." && pwd)
-# The demo's CLI runs (bbhelper protect/open, raw attacker requests) each use a fresh DPoP
-# key, i.e. no enrolled device, so it runs with device binding explicitly disabled. Device
-# binding is exercised by apps/desktop/scripts/e2e-real.sh (required) and bbkasdecide tests.
-export BB_ENT_DEVICE_BINDING="${BB_ENT_DEVICE_BINDING:-disabled-dev-only}"
+# Device binding is REQUIRED on the demo stack (compose default): the demo enrolls each user's
+# persistent DPoP key, a tenant administrator (dave) approves it, and step D proves that an
+# unenrolled or unapproved key gets no capability.
+export BB_ENT_DEVICE_BINDING=required
 BB_ENT_PURGE=1 bash "$HERE/down.sh" >/dev/null 2>&1
 if ! bash "$HERE/up.sh"; then
   echo "ent-demo: stack failed to start" >&2

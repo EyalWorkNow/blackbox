@@ -5,7 +5,10 @@
 //	bbent-admin revoke --tenant <uuid> --grant <uuid>
 //	        BLACKBOX revocation: control plane db.Lifecycle.RevokeGrant (ledgered), mTLS client "bb-ent-admin"
 //	bbent-admin device-state --tenant <uuid> --device <uuid> --state approved|suspended|revoked
-//	        device approval/revocation: db.Lifecycle.SetDeviceState (ledgered), mTLS client "bb-ent-admin"
+//	bbent-admin device-list --tenant <uuid>
+//	        device administration: mTLS client "bb-ent-admin" AND a tenant administrator's own login
+//	        (Auth Code + PKCE via BB_AUTH_ENDPOINT/BB_CLIENT_ID; "BB_LOGIN_URL <url>" on stderr) whose
+//	        DPoP-bound token + proof go with the request (approval ledgers the device digest)
 //
 // It authenticates as the bb-ent-admin service account (client credentials, DPoP-bound).
 // OpenTDF policy calls use a control-plane-issued admin token (requested through the gateway,
@@ -62,7 +65,7 @@ type env struct {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("usage: bbent-admin provision|revoke|device-state ...")
+		return errors.New("usage: bbent-admin provision|revoke|device-state|device-list ...")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ContinueOnError)
 	tenants := fs.String("tenants", "", "comma-separated tenant UUIDs")
@@ -89,12 +92,11 @@ func run() error {
 	if os.Args[1] == "revoke" {
 		return revoke(ctx, *tenant, *grant)
 	}
-	if os.Args[1] == "device-state" {
-		if !profile.ValidTenant(*device) || !slices.Contains([]string{"approved", "suspended", "revoked"}, *state) {
+	if os.Args[1] == "device-state" || os.Args[1] == "device-list" {
+		if os.Args[1] == "device-state" && (!profile.ValidTenant(*device) || !slices.Contains([]string{"approved", "suspended", "revoked"}, *state)) {
 			return errors.New("--device must be a lowercase UUID and --state approved|suspended|revoked")
 		}
-		return controlAdmin(ctx, "/v1/admin/devices/state", map[string]string{"tenant": *tenant, "device": *device, "state": *state},
-			fmt.Sprintf("device-state tenant=%s device=%s state=%s", *tenant, *device, *state))
+		return deviceAdmin(ctx, os.Args[1], *tenant, *device, *state)
 	}
 	key, err := dpop.NewKey()
 	if err != nil {
@@ -348,11 +350,56 @@ func revoke(ctx context.Context, tenant, grant string) error {
 	return controlAdmin(ctx, "/v1/admin/grants/revoke", map[string]string{"tenant": tenant, "grant": grant}, fmt.Sprintf("revoke tenant=%s grant=%s", tenant, grant))
 }
 
+// deviceAdmin logs the administrator in (their own PKCE login, DPoP key generated here) and
+// calls the device administration endpoint with token + proof over the admin mTLS identity.
+func deviceAdmin(ctx context.Context, cmd, tenant, device, state string) error {
+	if !profile.ValidTenant(tenant) {
+		return errors.New("--tenant must be a lowercase UUID")
+	}
+	gw := os.Getenv("BB_KAS_URL")
+	if err := devtls.RequireHTTPS("BB_KAS_URL", gw); err != nil {
+		return err
+	}
+	key, err := dpop.NewKey()
+	if err != nil {
+		return err
+	}
+	tok, err := idp.PKCELogin(ctx, os.Getenv("BB_AUTH_ENDPOINT"), os.Getenv("BB_TOKEN_ENDPOINT"), os.Getenv("BB_CLIENT_ID"), key,
+		func(_ context.Context, u string) error {
+			_, err := fmt.Fprintln(os.Stderr, "BB_LOGIN_URL "+u)
+			return err
+		})
+	if err != nil {
+		return fmt.Errorf("administrator login: %w", err)
+	}
+	const path = "/bb/v1/admin/devices" // kascap.AdminDevicesPath: what the proof names
+	if cmd == "device-list" {
+		proof, err := dpop.Proof(key, http.MethodGet, gw+path, tok.AccessToken)
+		if err != nil {
+			return err
+		}
+		return controlAdminReq(ctx, http.MethodGet, "/v1/admin/devices?tenant="+tenant, nil,
+			map[string]string{"Authorization": "DPoP " + tok.AccessToken, "DPoP": proof}, "device-list tenant="+tenant)
+	}
+	proof, err := dpop.Proof(key, http.MethodPost, gw+path+"/state", tok.AccessToken)
+	if err != nil {
+		return err
+	}
+	return controlAdmin(ctx, "/v1/admin/devices/state",
+		map[string]string{"tenant": tenant, "device": device, "state": state, "access_token": tok.AccessToken, "dpop": proof},
+		fmt.Sprintf("device-state tenant=%s device=%s state=%s", tenant, device, state))
+}
+
 // controlAdmin POSTs body to a control-plane admin endpoint over mTLS (client bb-ent-admin).
 func controlAdmin(ctx context.Context, path string, body map[string]string, label string) error {
 	if !profile.ValidTenant(body["tenant"]) {
 		return errors.New("--tenant must be a lowercase UUID")
 	}
+	b, _ := json.Marshal(body)
+	return controlAdminReq(ctx, http.MethodPost, path, b, nil, label)
+}
+
+func controlAdminReq(ctx context.Context, method, path string, b []byte, hdr map[string]string, label string) error {
 	base := os.Getenv("BB_CONTROL_URL")
 	if err := devtls.RequireHTTPS("BB_CONTROL_URL", base); err != nil {
 		return err
@@ -361,18 +408,20 @@ func controlAdmin(ctx context.Context, path string, body map[string]string, labe
 	if err != nil {
 		return err
 	}
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
 	resp, err := (&http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}).Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(out)))
 	}

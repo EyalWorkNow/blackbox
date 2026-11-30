@@ -3,7 +3,7 @@
 
 use blackbox_viewer_lib::helper::{self, Enrollment, HelperConfig, Outcome};
 use blackbox_viewer_lib::open_pipeline;
-use blackbox_viewer_lib::session::{DeviceKeyStore, SessionStore, sanitize_device_key};
+use blackbox_viewer_lib::session::{DeviceKeyStore, KeyStatus, SessionStore, sanitize_device_key};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,6 +54,13 @@ impl DeviceKeyStore for MemKey {
     }
     fn clear(&self) {
         *self.0.lock().unwrap() = None;
+    }
+    fn status(&self) -> KeyStatus {
+        match self.0.lock().unwrap().as_deref() {
+            None => KeyStatus::Missing,
+            Some("CORRUPT") => KeyStatus::Corrupt,
+            Some(_) => KeyStatus::Present,
+        }
     }
 }
 
@@ -194,4 +201,38 @@ fn panic_output_carries_no_payload() {
         "panic payload leaked: {err}"
     );
     assert!(!err.contains("panic_probe.rs"), "location leaked: {err}");
+}
+
+/// A damaged device-key entry is reported (DEVICE_KEY_CORRUPT), never replaced by a key
+/// from a returned session, and only an explicit rotation clears it.
+#[test]
+fn corrupt_device_key_is_reported_not_replaced() {
+    let (d, f) = container("MODE:devicekey");
+    let (s, k) = (Arc::new(Mem::default()), Arc::new(MemKey::default()));
+    *k.0.lock().unwrap() = Some("CORRUPT".into());
+    let c = cfg(s.clone(), k.clone());
+    assert_eq!(
+        open_pipeline(Some(&c), &f),
+        helper::deny(helper::DEVICE_KEY_CORRUPT)
+    );
+    assert_eq!(
+        helper::enroll_with_helper(&c, &f),
+        Enrollment::Deny {
+            reason_code: helper::DEVICE_KEY_CORRUPT.into()
+        }
+    );
+    assert_eq!(
+        k.0.lock().unwrap().as_deref(),
+        Some("CORRUPT"),
+        "entry untouched"
+    );
+    helper::rotate_device_key(&c);
+    assert_eq!(k.status(), KeyStatus::Missing);
+    assert_eq!(label_device(&open_pipeline(Some(&c), &f)), "newkey");
+    assert_eq!(
+        k.status(),
+        KeyStatus::Present,
+        "the new key is stored after rotation"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
 }

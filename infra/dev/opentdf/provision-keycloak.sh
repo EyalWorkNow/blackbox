@@ -13,7 +13,8 @@
 #   bb-dev-noaud same as bb-dev-cli WITHOUT bb-gateway audience (DEV ONLY: wrong-audience test)
 #   No client of either realm allows the password grant (directAccessGrantsEnabled=false).
 #   bb-ent-admin confidential service account, realm role bb-grant-admin, audience bb-gateway
-#   users: alice (authorized, tenant A), bob (unauthorized), carol (authorized, tenant B)
+#   users: alice (authorized, tenant A), bob (unauthorized), carol (authorized, tenant B),
+#          dave (tenant A administrator: approves devices; no grant)
 # Realm `bb-other` (wrong-issuer test): user alice (same password) + bb-dev-cli (PKCE) with bb-gateway audience.
 # Tokens never carry audience bb-kas: KAS trusts only the control-plane capability issuer (ADR-0011).
 # Writes the user subject IDs to SUBS_FILE (BB_ALICE_SUB=... etc.).
@@ -76,6 +77,7 @@ ok "$(api POST "/realms/blackbox/users/$said/role-mappings/realm" "[$role]")" ro
 user blackbox alice "$BB_ALICE_PASSWORD"
 user blackbox bob "$BB_BOB_PASSWORD"
 user blackbox carol "$BB_CAROL_PASSWORD"
+user blackbox dave "$BB_DAVE_PASSWORD"
 
 realm bb-other
 client bb-other '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
@@ -85,5 +87,6 @@ sub() { api GET "/realms/$1/users?username=$2&exact=true" | jq -er '.[0].id'; }
   echo "BB_ALICE_SUB=$(sub blackbox alice)"
   echo "BB_BOB_SUB=$(sub blackbox bob)"
   echo "BB_CAROL_SUB=$(sub blackbox carol)"
+  echo "BB_DAVE_SUB=$(sub blackbox dave)"
 } >"$SUBS_FILE"
 echo "keycloak realms provisioned"

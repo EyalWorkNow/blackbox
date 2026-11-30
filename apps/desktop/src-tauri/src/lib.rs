@@ -184,6 +184,15 @@ fn enroll_device<R: Runtime>(
 ) -> Result<(), String> {
     ipc::no_args(request.body())?;
     let ctx = ctx.inner().clone();
+    // Rotation is decided natively from the state the user is looking at: after a revoked
+    // device or a corrupt key entry, "enroll" means start over with a NEW device key (which
+    // needs a new approval). Otherwise the existing key is enrolled.
+    let rotate = matches!(&ctx.state.snapshot().view,
+        state::View::Denied { reason_code } if reason_code == "DEVICE_REVOKED" || reason_code == helper::DEVICE_KEY_CORRUPT);
+    if rotate && let Some(h) = ctx.helper.as_ref() {
+        helper::rotate_device_key(h);
+        event("device key rotated");
+    }
     let Some(generation) = ctx.state.begin_open() else {
         let _ = app.emit_to(MAIN_WINDOW, STATE_EVENT, ());
         return Ok(());

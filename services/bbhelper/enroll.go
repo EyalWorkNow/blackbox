@@ -25,7 +25,7 @@ type enrollResult struct {
 	Result     string   `json:"result"` // "enrolled" or "deny"
 	DeviceID   string   `json:"device_id,omitempty"`
 	State      string   `json:"state,omitempty"`  // control-plane device state (pending|approved|...)
-	Device     string   `json:"device,omitempty"` // short device id (key thumbprint prefix)
+	Device     string   `json:"device,omitempty"` // full RFC 7638 key thumbprint (shown for out-of-band comparison)
 	ReasonCode string   `json:"reason_code,omitempty"`
 	Session    *session `json:"session,omitempty"`
 	// SessionRejected: as for open; the caller must delete its cached session.
@@ -122,8 +122,8 @@ func cmdEnroll(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 		return err
 	}
 	res.Result = "enrolled"
-	if l := labelFor(key, tok); l != nil {
-		res.Device = l.Device
+	if tp, err := dpop.Thumbprint(key); err == nil {
+		res.Device = tp
 	}
 	return json.NewEncoder(stdout).Encode(res)
 }
@@ -168,8 +168,9 @@ func postEnroll(ctx context.Context, kasURL, tenant string, key jwk.Key, tok *oa
 	case resp.StatusCode == http.StatusUnauthorized:
 		return "", "", errs.AuthRequired
 	case resp.StatusCode == http.StatusForbidden:
-		if out.Reason == "DEVICE_LIMIT" {
-			return "", "", "DEVICE_LIMIT"
+		switch out.Reason {
+		case errs.DeviceLimit, errs.MembershipInactive:
+			return "", "", out.Reason
 		}
 		return "", "", errs.AccessDenied
 	default:

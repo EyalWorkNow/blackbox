@@ -110,11 +110,23 @@ describe("denial states (DESKTOP-PRODUCT)", () => {
     }
   });
 
+  it("a revoked device or damaged key offers a NEW key + enrollment (rotation)", () => {
+    for (const code of ["DEVICE_REVOKED", "DEVICE_KEY_CORRUPT"]) {
+      renderDenied(root, { reason_code: code, capture: "unsupported" }, actions);
+      const b = root.querySelector('[data-testid="rotate"]') as HTMLButtonElement;
+      expect(b.textContent).toBe("Generate a new device key and enroll");
+      b.click();
+    }
+    expect(actions.enrollDevice).toHaveBeenCalledTimes(2);
+    expect(reasonCopy("DEVICE_REVOKED").message).toMatch(/generate a new device key/);
+  });
+
   it("enrollment result shows the device id and the pending state", () => {
     renderEnrolled(root, { device_state: "pending", device: "AbCd1234", device_id: "d4d4d4d4-0000-4000-8000-00000000000d", capture: "unsupported" }, actions);
     const s = root.querySelector('[data-testid="enrolled"]') as HTMLElement;
     expect(s.dataset.state).toBe("pending");
-    expect(s.textContent).toContain("AbCd1234");
+    expect(root.querySelector('[data-testid="key-thumbprint"]')!.textContent).toBe("Key thumbprint: AbCd1234");
+    expect(s.textContent).toMatch(/compare it with them/);
     expect(root.querySelector('[data-testid="device-id"]')!.textContent).toBe("Device ID: d4d4d4d4-0000-4000-8000-00000000000d");
     expect(s.textContent).toMatch(/approve this device/);
   });

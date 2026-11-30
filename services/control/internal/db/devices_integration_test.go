@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 )
 
 // Device binding for key release: enrollment is pending, approval and revocation
@@ -16,14 +18,21 @@ func TestDeviceBinding(t *testing.T) {
 	ctx := context.Background()
 	a := l.a
 	key := func(n int) []byte { return []byte(fmt.Sprintf(`{"crv":"P-256","kty":"EC","x":"x%d","y":"y"}`, n)) }
+	who := func(mem string) (iss, sub string) {
+		t.Helper()
+		l.query(t, a.id, []any{&iss, &sub}, `SELECT i.issuer, i.subject FROM bb.grantee($1::uuid) i`, mem)
+		return
+	}
 	state := func(mem string, k []byte) string {
 		t.Helper()
-		s, err := l.app.DeviceState(ctx, a.id, mem, KeyThumbprint(k))
+		iss, sub := who(mem)
+		s, err := l.app.DeviceState(ctx, a.id, mem, iss, sub, KeyThumbprint(k))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
+	admin := l.newMember(t, a.id)
 
 	m := l.newMember(t, a.id)
 	if got := state(m, key(1)); got != DeviceUnknown {
@@ -55,12 +64,56 @@ func TestDeviceBinding(t *testing.T) {
 			`ALTER TABLE bb.devices ENABLE TRIGGER USER`)
 	})
 
-	if _, err := l.app.SetDeviceState(ctx, a.id, id, "approved"); err != nil {
+	if _, err := l.app.SetDeviceState(ctx, a.id, id, "approved"); err == nil {
+		t.Fatal("a plain 'approved' (no digest) was accepted")
+	}
+	if _, err := l.app.Op(ctx, a.id, ledger.DeviceState, id, DeviceDigest(a.id, id, admin, "x", "y", KeyThumbprint(key(1)))); err == nil {
+		t.Fatal("an approval digest that does not match the row was accepted")
+	}
+	if _, err := l.app.ApproveDevice(ctx, a.id, id, m); !errors.Is(err, ErrSelfApproval) {
+		t.Fatalf("self-approval: %v", err)
+	}
+	if _, err := l.app.ApproveDevice(ctx, a.id, id, admin); err != nil {
 		t.Fatal(err)
 	}
 	if got := state(m, key(1)); got != DeviceApproved {
 		t.Fatalf("approved via ledger: %s", got)
 	}
+	ds, err := l.app.ListDevices(ctx, a.id)
+	if err != nil || len(ds) == 0 {
+		t.Fatalf("list: %v", err)
+	}
+	var listed *DeviceInfo
+	for i := range ds {
+		if ds[i].ID == id {
+			listed = &ds[i]
+		}
+	}
+	if listed == nil || listed.State != DeviceApproved || listed.KeyID != KeyThumbprint(key(1)) || listed.Membership != m || listed.Subject == "" {
+		t.Fatalf("listing: %+v", listed)
+	}
+
+	t.Run("an approved id re-homed to another membership is not approved there", func(t *testing.T) {
+		m2 := l.newMember(t, a.id)
+		l.asSuper(t, `ALTER TABLE bb.devices DISABLE TRIGGER USER`,
+			fmt.Sprintf(`UPDATE bb.devices SET membership_id='%s' WHERE id='%s'`, m2, id),
+			`ALTER TABLE bb.devices ENABLE TRIGGER USER`)
+		if got := state(m2, key(1)); got != DevicePending {
+			t.Fatalf("re-homed approved device: %s", got)
+		}
+		l.asSuper(t, `ALTER TABLE bb.devices DISABLE TRIGGER USER`,
+			fmt.Sprintf(`UPDATE bb.devices SET membership_id='%s' WHERE id='%s'`, m, id),
+			`ALTER TABLE bb.devices ENABLE TRIGGER USER`)
+		if got := state(m, key(1)); got != DeviceApproved {
+			t.Fatalf("restored: %s", got)
+		}
+	})
+	t.Run("another person behind the same membership is not approved", func(t *testing.T) {
+		iss, _ := who(m)
+		if s, err := l.app.DeviceState(ctx, a.id, m, iss, "someone-else", KeyThumbprint(key(1))); err != nil || s != DevicePending {
+			t.Fatalf("other subject: %s %v", s, err)
+		}
+	})
 	if _, err := l.app.SetDeviceState(ctx, a.id, id, "revoked"); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +135,24 @@ func TestDeviceBinding(t *testing.T) {
 		t.Fatalf("re-enrolling a revoked key must not reset it: %s", got)
 	}
 
-	t.Run("bounded per membership", func(t *testing.T) {
+	t.Run("administrator check", func(t *testing.T) {
+		iss, sub := who(admin)
+		if got, err := l.app.TenantAdmin(ctx, a.id, iss, sub); err != nil || got != "" {
+			t.Fatalf("plain member is not an admin: %q %v", got, err)
+		}
+		l.asOwner(t, a.id, `UPDATE bb.memberships SET role='admin', version=version+1 WHERE id=$1`, admin)
+		if got, err := l.app.TenantAdmin(ctx, a.id, iss, sub); err != nil || got != admin {
+			t.Fatalf("admin: %q %v", got, err)
+		}
+		if _, err := l.app.SetMembershipStatus(ctx, a.id, admin, "suspended"); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := l.app.TenantAdmin(ctx, a.id, iss, sub); got != "" {
+			t.Fatal("suspended admin still an admin")
+		}
+	})
+
+	t.Run("bounded per membership (revoked devices do not count)", func(t *testing.T) {
 		m2 := l.newMember(t, a.id)
 		for i := 0; i < MaxDevicesPerMembership; i++ {
 			if _, _, err := l.app.EnrollDevice(ctx, a.id, m2, key(100+i)); err != nil {
@@ -92,6 +162,14 @@ func TestDeviceBinding(t *testing.T) {
 		if _, _, err := l.app.EnrollDevice(ctx, a.id, m2, key(999)); !errors.Is(err, ErrTooManyDevices) {
 			t.Fatalf("want ErrTooManyDevices, got %v", err)
 		}
+		var first string
+		l.query(t, a.id, []any{&first}, `SELECT id::text FROM bb.devices WHERE membership_id=$1 ORDER BY enrolled_at, id LIMIT 1`, m2)
+		if _, err := l.app.SetDeviceState(ctx, a.id, first, "revoked"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := l.app.EnrollDevice(ctx, a.id, m2, key(999)); err != nil {
+			t.Fatalf("after revoking one, enrollment must fit again: %v", err)
+		}
 	})
 
 	t.Run("removed membership cannot enroll", func(t *testing.T) {
@@ -99,8 +177,8 @@ func TestDeviceBinding(t *testing.T) {
 		if _, err := l.app.SetMembershipStatus(ctx, a.id, m3, "removed"); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := l.app.EnrollDevice(ctx, a.id, m3, key(5)); err == nil {
-			t.Fatal("removed membership enrolled a device")
+		if _, _, err := l.app.EnrollDevice(ctx, a.id, m3, key(5)); !errors.Is(err, ErrMembershipInactive) {
+			t.Fatalf("removed membership: %v", err)
 		}
 	})
 }

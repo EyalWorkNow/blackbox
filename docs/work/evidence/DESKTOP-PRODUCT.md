@@ -204,3 +204,48 @@ start after 24 h; no document was opened).
 9. Process note: early in the session one `pkill -f scripts/e2e-real.sh` was used to stop my own run; it matched by
    name, not PID, so it could have affected another agent's run of the same script (none was visible). Later runs
    stopped only own PIDs/containers.
+
+## Round 2: orchestrator decisions + independent review of #34 (e860a95)
+
+| # | Finding / decision | Fix | Test (mutation) |
+|---|---|---|---|
+| D2 | contract for key-release endpoints | `packages/contracts/kas-openapi.yaml` (capability, recheck, admin-token, grants/revoke, devices/enroll, admin/devices/state, admin/devices list, discovery/JWKS, gateway /bb/v1 routes) | `contracts.TestKeyReleaseContract`: spec validates, paths present, every reason bbkasdecide emits ∈ `KeyReleaseReason`, every helper/viewer code ∈ `DesktopReasonCode`, every desktop code has denial copy (MCT1 enum entry removed → KILLED; MCT2 new reason in code → KILLED) |
+| D3 | dev escape hatch in production (OPS-C2 rule) | `BBKD_DEVICE_BINDING=disabled-dev-only` accepted only when `BBKD_ENV` is exactly `dev` or `test`; anything else (unset, `prod`, `production`, typos) is production (`prod`) and refuses it — no comparison against a production value; compose sets `BBKD_ENV: dev` | `TestDeviceBindingConfig` (MENV1 gate removed → KILLED (`disabled-dev-only accepted with BBKD_ENV="prod"` …); MENV3 case-insensitive/prefix match → KILLED (`BBKD_ENV="DEV" -> "dev", want prod`)) |
+| D4 | reason codes in contracts | `KeyReleaseReason` / `DesktopReasonCode` (+ SHARED-CONTRACTS §5/§6/§8) | as D2 |
+| R1 MED | approval was the word `approved`; a DBA could re-home an approved id | migration **0010**: approval detail = 160-bit base32 `DeviceDigest(tenant, device, membership, owner issuer, owner subject, key thumbprint)` (`bb.device_digest` = Go); SQL refuses a plain `approved` and a digest that does not match the row; `DeviceState` recomputes from the row + the VERIFIED token identity | integration `TestDeviceBinding`: plain approved refused, mismatching digest refused, re-homed approved id → pending, another person behind the same membership → pending; unit `TestDeviceVerdict`/`TestDeviceDigestIsBoundAndLedgerSafe` (MR1 digest comparison removed → KILLED; MSQL SQL digest check removed → see below) |
+| R2 MED | blind global approval by one mTLS cert | admin endpoints need BOTH the `bb-ent-admin` mTLS identity AND an administrator's own IdP token + DPoP proof (htu `{gateway}/bb/v1/admin/devices[/state]`, method-bound, single use); the person must be an active owner/admin of THAT tenant whose membership the ledger has not suspended/removed (`TenantAdmin`), and may not approve their own device (`ErrSelfApproval`); approver logged as a structured `audit` line (bbkasdecide has no audit sink); `GET /v1/admin/devices?tenant=` lists owner issuer/subject, membership, key thumbprint, enrolled time, row + effective state; the viewer's enrollment screen shows the full thumbprint and asks to compare out of band | `TestDeviceBinding` (bbkasdecide): gateway cert, non-admin, proof for another URL, no token, replay → refused; list GET ok, POST-proof refused, non-admin refused (MR2 admin check removed → KILLED); integration: self-approval refused, admin check incl. ledger suspension (MR4 self-approval check removed → see below); E2E-3: bob cannot approve, alice cannot list, dave's listing shows the same thumbprint |
+| R3 LOW-MED | ent-demo without device binding | `demo.sh` now REQUIRED; each demo user's persistent DPoP key is enrolled (`bbhelper enroll --session-stdin`) and approved by dave (new dev user, tenant admin of A and B); step D proves not-enrolled / pending / other-key denial and non-admin approval refusal; non-members get plain `ACCESS_DENIED` (no device information across tenants) | ent-demo run below |
+| R4 LOW | matrix wording | rows renamed/qualified (approved device KEY; software key copyable by same-user processes on Windows/Linux, Keychain ACL on macOS; gateway re-check: honest-gateway assumption + 60 s window) | — |
+| R5 LOW | device key overwrite / rotation / copy | `KeyStatus` Missing/Present/Corrupt/Unavailable; a corrupt entry → `DEVICE_KEY_CORRUPT` (never replaced); after `DEVICE_REVOKED`/`DEVICE_KEY_CORRUPT` the Enroll action becomes "Generate a new device key and enroll" (native decision from the current view; old key stays revoked); revoked copy fixed | `corrupt_device_key_is_reported_not_replaced` (MR6 early return removed → KILLED; MR5 keep_session guard weakened → **SURVIVED**: masked by the early return MR6 covers — defence in depth, not independently reachable); vitest rotation test |
+| R6 LOW | cap counted revoked rows | cap counts only pending/approved | integration "bounded per membership (revoked devices do not count)" |
+| R7 LOW | inactive membership at enroll | 403 `MEMBERSHIP_INACTIVE` (contract + UI copy) | integration "removed membership cannot enroll" (`ErrMembershipInactive`) |
+| R8 | single-instance squatting | documented in the matrix (same-user malware out of scope) | — |
+| R9 | enrollment replay test | `TestEnrollmentReplay` | MR3 Commit removed → KILLED |
+
+ent-demo (orchestrator decision, before R3, binding disabled): `ALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U)`,
+`--- PASS: TestEnterpriseDemo (155.30s)`, `ent-demo: exit 0`; step 9: `PASS [9] bbhelper open after revocation ->
+decision=deny reason=ACCESS_REVOKED`, `… body=capability refused: {"reason":"ACCESS_REVOKED"}`.
+
+Full `make integration` (bb-c-it, 5745x) on this round: contracts, bbkasdecide, kascap, supervisor, checkpoint, apierr,
+auth, pool ok; failures were (a) my test bug (`role` update without `version+1`, fixed), (b) `TestRevocationAuthority`,
+`TestGrantReviewR1` "authorization state not reconciled" under host load ~20 (both PASS on the targeted rerun below),
+(c) datapool/pool tests (503/429/limiter timeouts under load) and sandbox tests (`bind: address already in use`
+127.0.0.1:56711, a port held by another workstream) — none touch code changed here; not re-run.
+Targeted rerun: `--- PASS: TestDeviceBinding (42.78s)` (incl. re-homed, other person, restored row, admin check,
+bounded, removed membership), `TestRevocationAuthority`, `TestGrantLifecycle`, `TestGrantReviewR1`,
+`TestDeletionLifecycle`, `TestRestoreReconciliation` PASS; `ok …/internal/db 327.370s`.
+
+Round-2 mutation raw lines (each restored and re-run PASS):
+```
+[MR4] self-approval check removed      -> KILLED  devices_integration_test.go:74: self-approval: <nil>
+[MSQL] SQL digest check in 0010 removed -> KILLED  devices_integration_test.go:71: an approval digest that does not match the row was accepted
+[MR1] Go digest comparison removed     -> KILLED  TestDeviceVerdict
+[MR2] tenant-admin check removed       -> KILLED  TestDeviceBinding (bbkasdecide)
+[MR3] enrollment Commit removed        -> KILLED  TestEnrollmentReplay
+[MR5] keep_session guard weakened      -> SURVIVED (masked by the DEVICE_KEY_CORRUPT early return)
+[MR6] DEVICE_KEY_CORRUPT early return removed -> KILLED corrupt_device_key_is_reported_not_replaced
+[MCT1]/[MCT2] contract enum / new emitted reason -> KILLED TestKeyReleaseContract
+[MENV1]/[MENV3] BBKD_ENV gate / loose match      -> KILLED TestDeviceBindingConfig
+```
+Note: one full `make integration` attempt was stopped by me because Go mutations (MR1–MR3) were applied while
+its `go test` was compiling; the suite was re-run from clean sources afterwards (results above).

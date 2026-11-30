@@ -31,12 +31,20 @@ const COPY: Record<string, ReasonCopy> = {
     message: "This device is enrolled but not approved (or its approval was suspended). Ask your administrator to approve it.",
   },
   DEVICE_REVOKED: {
-    title: "This device was revoked",
-    message: "Your administrator revoked this device. Protected files can no longer be opened on it.",
+    title: "This device key was revoked",
+    message: "Your administrator revoked this device's key. You can generate a new device key and enroll it; an administrator has to approve it before files open again.",
+  },
+  DEVICE_KEY_CORRUPT: {
+    title: "This device's key is damaged",
+    message: "The device key stored in your system keychain cannot be read. Generate a new device key and enroll it; an administrator has to approve it.",
   },
   DEVICE_LIMIT: {
     title: "Too many devices",
     message: "Your account has reached its device limit. Ask your administrator to remove an old device.",
+  },
+  MEMBERSHIP_INACTIVE: {
+    title: "Your membership is not active",
+    message: "Your account in this organization is suspended or was removed, so this device cannot be enrolled.",
   },
   OFFLINE: {
     title: "You are offline",
@@ -76,5 +84,7 @@ export function reasonCopy(code: string | undefined | null): ReasonCopy {
 
 /** Codes for which the denial screen offers device enrollment. */
 export const ENROLLABLE = Object.freeze(["DEVICE_NOT_ENROLLED"]);
+/** Codes for which the denial screen offers a NEW device key + enrollment (rotation). */
+export const ROTATABLE = Object.freeze(["DEVICE_REVOKED", "DEVICE_KEY_CORRUPT"]);
 
 export const KNOWN_REASON_CODES = Object.freeze(Object.keys(COPY));

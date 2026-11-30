@@ -8,7 +8,7 @@
 //! is launched from an explicit absolute path with no shell and no PATH lookup.
 
 use crate::session::{
-    DeviceKeyStore, LoginPolicy, SessionStore, sanitize_session, valid_login_url,
+    DeviceKeyStore, KeyStatus, LoginPolicy, SessionStore, sanitize_session, valid_login_url,
 };
 use base64::Engine as _;
 use std::ffi::OsString;
@@ -40,6 +40,23 @@ pub const UNSUPPORTED_FORMAT: &str = "UNSUPPORTED_FORMAT";
 pub const AUTH_REQUIRED: &str = "AUTH_REQUIRED";
 /// The cached session was rejected by the server and the new sign-in did not complete.
 pub const SESSION_EXPIRED: &str = "SESSION_EXPIRED";
+/// The keystore holds a device-key entry that is not a valid key (never replaced silently).
+pub const DEVICE_KEY_CORRUPT: &str = "DEVICE_KEY_CORRUPT";
+
+fn device_key_corrupt(cfg: &HelperConfig) -> bool {
+    cfg.device
+        .as_ref()
+        .is_some_and(|d| d.status() == KeyStatus::Corrupt)
+}
+
+/// Starts over with a new device key: deletes the stored device key and session (the
+/// next helper run logs in with a fresh key, which must be enrolled and approved).
+pub fn rotate_device_key(cfg: &HelperConfig) {
+    sign_out(cfg);
+    if let Some(d) = &cfg.device {
+        d.clear();
+    }
+}
 
 #[derive(Clone)]
 pub struct HelperConfig {
@@ -460,6 +477,9 @@ fn try_open_login(line: &[u8], policy: &LoginPolicy, nonce: &str) -> bool {
 /// `AUTH_REQUIRED`) is deleted; a session handed back after a fresh login is stored. A
 /// store failure is reported with one fixed, non-sensitive line.
 pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
+    if device_key_corrupt(cfg) {
+        return deny(DEVICE_KEY_CORRUPT);
+    }
     let epoch = cfg.session_epoch.load(Ordering::SeqCst);
     let stdout = match run_helper(cfg, file) {
         Ok(s) => Zeroizing::new(s),
@@ -493,8 +513,10 @@ fn keep_session(
         }
         return;
     };
+    // Only a MISSING device key is filled from the session; a corrupt or unreadable
+    // entry is left alone (the user gets DEVICE_KEY_CORRUPT and can rotate explicitly).
     if let Some(dev) = &cfg.device
-        && dev.load().is_none()
+        && dev.status() == KeyStatus::Missing
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&s)
         && !dev.save(&v["dpop_jwk"])
     {
@@ -532,6 +554,9 @@ pub fn enroll_with_helper(cfg: &HelperConfig, file: &Path) -> Enrollment {
     let fail = |c: &str| Enrollment::Deny {
         reason_code: c.to_string(),
     };
+    if device_key_corrupt(cfg) {
+        return fail(DEVICE_KEY_CORRUPT);
+    }
     let epoch = cfg.session_epoch.load(Ordering::SeqCst);
     let Ok(stdout) =
         run_helper_args(cfg, &["enroll".into(), "--file".into(), file.into()]).map(Zeroizing::new)

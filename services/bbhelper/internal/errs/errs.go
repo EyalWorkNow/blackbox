@@ -11,11 +11,13 @@ const (
 	InvalidRequest        = "INVALID_REQUEST"
 	Internal              = "INTERNAL"
 	// Desktop product codes (DESKTOP-PRODUCT): distinct messages in the viewer.
-	AccessRevoked     = "ACCESS_REVOKED"      // the user's grant for this asset was revoked
-	DeviceNotEnrolled = "DEVICE_NOT_ENROLLED" // this device key is not registered
-	DeviceUnapproved  = "DEVICE_UNAPPROVED"   // registered, not (or no longer) approved
-	DeviceRevoked     = "DEVICE_REVOKED"      // this device was revoked (permanent)
-	Offline           = "OFFLINE"             // the access service could not be reached
+	AccessRevoked      = "ACCESS_REVOKED"      // the user's grant for this asset was revoked
+	DeviceNotEnrolled  = "DEVICE_NOT_ENROLLED" // this device key is not registered
+	DeviceUnapproved   = "DEVICE_UNAPPROVED"   // registered, not (or no longer) approved
+	DeviceRevoked      = "DEVICE_REVOKED"      // this device was revoked (permanent)
+	Offline            = "OFFLINE"             // the access service could not be reached
+	DeviceLimit        = "DEVICE_LIMIT"        // enrollment: too many live devices
+	MembershipInactive = "MEMBERSHIP_INACTIVE" // enrollment: membership suspended or removed
 )
 
 // Message returns the fixed public text for a code.
