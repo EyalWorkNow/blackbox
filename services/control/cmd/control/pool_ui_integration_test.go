@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
 )
@@ -354,12 +355,18 @@ func TestPoolUIPurgeExpiryAndRoles(t *testing.T) {
 	t.Run("step-up: destructive and privilege-granting actions need a recent MFA", func(t *testing.T) {
 		pwdOnly := "raw:" + e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}})
 		a := e.newAsset(t, "acme-admin", ds, "stepup.pdf", nil)["id"].(string)
+		other := membershipIn(t, e, "outsider", tenant) // added as a member by the previous subtest
+		room := e.do(t, "acme-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": ws, "name": "s", "template": "empty", "nda_required": false}).str("id")
 		for _, c := range []struct {
 			path string
 			body any
 		}{
 			{"/v1/assets/" + a + "/legal-hold", nil}, {"/v1/assets/" + a + "/purge", nil}, {"/v1/security/kill", map[string]any{}},
-			{"/v1/members", map[string]any{"account_code": "x", "role": "member", "display_name": "x"}},
+			{"/v1/assets/" + a + "/retention", map[string]any{"retention_until": "2040-01-01"}},
+			{"/v1/members", map[string]any{"account_code": e.do(t, "investor-two", "GET", "/v1/me", nil).str("account_code"), "role": "member", "display_name": "x"}},
+			{"/v1/assets/" + a + "/grants", map[string]any{"membership_id": other, "actions": []string{"metadata"}}},
+			{"/v1/rooms/" + room + "/invitations", map[string]any{"email": "someone@example.test", "expires_in_hours": 1}},
+			{"/v1/members/" + other + "/remove", nil},
 		} {
 			r := e.do(t, pwdOnly, "POST", c.path, c.body)
 			if r.status != 401 || !strings.Contains(r.hdr.Get("WWW-Authenticate"), "insufficient_user_authentication") {
@@ -367,6 +374,24 @@ func TestPoolUIPurgeExpiryAndRoles(t *testing.T) {
 			}
 		}
 		e.want(t, e.do(t, pwdOnly, "GET", "/v1/assets/"+a, nil), 200, "") // reads need no step-up
+		// the role check still comes first: a member without MFA is ACCESS_DENIED (and audited), not challenged
+		e.want(t, e.do(t, "outsider", "POST", "/v1/assets/"+a+"/legal-hold", nil), 403, "ACCESS_DENIED")
+		// DPoP deployments get the challenge in the DPoP scheme
+		e.svc.DPoP = &pool.DPoP{PublicURL: e.srv.URL, Replay: kascap.NewReplay(), MaxAge: time.Minute, Skew: 5 * time.Second}
+		defer func() { e.svc.DPoP = nil }()
+		k := dpopKey(t)
+		bound := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}, "typ": "DPoP", "cnf": map[string]any{"jkt": jktOf(k)}})
+		req, _ := http.NewRequest("POST", e.srv.URL+"/v1/assets/"+a+"/legal-hold", nil)
+		req.Header.Set("Authorization", "DPoP "+bound)
+		req.Header.Set("DPoP", dpopProof(t, k, "POST", e.srv.URL+"/v1/assets/"+a+"/legal-hold", bound))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if ch := res.Header.Get("WWW-Authenticate"); res.StatusCode != 401 || !strings.HasPrefix(ch, "DPoP ") || !strings.Contains(ch, "insufficient_user_authentication") {
+			t.Fatalf("DPoP step-up challenge: %d %q", res.StatusCode, ch)
+		}
 	})
 
 	t.Run("only an owner adds an admin", func(t *testing.T) {
@@ -484,6 +509,14 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	if au.body["verified"] != true || au.body["entries"].(float64) < 2 {
 		t.Fatalf("agent audit %s", au.raw)
 	}
+	// newest first, non-secret fields only; the kill names its actor
+	recent := au.body["recent"].([]any)
+	if first := recent[0].(map[string]any); first["kind"] != "kill" || first["actor"] != membershipIn(t, e, "acme-admin", acme) {
+		t.Fatalf("newest agent event %v", first)
+	}
+	if strings.Contains(string(au.raw), "payload") || strings.Contains(string(au.raw), "bbcap") {
+		t.Fatalf("agent audit exposes payloads: %s", au.raw)
+	}
 	e.want(t, e.do(t, "acme-analyst", "GET", "/v1/security/agent-audit", nil), 403, "ACCESS_DENIED")
 
 	// The API's roles have exactly their one function: nothing broader, no other tenant.
@@ -525,6 +558,16 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	if pool.CheckSupervisorRole(ctx, e.supPools[0], "audit") == nil || pool.CheckSupervisorRole(ctx, e.supPools[1], "kill") == nil {
 		t.Error("a role passed the check for the other function")
 	}
+	// a kill role that is a member of any other role is refused
+	if _, err := e.super.Exec(ctx, `GRANT `+e.supRoles[supervisor.RoleTenantAudit]+` TO `+e.supRoles[supervisor.RoleTenantKill]); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.CheckSupervisorRole(ctx, e.supPools[0], "kill"); err == nil || !strings.Contains(err.Error(), "role membership") {
+		t.Errorf("kill role with a role membership passed the startup check: %v", err)
+	}
+	if _, err := e.super.Exec(ctx, `REVOKE `+e.supRoles[supervisor.RoleTenantAudit]+` FROM `+e.supRoles[supervisor.RoleTenantKill]); err != nil {
+		t.Fatal(err)
+	}
 	// a kill role that ALSO got one broader function (here unkill) is refused
 	if _, err := e.owner.Exec(ctx, `GRANT EXECUTE ON FUNCTION sup.unkill(uuid, text) TO `+e.supRoles[supervisor.RoleTenantKill]); err != nil {
 		t.Fatal(err)
@@ -537,5 +580,18 @@ func exerciseSecurityRoutes(t *testing.T, e *e2e, acme, globex string) {
 	}
 	if pool.CheckSupervisorRole(ctx, e.owner, "kill") == nil {
 		t.Error("the schema owner passed the startup check")
+	}
+	// the chain check runs in the database: an edited entry is reported (owner tampering, trigger disabled)
+	if _, err := e.owner.Exec(ctx, `ALTER TABLE sup.audit DISABLE TRIGGER audit_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.owner.Exec(ctx, `UPDATE sup.audit SET payload = payload || '\x20'::bytea WHERE tenant_id = $1 AND seq = 0`, acme); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.owner.Exec(ctx, `ALTER TABLE sup.audit ENABLE TRIGGER audit_immutable`); err != nil {
+		t.Fatal(err)
+	}
+	if tam := e.do(t, "acme-admin", "GET", "/v1/security/agent-audit", nil); tam.body["verified"] != false || !strings.Contains(tam.str("error"), "seq 0") {
+		t.Fatalf("tampered chain reported as %s", tam.raw)
 	}
 }

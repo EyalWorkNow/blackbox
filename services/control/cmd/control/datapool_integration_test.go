@@ -959,7 +959,7 @@ func TestDataPoolE2E(t *testing.T) {
 	groom := e.do(t, "globex-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": globexWS, "name": "Globex seed room", "template": "empty", "nda_required": false})
 	e.want(t, groom, 201, "")
 	e.want(t, e.do(t, "globex-admin", "POST", "/v1/rooms/"+groom.str("id")+"/publish", nil), 200, "")
-	tok3 := invite(t, "globex-admin", groom.str("id"), "investor-one@example.test")
+	tok3 := invite(t, "globex-admin+mfa", groom.str("id"), "investor-one@example.test") // invitation.create needs a recent MFA
 	if r := redeem("investor-one", tok3, false); r.str("status") != "redeemed" || r.str("tenant_id") != globex {
 		t.Fatalf("globex redeem %s", r.raw)
 	}

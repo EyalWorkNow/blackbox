@@ -65,7 +65,10 @@ type Service struct {
 	DPoP   *DPoP
 	Life   db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
 	StepUp auth.StepUp  // required for invitation redemption (must be Valid)
-	Log    *slog.Logger
+	// ActionStepUp: required (via requireStepUp) for destructive or
+	// privilege-granting actions; a shorter max age than StepUp. Zero = StepUp.
+	ActionStepUp auth.StepUp
+	Log          *slog.Logger
 
 	// TrustedProxies: peers whose X-Forwarded-For is used for the client address.
 	TrustedProxies []netip.Prefix
@@ -162,8 +165,34 @@ func (s *Service) routes() []route {
 	}
 }
 
-// stepUpActions need a recent MFA (s.StepUp) on top of the role check.
-var stepUpActions = map[string]bool{"membership.add": true, "asset.hold": true, "asset.purge": true, "device.state": true, "agent.kill": true}
+// Step-up for sensitive actions: handlers call requireStepUp AFTER their own
+// authorization and resource checks (so a caller without the role still gets
+// ACCESS_DENIED/NOT_FOUND, audited), right before the change.
+var errStepUp = errors.New("step-up required")
+
+func requireStepUp(a actor) error {
+	if !a.stepUp {
+		return errStepUp
+	}
+	return nil
+}
+
+// challenge is the RFC 9470 step-up challenge, in the DPoP scheme when the
+// API requires DPoP (RFC 9449 §7.1).
+func (s *Service) challenge(st auth.StepUp) string {
+	c := st.Challenge()
+	if s.DPoP != nil {
+		c = "DPoP" + strings.TrimPrefix(c, "Bearer")
+	}
+	return c
+}
+
+func (s *Service) actionStepUp() auth.StepUp {
+	if s.ActionStepUp.Valid() == nil {
+		return s.ActionStepUp
+	}
+	return s.StepUp
+}
 
 // MutatingActions lists the audit action of every mutating route, including
 // redemption: each must emit an allow audit.event when it succeeds.
@@ -286,6 +315,7 @@ type actor struct {
 	auth.Membership
 	SubjectID string
 	Corr      string
+	stepUp    bool // recent strong authentication (ActionStepUp) for this request
 	fx        *effects
 }
 
@@ -373,13 +403,7 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		// Destructive or privilege-granting actions need a recent strong
-		// authentication (RFC 9470), like invitation redemption.
-		if stepUpActions[rt.action] && !s.StepUp.Satisfied(p, time.Now()) {
-			w.Header().Set("WWW-Authenticate", s.StepUp.Challenge())
-			apierr.Write(w, apierr.AuthRequired, corrID(w))
-			return
-		}
+		strong := s.actionStepUp().Satisfied(p, time.Now())
 		ctx := r.Context()
 		cands, err := s.resolver().CandidateTenants(ctx, sub)
 		if err != nil {
@@ -463,7 +487,7 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 				return err
 			}
 			resp = &buffered{h: http.Header{}}
-			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx}
+			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx, stepUp: strong}
 			if err := fn(ctx, tx, *who, resp, r); err != nil {
 				return err
 			}
@@ -497,6 +521,11 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
 		}
 		if err != nil {
+			if errors.Is(err, errStepUp) {
+				w.Header().Set("WWW-Authenticate", s.challenge(s.actionStepUp()))
+				apierr.Write(w, apierr.AuthRequired, corrID(w))
+				return
+			}
 			s.auditDenial(ctx, rt, tid, who, r, err)
 			s.writeErr(w, r, err)
 			return

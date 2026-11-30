@@ -47,6 +47,11 @@ type DataPool struct {
 	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
 	StepUpAMR, StepUpACR []string
 	StepUpMaxAge         time.Duration
+	// ActionStepUpMaxAge (BLACKBOX_STEPUP_MAX_AGE, default 10m, at most 30m
+	// outside dev): the same methods, for destructive or privilege-granting
+	// pool actions (member add/remove, grants, invitations, guest revoke/expiry,
+	// legal hold, retention, purge, device state, kill).
+	ActionStepUpMaxAge time.Duration
 	// Reverse proxies whose X-Forwarded-For is trusted for the client address
 	// of rate limits (BLACKBOX_TRUSTED_PROXY_CIDRS, comma-separated CIDRs).
 	// Empty: the TCP peer is the client.
@@ -135,6 +140,18 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		d.WebDir, _ = lookup("BLACKBOX_WEB_DIR")
 		d.WebClientID, _ = lookup("BLACKBOX_WEB_OIDC_CLIENT_ID")
 		d.WebDir, d.WebClientID = strings.TrimSpace(d.WebDir), strings.TrimSpace(d.WebClientID)
+		d.ActionStepUpMaxAge = 10 * time.Minute
+		if v, ok := lookup("BLACKBOX_STEPUP_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+			age, err := time.ParseDuration(strings.TrimSpace(v))
+			ceiling := 30 * time.Minute
+			if c.Env == EnvDev {
+				ceiling = 24 * time.Hour
+			}
+			if err != nil || age <= 0 || age > ceiling {
+				errs = append(errs, errors.New("BLACKBOX_STEPUP_MAX_AGE must be a duration in (0, 30m] (dev: 24h)"))
+			}
+			d.ActionStepUpMaxAge = age
+		}
 		d.SupKillDSN, _ = lookup("BLACKBOX_SUP_KILL_DSN")
 		d.SupAuditDSN, _ = lookup("BLACKBOX_SUP_AUDIT_DSN")
 		d.SupKillDSN, d.SupAuditDSN = strings.TrimSpace(d.SupKillDSN), strings.TrimSpace(d.SupAuditDSN)

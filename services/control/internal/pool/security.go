@@ -8,14 +8,15 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/apierr"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
-	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
 )
 
 // Security administration (the web app's admin console). Thin routes over
@@ -35,49 +36,66 @@ type SupervisorAccess struct {
 	Kill, Audit *pgxpool.Pool
 }
 
-// broaderSup are Supervisor functions an API role must NOT be able to execute.
-var broaderSup = []string{
-	"sup.register_approver(uuid, text, text, bytea)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
-	"sup.bind_enforcer(name, uuid)", "sup.bind_tenant_role(name, uuid, text)", "sup.kill(uuid, text)",
-	"sup.revoke_all(uuid, text)", "sup.revoke_capability(uuid, uuid)", "sup.create_request(uuid, uuid, text, text, bytea, timestamptz)",
-	"sup.register_capability(text)", "sup.consume(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
+// supAllowed: the ONLY Supervisor functions an API role of each kind may
+// execute (sup.operation_sensitive is PUBLIC by design: a pure lookup).
+var supAllowed = map[string][]string{
+	"kill":  {"sup.tenant_kill(uuid, text, text)"},
+	"audit": {"sup.tenant_audit(uuid, integer)", "sup.tenant_audit_verify(uuid)"},
 }
 
-// CheckSupervisorRole refuses a pool whose login role has more power than the
-// one tenant-bound function it is for (kind "kill" or "audit"): superuser,
-// BYPASSRLS, membership in the sup schema owner, table SELECT on sup, or
-// EXECUTE on any broader Supervisor function.
+// CheckSupervisorRole refuses a pool whose login role has any power beyond
+// its kind's functions: superuser/BYPASSRLS/CREATEROLE/CREATEDB, membership in
+// ANY role (inherited or not), ownership of schema sup, CREATE on it, any
+// privilege on any sup table or sequence, or EXECUTE on any other function of
+// schema sup.
 func CheckSupervisorRole(ctx context.Context, p *pgxpool.Pool, kind string) error {
-	want := map[string]string{"kill": "sup.tenant_kill(uuid, text, text)", "audit": "sup.tenant_audit(uuid, integer)"}[kind]
-	if want == "" {
+	allowed, ok := supAllowed[kind]
+	if !ok {
 		return errors.New("supervisor role kind must be kill|audit")
 	}
-	other := map[string]string{"kill": "sup.tenant_audit(uuid, integer)", "audit": "sup.tenant_kill(uuid, text, text)"}[kind]
 	var bad []string
-	var super, bypass, owner, can, canOther, tables bool
-	err := p.QueryRow(ctx, `SELECT r.rolsuper, r.rolbypassrls,
-		pg_has_role(current_user, (SELECT nspowner FROM pg_namespace WHERE nspname = 'sup'), 'MEMBER'),
-		has_function_privilege(current_user, $1, 'EXECUTE'), has_function_privilege(current_user, $2, 'EXECUTE'),
+	var attrs, member, owner, create, rel, seq bool
+	err := p.QueryRow(ctx, `SELECT r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb,
+		EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid),
+		EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname = 'sup' AND n.nspowner = r.oid),
+		has_schema_privilege(current_user, 'sup', 'CREATE'),
 		EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		         WHERE n.nspname = 'sup' AND c.relkind IN ('r', 'v', 'm', 'p') AND has_table_privilege(current_user, c.oid, 'SELECT'))
-		FROM pg_roles r WHERE r.rolname = current_user`, want, other).Scan(&super, &bypass, &owner, &can, &canOther, &tables)
+		         WHERE n.nspname = 'sup' AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+		           AND has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')),
+		EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		         WHERE n.nspname = 'sup' AND c.relkind = 'S' AND has_sequence_privilege(current_user, c.oid, 'USAGE,SELECT,UPDATE'))
+		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&attrs, &member, &owner, &create, &rel, &seq)
 	if err != nil {
 		return err
 	}
-	if super || bypass || owner || tables || canOther || !can {
-		bad = append(bad, "role attributes, ownership, table access or the wrong function")
-	}
-	for _, f := range broaderSup {
-		var x bool
-		if err := p.QueryRow(ctx, `SELECT has_function_privilege(current_user, $1, 'EXECUTE')`, f).Scan(&x); err != nil {
-			return err
+	for name, v := range map[string]bool{"role attributes": attrs, "role membership": member, "owns schema sup": owner,
+		"CREATE on schema sup": create, "privileges on sup tables": rel, "privileges on sup sequences": seq} {
+		if v {
+			bad = append(bad, name)
 		}
-		if x {
-			bad = append(bad, f)
+	}
+	rows, err := p.Query(ctx, `SELECT f.oid::regprocedure::text FROM pg_proc f JOIN pg_namespace n ON n.oid = f.pronamespace
+		WHERE n.nspname = 'sup' AND has_function_privilege(current_user, f.oid, 'EXECUTE') ORDER BY 1`)
+	if err != nil {
+		return err
+	}
+	have, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	norm := func(s string) string { return strings.ReplaceAll(s, " ", "") }
+	for _, f := range allowed {
+		if !slices.ContainsFunc(have, func(h string) bool { return norm(h) == norm(f) }) {
+			bad = append(bad, "missing EXECUTE on "+f)
+		}
+	}
+	for _, h := range have {
+		if norm(h) != "sup.operation_sensitive(text)" && !slices.ContainsFunc(allowed, func(f string) bool { return norm(f) == norm(h) }) {
+			bad = append(bad, "EXECUTE on "+h)
 		}
 	}
 	if len(bad) > 0 {
-		return fmt.Errorf("supervisor %s role has more power than sup.tenant_%s: %v", kind, kind, bad)
+		return fmt.Errorf("supervisor %s role has more (or other) power than its functions: %v", kind, bad)
 	}
 	return nil
 }
@@ -192,6 +210,9 @@ func (s *Service) setDeviceState(ctx context.Context, tx pgx.Tx, a actor, w http
 	if cur == in.State || cur == "revoked" {
 		return errConflict
 	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
 	if err := audit(ctx, tx, a, "device.state", "device", id); err != nil {
 		return err
 	}
@@ -231,9 +252,6 @@ func (s *Service) listPolicies(ctx context.Context, tx pgx.Tx, a actor, w http.R
 	return nil
 }
 
-// maxChain bounds the chain one request verifies (the database caps at 100000).
-const maxChain = 50000
-
 var agentSubjectRe = regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,200}$`)
 
 // POST /v1/security/kill {subject?}: the Supervisor kill switch for one agent
@@ -259,11 +277,21 @@ func (s *Service) killSwitch(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 	if s.Sup == nil || s.Sup.Kill == nil {
 		return fail(apierr.DependencyUnavailable)
 	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
 	if err := audit(ctx, tx, a, "agent.kill", "tenant", a.TenantID); err != nil {
 		return err
 	}
 	var seq int64
 	if err := s.Sup.Kill.QueryRow(ctx, `SELECT sup.tenant_kill($1, $2, $3)`, a.TenantID, nullable(in.Subject), a.MembershipID).Scan(&seq); err != nil {
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "BB403" {
+			// deployment gap, not the caller's fault: the operator has not bound
+			// this tenant to the kill role (see infra/dev/datapool/provision.sh)
+			s.Log.Error("supervisor kill role is not bound to this tenant", "correlation_id", a.Corr, "tenant", a.TenantID)
+			return fail(apierr.DependencyUnavailable)
+		}
 		return err
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tenant_id": a.TenantID, "subject": in.Subject, "killed": true, "audit_seq": seq})
@@ -277,10 +305,10 @@ func nullable(s string) any {
 	return s
 }
 
-// GET /v1/security/agent-audit (owner/admin/auditor): verifies this tenant's
-// Supervisor audit hash chain (supervisor.VerifyChain, no external anchor)
-// through sup.tenant_audit (a role bound to this tenant) and returns the result and the latest
-// events (kinds and times only).
+// GET /v1/security/agent-audit (owner/admin/auditor): this tenant's
+// Supervisor audit chain, checked in the database (sup.tenant_audit_verify,
+// result only) and its newest events as non-secret fields (sup.tenant_audit:
+// no payload bytes, tokens or signatures reach the API).
 func (s *Service) agentAudit(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireAdminOrAuditor(a); err != nil {
 		return err
@@ -288,46 +316,43 @@ func (s *Service) agentAudit(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 	if s.Sup == nil || s.Sup.Audit == nil {
 		return fail(apierr.DependencyUnavailable)
 	}
-	rows, err := s.Sup.Audit.Query(ctx, `SELECT $1::text, seq, payload, prev_hash, hash FROM sup.tenant_audit($1, $2)`, a.TenantID, maxChain+1)
-	if err != nil {
+	var entries int64
+	var headSeq, badSeq *int64
+	var headHash []byte
+	var ok bool
+	if err := s.Sup.Audit.QueryRow(ctx, `SELECT entries, head_seq, head_hash, ok, bad_seq FROM sup.tenant_audit_verify($1)`, a.TenantID).
+		Scan(&entries, &headSeq, &headHash, &ok, &badSeq); err != nil {
 		return err
 	}
-	entries, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (supervisor.AuditEntry, error) {
-		var e supervisor.AuditEntry
-		return e, r.Scan(&e.Tenant, &e.Seq, &e.Payload, &e.PrevHash, &e.Hash)
-	})
-	if err != nil {
-		return err
-	}
-	out := map[string]any{"entries": len(entries), "verified": true, "head": nil, "error": nil}
-	if len(entries) > maxChain {
-		out["verified"], out["error"], out["entries"] = false, "chain longer than this console verifies; use cmd/bbauditverify", maxChain
-		entries = entries[len(entries)-100:]
-	} else if len(entries) > 0 {
-		h, verr := supervisor.VerifyChain(entries, nil)
-		if verr != nil {
-			out["verified"], out["error"] = false, "chain verification failed"
-		} else {
-			out["head"] = map[string]any{"seq": h.Seq, "hash": hex.EncodeToString(h.Hash)}
-		}
+	out := map[string]any{"entries": entries, "verified": ok, "head": nil, "error": nil}
+	if !ok {
+		out["error"] = fmt.Sprintf("chain verification failed at seq %d", *badSeq)
+	} else if headSeq != nil {
+		out["head"] = map[string]any{"seq": *headSeq, "hash": hex.EncodeToString(headHash)}
 	}
 	type ev struct {
 		Seq     int64  `json:"seq"`
 		Kind    string `json:"kind"`
 		Subject string `json:"subject"`
 		At      string `json:"at"`
+		Op      string `json:"operation"`
+		Outcome string `json:"outcome"`
+		Actor   string `json:"actor"`
 	}
-	recent := []ev{}
-	for i := len(entries) - 1; i >= 0 && len(recent) < 100; i-- {
-		e, err := supervisor.DecodeEvent(entries[i].Payload)
-		if err != nil {
-			continue
-		}
-		x := ev{Seq: entries[i].Seq, Kind: e.Kind, At: e.At}
-		if e.Subject != nil {
-			x.Subject = *e.Subject
-		}
-		recent = append(recent, x)
+	rows, err := s.Sup.Audit.Query(ctx, `SELECT seq, coalesce(at, ''), coalesce(kind, ''), coalesce(subject, ''), coalesce(op, ''),
+		coalesce(outcome, ''), coalesce(actor, '') FROM sup.tenant_audit($1, 100)`, a.TenantID)
+	if err != nil {
+		return err
+	}
+	recent, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (ev, error) {
+		var e ev
+		return e, r.Scan(&e.Seq, &e.At, &e.Kind, &e.Subject, &e.Op, &e.Outcome, &e.Actor)
+	})
+	if err != nil {
+		return err
+	}
+	if recent == nil {
+		recent = []ev{}
 	}
 	out["recent"] = recent
 	writeJSON(w, http.StatusOK, out)

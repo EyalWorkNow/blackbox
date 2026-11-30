@@ -139,7 +139,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 	if d.DPoPRequired {
 		dp = &pool.DPoP{PublicURL: d.PublicURL, Replay: kascap.NewReplay(), MaxAge: 60 * time.Second, Skew: 5 * time.Second}
 	}
-	return &pool.Service{Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
+	return &pool.Service{Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, DisableAnchor: true}},
 		func() {
 			p.Close()

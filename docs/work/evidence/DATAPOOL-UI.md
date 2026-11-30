@@ -99,6 +99,14 @@ U11 account code expiry not checked: KILLED        S4 step-up not required for d
 ```
 Caveat: U9 and U10 are killed by the whole `TestDataPoolE2E`, which on this host also has an intermittent limiter-timeout subtest; the specific failing assertion was not inspected for those two.
 
+## Re-review of #29 (N1–N5)
+- **N1 (honest scope)**: the kill/audit login roles are bound to the SET of tenants the Supervisor admin binds to them. One multi-tenant API process using one role acts for all of them: its blast radius is every tenant it serves; it has no unkill, approver, enforcer, revocation or table access, and no other tenant. One role per tenant would need one DSN per tenant (not built). `sup.tenant_audit` now returns only non-secret fields of the NEWEST entries (seq, time, kind, subject, operation, outcome, actor; never payload bytes, tokens or approval signatures); the whole-chain hash check runs in the database (`sup.tenant_audit_verify`, result only). Tamper test: an owner-edited entry is reported (`verification failed at seq 0`).
+- **N2**: `CheckSupervisorRole` refuses SUPERUSER/BYPASSRLS/CREATEROLE/CREATEDB, ANY `pg_auth_members` row of the role, ownership of or CREATE on schema `sup`, any table privilege on any `sup` relation, USAGE/SELECT/UPDATE on `sup` sequences, and allows EXECUTE on exactly its kind's functions among all functions of schema `sup` (plus the PUBLIC pure lookup `sup.operation_sensitive`). Tests: tenant roles pass; global admin/auditor, the schema owner, a kill role granted unkill, and a kill role made member of another role are refused.
+- **N3**: step-up (after the role check, so non-admins still get audited ACCESS_DENIED) also for member remove, grant create, invitation create, guest revoke and guest expiry, with its own max age `BLACKBOX_STEPUP_MAX_AGE` (default 10 min, at most 30 min outside dev); the challenge uses the DPoP scheme when DPoP is required.
+- **N4**: console reads the newest 100 events; full verification is the separate SQL function (or `cmd/bbauditverify` with an anchor).
+- **N5**: a tenant not bound to the kill role answers DEPENDENCY_UNAVAILABLE (logged as a deployment gap); `provision.sh` documents the Supervisor-admin binding step.
+- **Device SoD gap**: in a single-owner company the owner's own device cannot be approved through the API (nobody else may). Operator path: a second owner (provisioning), or the operator's `Lifecycle.SetDeviceState` tooling; the desktop workstream (#34) is defining the approval path.
+
 ## Merge of `origin/sec/membership-binding` (#33, DATA-06)
 Merged (no rebase). Every pool request now passes `Lifecycle.VerifyActorTx`; `POST /v1/members` creates the membership with `Lifecycle.CreateMembershipTx` (ledgered `membership.create` bound to the IdP identity). Account codes therefore name the IdP identity (issuer, subject) instead of the internal subject id; a membership created in a request that fails is abandoned in the ledger (`AbandonMembership`), like grants. Test fixtures create memberships through the ledger (`e.spec`).
 
@@ -136,8 +144,7 @@ Backend refusals in the browser journeys are observed on the app's own requests 
 - Kill switch: `sup.tenant_kill` commits on its own connection (Supervisor database role), after the API's audit event was written in the request transaction. If the request transaction then fails, the kill stays in effect (safe direction) and the Supervisor chain still records the actor; only the API-side `agent.kill` outbox event is lost in that case.
 - DPoP: XSS in the page can still make the in-memory key sign requests while the page is open; the key cannot be exported. Over-quota proofs answer 429 and do not touch the failed-authentication bucket.
 - The id_token is not verified in the browser (it is used only as the logout hint); the `nonce` sent is not relied on.
-- Account codes have no acceptance step (core memberships have no "invited" state); they expire after 24 h.
-- Account codes do not expire; anyone the person gives the code to can add them to a company (only that company is affected).
+- Account codes expire after 24 h and have no acceptance step (core memberships have no "invited" state): within those 24 h, an admin the person gave the code to can add them to that admin's company (no other company is affected).
 - `jsdom 31` declares node ≥ 24.15; tests ran on node 24.5.
 - DPoP replay cache is per process (as in kascap): several API instances do not share it. Proof `iat` window 60 s + 5 s skew. A reload creates a new key and re-authenticates silently.
 - Guests have no display name (redemption sets none); the console shows "Guest <id>".

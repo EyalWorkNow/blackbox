@@ -488,6 +488,18 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	// Every check is done. CreateGrantTx ledgers the creation (grant.create);
 	// the audit event below needs the new id, so it follows: if it or the
 	// commit fails, the wrapper abandons the grant (see tenant()).
+	// grantee: an active membership of THIS tenant (RLS), checked before the
+	// step-up so a foreign or unknown membership is NOT_FOUND for everyone
+	var member bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bb.memberships WHERE id = $1 AND status = 'active')`, in.MembershipID).Scan(&member); err != nil {
+		return err
+	}
+	if !member {
+		return errNotFound
+	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
 	id, err := s.Life.CreateGrantTx(ctx, tx, a.TenantID, spec)
 	if err != nil {
 		return err

@@ -853,7 +853,7 @@ paths:
   /security/agent-audit:
     get:
       operationId: agentAudit
-      summary: "Verify this tenant's Supervisor audit hash chain (no external anchor, at most 50000 entries) via sup.tenant_audit and list recent events (owner/admin/auditor). Needs BLACKBOX_SUP_AUDIT_DSN."
+      summary: "This tenant's Supervisor audit chain: whole-chain hash check computed in the database (sup.tenant_audit_verify, no external anchor) and the newest 100 events as non-secret fields (sup.tenant_audit; never payloads or tokens). owner/admin/auditor. Needs BLACKBOX_SUP_AUDIT_DSN."
       parameters:
         - $ref: "#/components/parameters/Tenant"
       responses:
@@ -882,12 +882,15 @@ paths:
                     items:
                       type: object
                       additionalProperties: false
-                      required: [seq, kind, subject, at]
+                      required: [seq, kind, subject, at, operation, outcome, actor]
                       properties:
                         seq: { type: integer }
                         kind: { type: string }
                         subject: { type: string }
                         at: { type: string }
+                        operation: { type: string }
+                        outcome: { type: string, description: "Refusal reason for deny events, else empty." }
+                        actor: { type: string, description: "Membership id of the user who engaged a kill from this API, else empty." }
         default:
           $ref: "#/components/responses/Error"
 components:
@@ -1355,6 +1358,10 @@ components:
     # for this method and URL (RFC 9449); a bearer token alone is AUTH_REQUIRED with
     # WWW-Authenticate: DPoP error="invalid_dpop_proof". A valid proof over the
     # per-key/per-subject proof quota is 429 QUOTA_EXCEEDED.
+    # Step-up (RFC 9470, BLACKBOX_STEPUP_MAX_AGE, default 10 min) is required, after
+    # the role check, for: member add/remove, grant create, invitation create, guest
+    # revoke/expiry, legal hold, retention, purge, device state, kill. Without it:
+    # 401 AUTH_REQUIRED + insufficient_user_authentication (DPoP scheme when DPoP is required).
     oidc:
       type: openIdConnect
       openIdConnectUrl: https://idp.invalid/.well-known/openid-configuration

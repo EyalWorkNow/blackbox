@@ -109,6 +109,9 @@ func (s *Service) addMember(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	// DATA-06: a membership exists only with a membership.create ledger entry
 	// bound to this IdP identity (Lifecycle.CreateMembershipTx); abandoned in
 	// the ledger if the request transaction fails (see tenant()).
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
 	id, err := s.Life.CreateMembershipTx(ctx, tx, a.TenantID, db.MembershipSpec{Issuer: iss, Subject: subj, Role: in.Role, DisplayName: in.DisplayName})
 	if err != nil {
 		return err // already a member (or removed): CONFLICT
@@ -144,6 +147,9 @@ func (s *Service) holdAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	}
 	if as.LegalHold {
 		return errConflict
+	}
+	if err := requireStepUp(a); err != nil {
+		return err
 	}
 	if err := audit(ctx, tx, a, "asset.hold", "asset", id); err != nil {
 		return err
@@ -183,6 +189,9 @@ func (s *Service) extendRetention(ctx context.Context, tx pgx.Tx, a actor, w htt
 	if cur != nil && !floor.After(*cur) {
 		return errConflict
 	}
+	if err := requireStepUp(a); err != nil {
+		return err
+	}
 	if err := audit(ctx, tx, a, "asset.retention", "asset", id); err != nil {
 		return err
 	}
@@ -204,6 +213,9 @@ func (s *Service) purgeAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 		return err
 	}
 	if _, err := loadAsset(ctx, tx, a, id); err != nil {
+		return err
+	}
+	if err := requireStepUp(a); err != nil {
 		return err
 	}
 	if err := audit(ctx, tx, a, "asset.purge", "asset", id); err != nil {
@@ -341,6 +353,9 @@ func (s *Service) expireGuest(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 		if x.Exp != nil && in.ExpiresAt.After(*x.Exp) {
 			return errConflict
 		}
+	}
+	if err := requireStepUp(a); err != nil {
+		return err
 	}
 	if err := audit(ctx, tx, a, "room.guest_expiry", "membership", mem); err != nil {
 		return err

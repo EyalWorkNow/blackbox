@@ -2,6 +2,12 @@
 # DEV-ONLY provisioning (stands in for the IAM provisioning path, not built yet):
 #   ./provision.sh tenant <slug> <keycloak-username>        new tenant + workspace + owner
 #   ./provision.sh member <tenant-id> <keycloak-username> <member|admin|auditor>
+# Supervisor console (optional): a new tenant must also be bound to the API's
+# tenant-bound Supervisor roles by the SUPERVISOR ADMIN (not this script, which
+# never holds that role), e.g. with the admin role:
+#   SELECT sup.bind_tenant_role('<kill role>', '<tenant id>', 'kill');
+#   SELECT sup.bind_tenant_role('<audit role>', '<tenant id>', 'audit');
+# Until then POST /v1/security/kill answers DEPENDENCY_UNAVAILABLE for it.
 # BB_TOMBSTONE_RETENTION (e.g. "0 seconds") sets a new tenant's bin period
 # (default 30 days): the web-app e2e journey uses 0 to show a purge.
 # Runs as the non-superuser schema owner under a scope it signs for this one

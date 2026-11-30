@@ -33,9 +33,14 @@ MUT = [
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),
-    ("S2 startup check ignores broader Supervisor functions", S, "\t\tif x {\n\t\t\tbad = append(bad, f)\n\t\t}", "\t\t_ = x", [C] + E2E),
     ("S3 device SoD dropped", S, "if holder == a.MembershipID || (holderRole == \"owner\" && a.Role != \"owner\") {", "if false {", [C] + IT),
-    ("S4 step-up not required for destructive actions", "services/control/internal/pool/service.go", "if stepUpActions[rt.action] && !s.StepUp.Satisfied(p, time.Now()) {", "if false {", [C] + IT),
+    ("S4 step-up never required", "services/control/internal/pool/service.go", "	if !a.stepUp {
+		return errStepUp
+	}", "", [C] + IT),
+    ("S5 SQL chain check always ok", M, "      ok := false; bad_seq := r.seq; RETURN;", "      NULL;", [C] + E2E),
+    ("S6 startup check ignores role memberships", S, "\"role membership\": member,", "\"role membership\": false,", [C] + E2E),
+    ("S7 startup check allows extra EXECUTE", S, "			bad = append(bad, \"EXECUTE on \"+h)", "			_ = h", [C] + E2E),
+    ("S8 step-up challenge not in the DPoP scheme", "services/control/internal/pool/service.go", "		c = \"DPoP\" + strings.TrimPrefix(c, \"Bearer\")", "		_ = c", [C] + IT),
 ]
 only = os.environ.get("ONLY", "")
 for name, f, old, new, args in MUT:
