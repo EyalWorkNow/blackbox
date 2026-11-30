@@ -153,3 +153,14 @@ ok cmd/bbkasdecide · ok cmd/control 326.8s · ok internal/db 540.1s · ok inter
 rc=0
 ```
 `make ent-demo` (`BB_ENT_NAME=bb-a1 BB_ENT_PORT_BASE=573 BB_ENT_WAIT_ITER=600`) did **not** pass again. Keycloak never came up (`curl: (35) … SSL_ERROR_SYSCALL in connection to localhost:57380` → `ent-demo: stack failed to start`; load average 25–33). That makes three Keycloak-side failures, and no demo step has run. It still needs a run on a quieter host.
+
+## Re-review (PR #33 at e7c9d0a) → round 2
+Findings 1, 2, 4, 5, 6 and 7 were confirmed fixed. `origin/main` (#28 registry) was merged first (18c81c9; registry add/add conflict resolved on main's text with the A1 entries re-applied).
+
+| Finding | Fix | Test | Mutation (applied, run, reverted) |
+|---|---|---|---|
+| 3: the redemption path abandoned on any error after appending, including a COMMIT whose reply was lost; the visibility check had an in-doubt race | The xid is captured before any append. `Lifecycle.SettleLost` uses `pg_xact_status(xid)`: committed → success; aborted → abandon; in progress → bounded wait (15 s); unknown → NOT abandoned. Used by `CreateMembership` and the redemption path | `TestVerifyActor/lost_commit…`: committed, aborted, in-flight commit (settles after waiting), unknown | R2a committed treated as aborted → `committed transaction must settle to success: … abandoned` FAIL. R2c no wait → `in-flight commit must settle to success after waiting: … still in progress after 0s` FAIL. R2d unknown → abandon → `unknown outcome must not abandon` FAIL |
+| LOW: no anchor in the actor check | `VerifyActorTx` snapshots before `TargetState` and verifies after, like `accessAllowed`. The Data Pool server requires `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only` (no anchor wiring in control yet; same rule as `control reconcile`) | `TestVerifyActor/anchor…` | R2b both anchor blocks skipped → `no anchor configured: want ErrAuthzPending/ErrAnchor, got <nil>` FAIL. (A weaker variant that only skipped the nil check survived, because the zero snapshot then fails `Verify`: still fail-closed) |
+| LOW: docs | Availability coupling (ledger down → every tenant request 503) and the known-kind allowlist (a new tenant/membership-targeted kind denies until added) in revocation-recovery §7.8, data-guarantees §3b, registry §4/§5/§6 | — | — |
+
+**Not covered by a mutation-killing test:** the redemption handler's call site of `SettleLost`. Simulating a COMMIT that succeeds with its reply lost, at the HTTP level, needs a network fault injector. The settling logic itself is covered.
