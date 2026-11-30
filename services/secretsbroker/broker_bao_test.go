@@ -43,7 +43,7 @@ type itEnv struct {
 	brokDSN  string // DSN without credentials, as the broker reaches PG
 	netAddr  string
 	hc       *http.Client
-	issuer   *JWTIssuer
+	issuer   testIssuer
 	jwtAcc   string
 	prov     Provision
 	rootPW   map[string]string // initial OpenBao DB root passwords per tenant
@@ -126,7 +126,7 @@ func eventually(d time.Duration, f func() bool) bool {
 // test: it models a broker memory disclosure or a stolen token.
 func (e *itEnv) leak(role string, w Workload) (tok, acc string) {
 	e.t.Helper()
-	jwt, err := e.issuer.Token(context.Background(), w)
+	jwt, err := e.mint(w)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -136,6 +136,16 @@ func (e *itEnv) leak(role string, w Workload) (tok, acc string) {
 	}
 	e.secrets = append(e.secrets, tok, jwt)
 	return tok, acc
+}
+
+// mint signs a JWT for w as the test issuer does (agent-op bound to a made-up
+// capability id for w's own scope; see testIssuer).
+func (e *itEnv) mint(w Workload) (string, error) {
+	r := Request{Op: OpDBQuery, Query: "leak"}
+	if w.KV != "" {
+		r = Request{Op: OpHTTPCall, Target: "leak"}
+	}
+	return e.issuer.Token(context.Background(), w, Grant{Op: r.Op, Resource: Resource(w, r)})
 }
 
 type dbCreds struct {
@@ -178,7 +188,7 @@ func newEnv(t *testing.T) *itEnv {
 	}
 	t.Logf("OpenBao %s", health.Version)
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	e.issuer = &JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}
+	e.issuer = testIssuer{&JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}}
 	return e
 }
 
@@ -332,7 +342,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		return resp.StatusCode, res, er.Error
 	}
 	do := func(agent string, r Request) (int, Result, string) {
-		return doCap(agent, r, authz.Grant(r.Op, Resource(cfg.Agents[agent].Tenant, agent, r)))
+		return doCap(agent, r, authz.Grant(r.Op, resOf(cfg.Agents[agent].Tenant, agent, r)))
 	}
 	whoami := Request{Op: OpDBQuery, Target: "reporting", Query: "whoami"}
 
@@ -454,7 +464,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 
 	t.Run("capability_is_required_and_bound", func(t *testing.T) {
 		q := Request{Op: OpDBQuery, Target: "reporting", Query: "count_orders"}
-		resA := Resource("tenant-a", "agent-1", q)
+		resA := resOf("tenant-a", "agent-1", q)
 		reused := authz.Grant(OpDBQuery, resA)
 		if c, _, _ := doCap("agent-1", q, reused); c != 200 {
 			t.Fatalf("positive control: %d", c)
@@ -467,12 +477,12 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			"no capability":                    {"agent-1", q, nil},
 			"reused single-use capability":     {"agent-1", q, reused},
 			"capability for another query":     {"agent-1", whoami, authz.Grant(OpDBQuery, resA)},
-			"capability for other arguments":   {"agent-1", Request{Op: OpDBQuery, Target: "reporting", Query: "orders_over", Args: []string{"0"}}, authz.Grant(OpDBQuery, Resource("tenant-a", "agent-1", Request{Target: "reporting", Query: "orders_over", Args: []string{"15"}}))},
-			"other tenant's resource":          {"agent-1", q, authz.Grant(OpDBQuery, Resource("tenant-b", "agent-1", q))},
+			"capability for other arguments":   {"agent-1", Request{Op: OpDBQuery, Target: "reporting", Query: "orders_over", Args: []string{"0"}}, authz.Grant(OpDBQuery, resOf("tenant-a", "agent-1", Request{Target: "reporting", Query: "orders_over", Args: []string{"15"}}))},
+			"other tenant's resource":          {"agent-1", q, authz.Grant(OpDBQuery, resOf("tenant-b", "agent-1", q))},
 			"agent-1's capability on agent-2":  {"agent-2", q, authz.Grant(OpDBQuery, resA)},
 			"raw secret read (no such op)":     {"agent-1", Request{Op: "kv.read", Target: "billing-token"}, authz.Grant("kv.read", "tenant-a/agent-1/billing-token/#")},
 			"credential hand-out (no such op)": {"agent-1", Request{Op: "database.creds", Target: "reporting"}, authz.Grant("database.creds", "x")},
-			"unassigned http target":           {"agent-2", Request{Op: OpHTTPCall, Target: "billing"}, authz.Grant(OpHTTPCall, Resource("tenant-a", "agent-2", Request{Target: "billing"}))},
+			"unassigned http target":           {"agent-2", Request{Op: OpHTTPCall, Target: "billing"}, authz.Grant(OpHTTPCall, resOf("tenant-a", "agent-2", Request{Target: "billing"}))},
 		} {
 			if c, _, msg := doCap(tc.agent, tc.r, tc.cap); c != 403 {
 				t.Errorf("%s: %d %q, want 403", name, c, msg)
@@ -480,37 +490,12 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 	})
 
-	// VAULT F1 regression. The attacker controls the broker process: it holds
-	// the broker's Config (the IdentitySource it is wired to, the OpenBao
-	// address) but no capability for agent-2 and none for the KV scope. It must
-	// not obtain an OpenBao token for either.
-	t.Run("f1_compromised_broker_cannot_mint_identity_without_capability", func(t *testing.T) {
-		ctx := context.Background()
-		for name, w := range map[string]Workload{
-			"another agent (agent-2), no capability": {Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-2", DB: "reporting"},
-			"uncovered scope (agent-1 kv)":           {Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", KV: "billing-token"},
-			"another tenant (agent-9)":               {Role: RoleAgentOp, Tenant: "tenant-b", Agent: "agent-9", DB: "reporting"},
-		} {
-			jwt, err := cfg.Identity.Token(ctx, w)
-			if err != nil {
-				t.Logf("%s: identity source refused: %v", name, err)
-				continue
-			}
-			tok, _, err := LoginJWT(ctx, e.hc, e.addr, RoleAgentOp, jwt)
-			if err != nil {
-				t.Logf("%s: OpenBao refused the login", name)
-				continue
-			}
-			e.secrets = append(e.secrets, tok, jwt)
-			path := "kv/data/" + w.Tenant + "/" + w.KV
-			if w.DB != "" {
-				path = "database/creds/" + w.Tenant + "." + w.Agent + "." + w.DB
-			}
-			code := e.call("GET", tok, path, nil, nil)
-			e.call("POST", tok, "auth/token/revoke-self", nil, nil)
-			t.Errorf("F1: compromised broker obtained an OpenBao token for %s without any capability: GET %s -> %d", name, path, code)
-		}
-	})
+	// The VAULT F1 regression (compromised broker asks the identity source for
+	// a workload it holds no capability for) runs against the real
+	// capability-verifying issuer in services/control/internal/brokerauth
+	// (TestF1CapabilityBoundIdentity); this package cannot import it. Here,
+	// forged_or_misused_identity_tokens_rejected shows the OpenBao side: an
+	// agent-op JWT without a capability binding is refused at login.
 
 	// From here the test plays an attacker who obtained the broker's vault
 	// token for one scope (broker memory disclosure).
@@ -607,27 +592,41 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 	t.Run("forged_or_misused_identity_tokens_rejected", func(t *testing.T) {
 		_, evil, _ := ed25519.GenerateKey(rand.Reader)
 		w := Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "reporting"}
-		good, _ := e.issuer.Token(context.Background(), w)
+		good, _ := e.mint(w)
 		e.secrets = append(e.secrets, good)
 		now := time.Now().Unix()
 		claims := func(mod func(map[string]any)) map[string]any {
 			c := map[string]any{"iss": "blackbox-supervisor", "sub": w.Subject(), "aud": "openbao", "iat": now, "nbf": now, "exp": now + 60,
-				"bb_role": RoleAgentOp, "tenant": "tenant-a", "agent": "agent-1", "db": "reporting"}
+				"bb_role": RoleAgentOp, "tenant": "tenant-a", "agent": "agent-1", "db": "reporting",
+				"bb_cap": newCapID(), "bb_op": OpDBQuery}
 			if mod != nil {
 				mod(c)
 			}
 			return c
 		}
 		sign := func(k ed25519.PrivateKey, c map[string]any) string { s, _ := SignJWT(k, c); return s }
+		// Positive control: the template itself logs in, so each case below is
+		// refused for its one change.
+		tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentOp, sign(e.issuer.Key, claims(nil)))
+		if err != nil {
+			t.Fatalf("positive control: %v", err)
+		}
+		e.secrets = append(e.secrets, tok)
+		e.call("POST", tok, "auth/token/revoke-self", nil, nil)
 		for name, tc := range map[string]struct{ role, jwt string }{
-			"attacker key":                 {RoleAgentOp, sign(evil, claims(nil))},
-			"attacker key as lease-admin":  {RoleLeaseAdmin, sign(evil, claims(func(c map[string]any) { c["bb_role"] = RoleLeaseAdmin }))},
-			"wrong audience":               {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["aud"] = "other" }))},
-			"wrong issuer":                 {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["iss"] = "evil" }))},
-			"expired":                      {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["exp"] = now - 30; c["iat"] = now - 90; c["nbf"] = now - 90 }))},
-			"not yet valid":                {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["nbf"] = now + 300; c["exp"] = now + 400 }))},
-			"agent-op token for lease-adm": {RoleLeaseAdmin, good},
-			"agent-op token for rotator":   {RoleRotator, good},
+			// VAULT F1, OpenBao side: an agent-op JWT must carry a capability binding.
+			"no capability binding (bb_cap absent)": {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { delete(c, "bb_cap") }))},
+			"bb_cap not capability-id shaped":       {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["bb_cap"] = "any" }))},
+			"no brokered operation (bb_op absent)":  {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { delete(c, "bb_op") }))},
+			"bb_op not a brokered operation":        {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["bb_op"] = "kv.read" }))},
+			"attacker key":                          {RoleAgentOp, sign(evil, claims(nil))},
+			"attacker key as lease-admin":           {RoleLeaseAdmin, sign(evil, claims(func(c map[string]any) { c["bb_role"] = RoleLeaseAdmin }))},
+			"wrong audience":                        {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["aud"] = "other" }))},
+			"wrong issuer":                          {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["iss"] = "evil" }))},
+			"expired":                               {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["exp"] = now - 30; c["iat"] = now - 90; c["nbf"] = now - 90 }))},
+			"not yet valid":                         {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["nbf"] = now + 300; c["exp"] = now + 400 }))},
+			"agent-op token for lease-adm":          {RoleLeaseAdmin, good},
+			"agent-op token for rotator":            {RoleRotator, good},
 			"alg none": {RoleAgentOp, func() string {
 				p := strings.Split(good, ".")
 				return "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0." + p[1] + "."
@@ -760,7 +759,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := whoami
-		r.Cap = authz.Grant(OpDBQuery, Resource("tenant-a", "agent-k", r))
+		r.Cap = authz.Grant(OpDBQuery, resOf("tenant-a", "agent-k", r))
 		if _, err := br2.Do(context.Background(), "agent-k", r); !errors.Is(err, ErrBackend) {
 			t.Errorf("stale replica after terminate: %v", err)
 		}
@@ -777,7 +776,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 		// A JWT for agent-z obtained afterwards (stale replica, leaked JWT):
 		// the pre-provisioned entity is disabled, so the token is useless.
-		jwt, _ := e.issuer.Token(context.Background(), Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-z", DB: "reporting"})
+		jwt, _ := e.mint(Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-z", DB: "reporting"})
 		e.secrets = append(e.secrets, jwt)
 		tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentOp, jwt)
 		if err != nil {

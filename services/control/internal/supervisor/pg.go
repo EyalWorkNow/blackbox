@@ -20,6 +20,10 @@ const (
 	RoleEnforcer   Role = "enforcer"   // consume, log_deny, read approver keys
 	RoleAdmin      Role = "admin"      // approver registry, lift a kill, revoke, kill
 	RoleAuditor    Role = "auditor"    // read the audit chain only
+	// RoleIdentity is the workload-identity issuer of the secrets broker
+	// (VAULT F1): a second enforcement point that may mint one identity per
+	// use the broker consumed. Bound to tenants like an enforcer.
+	RoleIdentity Role = "identity"
 )
 
 var roleFuncs = map[Role][]string{
@@ -27,6 +31,8 @@ var roleFuncs = map[Role][]string{
 		"sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
 	// Enforcers act only for tenants an admin bound them to (sup.bind_enforcer).
 	RoleEnforcer: {"sup.consume(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
+		"sup.approver_key(uuid, text)"},
+	RoleIdentity: {"sup.mint_identity(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
 		"sup.approver_key(uuid, text)"},
 	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
 		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
@@ -134,6 +140,28 @@ func (p PGEnforcer) Consume(ctx context.Context, c *Capability, tokenSHA []byte,
 		return deny("%s", res)
 	}
 	return nil
+}
+
+// PGIdentity is the workload-identity issuer's online check (Online): its
+// pool logs in as a RoleIdentity role bound to the tenant. Consume calls
+// sup.mint_identity, which requires a use the broker already consumed and
+// records that one identity was minted for it.
+type PGIdentity struct{ Pool *pgxpool.Pool }
+
+func (p PGIdentity) Consume(ctx context.Context, c *Capability, tokenSHA []byte, resource string) error {
+	var res string
+	if err := p.Pool.QueryRow(ctx, `SELECT sup.mint_identity($1,$2,$3,$4,$5,$6,$7)`,
+		c.ID, c.Tenant, c.Subject, string(c.Operation), nullable(c.ApprovalRef), tokenSHA, resource).Scan(&res); err != nil {
+		return deny("online check unavailable or refused: %v", err) // fail closed
+	}
+	if res != "ok" {
+		return deny("%s", res)
+	}
+	return nil
+}
+
+func (p PGIdentity) Deny(ctx context.Context, tenant, capID, subject, reason string) {
+	PGEnforcer(p).Deny(ctx, tenant, capID, subject, reason)
 }
 
 func (p PGEnforcer) Deny(ctx context.Context, tenant, capID, subject, reason string) {

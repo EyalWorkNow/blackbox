@@ -160,6 +160,23 @@ if err != nil { /* errors.Is(err, supervisor.ErrDenied) — refuse (audited unle
 - Audit check: `BLACKBOX_AUDIT_DSN=… bbauditverify [-tenant T -anchor seq:hash]` prints `OK tenant T: n entries, head seq:hash` per tenant. Keep the heads outside the database.
 - An enforcement point should also rate-limit callers itself. A holder of one valid token can still make one audited `deny` per replay attempt in its own tenant's chain.
 
+### 6.1 Secrets broker integration (VAULT F1, `services/control/internal/brokerauth`)
+The secrets broker is wired to the Supervisor in product code, not through a test double:
+
+```go
+tenants := brokerauth.Tenants{"tenant-a": {ID: tenantUUID, IssuerKey: tenantIssuerPub}} // broker tenant name -> Supervisor tenant
+// In the broker (enforcer role bound to the tenant):
+authz := &brokerauth.Authorizer{Tenants: tenants, Online: supervisor.PGEnforcer{Pool: enforcerPool}, PolicyVersion: pv}
+// In the workload-identity issuer (separate process; identity role bound to the tenant; holds the JWT key):
+issuer := &brokerauth.Issuer{Tenants: tenants, Online: supervisor.PGIdentity{Pool: identityPool}, PolicyVersion: pv,
+    Signer: &secretsbroker.JWTIssuer{Key: jwtKey, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: time.Minute}, LeaseAdmin: true}
+broker, _ := secretsbroker.New(secretsbroker.Config{Authz: authz, Identity: issuer /* reached over the issuer's channel */, ...})
+```
+- Capability: operation `secret.use`; subject = the broker agent id; scope = an exact `secretsbroker.Resource` or a prefix ending in `/` (e.g. `tenant-a/agent-1/db/reporting/`).
+- `RoleIdentity` (new, migration `0201_supervisor_identity.sql`): EXECUTE on `sup.mint_identity`, `sup.log_deny`, `sup.approver_key` only. Bind it per tenant with `PGAdmin.BindEnforcer`. It cannot call `sup.consume`; the enforcer role cannot call `sup.mint_identity` (tested).
+- `sup.mint_identity` repeats every online check of `sup.consume` (registration, token hash, tenant, subject, operation, approval ref, kill, revocation, revoke-all, database-clock expiry) and additionally requires `0 < uses` and `identities < uses`; it increments `identities` (CHECK `identities BETWEEN 0 AND uses`) and appends an `identity` audit event, or a `deny` event with `"at": "identity"`.
+- Guarantee: at most `uses` workload JWTs per capability, each for the capability's own vault scope, none after a revocation or kill that committed before the mint. A vault token minted before a revocation is not revoked by it (see `vault.md` §3 F1 residuals).
+
 ## 7. Open items and decisions for a human
 1. **Crypto approval (§18):**
    - Ed25519 for issuer and approver keys.

@@ -52,14 +52,25 @@ func TenantDBSQL(schema, rootPassword string) (string, error) {
 
 // JWTRole is the auth/jwt role definition for policy/bb_role name.
 func JWTRole(name string) map[string]any {
-	return map[string]any{
+	r := map[string]any{
 		"role_type": "jwt", "user_claim": "sub", "bound_audiences": []string{"openbao"},
-		"bound_claims":   map[string]string{"bb_role": name},
+		"bound_claims":   map[string]any{"bb_role": name},
 		"claim_mappings": map[string]string{"tenant": "tenant", "agent": "agent", "db": "db", "kv": "kv"},
 		"token_policies": []string{name}, "token_no_default_policy": true,
 		"token_ttl": "60s", "token_max_ttl": "120s", "token_type": "service",
 		"clock_skew_leeway": 1, "expiration_leeway": 1, "not_before_leeway": 1,
 	}
+	if name == RoleAgentOp {
+		// VAULT F1: an agent-op JWT must carry the capability binding. OpenBao
+		// refuses a login without a UUID-shaped bb_cap and a brokered bb_op, and
+		// copies both into the token metadata (audit: vault token -> capability).
+		// The scope itself comes from tenant/agent/db|kv, which the issuer
+		// derived from the verified capability resource.
+		r["bound_claims_type"] = "glob"
+		r["bound_claims"] = map[string]any{"bb_role": name, "bb_cap": "*-*-*-*-*", "bb_op": []string{OpDBQuery, OpHTTPCall}}
+		r["claim_mappings"] = map[string]string{"tenant": "tenant", "agent": "agent", "db": "db", "kv": "kv", "bb_cap": "cap", "bb_op": "op"}
+	}
+	return r
 }
 
 // DBRole is the database engine role for one agent's access to one tenant DB.

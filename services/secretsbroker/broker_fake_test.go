@@ -71,7 +71,7 @@ func fakeBroker(t *testing.T, f *fakeBao, upstreamURL string) (*Broker, *grantAu
 	g := newGrants()
 	b, err := New(Config{
 		BaoAddr: f.srv.URL, JWTMountAccessor: "acc-jwt", AllowInsecureTransport: true, Authz: g,
-		Identity: &JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute},
+		Identity: testIssuer{&JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute}},
 		Agents: map[string]Agent{"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true},
 			HTTP: map[string]bool{"billing": true, "slow": true}}},
 		DBs: map[string]DBTarget{"tenant-a/reporting": {DSN: "postgres://127.0.0.1:1/x", Queries: map[string]string{"q": "SELECT 1"}}},
@@ -87,7 +87,7 @@ func fakeBroker(t *testing.T, f *fakeBao, upstreamURL string) (*Broker, *grantAu
 }
 
 func grantFor(g *grantAuthorizer, r Request) Request {
-	r.Cap = g.Grant(r.Op, Resource("tenant-a", "agent-1", r))
+	r.Cap = g.Grant(r.Op, resOf("tenant-a", "agent-1", r))
 	return r
 }
 
@@ -234,7 +234,7 @@ func TestBrokerValidatesNamesBeforeVault(t *testing.T) {
 	b.cfg.Agents["agent-x"] = Agent{Tenant: "tenant-a/../tenant-b", DBs: map[string]bool{"reporting": true}}
 	b.cfg.DBs["tenant-a/../tenant-b/reporting"] = DBTarget{Queries: map[string]string{"q": "SELECT 1"}}
 	r := Request{Op: OpDBQuery, Target: "reporting", Query: "q"}
-	r.Cap = g.Grant(OpDBQuery, Resource("tenant-a/../tenant-b", "agent-x", r))
+	r.Cap = g.Grant(OpDBQuery, resOf("tenant-a/../tenant-b", "agent-x", r))
 	if _, err := b.Do(context.Background(), "agent-x", r); !errors.Is(err, ErrBackend) {
 		t.Fatalf("Do: %v", err)
 	}

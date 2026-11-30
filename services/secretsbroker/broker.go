@@ -5,11 +5,12 @@
 //
 // Per operation the broker:
 //  1. checks the caller (from the channel) against its registry,
-//  2. asks the Authorizer to verify the agent's capability for exactly this
-//     operation and resource,
-//  3. obtains a workload JWT for one (tenant, agent, scope) from the
-//     IdentitySource and exchanges it for a vault token whose templated ACL
-//     reaches only that scope,
+//  2. asks the Authorizer (the Supervisor Verifier) to verify and consume the
+//     agent's capability for exactly this operation and resource,
+//  3. presents the same capability to the IdentitySource, which verifies it
+//     again, derives the workload from the capability's resource and signs a
+//     JWT bound to that capability; the broker exchanges it for a vault token
+//     whose templated ACL reaches only that scope,
 //  4. uses the secret (dynamic PostgreSQL credentials or an injected bearer),
 //  5. revokes the vault token, which revokes the dynamic credential lease.
 //
@@ -26,6 +27,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -33,12 +35,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Authorizer is the capability hook. The Security Supervisor
-// (branch supervisor/core) exposes Verify(capability, operation, resource);
-// it is wired here later. nil error means the capability authorizes exactly
-// this operation on exactly this resource.
+// Authorizer is the broker's capability check, run before any identity is
+// requested. nil error means g.Cap authorizes exactly g.Op on g.Resource and
+// that use was consumed. The production implementation is the Security
+// Supervisor's Verifier (services/control/internal/brokerauth.Authorizer).
+// It is not the only check: the IdentitySource verifies the same capability
+// again before it signs (VAULT F1).
 type Authorizer interface {
-	Verify(capability []byte, operation, resource string) error
+	Verify(ctx context.Context, g Grant) error
 }
 
 // Operations the broker performs. There is deliberately no operation that
@@ -117,15 +121,57 @@ var (
 	ErrBackend      = errors.New("backend refused")
 )
 
-// Resource is the canonical resource string passed to the Authorizer. It
-// binds tenant and agent (from the registry and the channel), target, query
-// and a hash of the exact arguments.
-func Resource(tenant, agent string, r Request) string {
+// Resource is the canonical resource string a capability must authorize:
+//
+//	<tenant>/<agent>/db/<db alias>/<query>#<args hash>   (db.query)
+//	<tenant>/<agent>/kv/<kv secret>/<http target>#<args hash>   (http.call)
+//
+// The first four segments are exactly the vault scope of w (the OpenBao path
+// the workload JWT will reach), so the issuer derives the workload from the
+// capability, not from the broker (ParseResource). The hash is length-framed
+// over the exact arguments.
+func Resource(w Workload, r Request) string {
 	h := sha256.New()
 	for _, a := range r.Args {
 		fmt.Fprintf(h, "%d:%s\x00", len(a), a)
 	}
-	return fmt.Sprintf("%s/%s/%s/%s#%s", tenant, agent, r.Target, r.Query, hex.EncodeToString(h.Sum(nil)))
+	kind, name, detail := "db", w.DB, r.Query
+	if w.KV != "" {
+		kind, name, detail = "kv", w.KV, r.Target
+	}
+	return fmt.Sprintf("%s/%s/%s/%s/%s#%s", w.Tenant, w.Agent, kind, name, detail, hex.EncodeToString(h.Sum(nil)))
+}
+
+var (
+	detailRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	hashRE   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// ErrResource is returned for a resource string that is not canonical.
+	ErrResource = errors.New("resource is not a canonical broker resource")
+)
+
+// ParseResource is the strict inverse of Resource: it returns the agent-op
+// workload whose vault scope the resource names and the brokered operation.
+// Anything not produced by Resource for a valid workload is refused.
+func ParseResource(s string) (Workload, string, error) {
+	path, hash, ok := strings.Cut(s, "#")
+	seg := strings.Split(path, "/")
+	if !ok || !hashRE.MatchString(hash) || len(seg) != 5 || !detailRE.MatchString(seg[4]) {
+		return Workload{}, "", ErrResource
+	}
+	w := Workload{Role: RoleAgentOp, Tenant: seg[0], Agent: seg[1]}
+	op := OpDBQuery
+	switch seg[2] {
+	case "db":
+		w.DB = seg[3]
+	case "kv":
+		w.KV, op = seg[3], OpHTTPCall
+	default:
+		return Workload{}, "", ErrResource
+	}
+	if w.Validate() != nil {
+		return Workload{}, "", ErrResource
+	}
+	return w, op, nil
 }
 
 // Broker is safe for concurrent use.
@@ -155,6 +201,11 @@ func New(cfg Config) (*Broker, error) {
 	for _, d := range cfg.DBs {
 		if checkDSN(d.DSN, cfg.AllowInsecureTransport) != nil {
 			return nil, ErrConfig
+		}
+		for q := range d.Queries {
+			if !detailRE.MatchString(q) { // a query name is a resource segment
+				return nil, ErrConfig
+			}
 		}
 	}
 	if cfg.Identity == nil || cfg.Authz == nil || cfg.JWTMountAccessor == "" {
@@ -250,12 +301,13 @@ func (b *Broker) Do(ctx context.Context, channelAgent string, r Request) (Result
 	default:
 		return deny(ErrUnknownOp)
 	}
-	resource := Resource(a.Tenant, channelAgent, r)
-	if b.cfg.Authz == nil || b.cfg.Authz.Verify(r.Cap, r.Op, resource) != nil {
+	resource := Resource(w, r)
+	g := Grant{Cap: r.Cap, Op: r.Op, Resource: resource}
+	if b.cfg.Authz == nil || b.cfg.Authz.Verify(ctx, g) != nil {
 		return deny(ErrUnauthorized)
 	}
 	var res Result
-	err := b.withToken(ctx, channelAgent, w, func(tok string) error {
+	err := b.withToken(ctx, channelAgent, w, g, func(tok string) error {
 		var err error
 		if r.Op == OpDBQuery {
 			res, err = b.dbQuery(ctx, tok, w, b.cfg.DBs[a.Tenant+"/"+r.Target], r)
@@ -285,11 +337,11 @@ func sha(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToSt
 
 // withToken logs in with a single-scope workload identity, runs fn and then
 // revokes the token. Revoking the token revokes every lease it created.
-func (b *Broker) withToken(ctx context.Context, agent string, w Workload, fn func(tok string) error) error {
+func (b *Broker) withToken(ctx context.Context, agent string, w Workload, g Grant, fn func(tok string) error) error {
 	if w.Validate() != nil {
 		return ErrBackend
 	}
-	jwt, err := b.cfg.Identity.Token(ctx, w)
+	jwt, err := b.cfg.Identity.Token(ctx, w, g)
 	if err != nil {
 		return ErrBackend
 	}
@@ -458,7 +510,7 @@ func (b *Broker) Terminate(ctx context.Context, agent string) error {
 			return ErrBadWorkload
 		}
 	}
-	jwt, err := b.cfg.Identity.Token(ctx, Workload{Role: RoleLeaseAdmin})
+	jwt, err := b.cfg.Identity.Token(ctx, Workload{Role: RoleLeaseAdmin}, Grant{})
 	if err != nil {
 		return err
 	}

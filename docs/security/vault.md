@@ -1,9 +1,11 @@
 # Secrets Broker on OpenBao: guarantees and limits (VAULT track)
 
 - Status: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local OpenBao 2.7.3 + PostgreSQL 18.7) for the scope in §2 only. AI-authored. Independent AI review rounds 1–3 have been answered (§6–§8); the round-3 fixes are not yet re-reviewed. **Not HUMAN_REVIEWED, not SECURITY_APPROVED.** Backend choice is still PROPOSED (ADR-0007).
+- **VAULT F1 (2026-11-30): status IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED, not AI_REVIEWED.** Every agent-op workload JWT is now bound to a Supervisor capability that the issuer verified and counted itself (§9, G15). Evidence: `docs/work/evidence/VAULT-F1.md`.
 - Product code (`services/secretsbroker/`):
   - `broker.go`: Broker, Authorizer hook, Terminate.
-  - `identity.go`: Workload, IdentitySource, reference JWT issuer.
+  - `identity.go`: Workload, Grant, IdentitySource, Binding, JWT signer (refuses unbound agent-op JWTs).
+  - `services/control/internal/brokerauth/`: the Supervisor binding (F1): `Authorizer` (Supervisor Verifier in the broker) and `Issuer` (capability-verifying workload-identity issuer). Migration `0201_supervisor_identity.sql` adds `sup.mint_identity`.
   - `provision.go`: shipped OpenBao and PostgreSQL provisioning.
   - `rotate.go`: Rotator.
   - `bao/*.hcl`, `bao/postgres-tenant.sql`: shipped policies and DB prerequisites, embedded.
@@ -19,7 +21,7 @@
 | Policies written in test code | Shipped `bao/*.hcl` policies plus `Provision.Run`. Entities and aliases are pre-created for every registry scope. |
 | One namespace per tenant, static policy per role | One ACL policy `agent-op`, **templated on entity-alias metadata** (`tenant`, `agent`, `db` or `kv`, all from signed claims). Per-tenant namespaces remain the second layer described in secrets-architecture.md §7, but this test does not exercise them. |
 | Transit sign | **db.query** (dynamic PostgreSQL credentials, allow-listed SQL) and **http.call** (KV bearer injected into a request to a fixed https destination). Only results are returned. |
-| Ed25519 capability checked inside the broker | `Authorizer` interface `Verify(capability, operation, resource) error`, the hook for the Supervisor (`supervisor/core`, not imported). |
+| Ed25519 capability checked inside the broker | `Authorizer.Verify(ctx, Grant)`, implemented by `brokerauth.Authorizer` = the Supervisor `Verifier` with `PGEnforcer` (online consume). The `IdentitySource` verifies the same capability again (F1, §9). |
 | Revocation: kill flag + secret-id destroy + accessor revoke | Per-operation `revoke-self` (this revokes the lease). `Terminate` = kill flag + revoke-accessor + `revoke-prefix` + disable the pre-created entity of every registry scope, run as `lease-admin`. |
 | — | `Rotator`: `RotateDBRoot`, `RotateSecret`, run as the `rotator` identity. |
 
@@ -46,6 +48,7 @@
 | G11 | Rotation retires old credentials. After `Rotator.RotateDBRoot` the old root password fails (28P01) and is never returned on config read. After `Rotator.RotateSecret`, the broker uses the new bearer and the old one is rejected upstream. | `rotate.go` | `rotation_old_credentials_stop_working` |
 | G12 | No secret value reaches broker logs or agent responses, including when an upstream reflects the bearer and when the bearer straddles the 64 KiB response limit. | allow-listed log fields; scrub **before** truncation | `http_call_injects_bearer_and_never_returns_it`, `no_secret_in_broker_logs_or_responses`, unit `TestScrubBeforeTruncation` |
 | G13 | Transport hygiene. `New`, `Provision.Run` and `Rotator` each refuse `http://` OpenBao URLs, and `New` also refuses `http://` upstream URLs, unless `AllowInsecureTransport` is set (dev/test). DB DSNs (broker) and DB connection URLs (`Provision`) must contain `sslmode=verify-full` exactly once and no `ssl=` key. pgx keeps the *last* repeated value and maps `ssl=true` to `require`. In addition, `pgconn.ParseConfig` must yield a TLS config with verification on, a `ServerName`, and no plaintext fallback. These two layers are independent. Both rules are relaxed only when the same flag is set. The broker's OpenBao and upstream clients, and the clients used by `Provision` and `Rotator`, never follow redirects; caller-supplied clients are wrapped. This matters because Go would resend `X-Vault-Token` to the redirect target. `LoginJWT`/`Call` use whatever client they are given. The upstream transport ignores environment proxies. Invalid registry names are refused in `New`, `withToken`, `Terminate` and `Provision`. | `New`, `noRedirects`, `checkURL`, `checkDSN`, `Validate` | unit `TestNewRejectsUnsafeConfig`, `TestOpenBaoRedirectNotFollowed`, `TestUpstreamClientHardening`, `TestProvisionAndRotatorTransport`, `TestBrokerValidatesNamesBeforeVault` |
+| G15 | **(F1)** An agent-op JWT is signed only by an issuer that itself verified a Supervisor capability for exactly the brokered operation and resource, and only for the workload that resource names. The resource *is* the vault scope (`<tenant>/<agent>/db/<alias>/<query>#h` or `<tenant>/<agent>/kv/<secret>/<target>#h`), so a JWT minted for capability C carries claims for C's scope only, and OpenBao's templated ACL confines it there, even when the JWT is replayed directly to OpenBao. The issuer mints at most one JWT per use the broker consumed (`sup.mint_identity`, atomic, `identities ≤ uses ≤ max_uses`), re-checks revocation, kill and expiry on the database clock at mint time, and caps the JWT `exp` at the capability's expiry. OpenBao refuses agent-op JWTs without a UUID-shaped `bb_cap` and a brokered `bb_op`. | `brokerauth.Issuer`, `sup.mint_identity`, `JWTIssuer.Sign`, `JWTRole(agent-op)` bound claims | `brokerauth` `TestOpenBaoF1CapabilityBoundIdentity` (8 subtests); unit `TestJWTIssuerBinding`, `TestParseResourceStrict`, `brokerauth` unit tests; `forged_or_misused_identity_tokens_rejected` (4 binding cases) |
 | G14 | `Provision.Run` is idempotent, and it **never trusts pre-existing state**. It refuses (returns an error) instead of repairing in all of these cases: | `provision.go` | `provision_refuses_tampered_preexisting_state` (11 tamper cases, each refused, then reverted and re-provisioned); provision runs twice with a shared-secret registry; `terminate_refuses_entity_without_the_scope_alias` |
 | | - A JWT role or DB role differs, in any field, from a reference role written from the same definition at a scratch name. This catches leftovers of partial updates such as `token_period`, `groups_claim` and `renew_statements`. | | |
 | | - A DB connection's plugin, `connection_url`, username, `allowed_roles` or root-rotation statements differ. The connection is never overwritten, so a rotated root password is kept. | | |
@@ -61,8 +64,13 @@
 - **In-flight side effects:** an operation already past the vault step when `Terminate` runs may still reach its target. The query runs, or the upstream call is made. Only its result is withheld. The window is bounded by the operation timeout (10 s).
 - **Exact-value redaction only:** encoded reflections of the bearer (base64, URL-encoding) are not scrubbed.
 - **Termination is permanent per agent id and depends on provisioning.** Only scopes provisioned by `Provision` have a pre-created entity. `Terminate` fails loudly when an entity is missing; it does not skip it. The kill flag is in memory per replica, and the durable kill is the disabled entity. Re-enabling needs the provisioning token. A restarted agent gets a new id.
-- **The issuer is trusted (F1).** Whoever can obtain JWTs from the `IdentitySource` can act as any workload it will sign. Binding each JWT to a verified capability is not implemented.
-- **JWT replay within its 60 s lifetime** is not prevented (no `jti` enforcement in OpenBao's JWT auth).
+- **F1 residuals.** The issuer is still trusted: it holds the JWT signing key and its own database role. Whoever controls the *issuer* can sign any workload. What F1 removed is the broker's power to choose the workload.
+  - The broker sees every capability an agent hands it. A compromised broker can spend such a capability itself (once, for that capability's scope) instead of performing the agent's operation.
+  - Scope granularity at OpenBao is the vault scope (one DB role, one KV secret), not the query. A JWT minted for `db.query count_orders` yields DB credentials that can run *any* read-only SQL the tenant reader role allows; query and argument binding is enforced by the broker only.
+  - **JWT replay within its lifetime** (≤ 60 s and ≤ the capability's expiry) is not prevented by OpenBao (no `jti` enforcement in its JWT auth; observed: two logins with one JWT both succeed). Each replayed login reaches only the same capability's scope.
+  - A capability revoked or killed **after** the JWT was minted does not revoke the vault token: the token lives until the operation's `revoke-self` or its 60 s TTL. The window is bounded by the operation timeout (10 s) plus the token TTL; `Terminate` (kill flag + accessor revoke) is the in-flight stop.
+  - The `lease-admin` identity used by `Terminate` is signed without a capability (`Issuer.LeaseAdmin`), so a compromised broker can still obtain it: denial of service only (§4). Rotator identities are never signed by `brokerauth.Issuer`.
+  - Device binding is passed through from a capability constraint `device` when present; the broker capabilities issued today carry none.
 - **Operator identities are global, not per tenant.**
   - `lease-admin` may revoke any `database/creds/*` lease (denial of service across tenants).
   - `rotator` may rotate any tenant's DB root and overwrite any tenant's *registry* KV secret. That is an integrity and denial-of-service risk, not a disclosure.
@@ -76,11 +84,13 @@
 - **Provision does not repair tampering.** It fails, and an operator must remove the tampered object.
   - Exceptions: ACL policies and the JWT auth config are rewritten in full on every run. The config read-back is a sanity check with no killing test, because the full rewrite already removes a tamper of the checked fields.
 - **Provision's scope:** it checks only what it manages, plus auth mounts, ACL policies, JWT roles and DB roles. It does not inspect other secret mounts, identity groups that are not attached to a scope entity, or audit devices.
-- **Capability single-use is per process** (test `Authorizer` in memory; O7).
+- **Capability use counts** are now in PostgreSQL (`sup.consume` for the broker, `sup.mint_identity` for the issuer), shared by replicas. The `grantAuthorizer` in `secretsbroker` tests remains an in-memory test double.
 - **Not covered:** TLS in the test (`AllowInsecureTransport` on loopback, `sslmode=disable`), per-tenant namespaces combined with JWT templating, HA, audit-device content (O3), ledger wiring of revocation and rotation (O4), restore resurrection (V12), and performance.
 
 ## 4. What a compromised broker can do
-- **Can:** for as long as the compromise lasts, obtain JWTs the issuer will sign for it. With them it can read every secret and mint DB credentials for every agent registered to that broker, across the tenants it serves. Per-tenant broker deployments and F1 are what narrow this.
+- **Can (after F1):** spend each capability an agent hands it, once, for that capability's vault scope (it may run other read-only SQL with those DB credentials, or call the target with the KV bearer). It can also replay that one JWT to OpenBao within its lifetime.
+- **Cannot (after F1, tested):** obtain a JWT for an agent, scope or tenant for which it holds no valid, unconsumed-at-the-issuer capability; substitute one agent's capability for another agent's workload; widen a capability's scope; mint more JWTs than uses it consumed; use a revoked, killed, expired or stale-policy capability; use a capability of another tenant.
+- **Before F1 (historical):** it could obtain JWTs for every agent registered to it, across the tenants it served (regression test `f1_compromised_broker_cannot_mint_identity_without_capability`, failing on main at 42c0448).
 - **Can:** use `lease-admin` to revoke leases and disable identities. This is denial of service, not disclosure.
 - **Cannot:** change policies, JWT config or roles; mint tokens; read DB root passwords; re-enable or create entities; attach policies to entities; or escape the PostgreSQL reader role.
 - **Cannot:** keep access after the issuer stops signing for it. Tokens and leases last at most 120 s.
@@ -124,3 +134,21 @@ While fixing #1, the new probes found two more problems:
 | N5 Low | `checkDSN` read the first `sslmode` but pgx uses the last; `ssl=true` maps to require | single `sslmode=verify-full`, no `ssl=`; `pgconn.ParseConfig` must give verified TLS and no plaintext fallback; same check for Provision connection URLs | unit DSN cases; T1a/T1b each layer removed alone → still caught by the other (defence in depth); T1c both → fails |
 | N6 Low/Med | Provision trusted pre-existing config | reference-role field comparison; DB connection read-back; entity policies/groups/disabled; unexpected auth mounts, policies, JWT roles and DB roles fail | `provision_refuses_tampered_preexisting_state`; T2–T7 |
 | Doc | G14 wording | G14 rewritten (above) | — |
+
+## 9. VAULT F1: capability-bound workload identity (2026-11-30)
+Finding (VAULT evidence, open findings): the `IdentitySource` signed a JWT for any valid workload the broker asked for, so a compromised broker could act as every agent it served.
+
+**Design.** Two enforcement points verify the same Supervisor capability (operation `secret.use`), each with its own database role:
+
+| Step | Component (role) | What it checks |
+|---|---|---|
+| 1 | Broker `Do` | channel agent in registry, op, target, registered query, then `Resource(w, r)` |
+| 2 | `brokerauth.Authorizer` in the broker (`RoleEnforcer`) | Supervisor `Verifier`: tenant issuer key, subject = agent in the resource, operation, policy version, expiry, scope, op digest; then `sup.consume` (atomic use) |
+| 3 | `brokerauth.Issuer` (`RoleIdentity`, holds the JWT key; not in the broker) | `ParseResource` (strict inverse) must name exactly the workload the broker asked for, checked before any online step; Supervisor `Verifier` again; `sup.mint_identity`: all online checks of consume + "a consumed use without an identity yet" |
+| 4 | `JWTIssuer.Sign` | claims from the verified capability: `jti` = `<cap id>.<random>`, `bb_cap`, `bb_tenant_id`, `bb_op`, `bb_resource`, `bb_device` (if constrained), `tenant`/`agent`/`db`/`kv` from the resource, `iss`, `aud`, `exp` = min(now + 60 s, capability expiry) |
+| 5 | OpenBao `agent-op` role | `bound_claims` (glob): `bb_role`, UUID-shaped `bb_cap`, `bb_op` ∈ {db.query, http.call}; `claim_mappings` put `tenant/agent/db/kv` into the templated ACL and `cap`/`op` into token metadata |
+
+**Why two counters.** `sup.consume` (broker) and `sup.mint_identity` (issuer) are separate so neither component alone can produce a vault token: the issuer refuses a capability that no enforcement point consumed ("not consumed"), and it refuses a second identity for one use ("already minted ... (replay)"). Both run under the same per-(tenant, subject) advisory locks as revocation and kill.
+
+**Not changed:** the templated `agent-op` ACL, DB roles, `Terminate`, `Rotator`, `Provision` (except the agent-op JWT role definition above).
+
