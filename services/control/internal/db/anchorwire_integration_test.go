@@ -66,7 +66,7 @@ func TestAnchorWiring(t *testing.T) {
 		"BLACKBOX_ANCHOR_SIGNER":                "dev-ed25519", "BLACKBOX_ANCHOR_SIGNER_KEY_REF": hex.EncodeToString(seed),
 		"BLACKBOX_ANCHOR_MAX_AGE": maxAge.String(), "BLACKBOX_ANCHOR_REFRESH": "100ms", "BLACKBOX_ANCHOR_TIMEOUT": "3s",
 		"BLACKBOX_ANCHOR_COLD_START_TIMEOUT": "20s", "BLACKBOX_ANCHOR_INTERVAL": "1s", "BLACKBOX_ANCHOR_WATCH": "50ms",
-		"BLACKBOX_ANCHOR_RETAIN": "1h",
+		"BLACKBOX_ANCHOR_RETAIN": "1h", "BLACKBOX_ANCHOR_WRITE_TIMEOUT": "5s",
 	}
 	load := func(kv ...string) anchorwire.Config {
 		t := t
