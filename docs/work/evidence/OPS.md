@@ -52,10 +52,15 @@ ops_integration_test.go:51: readyz 503 {"status":"not_ready","checks":{"authz_re
 ops_integration_test.go:58: readyz 503 {"status":"not_ready","checks":{"authz_ready":"fail","database":"ok","ledger":"ok","rollback_anchor":"disabled-dev-only"}}  # stale authz state
 ops_integration_test.go:62: readyz 200 {"status":"ready",...}                                                                                              # after reconcile
 ops_integration_test.go:77: readyz 503 {"status":"not_ready","checks":{"authz_ready":"ok","database":"ok","ledger":"fail",...}}                             # ledger unreachable
+# re-run after adding the AnchorStatus hook (stub anchor):
+ops_integration_test.go:56: readyz 200 {"status":"ready","checks":{"authz_ready":"ok","database":"ok","ledger":"ok","rollback_anchor":"ok"}}        # prod + healthy anchor
+ops_integration_test.go:59: readyz 503 {"status":"not_ready","checks":{"authz_ready":"ok","database":"ok","ledger":"ok","rollback_anchor":"fail"}}  # dev + failing anchor
+--- PASS: TestReadyzReflectsDependencies (27.01s)
+--- PASS: TestMigrateOrderingGuards (24.89s)
 --- PASS: TestReadyzReflectsDependencies (99.76s)
 --- PASS: TestMigrateRefusesPrivilegedOwner (4.70s)
 migrate_guards_integration_test.go:36: newer schema: migrate: database schema is newer than this binary: migrations/9999_from_a_newer_release.sql is applied but not embedded in this binary
-__ORDER__
+migrate_guards_integration_test.go:50: out of order: migration migrations/0005_purge_scheduler.sql is pending but sorts before the applied migrations/0008_lookup_subject.sql of the same block (out of order): refusing   # re-run after the per-block change
 --- PASS: TestMigrateOrderingGuards (92.43s)
 ops_restore_drill_integration_test.go:72: backup.sh:
     started_utc=2026-11-30T09:40:28Z
@@ -85,7 +90,69 @@ is refused with `checksum mismatch` before anything is created; the backup direc
 
 __DEMO__
 
-__CLEAN__
+### Clean environment (`infra/ops/clean-env-test.sh`, commit f978c2a)
+Fresh `debian:bookworm@sha256:1d04200c…` container, committed tree via `git archive`, only the prerequisites in
+docs/ops/install.md, sibling PostgreSQL 18.7 + RustFS 1.0.6 on a private network, all `bb-e2-clean*` removed after.
+Run 1 failed on the network (`proxy.golang.org … TLS handshake timeout` under host load) → module download retry added;
+run 2 failed on my script (`make --version | head -1` → SIGPIPE under pipefail, rc=141) → fixed; run 3 (verbatim,
+apt/download noise removed):
+```
+== clean container debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 (Go 1.27.4 from go.dev, verified by SHA-256)
+== documented prerequisites (docs/ops/install.md)
+/tmp/go.tgz: OK
+go version go1.27.4 linux/arm64
+pg_dump (PostgreSQL) 18.7 (Debian 18.7-1.pgdg12+5)
+Python 3.11.2
+GNU Make 4.3
+== go mod download (retried: network only)
+== make build
+go build -trimpath -o bin/control ./services/control/cmd/control
+== make smoke (real binary: refuses bad config, serves /v1/healthz, graceful stop)
+go build -trimpath -o bin/control ./services/control/cmd/control
+bash scripts/smoke.sh bin/control
+{"time":"2026-11-30T10:52:34.210481719Z","level":"INFO","msg":"control listening","addr":"127.0.0.1:35109","env":"dev"}
+smoke OK
+== control config check (dev, data pool off)
+config OK: env=dev listen=127.0.0.1:8080 ops_listen="" datapool=disabled
+== control config check refuses an unsafe prod setting
+config error: BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only is accepted only with BLACKBOX_ENV=dev (the anchor is not wired into `control`; joint DB+ledger rollback is NOT detected)
+exit 2
+== unit tests (services/control, packages/contracts)
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/bbkasdecide	0.609s
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	1.536s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/apierr	2.177s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/auth	1.529s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint	1.957s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/config	1.013s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/db	0.610s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/kascap	1.135s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/pool	0.541s
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/supervisor	0.525s
+ok  	github.com/EyalWorkNow/blackbox/packages/contracts	0.584s
+== integration subset (real PostgreSQL 18.7 + RustFS 1.0.6)
+    migrate_guards_integration_test.go:39: newer schema: migrate: database schema is newer than this binary: migrations/9999_from_a_newer_release.sql is applied but not embedded in this binary
+    migrate_guards_integration_test.go:50: out of order: migration migrations/0005_purge_scheduler.sql is pending but sorts before the applied migrations/0008_lookup_subject.sql of the same block (out of order): refusing
+--- PASS: TestMigrateOrderingGuards (7.01s)
+    ops_restore_drill_integration_test.go:143: after pg_restore: decisions closed (fingerprint changed) until reconcile
+    ops_restore_drill_integration_test.go:156: reconciled after restore: seq 2 -> 8, applied 4, conflicts []
+    ops_restore_drill_integration_test.go:170: no resurrection: revoked grant DENY, purged asset lifecycle=purged with 0 stored versions, control ALLOW
+    ops_restore_drill_integration_test.go:182: ledger restored from the backup (older than the DB): reconcile refused (ledger: entry missing (pruned, rolled back, or wrong ledger): seq 8)
+--- PASS: TestOpsBackupRestoreDrill (46.00s)
+PASS
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/db	53.300s
+    ops_integration_test.go:48: readyz 200 {"status":"ready","checks":{"authz_ready":"ok","database":"ok","ledger":"ok","rollback_anchor":"disabled-dev-only"}}
+    ops_integration_test.go:52: readyz 503 {"status":"not_ready","checks":{"authz_ready":"ok","database":"ok","ledger":"ok","rollback_anchor":"fail"}}
+    ops_integration_test.go:56: readyz 200 {"status":"ready","checks":{"authz_ready":"ok","database":"ok","ledger":"ok","rollback_anchor":"ok"}}
+    ops_integration_test.go:59: readyz 503 {"status":"not_ready","checks":{"authz_ready":"ok","database":"ok","ledger":"ok","rollback_anchor":"fail"}}
+    ops_integration_test.go:66: readyz 503 {"status":"not_ready","checks":{"authz_ready":"fail","database":"ok","ledger":"ok","rollback_anchor":"disabled-dev-only"}}
+    ops_integration_test.go:70: readyz 200 {"status":"ready","checks":{"authz_ready":"ok","database":"ok","ledger":"ok","rollback_anchor":"disabled-dev-only"}}
+    ops_integration_test.go:85: readyz 503 {"status":"not_ready","checks":{"authz_ready":"ok","database":"ok","ledger":"fail","rollback_anchor":"disabled-dev-only"}}
+--- PASS: TestReadyzReflectsDependencies (8.86s)
+PASS
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	9.337s
+== CLEAN-ENV TEST PASSED
+rc=0
+```
 
 ### Supply chain (local)
 ```
@@ -122,13 +189,44 @@ EXPIRING short.pem (notAfter Dec  3 09:21:30 2026 GMT, within 7 days)
 UNREADABLE bad.pem
 rc=1
 ```
+CI `supply-chain` job on e6509b6 (linux/amd64): reproducible on CI too (`REPRODUCIBLE control 584b158b…`,
+`bbkasdecide 8042cfbb…`, `bbauditverify d05d3e19…`, `bbhelper d9b19954…`, `bbkasgw 81916d2c…`);
+`license check: 633 components, 0 denied, 4 need review` — the 4 are OpenTDF modules under `BSD-3-Clause-Clear`
+(explicitly no patent grant; ties to OPEN-008 / docs/legal/opentdf-patents.md; human legal decision).
+CI `supply-chain` job (first run on the PR): workflow audit, reproducible builds, all SBOMs (Go, npm, cargo),
+license check, bbhelper govulncheck and npm audit passed; **`cargo audit` of `crates/e2ee-proto` FAILED** — real
+finding OPS-S5:
+```
+error: 2 vulnerabilities found!
+Crate: crypto-bigint     Version: 0.5.5  ID: RUSTSEC-2026-0387  Multiple timing variability issues in operations intended to be constant-time  Solution: >=0.7.6
+Crate: curve25519-dalek  Version: 4.1.3  ID: RUSTSEC-2026-0620  Scalar Multiplication Arithmetic Bug in AVX-512 Backend               Solution: >=5.1.0
+```
+Not fixed here (E2EE track owns the crate; the dalek fix is 1 day old vs the 14-day rule). The job stays red and is
+not part of `ci-ok`.
 Not run locally: cargo SBOMs and `cargo audit` of `crates/e2ee-proto` (no Rust toolchain on this workstation);
 the `attest` job (runs only on a `desktop-v*` tag). They run in CI (`supply-chain` job) / at the first release.
 
 ## Mutation checks (each reverted; verified with a diff of the mutated copy)
 Unit mutations ran on a scratch copy of the tree (`go test ./services/control/cmd/control/ ./services/control/internal/config/`),
 integration mutations on a second copy with its own containers (`IT=bb-e2-mut`, ports 57570–57572).
-__MUT__
+| # | Mutation | Result |
+|---|---|---|
+| U1 | config check accepts `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only` in prod | KILLED: `TestConfigCheck/prod_anchor_opt-out_refused` (+ `TestReconcileRefusesAnchorOptOutOutsideDev` ran into the 10-min timeout, i.e. prod reconcile started) |
+| U2 | key-file mode check removed | KILLED: `TestConfigCheck/prod_world-readable_key_refused` |
+| U3 | owner/reader DSN TLS check removed | KILLED: `TestConfigCheck/prod_owner_DSN_plaintext_refused` |
+| U4 | a failing readiness check still reports ready | KILLED: `TestReadyz/one_failing`, `TestMetricsOnlyOnOpsListener` |
+| U5 | readiness returns the error text to the client | KILLED: `TestReadyz/one_failing` (leak check) |
+| U6 | `/metrics` also registered on the API listener | KILLED: `TestMetricsOnlyOnOpsListener` |
+| U7 | ops listen address not validated | KILLED: `TestOpsListenAddr` |
+| I1 | `ErrSchemaNewer` guard removed (`if false && !known[a]`) | KILLED: `older binary on a newer schema: <nil>` |
+| I2 | (first version) global out-of-order guard removed | KILLED: migration re-applied → `function "lookup_subject" already exists` |
+| I2b | per-block out-of-order guard removed | KILLED: `migration migrations/0005_purge_scheduler.sql: ERROR: relation "purge_scheduler" already exists` |
+| S1 | `restore.sh` checksum verification removed, tampered `main.dump` | KILLED: original prints `restore: MANIFEST checksum mismatch (main.dump)`; mutant proceeds to the server (`restore: cannot query the server` with a dead `BB_PG_EXEC`); the drill test asserts the mismatch message |
+| S2 | workflow audit on mutated workflow copies (checkout `@v7`, ci.yml without top-level `permissions`, `contents: write` on build-macos) | KILLED: 9 VIOLATION lines, exit 1 |
+| S3 | `license-check.py` on an SBOM with `AGPL-3.0-only` injected (and `GPL-2.0-only OR MIT` elsewhere) | KILLED: `DENY … AGPL-3.0-only`, `1 denied`, exit 1; the OR expression passes |
+| S4 | reproducible build without `-trimpath` | differs: `38c16b33…` vs `dfd65847…` (with `-trimpath`: identical) |
+Reproducing the unit mutations: `python3 mutate.py` style edits listed above; each edit was asserted to match exactly once
+before the run and reverted after it; the unmutated tree passes (`ok …/cmd/control`, `ok …/internal/config`).
 
 ## Files changed outside docs
 - `services/control/cmd/control/{ops.go,configcheck.go,main.go,datapool.go}`, `internal/config/config.go`, `internal/db/db.go`
@@ -149,6 +247,11 @@ __MUT__
 - OPS-S2 no container image scanner; OPS-S3 no server-binary release/provenance; OPS-S4 desktop reproducibility not evaluated.
 - OPS-O1/O2 no offboarding/export CLI; OPS-D1 no systemd/Kubernetes artifacts; OPS-U1 expand/contract not enforced.
 - The migration ordering guard is per hundred-block (registry reservations 0009–0011, 0104–0109, 0201–0205 stay valid).
+
+- CI `secrets` (gitleaks, all refs) turned red on the second push because of commits that are NOT on this branch
+  (`7c36454` on `origin/integration/e2e-env`, `services/control/cmd/bbkasdecide/anchor.go`, generic-api-key; and
+  `8c55384`, `services/sandbox/sandbox_test.go`). `gitleaks … --log-opts=42c0448..HEAD` on this branch: no leaks found.
+  Flagged to the orchestrator; nothing changed in gitleaks config.
 
 ## Decisions needed from a human
 1. Branch protection / rulesets / environment settings in docs/ops/supply-chain.md §Required HUMAN settings

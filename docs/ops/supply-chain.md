@@ -34,7 +34,7 @@ Not run locally: the cargo SBOMs (no Rust toolchain on the workstation; CI only)
 ## License compliance
 `python3 -I infra/ops/license-check.py <sbom>...` — DENY (exit 1): GPL/AGPL/SSPL/BUSL/Elastic/Commons-Clause
 (LGPL and anything unknown → REVIEW, printed, needs a human; the script never waives). Expressions: `A OR B`
-passes if any alternative passes. Local result: 143 components, 0 denied, 0 review (Go + npm). Mutation:
+passes if any alternative passes. Local result: 143 components, 0 denied, 0 review (Go + npm). CI result (all artifacts incl. cargo): 633 components, 0 denied, 4 REVIEW — OpenTDF `lib/ocrypto`, `protocol/go`, `sdk` under `BSD-3-Clause-Clear` (no patent grant; OPEN-008). Mutation:
 injecting `AGPL-3.0-only` into one npm component → `DENY … license check: 122 components, 1 denied` exit 1.
 OpenTDF patents and BSL notes: `docs/legal/`. This is an aid, not legal clearance (OPEN-008 unchanged).
 

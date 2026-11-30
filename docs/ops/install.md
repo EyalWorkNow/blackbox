@@ -17,9 +17,12 @@ Build and test host (Linux or macOS):
 Desktop app only: Node per `.nvmrc`, Rust per `rust-toolchain.toml`, platform WebView deps (see `ci.yml`).
 Enterprise slice only: everything in `infra/dev/opentdf/up.sh` (Docker, openssl).
 
-Undocumented dependencies found by the clean-environment test (now listed above): `gcc`/`libc6-dev` for `-race`;
-`python3` for `scripts/smoke.sh`; PostgreSQL **18** client tools (bookworm's default client is 15 and cannot
-dump a PostgreSQL 18 server); `ca-certificates` (a bare `debian:bookworm` has none, so `curl https://` fails).
+Previously undocumented (identified while building the clean-environment test, which installs exactly the list
+above into a bare `debian:bookworm`): `gcc`/`libc6-dev` (`make test` uses `-race`); `python3` and `curl`
+(`scripts/smoke.sh`); PostgreSQL **18** client tools (bookworm ships 15, which cannot dump a PostgreSQL 18
+server); `ca-certificates` (a bare image has none, so HTTPS downloads fail); `postgresql-common` to add the PGDG
+repository. Also observed: on a heavily loaded host, module downloads can hit TLS handshake timeouts — the test
+retries `go mod download`.
 Details and raw output: `docs/work/evidence/OPS.md`.
 
 ## One command: complete development demonstration environment
