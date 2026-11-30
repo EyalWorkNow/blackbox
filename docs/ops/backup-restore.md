@@ -22,8 +22,9 @@ key custodians. `backup.sh` creates the directory 0700 and files 0600; it does n
 tampering, not an attacker who can rewrite a dump AND the MANIFEST. Optional signing closes that: `backup.sh` with
 `BB_BACKUP_SIGN_KEY=<ssh private key>` writes `MANIFEST.sig` (`ssh-keygen -Y sign -n bb-backup`), and `restore.sh`
 with `BB_BACKUP_ALLOWED_SIGNERS=<allowed_signers>` (identity `BB_BACKUP_SIGNER_ID`, default `bb-backup`) refuses a
-missing or non-verifying signature before touching the server. Production must set both and keep the signing key
-off the database hosts. Tested offline: `infra/ops/test-backup-scripts.sh` (9 cases incl. "attacker rewrote dump AND
+missing or non-verifying signature before touching the server. Outside `BLACKBOX_ENV=dev|test` `restore.sh` REFUSES an
+unsigned MANIFEST unless the operator passes `--allow-unsigned` (explicit acceptance of integrity-only checking).
+Production must set both variables and keep the signing key off the database hosts. Tested offline: `infra/ops/test-backup-scripts.sh` (9 cases incl. "attacker rewrote dump AND
 MANIFEST → signature refuses"). Encryption at rest remains OPS-G2.
 
 Ordering rule: the main DB is dumped first and the ledger second, so the ledger copy is never older than

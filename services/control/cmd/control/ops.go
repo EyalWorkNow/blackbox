@@ -45,7 +45,10 @@ type Ops struct {
 
 // evaluate returns the cached readiness, re-running the checks at most once
 // per CacheTTL. Error details go to the log only: responses never carry them.
-func (o *Ops) evaluate(ctx context.Context) (map[string]string, bool) {
+// The checks run under context.Background() with per-check timeouts, never
+// under a caller's request context: a probe that disconnects early must not
+// poison the shared cached result for everyone else.
+func (o *Ops) evaluate() (map[string]string, bool) {
 	ttl := o.CacheTTL
 	if ttl <= 0 {
 		ttl = 2 * time.Second
@@ -55,7 +58,7 @@ func (o *Ops) evaluate(ctx context.Context) (map[string]string, bool) {
 	if o.last != nil && time.Since(o.at) < ttl {
 		return maps.Clone(o.last), o.lastReady
 	}
-	out, ready := o.run(ctx)
+	out, ready := o.run(context.Background())
 	o.at, o.last, o.lastReady = time.Now(), out, ready
 	return maps.Clone(out), ready
 }
@@ -85,7 +88,7 @@ func (o *Ops) run(ctx context.Context) (map[string]string, bool) {
 }
 
 func (o *Ops) readyz(w http.ResponseWriter, r *http.Request) {
-	checks, ready := o.evaluate(r.Context())
+	checks, ready := o.evaluate()
 	body := struct {
 		Status string            `json:"status"`
 		Checks map[string]string `json:"checks"`
@@ -99,7 +102,7 @@ func (o *Ops) readyz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (o *Ops) metrics(w http.ResponseWriter, r *http.Request) {
-	checks, ready := o.evaluate(r.Context())
+	checks, ready := o.evaluate()
 	var b strings.Builder
 	b.WriteString("# HELP bb_http_responses_total API responses by status class.\n# TYPE bb_http_responses_total counter\n")
 	for i := 1; i <= 5; i++ {

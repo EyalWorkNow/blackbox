@@ -1,22 +1,32 @@
 #!/usr/bin/env bash
 # Restores a backup made by backup.sh into NEW databases (runbook: docs/ops/backup-restore.md).
+#   restore.sh [--allow-unsigned]
 #   BB_PG_EXEC, BB_PG_USER   as in backup.sh (BB_PG_USER needs CREATEDB and must be able to set ownership)
-#   BB_BACKUP_DIR            backup directory (MANIFEST checksums are verified first)
+#   BB_BACKUP_DIR            backup directory (MANIFEST signature, exact file set and checksums are verified first)
 #   BB_TARGET_MAIN_DB        new database for the main DB; must not exist
 #   BB_MAIN_OWNER            schema owner role (NOSUPERUSER NOBYPASSRLS) that owns the new database
 #   BB_TARGET_LEDGER_DB      optional: ALSO restore the ledger (only if the live ledger is LOST).
 #   BB_LEDGER_OWNER          required with BB_TARGET_LEDGER_DB
 #   BB_I_UNDERSTAND_LEDGER_ROLLBACK=yes  required with BB_TARGET_LEDGER_DB: restoring the ledger rolls back
-#                            revocations made after the backup; without the rollback anchor (ADR-0010)
-#                            a joint DB+ledger restore is NOT detected and can resurrect revoked access.
-#   BB_BACKUP_ALLOWED_SIGNERS  optional (required in production): ssh allowed_signers file; MANIFEST.sig must then
+#                            revocations made after the backup. With the rollback anchor (ADR-0010, wired since
+#                            #30) a joint DB+ledger restore is detected and decisions/reconciles fail closed until
+#                            a human re-bootstraps the anchor; with BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only
+#                            (dev/test) it is NOT detected and can resurrect revoked access.
+#   BB_BACKUP_ALLOWED_SIGNERS  required unless BLACKBOX_ENV is dev/test or --allow-unsigned is given: ssh allowed_signers file; MANIFEST.sig must
 #                            verify (`ssh-keygen -Y verify`, namespace bb-backup, identity BB_BACKUP_SIGNER_ID,
 #                            default bb-backup). Without it the MANIFEST is INTEGRITY-ONLY: it detects accidental or
 #                            naive tampering, not an attacker who can rewrite the dumps AND the MANIFEST.
 # After the restore, authorization stays CLOSED (fingerprint changed) until `control reconcile` succeeds
 # against the live ledger.
 set -euo pipefail
+allow_unsigned=
+case "${1:-}" in --allow-unsigned) allow_unsigned=1 ;; "") ;; *) echo "usage: restore.sh [--allow-unsigned]" >&2; exit 2 ;; esac
 : "${BB_PG_USER:?} ${BB_BACKUP_DIR:?} ${BB_TARGET_MAIN_DB:?} ${BB_MAIN_OWNER:?}"
+# Outside dev/test (same rule as anchorwire / config.Safety) an unsigned MANIFEST is refused unless the
+# operator explicitly accepts integrity-only verification with --allow-unsigned.
+if [ -z "${BB_BACKUP_ALLOWED_SIGNERS:-}" ] && [ -z "$allow_unsigned" ] && [ "${BLACKBOX_ENV:-}" != dev ] && [ "${BLACKBOX_ENV:-}" != test ]; then
+  echo "restore: BB_BACKUP_ALLOWED_SIGNERS is required outside BLACKBOX_ENV=dev/test (or pass --allow-unsigned to accept an integrity-only MANIFEST)" >&2; exit 2
+fi
 exec_=${BB_PG_EXEC-}
 ident='^[a-z_][a-z0-9_]{0,62}$'
 for v in "$BB_TARGET_MAIN_DB" "$BB_MAIN_OWNER" "${BB_TARGET_LEDGER_DB:-x}" "${BB_LEDGER_OWNER:-x}"; do

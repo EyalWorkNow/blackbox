@@ -332,9 +332,14 @@ func lifecycleAnchor(l db.Lifecycle) AnchorStatus {
 
 type anchorProbe struct{ a *checkpoint.Anchor }
 
-func (p anchorProbe) Status(context.Context) error {
-	if st := p.a.Status(); !st.Ready {
-		return errors.New("rollback anchor not ready: " + st.Error)
+// Status uses Snapshot, not the passive Anchor.Status(): Snapshot starts the
+// single-flight WORM refresh when one is due (bounded by Anchor.Timeout and the
+// probe's own timeout), so an idle server (no decisions) stays ready while the
+// WORM is healthy instead of aging past MaxAge, and turns not-ready when the
+// WORM or the chain stops verifying. At most one WORM read per Refresh interval.
+func (p anchorProbe) Status(ctx context.Context) error {
+	if _, err := p.a.Snapshot(ctx); err != nil {
+		return fmt.Errorf("rollback anchor not ready: %w", err)
 	}
 	return nil
 }

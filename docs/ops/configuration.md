@@ -93,7 +93,7 @@ equivalent production deployment. Prefixes: `BLACKBOX_` (control plane), `BBKD_`
 |---|---|---|
 | `BBKD_LISTEN`, `BBKD_TLS_CERT`, `BBKD_TLS_KEY`, `BBKD_CA` | R | mTLS listener; only client certs issued by `BBKD_CA` (gateway/admin) |
 | `BBKD_PUBLIC_LISTEN` | R | capability-issuer discovery/JWKS (TLS, no client cert) |
-| `BBKD_APP_DSN`, `BBKD_LEDGER_DSN` | R | runtime + ledger connections, `sslmode=verify-full` in the slice |
+| `BBKD_APP_DSN`, `BBKD_LEDGER_DSN` (and `BBKD_OWNER_DSN`, `BBKD_SUPER_DSN`) | R | every `*_DSN` must pass `pgtls.VerifyFull` unless `BBKD_ENV` is exactly `dev`/`test` (enforced in `need()`) |
 | `BBKD_SCOPE_KEY`, `BBKD_LEDGER_STATE_KEY` | R | hex keys (passed as values, not files — gap: prefer `*_FILE`) |
 | `BBKD_IDP_ISSUER`, `BBKD_IDP_JWKS`, `BBKD_IDP_AUDIENCE`, `BBKD_IDP_CLIENTS` | R | user IdP; clients non-empty list |
 | `BBKD_GATEWAY_URL`, `BBKD_CAP_ISSUER`, `BBKD_KAS_AUDIENCE` | R | no trailing `/`; capability TTL ≤ 5 min (code) |

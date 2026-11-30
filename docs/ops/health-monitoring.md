@@ -22,13 +22,13 @@ Readiness checks of a data-pool server (`poolChecks`):
 | `database` | `bb_app` pool ping | every request fails |
 | `ledger` | ledger writer pool ping | tracked changes and decisions fail closed |
 | `authz_ready` | `pool.authz_ready()` true: reconciled with the ledger within `max_staleness` (60 s default) AND same database fingerprint | every pool request returns `DEPENDENCY_UNAVAILABLE` (fail closed) |
-| `rollback_anchor` | when an `AnchorStatus` is wired (interface in `cmd/control/datapool.go`, implementation from the F-anchor workstream): its `Status(ctx)`; without one: dev informational `disabled-dev-only`, staging/prod **always fails** | a non-dev server never reports ready until the anchor is wired (deliberate; OPS-F1) |
+| `rollback_anchor` | the wired reader Anchor (#30): the probe calls `Anchor.Snapshot` with the check timeout, which starts the single-flight WORM refresh when due (≤ one WORM read per `ANCHOR_REFRESH`), so an idle server stays ready while the WORM verifies and turns 503 when it stops (`TestReadyzAnchorIdleServer`: real RustFS Object Lock + writer; idle > MaxAge → 200; WORM broken → 503; WORM back → 200). Previously: when an `AnchorStatus` is wired (interface in `cmd/control/datapool.go`, implementation from the F-anchor workstream): its `Status(ctx)`; without one: dev informational `disabled-dev-only`, staging/prod **always fails** | a non-dev server never reports ready until the anchor is wired (deliberate; OPS-F1) |
 
 `/v1/healthz` stays liveness-only and does not call the anchor (a failing anchor must take an instance out of
 rotation, not get it restarted).
 
 Check errors are logged (`readiness check failed`, with the check name) and never returned to the client.
-Each check has a 5 s timeout. Tests: `TestReadyz` (unit, includes "no error detail leaks"),
+Each check has a 5 s timeout and runs under `context.Background()`, never under the first caller's request context (`TestReadinessIgnoresCallerContext`). Tests: `TestReadyz` (unit, includes "no error detail leaks"),
 `TestReadyzReflectsDependencies` (integration: real PostgreSQL + ledger; stale authz state → 503, reconcile → 200,
 ledger unreachable → 503, prod without anchor → 503, a wired healthy anchor → 200 in prod, a failing anchor → 503 in dev).
 

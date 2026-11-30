@@ -258,3 +258,16 @@ func TestReadinessCached(t *testing.T) {
 		t.Fatalf("after the TTL: %d evaluations, want 2", n)
 	}
 }
+
+// Checks run under context.Background(): a caller whose request context is
+// already canceled must not turn the shared (cached) result into a failure.
+func TestReadinessIgnoresCallerContext(t *testing.T) {
+	o := &Ops{Log: quiet, Checks: []Check{{Name: "database", Run: func(ctx context.Context) error { return ctx.Err() }}}}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec := httptest.NewRecorder()
+	o.OpsHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil).WithContext(cctx))
+	if rec.Code != 200 {
+		t.Fatalf("canceled caller poisoned readiness: %d %s", rec.Code, rec.Body)
+	}
+}

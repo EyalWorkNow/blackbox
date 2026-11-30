@@ -353,6 +353,21 @@ PASS isolation broken exit 1
   criterion for `supply-chain`), CODEOWNERS, `desktop-v*` tag ruleset, `desktop-release` environment, signing secrets,
   secret scanning/push protection, Actions defaults. No setting was changed by any agent.
 
+## Round 4 (re-review of 45700d7) — merge of main ca0e6c9 (#34, #36) and fixes
+| # | Finding | Fix | Test / mutation |
+|---|---|---|---|
+| NEW-1 HIGH | idle server went 503 after MaxAge (passive `Anchor.Status()`) | the readiness probe calls `Anchor.Snapshot(ctx)` (bounded by the check timeout), which starts the single-flight WORM refresh when due; no change in `internal/checkpoint`/`anchorwire` | `TestReadyzAnchorIdleServer` (real RustFS Object Lock bucket, real ledger, running checkpoint writer, MaxAge 3 s): fresh 200 → idle 4 s 200 → WORM broken 503 → WORM back 200. Mutation N1 (passive Status) KILLED: "idle server with a healthy WORM went not-ready after MaxAge: 503" |
+| NEW-2 | checks ran under the first caller's request ctx | `evaluate()` runs checks under `context.Background()` with per-check timeouts | `TestReadinessIgnoresCallerContext`; mutation N2b (request ctx) KILLED (first mutation N2 was not faithful and survived; replaced) |
+| NEW-3 | expiry not validated | `^\d{4}-\d{2}-\d{2}$` + real date + ≤ 30 days ahead | never / 2026-1-1 / 2026-02-30 / 20261213 / 2026-W50-7 / 2099-01-01 / +31 d refused, +30 d accepted; mutations N3 (cap) KILLED, N3b (format; Python alone accepts ISO basic/week forms) KILLED after adding those cases |
+| NEW-4 | isolation with a missing shipped lock passed | missing `Cargo.lock`/`Cargo.toml` → `ISOLATION UNVERIFIABLE`, exception refused | test + mutation N4 KILLED |
+| NEW-5 | restore.sh comments | header describes the wired anchor (#30) and the signature requirement | — |
+| residual | restore unsigned in prod | outside `BLACKBOX_ENV=dev|test` an unsigned MANIFEST is refused unless `--allow-unsigned` | 4 new cases (prod/unset refused, `--allow-unsigned` proceeds, signed proceeds); mutation R1 KILLED |
+| residual | bbkasdecide DSNs | `need()` requires `pgtls.VerifyFull` for every `*_DSN` unless `BBKD_ENV` is `dev`/`test` | `TestNeedRequiresVerifiedTLSOutsideDev`; mutation R2 KILLED |
+| residual | tag ruleset admin bypass | documented: admins bypass; use a release-manager team, environment reviewers remain the second gate | — |
+Integration (PG 18.7 + RustFS): `--- PASS: TestReadyzAnchorIdleServer (9.43s)`, `--- PASS: TestDataPoolE2E (14.24s)`,
+`--- PASS: TestReadyzReflectsDependencies`, `--- PASS: TestMigrateOrderingGuards`, `--- PASS: TestOpsBackupRestoreDrill`, `rc=0`.
+Script tests: cargo-audit-scoped 29/29, backup/restore 13/13, license parser OK; `make lint`, `go test ./...`, `make smoke` green.
+
 ## Files changed outside docs
 - `services/control/cmd/control/{ops.go,configcheck.go,main.go,datapool.go}`, `internal/config/config.go`, `internal/db/db.go`
 - `packages/contracts/openapi.yaml`: `/readyz` + `Readiness` schema (contract test covers it)

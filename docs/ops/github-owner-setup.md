@@ -93,7 +93,10 @@ gh api -X POST repos/EyalWorkNow/blackbox/rulesets --input - <<'JSON'
   "bypass_actors": [ { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always" } ]
 }
 JSON
-# actor_id 5 = the built-in "admin" repository role; replace with the release-manager team/user if one exists.
+# actor_id 5 = the built-in "admin" repository role. Bypass note: every repository admin can then create,
+# move or delete desktop-v* tags without any review. Prefer a dedicated release-manager team as the only bypass
+# actor (actor_type "Team", its id from `gh api orgs/<org>/teams/<slug> --jq .id`), keep admins out of it, and rely
+# on the desktop-release environment reviewers (§5) as the second gate: a tag alone never reaches the signing secrets.
 gh api repos/EyalWorkNow/blackbox/rulesets --jq '.[] | {id, name, target, enforcement}'
 ```
 

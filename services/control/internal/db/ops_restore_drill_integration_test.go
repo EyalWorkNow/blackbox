@@ -39,7 +39,7 @@ func TestOpsBackupRestoreDrill(t *testing.T) {
 	run := func(script string, env ...string) string {
 		t.Helper()
 		cmd := exec.Command("bash", filepath.Join(scripts, script))
-		cmd.Env = append(os.Environ(), append([]string{"BB_PG_EXEC=" + pgExec, "BB_PG_USER=" + super}, env...)...)
+		cmd.Env = append(os.Environ(), append([]string{"BB_PG_EXEC=" + pgExec, "BB_PG_USER=" + super, "BLACKBOX_ENV=test"}, env...)...)
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		if err := cmd.Run(); err != nil {
@@ -107,7 +107,7 @@ func TestOpsBackupRestoreDrill(t *testing.T) {
 	run("restore.sh", "BB_BACKUP_DIR="+dir, "BB_TARGET_MAIN_DB="+target, "BB_MAIN_OWNER="+l.ownerRole)
 	// Refuses to overwrite an existing database.
 	cmd := exec.Command("bash", filepath.Join(scripts, "restore.sh"))
-	cmd.Env = append(os.Environ(), "BB_PG_EXEC="+pgExec, "BB_PG_USER="+super, "BB_BACKUP_DIR="+dir, "BB_TARGET_MAIN_DB="+target, "BB_MAIN_OWNER="+l.ownerRole)
+	cmd.Env = append(os.Environ(), "BB_PG_EXEC="+pgExec, "BB_PG_USER="+super, "BLACKBOX_ENV=test", "BB_BACKUP_DIR="+dir, "BB_TARGET_MAIN_DB="+target, "BB_MAIN_OWNER="+l.ownerRole)
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "exists") {
 		t.Fatalf("restore over an existing database must refuse: %v %s", err, out)
 	}
@@ -120,7 +120,7 @@ func TestOpsBackupRestoreDrill(t *testing.T) {
 	_, _ = f.Write([]byte("x"))
 	_ = f.Close()
 	cmd = exec.Command("bash", filepath.Join(scripts, "restore.sh"))
-	cmd.Env = append(os.Environ(), "BB_PG_EXEC="+pgExec, "BB_PG_USER="+super, "BB_BACKUP_DIR="+tampered, "BB_TARGET_MAIN_DB="+target+"_x", "BB_MAIN_OWNER="+l.ownerRole)
+	cmd.Env = append(os.Environ(), "BB_PG_EXEC="+pgExec, "BB_PG_USER="+super, "BLACKBOX_ENV=test", "BB_BACKUP_DIR="+tampered, "BB_TARGET_MAIN_DB="+target+"_x", "BB_MAIN_OWNER="+l.ownerRole)
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "checksum mismatch") {
 		t.Fatalf("tampered backup must be refused: %v %s", err, out)
 	}

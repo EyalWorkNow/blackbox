@@ -77,6 +77,7 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
+	"github.com/EyalWorkNow/blackbox/services/internal/pgtls"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/lestrrat-go/jwx/v2/jwa"
@@ -123,10 +124,16 @@ func main() {
 
 func need(keys ...string) (map[string]string, error) {
 	m := map[string]string{}
+	prod := deployEnv(os.Getenv("BBKD_ENV")) == "prod"
 	for _, k := range keys {
 		v := os.Getenv(k)
 		if v == "" {
 			return nil, fmt.Errorf("missing required configuration %s", k)
+		}
+		// Outside dev/test every database connection must verify the server
+		// (parsed by pgx, shared helper; no substring matching).
+		if prod && strings.HasSuffix(k, "_DSN") && pgtls.VerifyFull(v) != nil {
+			return nil, fmt.Errorf("%s must use sslmode=verify-full outside BBKD_ENV=dev|test", k)
 		}
 		m[k] = v
 	}
