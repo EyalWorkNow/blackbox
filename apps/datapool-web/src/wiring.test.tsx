@@ -46,9 +46,10 @@ function routes(role: string, lifecycle = "active"): (url: string, method: strin
     if (url.startsWith("/v1/")) {
       if (url.startsWith("/v1/audit/events")) return url.includes("format=") ? "x" : { items: [{ event_id: "e", occurred_at: "2026-11-30T00:00:00Z", action: "room.publish", decision: "allow", actor: { type: "user", id: ME_ID }, target: { type: "room", id: ROOM }, correlation_id: "c" }] };
       if (url === "/v1/security/overview") return { tenant: { id: T, slug: "acme", state: "active", tombstone_retention_seconds: 0 }, authz_ready: true, counts: {}, supervisor: { kill_switch: true, audit_chain: true }, checked_at: "2026-11-30T00:00:00Z", rollback_anchor: "not_wired" };
-      if (url === "/v1/devices") return { items: [{ id: "dv", membership_id: M2, key_thumbprint: "abcdefghijklmnopqrstu", state: "pending" }] };
+      if (url === "/v1/devices") return { items: [{ id: "dv", membership_id: M2, key_thumbprint: "abcdefghijklmnopqrstu", state: "pending" }], admin_htu: "https://gw.test/bb/v1/admin/devices/" + T };
+      if (url.startsWith("/v1/devices/dv/state/")) return { device_id: "dv", state: url.split("/").pop(), result: "ok" };
       if (url === "/v1/policies") return { items: [] };
-      if (url === "/v1/security/agent-audit") return { entries: 0, verified: true, head: null, error: null, recent: [] };
+      if (url === "/v1/security/agent-audit") return { configured: true, entries: 0, verified: true, head: null, error: null, recent: [] };
       return {};
     }
     return undefined;

@@ -64,7 +64,8 @@ type Service struct {
 	// (RFC 9449); nil accepts bearer tokens (the API's earlier behaviour).
 	DPoP *DPoP
 	// DevicePage: devices per GET /v1/devices page (0 = db.MaxDevicePage).
-	DevicePage int
+	DeviceAdmin *DeviceAdmin // device state relay to bbkasdecide (nil: DEPENDENCY_UNAVAILABLE)
+	DevicePage  int
 	// Uploads enables the protected-upload routes (nil: DEPENDENCY_UNAVAILABLE).
 	Uploads *UploadConfig
 	Life    db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
@@ -163,6 +164,7 @@ func (s *Service) routes() []route {
 		{"GET /v1/audit/events", s.listAudit, "", "", ""},
 		{"GET /v1/security/overview", s.securityOverview, "", "", ""},
 		{"GET /v1/devices", s.listDevices, "", "", ""},
+		{"POST /v1/devices/{id}/state/{state}", s.setDeviceState, "device.state_change", "device", "id"},
 		{"GET /v1/policies", s.listPolicies, "", "", ""},
 		{"POST /v1/security/kill", s.killSwitch, "agent.kill", "tenant", ""},
 		{"GET /v1/security/agent-audit", s.agentAudit, "", "", ""},
@@ -327,6 +329,7 @@ type actor struct {
 	Issuer    string // the authenticated identity (IdP issuer, subject)
 	Subject   string
 	AZP       string // the client the token was issued to
+	JKT       string // DPoP key thumbprint the token is bound to ("" unbound)
 	fx        *effects
 }
 
@@ -346,6 +349,11 @@ type effects struct {
 	// onFail runs (best effort) when the request transaction did not commit:
 	// it undoes side effects outside the database (a stored upload object).
 	onFail []func()
+	// post runs AFTER COMMIT, before the buffered response is flushed, with no
+	// transaction or connection held: an external call whose answer is the
+	// response (the device relay). It writes the response to w or returns an
+	// error; it records its own audit event (new transaction).
+	post func(ctx context.Context, w http.ResponseWriter) error
 }
 
 type trackedOp struct{ kind, target, detail string }
@@ -578,6 +586,12 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			s.writeErr(w, r, err)
 			return
 		}
+		if fx.post != nil {
+			if err := fx.post(ctx, resp); err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+		}
 		resp.flush(w) // only after COMMIT: a failed commit never leaks a success body
 		if fx.after != nil {
 			fx.after(w)
@@ -611,7 +625,7 @@ func (s *Service) loadActor(ctx context.Context, tx pgx.Tx, tid, sub string, p a
 	} else if err != nil {
 		return actor{}, err
 	}
-	return actor{Membership: m, SubjectID: sub, Corr: corr, fx: fx, stepUp: strong, Issuer: p.Issuer, Subject: p.Subject, AZP: p.AZP}, nil
+	return actor{Membership: m, SubjectID: sub, Corr: corr, fx: fx, stepUp: strong, Issuer: p.Issuer, Subject: p.Subject, AZP: p.AZP, JKT: p.JKT}, nil
 }
 
 // abandon records in the ledger that grants created in a transaction that did

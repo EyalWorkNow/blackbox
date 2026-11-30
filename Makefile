@@ -120,10 +120,26 @@ clean:
 # Enterprise slice targets (ent-up, ent-down, ent-build, ent-demo, ent-mutation)
 include infra/dev/opentdf/ent.mk
 
-# Complete DEV demonstration environment (deploy/dev-demo/demo.sh): synthetic data and identities only.
-.PHONY: demo-up demo-down
+# The WHOLE local system as one stack (infra/dev/full/full.sh): web app + control API, desktop-app backend
+# (key gateway, KAS, key-release authority), one identity provider, one database + ledger + rollback anchor.
+# DEV ONLY, synthetic data, loopback only. demo-status prints URLs and readiness.
+.PHONY: demo-up demo-down demo-status demo-invitee pool-demo-up pool-demo-down
 demo-up:
-	bash deploy/dev-demo/demo.sh up
+	bash infra/dev/full/full.sh up
 
 demo-down:
+	bash infra/dev/full/full.sh down
+
+demo-status:
+	bash infra/dev/full/full.sh status
+
+# A sign-in for your own address (e-mail verified, authenticator at first sign-in) to accept a demo invitation.
+demo-invitee:
+	bash infra/dev/full/full.sh invitee "$(EMAIL)"
+
+# The Data Pool-only demonstration environment (deploy/dev-demo/demo.sh), unchanged.
+pool-demo-up:
+	bash deploy/dev-demo/demo.sh up
+
+pool-demo-down:
 	bash deploy/dev-demo/demo.sh down

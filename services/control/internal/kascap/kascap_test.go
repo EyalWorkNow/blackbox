@@ -341,3 +341,62 @@ func TestMintBindsUserKeyAndAsset(t *testing.T) {
 		t.Fatal("admin token minted for a non-admin user")
 	}
 }
+
+// The web console's tokens (azp bb-portal, aud bb-control) are accepted for
+// device administration ONLY, never for capability (key-release) requests.
+func TestDeviceAdminAllowListIsSeparate(t *testing.T) {
+	f := newFix(t)
+	ctx := context.Background()
+	f.a.cfg.AdminClients, f.a.cfg.AdminAudience = []string{"bb-portal"}, "bb-control"
+	portal := f.tokenX(f.idp, idpIss, "bb-portal", "erin", "bb-control", 5*time.Minute, jkt(f.user))
+	devPath := AdminDevicesPath + "/" + tenant + "/" + asset + "/state/approved"
+	if _, err := f.a.VerifyDeviceAdmin(ctx, portal, f.proof(f.user, gwURL+devPath, portal, f.nowTime, "d1"), "POST", devPath); err != nil {
+		t.Fatalf("console token refused for device administration: %v", err)
+	}
+	if _, err := f.a.VerifyUser(ctx, portal, f.proof(f.user, gwURL+capPath(asset), portal, f.nowTime, "c1"), capPath(asset)); err == nil {
+		t.Fatal("console token accepted for a capability (key-release) request")
+	}
+	if _, err := f.a.VerifyUserMethod(ctx, portal, f.proof(f.user, gwURL+capPath(asset), portal, f.nowTime, "c2"), "POST", capPath(asset)); err == nil {
+		t.Fatal("console token accepted by VerifyUserMethod")
+	}
+	// the console CLIENT itself is refused for key release, even with the gateway audience
+	portalGW := f.tokenX(f.idp, idpIss, "bb-portal", "erin", "bb-gateway", 5*time.Minute, jkt(f.user))
+	if _, err := f.a.VerifyUser(ctx, portalGW, f.proof(f.user, gwURL+capPath(asset), portalGW, f.nowTime, "c3"), capPath(asset)); err == nil {
+		t.Fatal("bb-portal token (aud bb-gateway) accepted for a capability (key-release) request")
+	}
+	// the admin audience is bound to the admin clients: a console token for the gateway, or an end-user client token for bb-control, is refused
+	for name, tok := range map[string]string{
+		"bb-portal with aud bb-gateway":  f.tokenX(f.idp, idpIss, "bb-portal", "erin", "bb-gateway", 5*time.Minute, jkt(f.user)),
+		"bb-dev-cli with aud bb-control": f.tokenX(f.idp, idpIss, "bb-dev-cli", "erin", "bb-control", 5*time.Minute, jkt(f.user)),
+	} {
+		if _, err := f.a.VerifyDeviceAdmin(ctx, tok, f.proof(f.user, gwURL+devPath, tok, f.nowTime, "d-"+name), "POST", devPath); err == nil {
+			t.Errorf("%s accepted for device administration", name)
+		}
+	}
+	// the end-user clients keep working for device administration (admin tool)
+	cli := f.token(f.idp, "dave", "bb-gateway", 5*time.Minute, jkt(f.user))
+	if _, err := f.a.VerifyDeviceAdmin(ctx, cli, f.proof(f.user, gwURL+devPath, cli, f.nowTime, "d2"), "POST", devPath); err != nil {
+		t.Fatalf("admin tool token refused: %v", err)
+	}
+	// without an admin list, the console token is refused everywhere
+	f.a.cfg.AdminClients, f.a.cfg.AdminAudience = nil, ""
+	if _, err := f.a.VerifyDeviceAdmin(ctx, portal, f.proof(f.user, gwURL+devPath, portal, f.nowTime, "d3"), "POST", devPath); err == nil {
+		t.Fatal("console token accepted without a device-admin allow-list")
+	}
+}
+
+func TestConfigAdminListNeedsAudience(t *testing.T) {
+	set := jwk.NewSet()
+	base := Config{IdPIssuer: idpIss, IdPAudience: "bb-gateway", Clients: []string{"bb-dev-cli"}, IdPKeys: func(context.Context) (jwk.Set, error) { return set, nil },
+		GatewayURL: gwURL, Issuer: "https://control.test:18104", Audience: "bb-kas", TTL: time.Minute, ProofMaxAge: time.Minute}
+	for _, c := range []struct {
+		clients []string
+		aud     string
+	}{{[]string{"bb-portal"}, ""}, {nil, "bb-control"}, {[]string{""}, "bb-control"}} {
+		cfg := base
+		cfg.AdminClients, cfg.AdminAudience = c.clients, c.aud
+		if _, err := New(cfg); err == nil {
+			t.Errorf("accepted admin clients %v audience %q", c.clients, c.aud)
+		}
+	}
+}

@@ -795,7 +795,7 @@ paths:
   /devices:
     get:
       operationId: listDevices
-      summary: "Devices of the tenant with their EFFECTIVE state (row and revocation ledger agree; Lifecycle.ListDevices), read only (owner/admin). State changes: the device authority (bbkasdecide /v1/admin/devices/...), not this API."
+      summary: "Devices of the tenant with their EFFECTIVE state (row and revocation ledger agree; Lifecycle.ListDevices), owner/admin. State changes stay at the device authority (bbkasdecide); POST /devices/{id}/state/{state} relays to it."
       parameters:
         - { name: after, in: query, schema: { type: string, format: uuid }, description: "Continue after this device id (next_after of the previous page)." }
         - $ref: "#/components/parameters/Tenant"
@@ -811,6 +811,40 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Device" } }
                   next_after: { type: string, format: uuid, description: "Present when the page is full: more devices may exist (the list is truncated)." }
+                  admin_htu: { type: string, nullable: true, description: "Base htu (gateway URL) of the administrator's DPoP proof for a state change ({admin_htu}/{device}/state/{state}); null when this deployment has no device relay." }
+        default:
+          $ref: "#/components/responses/Error"
+  /devices/{id}/state/{state}:
+    post:
+      operationId: setDeviceState
+      summary: "Approve, suspend or revoke a device THROUGH the device authority (bbkasdecide, mTLS admin client): control forwards the caller's DPoP-bound access token and gateway_proof, a DPoP proof the caller signed with the same key for POST {admin_htu}/{device}/state/{state}; bbkasdecide verifies both (the console's client only on its device-admin allow-list, never for key release) and that the person is a ledger-verified administrator (no self-approval). owner/admin, recent MFA, DPoP session only; the call happens after control's authorization transaction committed, and the outcome is audited afterwards (allow or deny). bbkasdecide's ledger entry (device.state) is the authoritative record. 503 when no relay is configured."
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: state, in: path, required: true, schema: { type: string, enum: [approved, suspended, revoked] } }
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [gateway_proof]
+              properties:
+                gateway_proof: { type: string, maxLength: 4096 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [device_id, state, result]
+                properties:
+                  device_id: { type: string, format: uuid }
+                  state: { type: string, enum: [approved, suspended, revoked] }
+                  result: { type: string }
         default:
           $ref: "#/components/responses/Error"
   /policies:
@@ -874,8 +908,9 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [entries, verified, head, error, recent]
+                required: [configured, entries, verified, head, error, recent]
                 properties:
+                  configured: { type: boolean, description: "false: this deployment has no Supervisor audit role (BLACKBOX_SUP_AUDIT_DSN); nothing else in the answer is meaningful." }
                   entries: { type: integer, minimum: 0 }
                   verified: { type: boolean }
                   head:

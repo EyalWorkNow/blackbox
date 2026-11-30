@@ -142,9 +142,9 @@ CURL=(curl --cacert "$T/ca.pem" -fsS --proto =https)
 # 6. database + Keycloak, then realm provisioning
 "${DC[@]}" up -d db keycloak worm
 step "waiting for keycloak (https)..."
-for _ in $(seq "${BB_ENT_WAIT_ITER:-120}"); do "${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_KC_PORT/auth/realms/master 2>/dev/null && break; sleep 2; done
-"${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_KC_PORT/auth/realms/master
-KC_URL=https://localhost:$BB_ENT_KC_PORT/auth KC_ADMIN_USER=bb-dev-admin KC_ADMIN_PASSWORD=$BB_ENT_KC_ADMIN_PASSWORD KC_CA="$T/ca.pem" \
+for _ in $(seq "${BB_ENT_WAIT_ITER:-120}"); do "${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_KC_PUBLISH_PORT/auth/realms/master 2>/dev/null && break; sleep 2; done
+"${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_KC_PUBLISH_PORT/auth/realms/master
+KC_URL=https://localhost:$BB_ENT_KC_PUBLISH_PORT/auth KC_ADMIN_USER=bb-dev-admin KC_ADMIN_PASSWORD=$BB_ENT_KC_ADMIN_PASSWORD KC_CA="$T/ca.pem" \
   SECRETS_FILE="$STATE/secrets.env" SUBS_FILE="$STATE/subs.env" "$HERE/provision-keycloak.sh"
 set -a; source "$STATE/subs.env"; set +a
 
@@ -175,8 +175,8 @@ BBKD_ANCHOR_DEV_CREATE_BUCKET=1 BBKD_ANCHOR_BOOTSTRAP_HEAD="${ANCHOR_HEAD:-empty
 "${DC[@]}" up -d --force-recreate gateway
 "${DC[@]}" up -d --force-recreate platform
 step "waiting for platform via gateway (https)..."
-for _ in $(seq "${BB_ENT_WAIT_ITER:-120}"); do "${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_GW_PORT/healthz 2>/dev/null && break; sleep 2; done
-"${CURL[@]}" https://localhost:$BB_ENT_GW_PORT/healthz; echo
+for _ in $(seq "${BB_ENT_WAIT_ITER:-120}"); do "${CURL[@]}" -o /dev/null https://localhost:$BB_ENT_GW_PUBLISH_PORT/healthz 2>/dev/null && break; sleep 2; done
+"${CURL[@]}" https://localhost:$BB_ENT_GW_PUBLISH_PORT/healthz; echo
 
 # 9. environment for bbhelper, bbent-admin and tests
 cat >"$STATE/env" <<E
@@ -212,6 +212,9 @@ source "$STATE/env"
 
 # 10. OpenTDF policy (namespace, tenant/asset/classification attributes, claim-based subject mappings)
 (cd "$ROOT/services/bbhelper" && go build -trimpath -o "$STATE/bin/bbent-admin" ./cmd/bbent-admin)
+# BB_ENT_DEFER_POLICY=1 (make demo-up): the caller runs this step itself once its TLS fronts serve the public
+# gateway URL (DPoP proofs are bound to that URL, not to the published port).
+if [ "${BB_ENT_DEFER_POLICY:-0}" = 1 ]; then step "stack up; OpenTDF policy deferred to the caller. source $STATE/env"; exit 0; fi
 export BB_AUDIT_LOG="$STATE/audit/admin-audit.jsonl"
 # Idempotent; retried because a loaded host can make the first IdP token call time out.
 for i in 1 2 3 4 5 6; do

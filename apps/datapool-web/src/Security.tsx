@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
-import { api, type Membership, type Workspace } from "./api";
+import { api, type Device, type DeviceState, type Membership, type Workspace } from "./api";
+import { accessToken, dpopProof } from "./auth";
 import { Badge, Button, Dialog, EmptyState, PageHeader, Table, useToast } from "./ds";
 import { ErrorBox, Field, fmtDate, Loading, NotAvailable, Section, useAction, useLoad } from "./ui";
 
@@ -76,6 +77,24 @@ function Health() {
 function Devices() {
   const [after, setAfter] = useState<string | undefined>(undefined);
   const list = useLoad(() => api.devices(after), [after]);
+  const act = useAction();
+  const toast = useToast();
+  const [pending, setPending] = useState<{ id: string; state: DeviceState } | null>(null);
+  const htu = list.data?.admin_htu ?? null;
+  // The device authority verifies YOUR sign-in: this browser signs a proof for
+  // the gateway address of exactly this device and state, with the same key as
+  // the session; the server only relays it.
+  const change = async () => {
+    const p = pending;
+    setPending(null);
+    const token = accessToken();
+    if (!p || !htu || !token) return;
+    const proof = await dpopProof("POST", `${htu}/${p.id}/state/${p.state}`, token);
+    if (await act.run(() => api.setDeviceState(p.id, p.state, proof))) {
+      toast(`Device ${p.id.slice(0, 8)}: ${p.state}.`);
+      list.reload();
+    }
+  };
   return (
     <Section title="Devices">
       <p className="muted">Devices are enrolled from the desktop application. The state shown is the effective one (database and revocation ledger agree).</p>
@@ -89,8 +108,25 @@ function Devices() {
           rowKey={(d) => d.id}
           columns={[
             { key: "who", header: "Member", cell: (d) => d.membership_id.slice(0, 8) },
-            { key: "key", header: "Key", cell: (d) => d.key_thumbprint.slice(0, 16) },
+            { key: "key", header: "Key thumbprint", cell: (d) => <code title={d.key_thumbprint}>{d.key_thumbprint}</code> },
             { key: "state", header: "State", cell: (d) => <Badge tone={d.state === "approved" ? "ok" : d.state === "revoked" ? "bad" : "warn"}>{d.state}</Badge> },
+            ...(htu
+              ? [{
+                  key: "act",
+                  header: "Actions",
+                  cell: (d: Device) => (
+                    <span className="inline">
+                      {(["approved", "suspended", "revoked"] as const)
+                        .filter((st) => st !== d.state && d.state !== "revoked")
+                        .map((st) => (
+                          <Button key={st} variant={st === "revoked" ? "danger" : undefined} disabled={act.busy} onClick={() => setPending({ id: d.id, state: st })}>
+                            {st === "approved" ? "Approve" : st === "suspended" ? "Suspend" : "Revoke"}
+                          </Button>
+                        ))}
+                    </span>
+                  ),
+                }]
+              : []),
           ]}
         />
       )}
@@ -101,10 +137,25 @@ function Devices() {
         </p>
       )}
       {after && <Button onClick={() => setAfter(undefined)}>Back to the first page</Button>}
-      <NotAvailable
-        what="Approving, suspending or revoking a device here"
-        why="Device state changes go through the device authority only (BLACKBOX admin tool: mutually authenticated admin client plus your sign-in), which binds the approval to the person and key."
-      />
+      {list.data && !htu && (
+        <NotAvailable
+          what="Approving, suspending or revoking a device here"
+          why="This deployment has no device relay configured; use the BLACKBOX admin tool (mutually authenticated admin client plus your sign-in)."
+        />
+      )}
+      <ErrorBox error={act.error} />
+      <Dialog open={pending !== null} title="Change the device state?" onClose={() => setPending(null)}>
+        <p>
+          Device {pending?.id.slice(0, 8)} becomes <strong>{pending?.state}</strong>. Compare the key thumbprint with the one the desktop application shows. The device
+          authority checks your sign-in and records you as the approver; you cannot approve your own device.
+        </p>
+        <div className="actions">
+          <Button variant={pending?.state === "revoked" ? "danger" : undefined} onClick={() => void change()}>
+            Confirm
+          </Button>
+          <Button onClick={() => setPending(null)}>Cancel</Button>
+        </div>
+      </Dialog>
     </Section>
   );
 }
@@ -234,7 +285,13 @@ function AgentAudit() {
     <Section title="Agent audit chain">
       {a.loading && <Loading what="Verifying the audit chain" />}
       <ErrorBox error={a.error} onRetry={a.reload} />
-      {a.data && (
+      {a.data && !a.data.configured && (
+        <p>
+          <Badge tone="warn">not configured</Badge> This deployment has no Supervisor audit role (operator setting BLACKBOX_SUP_AUDIT_DSN), so there is
+          no agent audit chain to verify. This is a configuration state, not an outage.
+        </p>
+      )}
+      {a.data && a.data.configured && (
         <>
           <p>
             {a.data.verified ? <Badge tone="ok">chain verified</Badge> : <Badge tone="bad">verification FAILED</Badge>} {a.data.entries} entries

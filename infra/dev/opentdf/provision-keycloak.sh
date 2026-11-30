@@ -7,7 +7,7 @@
 # Realm `blackbox`:
 #   bb-control   confidential resource server (API audience), no flows
 #   bb-portal    public, Auth Code + PKCE, DPoP-bound, audience bb-control (control API) + amr claim; loopback redirect (make e2e)
-#   bb-desktop   public, Auth Code + PKCE, loopback redirect
+#   bb-desktop   public, Auth Code + PKCE, loopback redirect, DPoP-bound, audiences bb-gateway + bb-control (desktop app)
 #   bb-dev-cli   public, Auth Code + PKCE S256 (required), loopback redirect, DPoP-bound, audience bb-gateway
 #   bb-dev-short same as bb-dev-cli, 10 s access tokens       (DEV ONLY: expiry tests)
 #   bb-dev-noaud same as bb-dev-cli WITHOUT bb-gateway audience (DEV ONLY: wrong-audience test)
@@ -63,7 +63,10 @@ ok "$(api POST /realms/blackbox/roles '{"name":"opentdf-admin"}')" role
 ok "$(api POST /realms/blackbox/roles '{"name":"opentdf-standard"}')" role
 ok "$(api POST /realms/blackbox/roles '{"name":"bb-grant-admin"}')" role
 client blackbox '{"clientId":"bb-control","enabled":true,"publicClient":false,"bearerOnly":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"secret":"'"$BB_CONTROL_SECRET"'"}'
-client blackbox '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://localhost:18300/*","http://127.0.0.1/callback"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$ctl_aud_mapper"','"$amr_mapper"']}'
+# BB_PORTAL_ORIGIN (optional, make demo-up): the web app's origin; its "/" redirect and CORS origin are added.
+portal_redirects='"http://localhost:18300/*","http://127.0.0.1/callback"'; portal_origins=''
+if [ -n "${BB_PORTAL_ORIGIN:-}" ]; then portal_redirects+=',"'"$BB_PORTAL_ORIGIN"'/"'; portal_origins='"webOrigins":["'"$BB_PORTAL_ORIGIN"'"],'; fi
+client blackbox '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":['"$portal_redirects"'],'"$portal_origins"'"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$ctl_aud_mapper"','"$amr_mapper"']}'
 # The desktop also calls the control API's Data Pool routes (protected upload/download): aud bb-control, amr for step-up.
 client blackbox '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"','"$ctl_aud_mapper"','"$amr_mapper"']}'
 CLI='"enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/callback"]'

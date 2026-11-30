@@ -68,7 +68,7 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${BB_ENT_KC_ADMIN_PASSWORD:?run make ent-up}
       JAVA_OPTS_APPEND: "-Xms128m -Xmx512m"
     ports:
-      - "127.0.0.1:${BB_ENT_KC_PORT:-18180}:${BB_ENT_KC_PORT:-18180}"
+      - "127.0.0.1:${BB_ENT_KC_PUBLISH_PORT:-18180}:${BB_ENT_KC_PORT:-18180}"
     mem_limit: 900m
 
   control:
@@ -104,6 +104,9 @@ services:
       BBKD_IDP_JWKS: https://keycloak:${BB_ENT_KC_PORT:-18180}/auth/realms/blackbox/protocol/openid-connect/certs
       BBKD_IDP_AUDIENCE: bb-gateway
       BBKD_IDP_CLIENTS: bb-dev-cli,bb-dev-short,bb-desktop # azp allow-list for capabilities (end-user clients)
+      # device administration ONLY (never capabilities): the web console, whose state changes control relays
+      BBKD_ADMIN_IDP_CLIENTS: bb-portal
+      BBKD_ADMIN_IDP_AUDIENCE: bb-control
       BBKD_GATEWAY_URL: https://localhost:${BB_ENT_GW_PORT:-18100}
       BBKD_CAP_ISSUER: https://control:${BB_ENT_CAP_PORT:-18104}
       BBKD_KAS_AUDIENCE: bb-kas
@@ -190,7 +193,7 @@ services:
     volumes:
       - gw-state:/state
     ports:
-      - "127.0.0.1:${BB_ENT_GW_PORT:-18100}:${BB_ENT_GW_PORT:-18100}"
+      - "127.0.0.1:${BB_ENT_GW_PUBLISH_PORT:-18100}:${BB_ENT_GW_PORT:-18100}"
       - "127.0.0.1:${BB_ENT_KAS_PORT:-18101}:8080" # platform (bypass probe, see header)
     mem_limit: 64m
 

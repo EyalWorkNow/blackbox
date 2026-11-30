@@ -18,6 +18,8 @@
 //	     user's DPoP public key as a PENDING device of their membership (db.Lifecycle.EnrollDevice)
 //	POST /v1/admin/devices/{tenant}/{device}/state/{state}   mTLS client "bb-ent-admin" AND an
 //	     administrator's IdP token + DPoP proof over POST {gateway}/bb/v1/admin/devices/{tenant}/{device}/state/{state}
+//	     (token of BBKD_IDP_CLIENTS/BBKD_IDP_AUDIENCE, or of the device-admin-only list
+//	     BBKD_ADMIN_IDP_CLIENTS/BBKD_ADMIN_IDP_AUDIENCE, e.g. the web console relayed by control)
 //	     (the proof's htu binds tenant, device and target state); body {"access_token","dpop"} -> {"result"}.
 //	     The person must be a ledger-verified owner/admin of that tenant (db.Lifecycle.TenantAdmin →
 //	     VerifyActor) and not the device's owner; approval ledgers the device digest.
@@ -609,7 +611,7 @@ func devices(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer stri
 			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
 			return nil, "", false
 		}
-		u, err := ca.VerifyUserMethod(r.Context(), token, proof, method, path)
+		u, err := ca.VerifyDeviceAdmin(r.Context(), token, proof, method, path)
 		if err != nil {
 			log.Warn("device admin refused: administrator proof", "tenant", tenant, "error", err.Error())
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
@@ -837,6 +839,15 @@ func newAuthority(ctx context.Context, e map[string]string) (*kascap.Authority, 
 	if err != nil {
 		return nil, err
 	}
+	// Optional SEPARATE allow-list for device administration only (the web
+	// console relayed by control: azp bb-portal, aud bb-control). Never used for
+	// capability requests.
+	var adminClients []string
+	if v := os.Getenv("BBKD_ADMIN_IDP_CLIENTS"); v != "" {
+		if adminClients, err = parseClients(v); err != nil {
+			return nil, err
+		}
+	}
 	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
 	cache := jwk.NewCache(ctx)
 	if err := cache.Register(e["BBKD_IDP_JWKS"], jwk.WithMinRefreshInterval(5*time.Minute), jwk.WithHTTPClient(hc)); err != nil {
@@ -844,6 +855,7 @@ func newAuthority(ctx context.Context, e map[string]string) (*kascap.Authority, 
 	}
 	return kascap.New(kascap.Config{
 		IdPIssuer: e["BBKD_IDP_ISSUER"], IdPAudience: e["BBKD_IDP_AUDIENCE"], Clients: clients,
+		AdminClients: adminClients, AdminAudience: os.Getenv("BBKD_ADMIN_IDP_AUDIENCE"),
 		IdPKeys:    func(ctx context.Context) (jwk.Set, error) { return cache.Get(ctx, e["BBKD_IDP_JWKS"]) },
 		GatewayURL: e["BBKD_GATEWAY_URL"], Issuer: e["BBKD_CAP_ISSUER"], Audience: e["BBKD_KAS_AUDIENCE"],
 		TTL: capTTLSeconds * time.Second, ProofMaxAge: 60 * time.Second, Skew: 5 * time.Second,

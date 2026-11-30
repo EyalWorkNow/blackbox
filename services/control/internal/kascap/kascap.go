@@ -75,16 +75,23 @@ type KeySet func(ctx context.Context) (jwk.Set, error)
 
 // Config configures an Authority.
 type Config struct {
-	IdPIssuer   string        // iss of user tokens
-	IdPAudience string        // aud user tokens must carry (bb-gateway)
-	Clients     []string      // azp allow-list for capability requests (end-user clients only)
-	IdPKeys     KeySet        // IdP JWKS
-	GatewayURL  string        // client-visible gateway base URL: the htu origin of user proofs
-	Issuer      string        // iss of capabilities = the issuer KAS is configured to trust
-	Audience    string        // aud of capabilities (bb-kas)
-	TTL         time.Duration // capability lifetime
-	ProofMaxAge time.Duration // DPoP proof iat window
-	Skew        time.Duration
+	IdPIssuer   string   // iss of user tokens
+	IdPAudience string   // aud user tokens must carry (bb-gateway)
+	Clients     []string // azp allow-list for capability requests (end-user clients only)
+	// Device administration ONLY (VerifyDeviceAdmin): an additional, SEPARATE
+	// client allow-list and audience, e.g. the web console (azp bb-portal, aud
+	// bb-control) whose state changes control relays. Never consulted for
+	// capability (key-release) requests. Empty: device administration accepts
+	// the end-user list above only.
+	AdminClients  []string
+	AdminAudience string
+	IdPKeys       KeySet        // IdP JWKS
+	GatewayURL    string        // client-visible gateway base URL: the htu origin of user proofs
+	Issuer        string        // iss of capabilities = the issuer KAS is configured to trust
+	Audience      string        // aud of capabilities (bb-kas)
+	TTL           time.Duration // capability lifetime
+	ProofMaxAge   time.Duration // DPoP proof iat window
+	Skew          time.Duration
 }
 
 // User is a verified end user (token + proof).
@@ -112,7 +119,8 @@ type Authority struct {
 // New validates cfg and creates a fresh ES256 signing key.
 func New(cfg Config) (*Authority, error) {
 	if cfg.IdPIssuer == "" || cfg.IdPAudience == "" || len(cfg.Clients) == 0 || slices.Contains(cfg.Clients, "") || cfg.IdPKeys == nil || cfg.GatewayURL == "" || cfg.Issuer == "" || cfg.Audience == "" ||
-		cfg.TTL <= 0 || cfg.TTL > 5*time.Minute || cfg.ProofMaxAge <= 0 || strings.HasSuffix(cfg.Issuer, "/") || strings.HasSuffix(cfg.GatewayURL, "/") {
+		cfg.TTL <= 0 || cfg.TTL > 5*time.Minute || cfg.ProofMaxAge <= 0 || strings.HasSuffix(cfg.Issuer, "/") || strings.HasSuffix(cfg.GatewayURL, "/") ||
+		slices.Contains(cfg.AdminClients, "") || (len(cfg.AdminClients) > 0) != (cfg.AdminAudience != "") {
 		return nil, errors.New("kascap: incomplete or invalid configuration")
 	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -153,13 +161,29 @@ func (a *Authority) VerifyUserMethod(ctx context.Context, token, proof, method, 
 	return a.verifyUser(ctx, token, proof, method, path, a.cfg.Clients)
 }
 
+// VerifyDeviceAdmin verifies an administrator's token + proof for a device
+// administration request (method + {GatewayURL}{path}): a token of the
+// end-user clients (aud IdPAudience), or of the separate device-admin clients
+// (aud AdminAudience). The capability path (VerifyUser) never accepts the latter.
+func (a *Authority) VerifyDeviceAdmin(ctx context.Context, token, proof, method, path string) (*User, error) {
+	u, err := a.verifyUser(ctx, token, proof, method, path, a.cfg.Clients)
+	if err == nil || len(a.cfg.AdminClients) == 0 {
+		return u, err
+	}
+	return a.verifyUserAud(ctx, token, proof, method, path, a.cfg.AdminClients, a.cfg.AdminAudience)
+}
+
 // VerifyAdmin is VerifyUser for the policy-admin service account (azp bb-ent-admin only).
 func (a *Authority) VerifyAdmin(ctx context.Context, token, proof string) (*User, error) {
 	return a.verifyUser(ctx, token, proof, http.MethodPost, AdminTokenPath, []string{AdminClient})
 }
 
 func (a *Authority) verifyUser(ctx context.Context, token, proof, method, path string, clients []string) (*User, error) {
-	u, err := a.verifyToken(ctx, token)
+	return a.verifyUserAud(ctx, token, proof, method, path, clients, a.cfg.IdPAudience)
+}
+
+func (a *Authority) verifyUserAud(ctx context.Context, token, proof, method, path string, clients []string, aud string) (*User, error) {
+	u, err := a.verifyToken(ctx, token, aud)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
@@ -187,7 +211,7 @@ func (a *Authority) Commit(u *User) error {
 	return nil
 }
 
-func (a *Authority) verifyToken(ctx context.Context, raw string) (*User, error) {
+func (a *Authority) verifyToken(ctx context.Context, raw, aud string) (*User, error) {
 	msg, err := jws.Parse([]byte(raw))
 	if err != nil || len(msg.Signatures()) != 1 {
 		return nil, errors.New("token not a single-signature JWS")
@@ -204,7 +228,7 @@ func (a *Authority) verifyToken(ctx context.Context, raw string) (*User, error) 
 		jwt.WithValidate(true),
 		jwt.WithClock(jwt.ClockFunc(a.now)),
 		jwt.WithIssuer(a.cfg.IdPIssuer),
-		jwt.WithAudience(a.cfg.IdPAudience),
+		jwt.WithAudience(aud),
 		jwt.WithAcceptableSkew(a.cfg.Skew),
 		jwt.WithRequiredClaim(jwt.ExpirationKey),
 		jwt.WithRequiredClaim(jwt.SubjectKey),

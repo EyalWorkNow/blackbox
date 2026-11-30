@@ -191,6 +191,10 @@ func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
 		if id, err = memberCreate(ctx, os.LookupEnv); err == nil {
 			log.Info("membership created through the ledger", "membership_id", id)
 		}
+	case "sup-grant":
+		if err = supGrant(ctx, os.LookupEnv); err == nil {
+			log.Info("supervisor role privileges set")
+		}
 	case "reconcile":
 		sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		err = reconcileLoop(sctx, os.LookupEnv, log)
@@ -199,7 +203,7 @@ func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
 			err = nil
 		}
 	default:
-		err = errors.New("unknown command (migrate | ledger-init | member-create | adopt | close-adoption | reconcile | anchor-bootstrap | config check)")
+		err = errors.New("unknown command (migrate | ledger-init | member-create | sup-grant | adopt | close-adoption | reconcile | anchor-bootstrap | config check)")
 	}
 	return err
 }
