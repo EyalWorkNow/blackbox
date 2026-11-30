@@ -16,6 +16,6 @@ ent-build:
 ent-demo:
 	bash $(ENT_DIR)/demo.sh
 
-# Mutation checks M1-M5 (see mutation.sh): each must be killed at its guarding demo step.
+# Mutation checks M1-M10 (see mutation.sh): each must be killed at its guarding demo step.
 ent-mutation:
 	bash $(ENT_DIR)/mutation.sh

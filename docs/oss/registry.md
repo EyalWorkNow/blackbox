@@ -30,6 +30,11 @@ Criteria: functional fit · security architecture · commercial licence (incl. p
 | MinIO / S3-compatible | object store | OSS-03 (desk-qualified 2026-11-29, not yet tested); ADR-0002 proposed | **MinIO CE rejected, but not for AGPL**: repo archived/unmaintained, source-only, 2026 high CVEs fixed only in proprietary AIStor. Proposed: SaaS = managed cloud S3; on-prem = customer S3 passing our conformance suite, bundled default Ceph RGW via Rook (LGPL/Apache); fallback RustFS (Apache-2.0, young) then SeaweedFS (Apache-2.0, 57 advisories). Garage/Ozone lack versioning + Object Lock. See `docs/oss/object-storage-qualification.md` |
 | PDF.js / pdfium | PDF rendering | OSS-03 / VIEW-01 | Apache-2.0 / BSD |
 | ClamAV | malware scan | INGEST-03 | GPL-2.0 — run as separate process only |
+| aws-sdk-go-v2 1.48.2 (service/s3 1.116.2, credentials 1.21.5, smithy-go 1.28.11) | S3 client: purge deletes every object version | DATA-04 | Apache-2.0 |
+| RustFS 1.0.6 (`rustfs/rustfs:1.0.6`) | real S3 store for integration tests only, not shipped (ADR-0002 fallback candidate) | DATA-04 | Apache-2.0 |
+| aws-sdk-go-v2 service/kms v1.63.2 | AWS KMS asymmetric `Sign` adapter for ROLLBACK checkpoints: compile-tested only, UNTESTED against AWS | ROLLBACK | Apache-2.0; same release train as service/s3 1.116.2; govulncheck clean 2026-11-29 |
+| OpenBao 2.7.3 (`openbao/openbao:2.7.3`) dev mode | transit signer for ROLLBACK checkpoint integration tests only (dev root token = local simulation, not operator separation) | ROLLBACK | MPL-2.0 (used as a separate process, unmodified) |
+| RustFS 1.0.6 Object Lock | WORM (COMPLIANCE) for ROLLBACK integration tests: version delete, bypass-governance delete, retention shortening and versioning suspension all refused; If-None-Match honoured (verified 2026-11-29). MinIO not needed (AGPL + archived CE moot) | ROLLBACK | Apache-2.0 |
 
 ## Desktop viewer (`apps/desktop`, workstream C, DESKTOP-01..04)
 

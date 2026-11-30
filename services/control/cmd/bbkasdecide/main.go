@@ -2,22 +2,32 @@
 // BLACKBOX KAS gateway (workstream B, ADR-0006 rev 2). DEV SLICE: it exists so the
 // gateway never holds database credentials. It is deliberately minimal:
 //
-//	POST /v1/kas/decision        mTLS client "bb-ent-gateway" only
-//	     {"issuer","subject","tenant","asset","action"} -> {"allow":bool}
+//	POST /v1/kas/capability      mTLS client "bb-ent-gateway" only (ADR-0011)
+//	     {"access_token","dpop","tenant","asset"} -> {"access_token","token_type":"DPoP","expires_in"}
+//	     the END USER's IdP token + DPoP proof are verified HERE, then bb.access_allowed;
+//	     the KAS capability is bound to the user's DPoP key, subject, tenant and asset
+//	POST /v1/kas/admin-token     mTLS client "bb-ent-gateway" only; admin service account proof
+//	POST /v1/kas/recheck         mTLS client "bb-ent-gateway" only: execution-time re-check
+//	     {"capability"} -> {"allow":bool}; the subject, tenant and asset come from a
+//	     capability this process signed, never from the gateway
 //	     503 {"reason":"AUTHZ_PENDING"} when bb.access_allowed fails closed (BB503)
 //	POST /v1/admin/grants/revoke mTLS client "bb-ent-admin" only
 //	     {"tenant","grant"} -> {"result":"change"|"noop"} via db.Lifecycle.RevokeGrant (ledgered)
 //	GET  /v1/healthz             any verified client
+//
+// A second, PUBLIC TLS listener (no client certificate) serves only the capability issuer's
+// OIDC discovery document and JWKS, which upstream KAS needs to verify capabilities.
 //
 //	bbkasdecide serve            (env BBKD_*: see serveConfig)
 //	bbkasdecide reconcile        reconciler loop (owner pool), see reconcileLoop
 //	bbkasdecide bootstrap        dev-only database bootstrap, see devbootstrap.go
 //
 // The decision is exactly db.Lifecycle.AccessAllowed (bb.access_allowed): it fails
-// closed unless the database is reconciled with the revocation ledger. The tenant
-// scope comes from the container policy the gateway verified; the membership is
-// resolved from (issuer, subject) INSIDE that tenant, so a subject without a
-// membership in the policy's tenant is denied (shared contract v1 §2).
+// closed unless the database is reconciled with the revocation ledger. Tenant and asset
+// are those the end user's proof (or the capability) names; the membership is looked up
+// (bb.lookup_subject, read-only: no row is ever created here) from (issuer, subject)
+// INSIDE that tenant, so a subject without a membership in that tenant is denied
+// (shared contract v1 §2).
 package main
 
 import (
@@ -36,13 +46,16 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
 const (
@@ -53,8 +66,7 @@ const (
 )
 
 var (
-	uuidRe   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	actionRe = regexp.MustCompile(`^(metadata|view|download)$`)
+	uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
 func main() {
@@ -105,6 +117,7 @@ func hexKey(name, v string) ([]byte, error) {
 // Decider is the decision surface used by the handler (the DB in production, a fake in unit tests).
 type Decider interface {
 	Allowed(ctx context.Context, issuer, subject, tenant, asset, action string) (bool, error)
+	Classification(ctx context.Context, tenant, asset string) (string, error)
 	Revoke(ctx context.Context, tenant, grant string) (string, error)
 }
 
@@ -112,15 +125,12 @@ type dbDecider struct {
 	lc db.Lifecycle
 }
 
-// Allowed resolves the membership of (issuer, subject) in tenant and asks bb.access_allowed.
+// Allowed looks up (read-only) the membership of (issuer, subject) in tenant and asks bb.access_allowed.
 func (d dbDecider) Allowed(ctx context.Context, issuer, subject, tenant, asset, action string) (bool, error) {
 	var mem string
 	err := d.lc.Sc.InTenant(ctx, d.lc.Pool, tenant, func(tx pgx.Tx) error {
-		var sid string
-		if err := tx.QueryRow(ctx, `SELECT bb.resolve_subject($1, $2)::text`, issuer, subject).Scan(&sid); err != nil {
-			return err
-		}
-		err := tx.QueryRow(ctx, `SELECT id::text FROM bb.memberships WHERE tenant_id = $1 AND subject_id = $2`, tenant, sid).Scan(&mem)
+		err := tx.QueryRow(ctx, `SELECT m.id::text FROM bb.memberships m WHERE m.tenant_id = $1 AND m.subject_id = bb.lookup_subject($2, $3)`,
+			tenant, issuer, subject).Scan(&mem)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -130,6 +140,15 @@ func (d dbDecider) Allowed(ctx context.Context, issuer, subject, tenant, asset, 
 		return false, err
 	}
 	return d.lc.AccessAllowedAs(ctx, tenant, issuer, subject, asset, mem, action) // the grant digest binds the token's identity
+}
+
+// Classification returns the asset's registered classification (the capability's bb_clearance).
+func (d dbDecider) Classification(ctx context.Context, tenant, asset string) (string, error) {
+	var c string
+	err := d.lc.Sc.InTenant(ctx, d.lc.Pool, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT classification FROM bb.assets WHERE tenant_id = $1 AND id = $2`, tenant, asset).Scan(&c)
+	})
+	return c, err
 }
 
 func (d dbDecider) Revoke(ctx context.Context, tenant, grant string) (string, error) {
@@ -163,33 +182,39 @@ func decode(r *http.Request, dst any) error {
 	return dec.Decode(dst)
 }
 
-// Handler is the complete HTTP surface.
-func Handler(d Decider, log *slog.Logger) http.Handler {
+// Handler is the complete mTLS HTTP surface. ca may be nil (capability endpoints then refuse).
+func Handler(d Decider, ca *kascap.Authority, idpIssuer string, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
+	capability(mux, d, ca, idpIssuer, log)
 	mux.HandleFunc("GET /v1/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	mux.HandleFunc("POST /v1/kas/decision", func(w http.ResponseWriter, r *http.Request) {
-		if clientID(r) != GatewayClient {
+	mux.HandleFunc("POST /v1/kas/recheck", func(w http.ResponseWriter, r *http.Request) {
+		if ca == nil || clientID(r) != GatewayClient {
 			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
 			return
 		}
-		var in struct{ Issuer, Subject, Tenant, Asset, Action string }
-		if err := decode(r, &in); err != nil || in.Issuer == "" || len(in.Issuer) > 512 || in.Subject == "" || len(in.Subject) > 512 ||
-			!uuidRe.MatchString(in.Tenant) || !uuidRe.MatchString(in.Asset) || !actionRe.MatchString(in.Action) {
+		var in struct{ Capability string }
+		if err := decode(r, &in); err != nil || in.Capability == "" || len(in.Capability) > 8192 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
 			return
 		}
-		ok, err := d.Allowed(r.Context(), in.Issuer, in.Subject, in.Tenant, in.Asset, in.Action)
+		c, err := ca.VerifyCapability(in.Capability)
+		if err != nil {
+			log.Warn("recheck refused: not a valid capability", "error", err.Error())
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return
+		}
+		ok, err := d.Allowed(r.Context(), idpIssuer, c.Subject, c.Tenant, c.Asset, "view")
 		switch {
 		case errors.Is(err, db.ErrAuthzPending):
-			log.Warn("decision pending: authorization state not reconciled", "tenant", in.Tenant)
+			log.Warn("decision pending: authorization state not reconciled", "tenant", c.Tenant)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "AUTHZ_PENDING"})
 		case err != nil:
 			log.Error("decision failed", "error", err.Error())
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "DEPENDENCY_UNAVAILABLE"})
 		default:
-			log.Info("decision", "tenant", in.Tenant, "asset", in.Asset, "allow", ok)
+			log.Info("recheck", "tenant", c.Tenant, "asset", c.Asset, "allow", ok)
 			writeJSON(w, http.StatusOK, map[string]bool{"allow": ok})
 		}
 	})
@@ -215,6 +240,112 @@ func Handler(d Decider, log *slog.Logger) http.Handler {
 	return mux
 }
 
+// capability registers the ADR-0011 endpoints. Both require the gateway's mTLS identity AND
+// an end-user proof that this process verifies itself; neither trusts any identity claim
+// made by the gateway.
+func capability(mux *http.ServeMux, d Decider, ca *kascap.Authority, idpIssuer string, log *slog.Logger) {
+	type in struct {
+		AccessToken string `json:"access_token"`
+		DPoP        string `json:"dpop"`
+		Tenant      string `json:"tenant"`
+		Asset       string `json:"asset"`
+	}
+	read := func(w http.ResponseWriter, r *http.Request, needAsset bool) (*in, bool) {
+		if clientID(r) != GatewayClient || ca == nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
+			return nil, false
+		}
+		var v in
+		if err := decode(r, &v); err != nil || v.AccessToken == "" || len(v.AccessToken) > 8192 || v.DPoP == "" || len(v.DPoP) > 4096 ||
+			(needAsset && (!uuidRe.MatchString(v.Tenant) || !uuidRe.MatchString(v.Asset))) || (!needAsset && (v.Tenant != "" || v.Asset != "")) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "INVALID_REQUEST"})
+			return nil, false
+		}
+		return &v, true
+	}
+	grant := func(w http.ResponseWriter, tok, jti string) {
+		writeJSON(w, http.StatusOK, map[string]any{"access_token": tok, "token_type": "DPoP", "expires_in": capTTLSeconds, "jti": jti})
+	}
+	mux.HandleFunc("POST /v1/kas/capability", func(w http.ResponseWriter, r *http.Request) {
+		v, ok := read(w, r, true)
+		if !ok {
+			return
+		}
+		u, err := ca.VerifyUser(r.Context(), v.AccessToken, v.DPoP, kascap.CapabilityPath+"/"+v.Tenant+"/"+v.Asset)
+		if err != nil {
+			log.Warn("capability refused: end-user proof", "tenant", v.Tenant, "asset", v.Asset, "error", err.Error())
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return
+		}
+		allowed, err := d.Allowed(r.Context(), idpIssuer, u.Subject, v.Tenant, v.Asset, "view")
+		switch {
+		case errors.Is(err, db.ErrAuthzPending):
+			log.Warn("capability pending: authorization state not reconciled", "tenant", v.Tenant)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "AUTHZ_PENDING"})
+			return
+		case err != nil:
+			log.Error("capability decision failed", "error", err.Error())
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "DEPENDENCY_UNAVAILABLE"})
+			return
+		case !allowed:
+			log.Info("capability denied", "tenant", v.Tenant, "asset", v.Asset, "subject", u.Subject)
+			writeJSON(w, http.StatusForbidden, map[string]string{"reason": "ACCESS_DENIED"})
+			return
+		}
+		cls, err := d.Classification(r.Context(), v.Tenant, v.Asset)
+		if err != nil {
+			log.Error("capability: asset classification unavailable", "error", err.Error())
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "DEPENDENCY_UNAVAILABLE"})
+			return
+		}
+		// Record the proof only now: denied requests never occupy the replay cache (ADR-0011 R1).
+		if err := ca.Commit(u); err != nil {
+			log.Warn("capability refused: proof replay or quota", "tenant", v.Tenant, "error", err.Error())
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return
+		}
+		tok, jti, err := ca.MintKAS(u, v.Tenant, v.Asset, cls)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"reason": "INTERNAL"})
+			return
+		}
+		log.Info("capability issued", "tenant", v.Tenant, "asset", v.Asset, "subject", u.Subject, "jti", jti, "cnf_jkt", u.JKT)
+		grant(w, tok, jti)
+	})
+	mux.HandleFunc("POST /v1/kas/admin-token", func(w http.ResponseWriter, r *http.Request) {
+		v, ok := read(w, r, false)
+		if !ok {
+			return
+		}
+		u, err := ca.VerifyAdmin(r.Context(), v.AccessToken, v.DPoP)
+		var tok, jti string
+		if err == nil {
+			_, _, err = ca.MintAdmin(u) // client/role check before the proof is recorded
+		}
+		if err == nil {
+			err = ca.Commit(u)
+		}
+		if err == nil {
+			tok, jti, err = ca.MintAdmin(u)
+		}
+		if err != nil {
+			log.Warn("admin token refused", "error", err.Error())
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"reason": "AUTH_REQUIRED"})
+			return
+		}
+		log.Info("admin token issued", "subject", u.Subject, "jti", jti)
+		grant(w, tok, jti)
+	})
+}
+
+// PublicHandler serves only the capability issuer's discovery document and JWKS.
+func PublicHandler(ca *kascap.Authority) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+kascap.DiscoveryPath, ca.DiscoveryHandler)
+	mux.HandleFunc("GET "+kascap.JWKSPath, ca.JWKSHandler)
+	return mux
+}
+
 // ServerTLS requires a client certificate chained to the dev CA, TLS 1.3 only.
 func ServerTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -233,7 +364,8 @@ func ServerTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 }
 
 func serve(ctx context.Context, log *slog.Logger) error {
-	e, err := need("BBKD_LISTEN", "BBKD_TLS_CERT", "BBKD_TLS_KEY", "BBKD_CA", "BBKD_APP_DSN", "BBKD_LEDGER_DSN", "BBKD_LEDGER_STATE_KEY", "BBKD_SCOPE_KEY")
+	e, err := need("BBKD_LISTEN", "BBKD_TLS_CERT", "BBKD_TLS_KEY", "BBKD_CA", "BBKD_APP_DSN", "BBKD_LEDGER_DSN", "BBKD_LEDGER_STATE_KEY", "BBKD_SCOPE_KEY",
+		"BBKD_PUBLIC_LISTEN", "BBKD_IDP_ISSUER", "BBKD_IDP_JWKS", "BBKD_IDP_AUDIENCE", "BBKD_IDP_CLIENTS", "BBKD_GATEWAY_URL", "BBKD_CAP_ISSUER", "BBKD_KAS_AUDIENCE")
 	if err != nil {
 		return err
 	}
@@ -262,20 +394,92 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, StateKey: lsk}}
-	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: Handler(dbDecider{lc: lc}, log), TLSConfig: tc,
+	noAnchor, err := anchorDisabled()
+	if err != nil {
+		return err
+	}
+	ca, err := newAuthority(ctx, e)
+	if err != nil {
+		return err
+	}
+	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, StateKey: lsk}, DisableAnchor: noAnchor}
+	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: Handler(dbDecider{lc: lc}, ca, e["BBKD_IDP_ISSUER"], log), TLSConfig: tc,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
+	pc := tc.Clone()
+	pc.ClientAuth, pc.ClientCAs = tls.NoClientCert, nil
+	pub := &http.Server{Addr: e["BBKD_PUBLIC_LISTEN"], Handler: PublicHandler(ca), TLSConfig: pc,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
+		_ = pub.Shutdown(sctx)
 	}()
-	log.Info("bbkasdecide listening (mTLS)", "addr", srv.Addr)
-	if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	errc := make(chan error, 2)
+	for _, s := range []*http.Server{srv, pub} {
+		go func() { errc <- s.ListenAndServeTLS("", "") }()
+	}
+	log.Info("bbkasdecide listening (mTLS) + capability issuer discovery/JWKS (public TLS)", "addr", srv.Addr, "public", pub.Addr, "issuer", e["BBKD_CAP_ISSUER"])
+	if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// capTTLSeconds is the capability lifetime (same as the former gateway KAS token).
+const capTTLSeconds = 60
+
+// parseClients parses the comma-separated azp allow-list. Entries are trimmed; an empty
+// entry ("a,,b", a trailing comma) is refused, so a token without azp can never match.
+func parseClients(s string) ([]string, error) {
+	var out []string
+	for _, c := range strings.Split(s, ",") {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			return nil, errors.New("BBKD_IDP_CLIENTS: empty entry")
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// newAuthority builds the capability authority. The IdP JWKS is fetched over TLS that
+// trusts only BBKD_CA, independently of the gateway.
+func newAuthority(ctx context.Context, e map[string]string) (*kascap.Authority, error) {
+	pem, err := os.ReadFile(e["BBKD_CA"])
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, errors.New("CA file has no certificates")
+	}
+	clients, err := parseClients(e["BBKD_IDP_CLIENTS"])
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
+	cache := jwk.NewCache(ctx)
+	if err := cache.Register(e["BBKD_IDP_JWKS"], jwk.WithMinRefreshInterval(5*time.Minute), jwk.WithHTTPClient(hc)); err != nil {
+		return nil, err
+	}
+	return kascap.New(kascap.Config{
+		IdPIssuer: e["BBKD_IDP_ISSUER"], IdPAudience: e["BBKD_IDP_AUDIENCE"], Clients: clients,
+		IdPKeys:    func(ctx context.Context) (jwk.Set, error) { return cache.Get(ctx, e["BBKD_IDP_JWKS"]) },
+		GatewayURL: e["BBKD_GATEWAY_URL"], Issuer: e["BBKD_CAP_ISSUER"], Audience: e["BBKD_KAS_AUDIENCE"],
+		TTL: capTTLSeconds * time.Second, ProofMaxAge: 60 * time.Second, Skew: 5 * time.Second,
+	})
+}
+
+// anchorDisabled: the ROLLBACK anchor (WORM + KMS checkpoints, ADR-0010) is
+// not wired into this dev tool yet, so it refuses to run unless the operator
+// states explicitly that joint DB+ledger rollback detection is off.
+func anchorDisabled() (bool, error) {
+	if os.Getenv("BBKD_ROLLBACK_ANCHOR") != "disabled-dev-only" {
+		return false, errors.New("BBKD_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in bbkasdecide (joint DB+ledger rollback is NOT detected)")
+	}
+	return true, nil
 }
 
 // reconcileLoop runs db.Reconciler every BBKD_RECONCILE_EVERY seconds. When it stops
@@ -307,7 +511,11 @@ func reconcileLoop(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	defer lp.Close()
-	rec := db.Reconciler{Owner: owner, Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Ledger: ledger.Store{Pool: lp, Key: lk}, LedgerID: e["BBKD_LEDGER_ID"]}
+	noAnchor, err := anchorDisabled()
+	if err != nil {
+		return err
+	}
+	rec := db.Reconciler{Owner: owner, Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Ledger: ledger.Store{Pool: lp, Key: lk}, LedgerID: e["BBKD_LEDGER_ID"], DisableAnchor: noAnchor}
 	t := time.NewTicker(time.Duration(every) * time.Second)
 	defer t.Stop()
 	for {

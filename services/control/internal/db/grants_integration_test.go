@@ -686,7 +686,7 @@ func TestGrantClockSkew(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lz := Lifecycle{Sc: l.sc, Pool: p, Ledger: l.ledger}
+			lz := Lifecycle{Sc: l.sc, Pool: p, Ledger: l.ledger, DisableAnchor: true}
 			asset := l.bareAsset(t, a)
 			if _, err := lz.CreateGrant(ctx, a.id, GrantSpec{Asset: asset, Membership: a.mem, Actions: []string{"view"}, ExpiresAt: l.dbNow(t).Add(time.Hour)}); err != nil {
 				t.Fatalf("%s: %v", tz, err)
@@ -1008,6 +1008,8 @@ func TestGrantReviewR1(t *testing.T) {
 		for _, s := range []string{
 			`INSERT INTO ledger_key VALUES (1, decode(repeat('11', 32), 'hex'))`,
 			fmt.Sprintf(`INSERT INTO ledger_state_key VALUES (1, decode('%x', 'hex'))`, kr),
+			// The attacker owns this database: the ROLLBACK chain_insert trigger does not bind them.
+			`ALTER TABLE entries DISABLE TRIGGER chain_insert`,
 			fmt.Sprintf(`INSERT INTO entries VALUES (1, '%s', 'grant.create', '%s', '%s', now(), decode(repeat('00',32),'hex'), decode(repeat('01',32),'hex'), decode(repeat('02',32),'hex'))`, a.id, id, digest),
 		} {
 			if _, err := ec.Exec(ctx, s); err != nil {

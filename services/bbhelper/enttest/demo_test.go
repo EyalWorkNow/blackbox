@@ -254,6 +254,9 @@ type rawResult struct {
 	permit  bool
 	keyLen  int // bytes of the DEK share recovered with our ephemeral private key
 	kasCode string
+	// again resends the identical request bytes to base (Host header kept as the original
+	// target's, as a gateway forwarding to KAS would): a captured-request replay.
+	again func(base string) rawResult
 }
 
 type kaoOf struct {
@@ -306,11 +309,25 @@ func rawRewrap(t *testing.T, target, tok string, key jwk.Key, containers ...stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	req.Header.Set("Authorization", "DPoP "+tok)
-	req.Header.Set("DPoP", proof)
+	var send func(base string) rawResult
+	send = func(base string) rawResult {
+		req, _ := http.NewRequest(http.MethodPost, base+"/kas.AccessService/Rewrap", bytes.NewReader(body))
+		req.Host = req.URL.Host
+		if base != target {
+			req.Host = strings.TrimPrefix(target, "https://")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Connect-Protocol-Version", "1")
+		req.Header.Set("Authorization", "DPoP "+tok)
+		req.Header.Set("DPoP", proof)
+		r := sendRewrap(req, priv)
+		r.again = send
+		return r
+	}
+	return send(target)
+}
+
+func sendRewrap(req *http.Request, priv *rsa.PrivateKey) rawResult {
 	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
 	if err != nil {
 		return rawResult{status: -1, body: err.Error()}
@@ -441,8 +458,10 @@ func TestEnterpriseDemo(t *testing.T) {
 	d.step("5", "request the key through the BLACKBOX gateway (control-plane decision bb.access_allowed) and get it")
 	r := d.open(box, alice)
 	d.check("5", r.Decision == "allow" && r.ContentB64 != "", "bbhelper open (SDK -> gateway -> control decision -> KAS rewrap) -> decision=%s mime=%s reason=%s", r.Decision, r.Mime, r.ReasonCode)
-	rr := rawRewrap(t, gw, at, aliceKey, box)
-	d.check("5", rr.permit && rr.keyLen > 0, "control: hand-built rewrap via gateway -> %s", rr)
+	rr := gwRewrap(t, gw, at, aliceKey, box)
+	d.check("5", rr.permit && rr.keyLen > 0, "control: hand-built capability request + rewrap via gateway -> %s", rr)
+	rr = rawRewrap(t, gw, at, aliceKey, box)
+	d.check("5", rr.status == 401 && !rr.permit, "alice's IdP token (not a capability) on the gateway rewrap -> %s", rr)
 	rr = rawRewrap(t, direct, tokenFor(alice, aliceKey), aliceKey, box)
 	d.check("5", rr.status == 401 && !rr.permit, "control: SAME request sent directly to KAS while alice IS authorized -> %s", rr)
 
@@ -469,10 +488,10 @@ func TestEnterpriseDemo(t *testing.T) {
 	life, _ := sc["exp"].(float64)
 	iat, _ := sc["iat"].(float64)
 	d.check("E5", life-iat > 0 && life-iat <= 10, "short token lifetime exp-iat=%.0fs", life-iat)
-	rr = rawRewrap(t, gw, stok, sk, box)
+	rr = gwRewrap(t, gw, stok, sk, box)
 	d.check("E5", rr.permit, "fresh short-lived token via gateway (control) -> %s", rr)
 	time.Sleep(17 * time.Second)
-	rr = rawRewrap(t, gw, stok, sk, box)
+	rr = gwRewrap(t, gw, stok, sk, box)
 	d.check("E5", rr.status == 401 && !rr.permit, "same token after expiry -> %s", rr)
 
 	d.step("E6", "tampered containers")
@@ -496,44 +515,59 @@ func TestEnterpriseDemo(t *testing.T) {
 	ct := tokenFor(carol, carolKey)
 	i1 := filepath.Join(d.dir, "iso-asset-only.blackbox")
 	rewritePolicy(t, box, i1, assetA, assetB)
-	rr = rawRewrap(t, gw, ct, carolKey, i1)
+	rr = gwRewrap(t, gw, ct, carolKey, i1)
 	d.check("I1", rr.status == 403 && !rr.permit, "A-container, policy asset rewritten A->B (tenant still A): carol has no membership in tenant A -> %s", rr)
 	i2 := filepath.Join(d.dir, "iso-tenant-only.blackbox")
 	rewritePolicy(t, box, i2, tenantA, tenantB)
-	rr = rawRewrap(t, gw, ct, carolKey, i2)
+	rr = gwRewrap(t, gw, ct, carolKey, i2)
 	d.check("I2", rr.status == 403 && !rr.permit, "A-container, policy tenant rewritten A->B (asset still A): asset A is invisible in tenant B scope (RLS) -> %s", rr)
 	i3 := filepath.Join(d.dir, "iso-both.blackbox")
 	rewritePolicy(t, box, i3, tenantA, tenantB, assetA, assetB)
-	rr = rawRewrap(t, gw, ct, carolKey, i3)
+	rr = gwRewrap(t, gw, ct, carolKey, i3)
 	d.check("I3", rr.status == 200 && !rr.permit && rr.keyLen == 0, "A-container, policy rewritten to (tenant B, asset B): gateway ALLOWS (carol is granted B), KAS policy binding refuses -> %s", rr)
 	r = d.open(i3, carol)
 	d.check("I3", r.Decision == "deny" && r.ContentB64 == "", "same container via bbhelper -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box, boxB)
+	rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box, boxB)
 	d.check("I4", rr.status == 403 && !rr.permit, "one rewrap request carrying an A policy AND a B policy (alice) -> gateway refuses -> %s", rr)
+	cc := gwCapability(t, gw, ct, carolKey, tenantB, assetB)
+	rr = rawRewrap(t, gw, cc.token, carolKey, box)
+	d.check("I6", cc.token != "" && rr.status == 403 && !rr.permit, "carol's valid capability for (tenant B, asset B) used on alice's (A, A) container -> gateway refuses -> %s", rr)
 	r = d.open(boxB, alice)
 	d.check("I5", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "alice opens carol's tenant-B container -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	r = d.open(boxB, carol)
 	d.check("I5", r.Decision == "allow" && r.ContentB64 != "", "control: carol opens her own tenant-B container -> decision=%s", r.Decision)
 
+	bobKey, _ := dpop.NewKey()
+	attackerKey, _ := dpop.NewKey()
+	atk := &attacker{t: t, ctl: control, c: mtlsClient(t, caFile, d.must("BB_GATEWAY_CLIENT_CERT"), d.must("BB_GATEWAY_CLIENT_KEY")), key: attackerKey, kas: direct}
+	idpIss, _ := cl["iss"].(string)
+	compromisedGateway(d, atk, gw, idpIss, aliceSub, tenantA, assetA, tenantB, assetB, box,
+		tokenFor(alice, aliceKey), aliceKey, tokenFor(bob, bobKey), bobKey, stok, sk)
+
 	d.step("U", "fail closed when the control-plane DB is not reconciled with the revocation ledger")
-	docker(t, "stop", "-t", "2", "bb-ent-reconciler")
+	early := gwCapability(t, gw, tokenFor(alice, aliceKey), aliceKey, tenantA, assetA)
+	d.check("U", early.token != "", "control: capability obtained while reconciled -> %s", early)
+	docker(t, "stop", "-t", "2", d.must("BB_ENT_NAME")+"-reconciler")
 	say("    reconciler stopped; waiting 13 s (> authz_state.max_staleness = 10 s)")
 	time.Sleep(13 * time.Second)
 	r = d.open(box, alice)
 	d.check("U", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "DEPENDENCY_UNAVAILABLE", "alice (granted) while unreconciled -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
-	d.check("U", rr.status == 503 && !rr.permit, "hand-built rewrap via gateway while unreconciled -> %s", rr)
-	docker(t, "start", "bb-ent-reconciler")
+	rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
+	d.check("U", rr.status == 503 && !rr.permit, "hand-built capability request via gateway while unreconciled -> %s", rr)
+	rr = rawRewrap(t, gw, early.token, aliceKey, box)
+	d.check("U", rr.status == 503 && !rr.permit, "capability obtained BEFORE, used while unreconciled -> gateway execution-time re-check fails closed -> %s", rr)
+	docker(t, "start", d.must("BB_ENT_NAME")+"-reconciler")
 	ok := false
 	for range 20 {
 		time.Sleep(time.Second)
-		if rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box); rr.permit {
+		if rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box); rr.permit {
 			ok = true
 			break
 		}
 	}
 	d.check("U", ok, "after the reconciler is back, key release resumes -> %s", rr)
 
+	pre := gwCapability(t, gw, tokenFor(alice, aliceKey), aliceKey, tenantA, assetA)
 	d.step("7", "revoke alice's grant on asset A: control plane db.Lifecycle.RevokeGrant (revocation ledger)")
 	d.check("7", strings.Contains(d.admin("revoke", "--tenant", tenantA, "--grant", grantAliceA), `"result":"change"`), "bbent-admin revoke (mTLS bb-ent-admin) -> ledgered change")
 	d.check("7", strings.Contains(d.admin("revoke", "--tenant", tenantA, "--grant", grantAliceA), `"result":"noop"`), "second revoke is idempotent -> noop")
@@ -541,8 +575,12 @@ func TestEnterpriseDemo(t *testing.T) {
 	d.step("8-9", "alice requests the key again -> must be denied")
 	r = d.open(box, alice)
 	d.check("9", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "bbhelper open after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	rr = rawRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
-	d.check("9", rr.status == 403 && !rr.permit, "hand-built rewrap via gateway after revocation -> %s", rr)
+	rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
+	d.check("9", rr.status == 403 && !rr.permit, "hand-built capability request via gateway after revocation -> %s", rr)
+	rr = rawRewrap(t, gw, pre.token, aliceKey, box)
+	d.check("9", pre.token != "" && rr.status == 403 && !rr.permit, "capability obtained BEFORE revocation, used after -> gateway execution-time re-check denies -> %s", rr)
+	say("    residual: KAS itself honours an unexpired capability (<= 60 s); only the gateway re-check closes that window (see ADR-0011)")
+	compromisedGatewayRevoked(d, atk, gw, tenantA, assetA, tokenFor(alice, aliceKey), aliceKey)
 	say("    note: revocation stops FUTURE releases only; the DEK share alice already received is not recalled")
 
 	d.step("10", "direct KAS access bypassing the gateway cannot release the key")
@@ -553,16 +591,20 @@ func TestEnterpriseDemo(t *testing.T) {
 	signer, _ := dpop.NewKey()
 	_ = signer.Set(jwk.KeyIDKey, "forged")
 	now := time.Now()
-	ft, _ := jwt.NewBuilder().Issuer(gw).Audience([]string{"bb-kas"}).Subject(aliceSub).IssuedAt(now).Expiration(now.Add(time.Minute)).
+	ft, _ := jwt.NewBuilder().Issuer(d.must("BB_CAP_ISSUER")).Audience([]string{"bb-kas"}).Subject(aliceSub).IssuedAt(now).Expiration(now.Add(time.Minute)).
 		Claim("cnf", map[string]any{"jkt": atp}).Claim("bb_tenant", tenantA).Claim("bb_asset", assetA).Claim("bb_clearance", "restricted").
 		Claim("realm_access", map[string]any{"roles": []string{"opentdf-standard"}}).Build()
 	hdr := jws.NewHeaders()
 	_ = hdr.Set(jws.TypeKey, "at+jwt")
 	forged, _ := jwt.Sign(ft, jwt.WithKey(jwa.ES256, signer, jws.WithProtectedHeaders(hdr)))
 	rr = rawRewrap(t, direct, string(forged), ak, box)
-	d.check("10b", rr.status == 401 && !rr.permit, "forged token claiming iss=gateway (attacker-signed) straight to KAS -> %s", rr)
+	d.check("10b", rr.status == 401 && !rr.permit, "forged token claiming iss=control capability issuer (attacker-signed) straight to KAS -> %s", rr)
 	rr = rawRewrap(t, gw, string(forged), ak, box)
 	d.check("10c", rr.status == 401 && !rr.permit, "same forged token presented to the gateway -> %s", rr)
 
-	say("\nALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I5, U). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
+	c10 := gwCapability(t, gw, tokenFor(carol, carolKey), carolKey, tenantB, assetB)
+	rr = rawRewrap(t, direct, c10.token, carolKey, boxB)
+	d.check("10d", rr.permit, "DOCUMENTED PROPERTY CHANGE (ADR-0011): carol's own valid capability, her own key, straight to KAS -> %s (KAS enforces the capability; the gateway is a pre-filter)", rr)
+
+	say("\nALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
 }

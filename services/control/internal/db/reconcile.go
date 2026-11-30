@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,8 +21,14 @@ import (
 type Reconciler struct {
 	Owner    *pgxpool.Pool // schema owner: bound by RLS, so every entry is applied under its tenant's scope
 	Sc       Scoper
-	Ledger   ledger.Store // with Key: every entry's MAC is verified
-	LedgerID string       // expected ledger identity, configured out of band
+	Ledger   ledger.Store       // with Key: every entry's MAC is verified
+	LedgerID string             // expected ledger identity, configured out of band
+	Anchor   *checkpoint.Anchor // required unless DisableAnchor
+	// DisableAnchor reconciles WITHOUT joint DB+ledger rollback detection
+	// (DATA-04 behaviour). Tests and dev tools only.
+	DisableAnchor bool
+
+	afterHeadRead func() // test hook: runs between reading the ledger and the anchor check
 }
 
 var ErrWrongLedger = errors.New("reconcile: not the configured revocation ledger")
@@ -40,7 +47,7 @@ type ReconcileReport struct {
 // sees a half-applied history and replay obeys exactly the live rules.
 func (r Reconciler) Run(ctx context.Context) (rep ReconcileReport, err error) {
 	rep, err = r.run(ctx)
-	if errors.Is(err, ErrWrongLedger) || errors.Is(err, ledger.ErrGap) || errors.Is(err, ledger.ErrTampered) {
+	if errors.Is(err, ErrWrongLedger) || errors.Is(err, ledger.ErrGap) || errors.Is(err, ledger.ErrTampered) || errors.Is(err, ErrAnchor) {
 		if _, cerr := r.Owner.Exec(ctx, `UPDATE bb.authz_state SET reconciled_at = NULL WHERE id = 1`); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
@@ -58,6 +65,17 @@ func (r Reconciler) run(ctx context.Context) (rep ReconcileReport, err error) {
 	}
 	if id != r.LedgerID {
 		return rep, ErrWrongLedger
+	}
+	// Snapshot first: a checkpoint written while we read the ledger cannot be
+	// newer than the head we then see (no false rollback alarm).
+	var snap checkpoint.Snapshot
+	if !r.DisableAnchor {
+		if r.Anchor == nil {
+			return rep, fmt.Errorf("%w: %w", ErrAnchor, errNoAnchor)
+		}
+		if snap, err = r.Anchor.Snapshot(ctx); err != nil {
+			return rep, fmt.Errorf("%w: %w", ErrAnchor, err)
+		}
 	}
 	err = pgx.BeginFunc(ctx, r.Owner, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
@@ -101,6 +119,17 @@ func (r Reconciler) run(ctx context.Context) (rep ReconcileReport, err error) {
 				rep.Applied++
 			}
 			rep.ToSeq, hash = e.Seq, e.Hash
+		}
+		// The replay started from bb.authz_state, which the main DB controls: the
+		// ledger's chain 1..checkpoint is re-verified from genesis against the
+		// anchor's in-memory hash, not against anything stored in either DB.
+		if r.afterHeadRead != nil {
+			r.afterHeadRead()
+		}
+		if !r.DisableAnchor {
+			if err := snap.VerifyLedger(ctx, r.Ledger, rep.ToSeq); err != nil {
+				return fmt.Errorf("%w: %w", ErrAnchor, err)
+			}
 		}
 		_, err = tx.Exec(ctx, `UPDATE bb.authz_state SET ledger_id = $1, reconciled_seq = $2, reconciled_hash = $3,
 			reconciled_at = now(), fingerprint = bb.db_fingerprint() WHERE id = 1`, r.LedgerID, rep.ToSeq, hash)
