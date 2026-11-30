@@ -1040,7 +1040,8 @@ func TestDataPoolE2E(t *testing.T) {
 		if ms := e.do(t, "investor-two", "GET", "/v1/me", nil).body["memberships"].([]any); len(ms) != 0 {
 			t.Fatalf("removed guest still has memberships %v", ms)
 		}
-		if k := e.ledgerKinds(t, inv2Mem); !slices.Equal(k, []string{"membership.status:removed"}) {
+		// DATA-06: the guest membership's creation (bound to the person) is ledgered too
+		if k := e.ledgerKinds(t, inv2Mem); len(k) != 2 || !strings.HasPrefix(k[0], "membership.create:") || k[1] != "membership.status:removed" {
 			t.Fatalf("membership ledger %v", k)
 		}
 		tok = invite(t, "acme-admin", roomID, "investor-two@example.test")

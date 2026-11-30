@@ -981,6 +981,9 @@ func TestGrantReviewR1(t *testing.T) {
 		id := randUUID(t, l)
 		l.dba(t, a.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','%s','{view}',1)`, a.id, id, asset, a.mem))
 		digest := grantDigest(a.id, l.grantRowOf(t, a.id, id))
+		var role, mi, ms string // the forged ledger must also record the membership's creation (DATA-06)
+		l.query(t, a.id, []any{&role, &mi, &ms}, memberCols, a.mem)
+		mdigest := membershipDigest(a.id, a.mem, mi, ms, role)
 		// ... and, from a network position on the control→ledger link, answers
 		// with a ledger it controls, which "records" the creation and signs with kr.
 		evil := l.ledgerDB + "_evil"
@@ -999,6 +1002,7 @@ func TestGrantReviewR1(t *testing.T) {
 			// The attacker owns this database: the ROLLBACK chain_insert trigger does not bind them.
 			`ALTER TABLE entries DISABLE TRIGGER chain_insert`,
 			fmt.Sprintf(`INSERT INTO entries VALUES (1, '%s', 'grant.create', '%s', '%s', now(), decode(repeat('00',32),'hex'), decode(repeat('01',32),'hex'), decode(repeat('02',32),'hex'))`, a.id, id, digest),
+			fmt.Sprintf(`INSERT INTO entries VALUES (2, '%s', 'membership.create', '%s', '%s', now(), decode(repeat('01',32),'hex'), decode(repeat('03',32),'hex'), decode(repeat('04',32),'hex'))`, a.id, a.mem, mdigest),
 		} {
 			if _, err := ec.Exec(ctx, s); err != nil {
 				t.Fatal(err)
@@ -1112,6 +1116,10 @@ func TestGrantReviewR1(t *testing.T) {
 	t.Run("F4 closing adoption is permanent and ledger-enforced", func(t *testing.T) {
 		// a separate tenant, so closing does not affect the other subtests
 		c := l.seed(t, "tenant-c-"+randHex(3))
+		l.markMemberLegacy(t, c.mem) // its seeded owner membership predates 0009 (DATA-06)
+		if _, err := l.owner.AdoptMembership(ctx, c.id, c.mem); err != nil {
+			t.Fatal(err)
+		}
 		var seedG string
 		l.query(t, c.id, []any{&seedG}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, c.asset)
 		l.markLegacy(t, seedG)

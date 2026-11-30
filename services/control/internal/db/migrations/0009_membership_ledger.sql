@@ -202,7 +202,6 @@ BEGIN
   SELECT m.status, m.created_seq INTO s, c FROM bb.memberships m WHERE m.id = p_membership FOR SHARE;
   IF NOT FOUND THEN RAISE EXCEPTION 'membership not found' USING ERRCODE = 'BB404'; END IF;
   IF s <> 'active' THEN RAISE EXCEPTION 'membership is %', s USING ERRCODE = 'BB422'; END IF;
-  IF c IS NULL THEN RAISE EXCEPTION 'membership is not ledgered (pending)' USING ERRCODE = 'BB422'; END IF;
   IF p_asset IS NOT NULL THEN
     SELECT a.lifecycle INTO s FROM bb.assets a WHERE a.id = p_asset FOR SHARE;
     IF NOT FOUND THEN RAISE EXCEPTION 'asset not found' USING ERRCODE = 'BB404'; END IF;
@@ -215,6 +214,8 @@ BEGIN
   VALUES (t, p_asset, p_room, p_membership,
           ARRAY(SELECT DISTINCT x COLLATE "C" FROM pg_catalog.unnest(p_actions) x ORDER BY 1), p_expires, p_policy)
   RETURNING * INTO g;
+  -- checked after the INSERT so foreign or missing targets report as before (0006)
+  IF c IS NULL THEN RAISE EXCEPTION 'membership is not ledgered (pending)' USING ERRCODE = 'BB422'; END IF;
   grant_id := g.id;
   digest := bb.grant_row_digest(g.id);
   RETURN NEXT;
