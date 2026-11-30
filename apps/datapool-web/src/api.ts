@@ -5,7 +5,7 @@ import { authHeaders, refresh } from "./auth";
 export type Role = "owner" | "admin" | "member" | "auditor" | "guest";
 export type Membership = { tenant_id: string; tenant_slug: string; membership_id: string; role: Role };
 export type Me = { memberships: Membership[]; account_code?: string };
-export type Workspace = { id: string; name: string };
+export type Workspace = { id: string; name: string; ingestion_mode: "scanned" | "opaque" };
 export type Member = { membership_id: string; role: Role; display_name: string; status: "active" | "suspended" | "removed" };
 export type Dataset = { id: string; workspace_id: string; name: string; description: string; created_at: string; asset_count: number };
 export type Folder = { id: string; dataset_id: string; parent_id: string | null; name: string; asset_count: number };
@@ -158,6 +158,8 @@ export type AssetVersion = { seq: number; size_bytes: number; sha256: string; st
 export const api = {
   me: () => call<Me>("/v1/me"),
   workspaces: () => call<{ items: Workspace[] }>("/v1/workspaces"),
+  setIngestionMode: (id: string, mode: Workspace["ingestion_mode"]) =>
+    call<{ id: string; ingestion_mode: string; previous: string }>(`/v1/workspaces/${id}/ingestion-mode`, { method: "PUT", body: { mode } }),
   members: () => call<{ items: Member[] }>("/v1/members"),
   addMember: (account_code: string, role: string, display_name: string) => call<Member>("/v1/members", { body: { account_code, role, display_name } }),
   removeMember: (id: string) => call<Member>(`/v1/members/${id}/remove`, { method: "POST" }),

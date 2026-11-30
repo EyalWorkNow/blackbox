@@ -657,3 +657,72 @@ func TestPoolUploadStepUpExpiresDuringTransfer(t *testing.T) {
 		t.Fatalf("PUT whose step-up expired during the transfer: %d", res.StatusCode)
 	}
 }
+
+// An owner switches a workspace to opaque ingestion through the API (no
+// database edit), so the Desktop can upload ciphertext versions.
+func TestPoolIngestionModeAPI(t *testing.T) {
+	e := setupE2E(t)
+	ctx := context.Background()
+	e.setupUploads(t)
+	acme, ws := e.provision(t, "acme", "acme-admin") // owner
+	_, gws := e.provision(t, "globex", "globex-admin")
+	e.addMember(t, acme, "outsider", "admin")
+	e.addMember(t, acme, "acme-analyst", "member")
+	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
+	asset := e.newAsset(t, "acme-admin", ds, "x.pdf", nil)["id"].(string)
+	c := container(t, acme, asset, randUUID(), testKAS, nil)
+	sum := sha256.Sum256(c)
+	reserve := func() resp {
+		return e.do(t, "acme-admin+desktop", "POST", "/v1/assets/"+asset+"/uploads", map[string]any{"size_bytes": len(c), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
+	}
+	path := "/v1/workspaces/" + ws + "/ingestion-mode"
+	opaque := map[string]any{"mode": "opaque"}
+	e.want(t, reserve(), 409, "CONFLICT")                                             // a fresh workspace is "scanned"
+	e.want(t, e.do(t, "outsider+mfa", "PUT", path, opaque), 403, "ACCESS_DENIED")     // admin, not owner
+	e.want(t, e.do(t, "acme-analyst+mfa", "PUT", path, opaque), 403, "ACCESS_DENIED") // member
+	pwd := e.local.mint(t, e.local.key, "acme-admin", map[string]any{"amr": []string{"pwd"}})
+	if r := e.do(t, "raw:"+pwd, "PUT", path, opaque); r.status != 401 {
+		t.Fatalf("owner without recent MFA: %d", r.status)
+	}
+	e.want(t, e.do(t, "globex-admin+mfa", "PUT", path, opaque), 404, "NOT_FOUND")                                  // another tenant's workspace
+	e.want(t, e.do(t, "acme-admin+mfa", "PUT", "/v1/workspaces/"+gws+"/ingestion-mode", opaque), 404, "NOT_FOUND") // ditto, from acme
+	e.want(t, e.do(t, "acme-admin+mfa", "PUT", path, map[string]any{"mode": "plaintext"}), 400, "INVALID_REQUEST")
+	r := e.do(t, "acme-admin+mfa", "PUT", path, opaque)
+	if r.status != 200 || r.str("ingestion_mode") != "opaque" || r.str("previous") != "scanned" {
+		t.Fatalf("owner enables opaque: %d %s", r.status, r.raw)
+	}
+	if l := e.do(t, "acme-admin", "GET", "/v1/workspaces", nil); l.items()[0]["ingestion_mode"] != "opaque" {
+		t.Fatalf("workspaces %s", l.raw)
+	}
+	res := reserve()
+	e.want(t, res, 201, "")
+	// back to scanned: refused while a ciphertext upload is in flight
+	_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'uploading', claimed_at = now() WHERE version_id = $1`, res.str("upload_id"))
+		return err
+	})
+	e.want(t, e.do(t, "acme-admin+mfa", "PUT", path, map[string]any{"mode": "scanned"}), 409, "CONFLICT")
+	_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE pool.uploads SET state = 'failed' WHERE version_id = $1`, res.str("upload_id"))
+		return err
+	})
+	e.want(t, e.do(t, "acme-admin+mfa", "PUT", path, map[string]any{"mode": "scanned"}), 200, "")
+	e.want(t, reserve(), 409, "CONFLICT")
+	n := 0
+	for _, ev := range e.outboxEvents(t, acme) {
+		if ev["action"] == "workspace.ingestion_mode" && ev["decision"] == "allow" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("workspace.ingestion_mode allow events: %d, want 2", n)
+	}
+	// the runtime role still cannot write the column directly (DATA-03 guard)
+	err := e.sc.InTenant(ctx, e.app, acme, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE bb.workspaces SET ingestion_mode = 'opaque' WHERE id = $1`, ws)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "42501") {
+		t.Fatalf("app role wrote ingestion_mode directly: %v", err)
+	}
+}

@@ -55,6 +55,38 @@ paths:
               schema: { $ref: "#/components/schemas/WorkspaceList" }
         default:
           $ref: "#/components/responses/Error"
+  /workspaces/{id}/ingestion-mode:
+    put:
+      operationId: setIngestionMode
+      summary: "Owner only, recent MFA (401 + RFC 9470 challenge otherwise). opaque: the BLACKBOX Desktop can publish client-side encrypted versions in this workspace; the server cannot scan their content (structure checks only). scanned: server-side scanning for new versions; refused (CONFLICT) while a ciphertext upload is in progress; published ciphertext versions stay. Audited workspace.ingestion_mode."
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [scanned, opaque] }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, ingestion_mode, previous]
+                properties:
+                  id: { type: string, format: uuid }
+                  ingestion_mode: { type: string, enum: [scanned, opaque] }
+                  previous: { type: string, enum: [scanned, opaque] }
+        default:
+          $ref: "#/components/responses/Error"
   /members:
     get:
       operationId: listMembers
@@ -1072,10 +1104,11 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [id, name]
+            required: [id, name, ingestion_mode]
             properties:
               id: { type: string, format: uuid }
               name: { type: string }
+              ingestion_mode: { type: string, enum: [scanned, opaque], description: "opaque: client-side encrypted (Desktop) versions can be published; the server cannot scan their content." }
     MemberList:
       type: object
       additionalProperties: false

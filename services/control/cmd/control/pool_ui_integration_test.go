@@ -288,7 +288,8 @@ func exerciseManagementRoutes(t *testing.T, e *e2e, acme, globex, dsID, roomID s
 	}
 	// a protected upload + download in the same tenant (so the audit check sees those actions too)
 	e.setupUploads(t)
-	e.opaque(t, nw)
+	// the owner enables client-side encrypted (opaque) ingestion through the API
+	e.want(t, e.do(t, "acme-admin+mfa", "PUT", "/v1/workspaces/"+ws+"/ingestion-mode", map[string]any{"mode": "opaque"}, sel...), 200, "")
 	pa := e.do(t, "acme-admin", "POST", "/v1/assets", map[string]any{"dataset_id": d, "name": "p.pdf", "content_type": "application/pdf",
 		"provenance": map[string]any{"source": "manual"}}, sel...).str("id")
 	ct := container(t, nw, pa, randUUID(), testKAS, nil)

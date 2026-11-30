@@ -123,6 +123,7 @@ type route struct {
 func (s *Service) routes() []route {
 	return []route{
 		{"GET /v1/workspaces", s.listWorkspaces, "", "", ""},
+		{"PUT /v1/workspaces/{id}/ingestion-mode", s.setIngestionMode, "workspace.ingestion_mode", "workspace", "id"},
 		{"GET /v1/members", s.listMembers, "", "", ""},
 		{"POST /v1/members", s.addMember, "membership.add", "tenant", ""},
 		{"POST /v1/members/{id}/remove", s.removeMember, "membership.remove", "membership", "id"},
@@ -268,11 +269,11 @@ func errCode(err error) apierr.Code {
 		return apierr.DependencyUnavailable
 	case errors.As(err, &pe):
 		switch pe.Code {
-		case "23503": // reference to a row that is not in this tenant (RLS) or does not exist
+		case "23503", "BB404": // reference to a row that is not in this tenant (RLS) or does not exist
 			return apierr.NotFound
 		case "23505", "BB409", "BB422", "40001", "40P01":
 			return apierr.Conflict
-		case "23514", "22P02", "22001", "22007", "22008":
+		case "23514", "22P02", "22001", "22007", "22008", "BB400":
 			return apierr.InvalidRequest
 		case "BB503":
 			return apierr.DependencyUnavailable
