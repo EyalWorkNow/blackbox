@@ -64,6 +64,8 @@ P8 single use not enforced: SURVIVED — the database refuses a second publicati
 | G | 401 before the body is read | step-up is also required at reservation (the PUT rarely meets it); a refused PUT answers with `Connection: close` deliberately (body not drained); the client sees the answer or a transport error and must re-reserve, not resend | header asserted |
 | H | claims | wording "best effort, does not prove encryption"; manifest ≤ 96 KiB; purge status below | — |
 
+Mutations: H1–H11 KILLED (H8 per-admin sub-cap, H9 step-up re-judged at publish, H10 guest catalog decision incl. a DBA-rewound revocation, H11 claim-phase denial audit).
+
 **Purge in a running deployment: NOT_IMPLEMENTED.** The stored key equals `bb.purge_target` and `Lifecycle.DeleteObject` deletes it (tested), but no storage worker in the running services calls `DeleteObject` yet: a purged asset's ciphertext stays in the bucket until that worker exists (tracked in `docs/work/status.md`).
 
 ## Desktop helper against the real server (PR #37 merged into this branch)
