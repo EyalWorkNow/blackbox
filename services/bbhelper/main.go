@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -638,6 +639,10 @@ func denyReason(r string) string {
 // transportCode maps an HTTP transport error (no response at all) to OFFLINE, except
 // certificate problems, which are never treated as a mere network outage.
 func transportCode(err error) string {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return errs.Internal // not a network failure (e.g. the DPoP proof could not be made)
+	}
 	s := strings.ToLower(err.Error())
 	if strings.Contains(s, "x509:") || strings.Contains(s, "tls:") || strings.Contains(s, "certificate") {
 		return errs.DependencyUnavailable

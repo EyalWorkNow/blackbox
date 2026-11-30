@@ -53,6 +53,9 @@ type mockAPI struct {
 	evilURL  bool // reserve answers an upload_url on another origin
 	proofErr []string
 	digest   string // download: "" correct X-BB-SHA256, "none" absent, else this value
+	broken   bool   // GET /v1/assets fails (500) for the tenant c0c0…
+	stepUpRs int    // reserve answers with a step-up challenge this many times
+	hangUp   int    // PUTs whose connection is closed without an answer
 	calls    []string
 }
 
@@ -85,8 +88,17 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 			{"tenant_id": tA, "tenant_slug": "acme", "membership_id": upID, "role": "admin"},
 			{"tenant_id": tB, "tenant_slug": "other", "membership_id": upID, "role": "guest"},
 			{"tenant_id": "c0c0c0c0-0000-4000-8000-000000000000", "tenant_slug": "x", "membership_id": upID, "role": "superuser"},
+			{"tenant_id": "c1c1c1c1-0000-4000-8000-000000000000", "tenant_slug": "flaky", "membership_id": upID, "role": "member"},
 		}})
 	case r.Method == "GET" && r.URL.Path == "/v1/assets":
+		if r.Header.Get("X-BB-Tenant") == "c1c1c1c1-0000-4000-8000-000000000000" {
+			if m.broken {
+				w.WriteHeader(500)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"total": 0, "items": []any{}})
+			return
+		}
 		if r.Header.Get("X-BB-Tenant") == tB { // a guest: one shared document
 			_ = json.NewEncoder(w).Encode(map[string]any{"total": 1, "items": []map[string]string{
 				{"id": "f6f6f6f6-0000-4000-8000-00000000000f", "name": "Shared memo", "classification": "internal", "lifecycle": "active"}}})
@@ -103,6 +115,16 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 		}})
 	case r.Method == "GET" && r.URL.Path == "/v1/assets/"+assetA:
 		_ = json.NewEncoder(w).Encode(map[string]string{"id": assetA, "name": "Board deck Q4", "classification": "confidential", "lifecycle": "active"})
+	case r.Method == "POST" && r.URL.Path == "/v1/assets/"+assetA+"/uploads" && m.stepUpRs > 0:
+		m.stepUpRs--
+		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="mfa", max_age=300`)
+		w.WriteHeader(401)
+	case r.Method == "PUT" && r.URL.Path == "/v1/uploads/"+upID && m.hangUp > 0:
+		m.hangUp--
+		if hj, ok := w.(http.Hijacker); ok {
+			c, _, _ := hj.Hijack()
+			_ = c.Close()
+		}
 	case r.Method == "POST" && r.URL.Path == "/v1/assets/"+assetA+"/uploads":
 		_ = json.NewDecoder(r.Body).Decode(&m.posted)
 		u := m.srv.URL + "/v1/uploads/" + upID
@@ -176,7 +198,7 @@ func TestCatalogListsViewableActiveAssetsPerRole(t *testing.T) {
 	a := u.client(m.srv.URL)
 	a.hc = m.srv.Client()
 	ts, code := catalog(context.Background(), a)
-	if code != "" || len(ts) != 2 || ts[0].TenantID != tA || len(ts[0].Assets) != 1 || ts[0].Assets[0].ID != assetA {
+	if code != "" || len(ts) != 3 || ts[0].TenantID != tA || len(ts[0].Assets) != 1 || ts[0].Assets[0].ID != assetA {
 		t.Fatalf("catalog: %+v code=%s", ts, code)
 	}
 	// A guest sees the documents shared with it (to open); an unknown role is dropped.
@@ -344,5 +366,50 @@ func TestCACheck(t *testing.T) {
 	}
 	if r := checkCA(write("public.pem", ca), func(*x509.Certificate) bool { return true }); r.OK {
 		t.Error("a system-trusted root was accepted")
+	}
+}
+
+func TestCatalogIsolatesOneCompanysFailure(t *testing.T) {
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	m.broken = true
+	a := testSession(t, m).client(m.srv.URL)
+	a.hc.Transport = m.srv.Client().Transport
+	ts, code := catalog(context.Background(), a)
+	if code != "" || len(ts) != 3 {
+		t.Fatalf("one failing company aborted the catalog: %+v %s", ts, code)
+	}
+	if ts[0].Notice != "" || len(ts[0].Assets) != 1 || ts[2].Notice != errs.DependencyUnavailable || len(ts[2].Assets) != 0 {
+		t.Fatalf("notices: %+v", ts)
+	}
+}
+
+func stubStepUp(t *testing.T, logins *int) {
+	old := pkceLogin
+	pkceLogin = func(_ context.Context, _, _, _ string, _ jwk.Key, _ idp.Agent, _ ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
+		*logins++
+		return &oauth2.Token{AccessToken: "stepped-up"}, nil
+	}
+	t.Cleanup(func() { pkceLogin = old })
+}
+
+func TestStepUpAtReserveAndPutHangUp(t *testing.T) {
+	fakeTDF(t)
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	logins := 0
+	stubStepUp(t, &logins)
+	m.stepUpRs = 1
+	if res, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code != "" || res.Result != "uploaded" || logins != 1 {
+		t.Fatalf("step-up at reserve: %+v %s logins=%d", res, code, logins)
+	}
+	// The server closes the connection on the PUT (e.g. it answered 401 mid-body): retried once.
+	m.put, m.hangUp = nil, 1
+	if res, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code != "" || res.Result != "uploaded" || m.put == nil {
+		t.Fatalf("PUT after a hang-up: %+v %s", res, code)
+	}
+	m.put, m.hangUp = nil, 5
+	if _, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code == "" || m.put != nil {
+		t.Fatalf("persistent hang-up must fail: %s", code)
 	}
 }

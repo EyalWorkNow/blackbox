@@ -240,6 +240,9 @@ type catalogTenant struct {
 	TenantSlug string         `json:"tenant_slug"`
 	Role       string         `json:"role"`
 	Assets     []catalogAsset `json:"assets"`
+	// Notice: the documents of this company could not be listed (a contract code); the
+	// other companies are listed regardless.
+	Notice string `json:"notice,omitempty"`
 }
 
 type catalogAsset struct {
@@ -295,12 +298,19 @@ func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 		var list struct {
 			Items []apiAsset `json:"items"`
 		}
-		if code := a.getJSON(ctx, "/v1/assets?limit=100", m.TenantID, &list); code != "" {
-			return nil, code
-		}
 		t := catalogTenant{TenantID: m.TenantID, TenantSlug: m.TenantSlug, Role: m.Role, Assets: []catalogAsset{}}
 		if !labelOK.MatchString(t.TenantSlug) {
 			t.TenantSlug = ""
+		}
+		// One company's failure is isolated: it is listed with a notice and the others are
+		// still shown. An expired session is global (the caller signs in again).
+		if code := a.getJSON(ctx, "/v1/assets?limit=100", m.TenantID, &list); code != "" {
+			if code == errs.AuthRequired || code == codeStepUp {
+				return nil, errs.AuthRequired
+			}
+			t.Notice = code
+			out = append(out, t)
+			continue
 		}
 		for _, as := range list.Items {
 			if !uuidRe.MatchString(as.ID) || as.Lifecycle != "active" || !profile.ValidClassification(as.Classification) {
@@ -487,16 +497,36 @@ func upload(ctx context.Context, u *userSession, base, tenant, asset, file strin
 	}
 	sum := sha256.Sum256(ct)
 	body, _ := json.Marshal(map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(sum[:]), "format": "tdf3-zip"})
-	resp, err := a.do(ctx, http.MethodPost, base+"/v1/assets/"+asset+"/uploads", tenant, body, "application/json")
-	if err != nil {
-		return dpResult{}, transportCode(err)
+	reserve := func(a *apiClient) (uploadSlot, string) {
+		var slot uploadSlot
+		resp, err := a.do(ctx, http.MethodPost, base+"/v1/assets/"+asset+"/uploads", tenant, body, "application/json")
+		if err != nil {
+			return slot, transportCode(err)
+		}
+		defer resp.Body.Close()
+		code := httpCode(resp)
+		if code == codeStepUp {
+			lastChallenge = resp.Header.Get("WWW-Authenticate")
+		}
+		if code == "" && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&slot) != nil {
+			code = errs.DependencyUnavailable
+		}
+		return slot, code
 	}
-	var slot uploadSlot
-	code = httpCode(resp)
-	if code == "" && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&slot) != nil {
-		code = errs.DependencyUnavailable
+	slot, code := reserve(a)
+	stepped := false
+	if code == codeStepUp {
+		// The server demands a recent strong sign-in before it reserves (small request, so
+		// the challenge always arrives as an answer, never as a broken upload).
+		if code = u.stepUp(ctx); code == "" {
+			stepped = true
+			a = u.client(base)
+			slot, code = reserve(a)
+		}
+		if code == codeStepUp {
+			code = errs.AuthRequired
+		}
 	}
-	resp.Body.Close()
 	if code != "" {
 		return dpResult{}, code
 	}
@@ -508,25 +538,36 @@ func upload(ctx context.Context, u *userSession, base, tenant, asset, file strin
 		return dpResult{}, errs.UnsupportedFormat
 	}
 	code = putCiphertext(ctx, a, put, tenant, ct)
-	if code == codeStepUp {
+	if code == errs.Offline {
+		// A server that answers 401 (e.g. step-up) while the body is still streaming closes
+		// the connection: the client sees a transport error, not the answer. Retry the PUT
+		// once with a fresh proof; a step-up answer then arrives as a response.
+		code = putCiphertext(ctx, a, put, tenant, ct)
+	}
+	if code == codeStepUp && !stepped {
 		// RFC 9470: the server wants a recent strong authentication; sign in again (same
 		// device key) and retry once.
-		challenge := lastChallenge
-		opts := []oauth2.AuthCodeOption{oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0")}
-		if m := acrRe.FindStringSubmatch(challenge); m != nil {
-			opts = append(opts, oauth2.SetAuthURLParam("acr_values", m[1]))
-		}
-		if code = u.login(ctx, opts...); code == "" {
+		if code = u.stepUp(ctx); code == "" {
 			code = putCiphertext(ctx, u.client(base), put, tenant, ct)
 		}
-		if code == codeStepUp || code == errs.AuthRequired {
-			code = errs.AuthRequired
-		}
+	}
+	if code == codeStepUp {
+		code = errs.AuthRequired
 	}
 	if code != "" {
 		return dpResult{}, code
 	}
 	return dpResult{Result: "uploaded", AssetID: asset, VersionSeq: slot.VersionSeq}, ""
+}
+
+// stepUp signs in again with the device key, forcing a fresh (strong) authentication with
+// the parameters of the last challenge.
+func (u *userSession) stepUp(ctx context.Context) string {
+	opts := []oauth2.AuthCodeOption{oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0")}
+	if m := acrRe.FindStringSubmatch(lastChallenge); m != nil {
+		opts = append(opts, oauth2.SetAuthURLParam("acr_values", m[1]))
+	}
+	return u.login(ctx, opts...)
 }
 
 // lastChallenge keeps the WWW-Authenticate of the last step-up answer (one upload per process).

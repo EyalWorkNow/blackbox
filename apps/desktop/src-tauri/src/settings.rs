@@ -41,6 +41,10 @@ pub struct Settings {
     pub client_id: String,
     /// CA bundle that pins every TLS connection of the helper (absolute path).
     pub ca_file: PathBuf,
+    /// SHA-256 of the CA certificate the user confirmed (bbhelper ca-check). Empty only for
+    /// settings taken from the `BB_*` environment (development).
+    #[serde(default)]
+    pub ca_sha256: String,
 }
 
 /// An https URL without user info, query or fragment; `origin_only` also forbids a path.
@@ -91,6 +95,12 @@ impl Settings {
         if !self.ca_file.is_absolute() || !self.ca_file.is_file() {
             return Err("ca_file");
         }
+        if !self.ca_sha256.is_empty()
+            && (self.ca_sha256.len() != 64
+                || !self.ca_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("ca_sha256");
+        }
         Ok(())
     }
 
@@ -105,6 +115,7 @@ impl Settings {
             token_endpoint: v("BB_TOKEN_ENDPOINT")?,
             client_id: v("BB_CLIENT_ID")?,
             ca_file: PathBuf::from(v("BB_CA_FILE")?),
+            ca_sha256: String::new(),
         })
     }
 
@@ -116,6 +127,24 @@ impl Settings {
         let s: Settings = serde_json::from_slice(&b).ok()?;
         s.validate().ok()?;
         Some(s)
+    }
+
+    /// Loads the settings and re-vets the CA on every start: the file must still pass
+    /// `check` (bbhelper ca-check) AND have exactly the fingerprint the user confirmed. A CA
+    /// file that was replaced or edited since then is refused (the app falls back to the
+    /// settings screen).
+    pub fn load_vetted(
+        dir: &Path,
+        check: impl Fn(&Path) -> Result<String, String>,
+    ) -> Option<Settings> {
+        let s = Self::load(dir)?;
+        if s.ca_sha256.is_empty() {
+            return None;
+        }
+        match check(&s.ca_file) {
+            Ok(sha) if sha.eq_ignore_ascii_case(&s.ca_sha256) => Some(s),
+            _ => None,
+        }
     }
 
     /// Writes the file (owner-only permissions on Unix) after validating.
@@ -181,6 +210,7 @@ mod tests {
                 "https://localhost:18180/auth/realms/blackbox/protocol/openid-connect/token".into(),
             client_id: "bb-desktop".into(),
             ca_file: ca.to_path_buf(),
+            ca_sha256: "ab".repeat(32),
         }
     }
 
@@ -263,5 +293,33 @@ mod tests {
         assert_eq!(get("BB_CONTROL_API"), Some("https://localhost:18090"));
         assert_eq!(get("BB_KAS_ALLOWLIST"), Some("https://localhost:18100"));
         assert_eq!(get("BB_CLIENT_ID"), Some("bb-desktop"));
+    }
+
+    #[test]
+    fn load_revets_the_ca_fingerprint() {
+        let d = tmp();
+        let ca = d.join("ca.pem");
+        std::fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        good(&ca).save(&d).unwrap();
+        let same = |_: &Path| Ok::<_, String>("ab".repeat(32));
+        let replaced = |_: &Path| Ok::<_, String>("cd".repeat(32));
+        let refused = |_: &Path| Err::<String, _>("bundle".to_string());
+        assert!(Settings::load_vetted(&d, same).is_some());
+        assert!(
+            Settings::load_vetted(&d, replaced).is_none(),
+            "a replaced CA file was accepted"
+        );
+        assert!(
+            Settings::load_vetted(&d, refused).is_none(),
+            "a CA failing ca-check was accepted"
+        );
+        let mut no_fp = good(&ca);
+        no_fp.ca_sha256.clear();
+        no_fp.save(&d).unwrap();
+        assert!(
+            Settings::load_vetted(&d, same).is_none(),
+            "settings without a confirmed fingerprint"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

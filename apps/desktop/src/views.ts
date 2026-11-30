@@ -40,6 +40,8 @@ export interface CatalogTenant {
   tenant_slug: string;
   role: string;
   assets: CatalogAsset[];
+  /** Set when this company's documents could not be listed (reason code). */
+  notice?: string;
 }
 
 export interface ViewActions {
@@ -225,7 +227,11 @@ export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant
   for (const t of state.tenants) {
     const sec = el("section", "bb-tenant");
     sec.append(el("h2", undefined, t.tenant_slug || t.tenant_id));
-    if (t.assets.length === 0) sec.append(el("p", "bb-note", "No documents yet."));
+    if (t.notice) {
+      const n = el("p", "bb-reason", `Documents of this company could not be listed: ${reasonCopy(t.notice).title}.`);
+      n.dataset.testid = "tenant-notice";
+      sec.append(n);
+    } else if (t.assets.length === 0) sec.append(el("p", "bb-note", "No documents yet."));
     const list = el("ul", "bb-assets");
     for (const a of t.assets) {
       const li = el("li");

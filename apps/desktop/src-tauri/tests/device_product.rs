@@ -278,8 +278,11 @@ fn data_pool_catalog_upload_and_remote_open() {
     let c = cfg(Arc::default(), Arc::default());
     let tenants = helper::catalog_with_helper(&c).unwrap();
     // Every role is listed (members/guests open; owners/admins also upload).
-    assert_eq!(tenants.len(), 2);
+    assert_eq!(tenants.len(), 3);
     assert_eq!(tenants[1].role, "member");
+    // One company that could not be listed carries a notice; the others are unaffected.
+    assert_eq!(tenants[2].notice, "DEPENDENCY_UNAVAILABLE");
+    assert!(tenants[0].notice.is_empty() && tenants[2].assets.is_empty());
     assert_eq!(tenants[0].tenant_slug, "acme");
     assert_eq!(tenants[0].assets.len(), 1);
     assert_eq!(

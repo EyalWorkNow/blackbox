@@ -372,3 +372,14 @@ describe("Data Pool roles and CA refusal", () => {
     expect(root.querySelector('[data-testid="ca-name"]')!.textContent).toMatch(/refused: must contain exactly one/);
   });
 });
+
+describe("catalog notices", () => {
+  it("a company that could not be listed shows a notice; others still render", () => {
+    renderCatalog(root, { tenants: [
+      { tenant_id: "a1a1a1a1-0000-4000-8000-00000000000a", tenant_slug: "acme", role: "admin", assets: [{ id: "c3c3c3c3-0000-4000-8000-00000000000c", name: "Deck", classification: "internal" }] },
+      { tenant_id: "c1c1c1c1-0000-4000-8000-000000000000", tenant_slug: "flaky", role: "member", assets: [], notice: "OFFLINE" },
+    ] }, actions);
+    expect(root.querySelector('[data-testid="tenant-notice"]')!.textContent).toContain("You are offline");
+    expect(root.querySelector('[data-testid="open-c3c3c3c3-0000-4000-8000-00000000000c"]')).not.toBeNull();
+  });
+});

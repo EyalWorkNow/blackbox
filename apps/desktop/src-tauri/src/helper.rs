@@ -550,6 +550,8 @@ pub struct CatalogTenant {
     pub tenant_slug: String,
     pub role: String,
     pub assets: Vec<CatalogAsset>,
+    /// This company's documents could not be listed (contract code; "" when listed).
+    pub notice: String,
 }
 
 const CLASSES: [&str; 4] = ["public", "internal", "confidential", "restricted"];
@@ -697,6 +699,10 @@ pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, Str
             },
             role: s("role").into(),
             assets,
+            notice: Some(s("notice"))
+                .filter(|n| sane_reason_code(n))
+                .unwrap_or("")
+                .to_string(),
         });
     }
     Ok(out)

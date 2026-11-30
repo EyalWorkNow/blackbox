@@ -49,7 +49,9 @@ On first launch the app shows *Set up BLACKBOX*. Enter what the demo stack print
 | CA certificate | *Choose CA certificate…* → the stack's `tls/ca.pem`. Accepted only if it is exactly one self-signed CA certificate that macOS does NOT trust (a private deployment CA); bundles and public roots are refused. Its SHA-256 fingerprint is shown — compare it with your administrator |
 
 The app stores these in `~/Library/Application Support/dev.blackbox.viewer/settings.json`
-(owner-only permissions). It contains only public configuration: no token, password or key.
+(owner-only permissions). It contains only public configuration: no token, password or key —
+plus the SHA-256 of the CA you confirmed. On every start the app checks the CA file again; if it
+was replaced or edited, the app opens the settings screen instead of connecting.
 *Save and restart* first shows a **native macOS dialog** listing every endpoint (changed ones
 as old → new) and the CA's subject and fingerprint; nothing is saved unless you confirm there
 (the app's web view cannot draw or click that dialog). Then the app restarts. Changing them later: *Connection settings* on the start

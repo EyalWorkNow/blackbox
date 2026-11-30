@@ -61,6 +61,8 @@ pub struct Ctx {
     settings: Option<settings::Settings>,
     /// CA certificate picked in the settings screen and vetted, not saved yet (native only).
     pending_ca: std::sync::Mutex<Option<(PathBuf, helper::CaInfo)>>,
+    /// One settings confirmation at a time, with a growing pause after each refusal.
+    save_gate: std::sync::Mutex<SaveGate>,
     /// The last catalog shown: uploads and Data Pool opens are limited to its entries.
     catalog: std::sync::Mutex<Vec<helper::CatalogTenant>>,
 }
@@ -115,6 +117,7 @@ impl Ctx {
             settings,
             pending_ca: std::sync::Mutex::new(None),
             catalog: std::sync::Mutex::new(Vec::new()),
+            save_gate: std::sync::Mutex::new(SaveGate::default()),
         })
     }
 
@@ -137,6 +140,42 @@ impl Ctx {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+}
+
+/// Rate limit for the settings confirmation: refused while a dialog is open, and after a
+/// declined dialog for 2^n seconds (n = consecutive refusals, at most 64 s), so a
+/// compromised WebView cannot flood the user with dialogs until one is clicked through.
+#[derive(Debug, Default)]
+pub struct SaveGate {
+    open: bool,
+    declines: u32,
+    last: Option<std::time::Instant>,
+}
+
+impl SaveGate {
+    pub fn try_begin(&mut self, now: std::time::Instant) -> Result<(), &'static str> {
+        if self.open {
+            return Err("busy");
+        }
+        if let (Some(t), d) = (self.last, self.declines)
+            && d > 0
+            && now.saturating_duration_since(t) < std::time::Duration::from_secs(1 << d.min(6))
+        {
+            return Err("rate_limited");
+        }
+        self.open = true;
+        Ok(())
+    }
+
+    pub fn finish(&mut self, now: std::time::Instant, accepted: bool) {
+        self.open = false;
+        if accepted {
+            self.declines = 0;
+        } else {
+            self.declines = self.declines.saturating_add(1);
+        }
+        self.last = Some(now);
     }
 }
 
@@ -668,12 +707,24 @@ fn save_settings<R: Runtime>(
         token_endpoint,
         client_id,
         ca_file,
+        ca_sha256: ca.sha256.clone(),
     };
     s.validate().map_err(|f| f.to_string())?;
     // A changed endpoint or CA moves where tokens, device-key proofs and documents go: the
     // user confirms in a NATIVE dialog the WebView can neither draw nor click.
     let text = settings_change_text(ctx.settings.as_ref(), &s, &ca);
-    if !(ctx.confirm)("Confirm BLACKBOX connection settings", &text) {
+    let now = std::time::Instant::now;
+    ctx.save_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .try_begin(now())
+        .map_err(str::to_string)?;
+    let accepted = (ctx.confirm)("Confirm BLACKBOX connection settings", &text);
+    ctx.save_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .finish(now(), accepted);
+    if !accepted {
         event("settings change declined");
         return Err("not_confirmed".to_string());
     }
@@ -825,7 +876,15 @@ pub fn run() {
     // viewer starts on the settings screen and every open fails closed.
     let config_dir = settings::config_dir();
     let env_settings = settings::Settings::from_env();
-    let saved = config_dir.as_deref().and_then(settings::Settings::load);
+    // Saved settings count only if their CA still passes ca-check with the confirmed
+    // fingerprint (re-vetted on every start).
+    let sidecar = helper::sidecar_path().filter(|p| helper::check_helper_path(p).is_ok());
+    let saved = match (config_dir.as_deref(), sidecar.as_deref()) {
+        (Some(d), Some(hp)) => {
+            settings::Settings::load_vetted(d, |ca| helper::ca_check(hp, ca).map(|i| i.sha256))
+        }
+        _ => None,
+    };
     let audit = config_dir.as_ref().map(|d| d.join("client-audit.jsonl"));
     let helper_cfg = helper::sidecar_path()
         .filter(|p| helper::check_helper_path(p).is_ok())
@@ -1001,6 +1060,7 @@ mod tests {
             token_endpoint: "https://idp.test/token".into(),
             client_id: "bb-desktop".into(),
             ca_file: PathBuf::from("/ca.pem"),
+            ca_sha256: String::new(),
         };
         let new = settings::Settings {
             gateway_url: "https://evil.test".into(),
@@ -1017,6 +1077,34 @@ mod tests {
         );
         assert!(t.contains("Control API: https://control.test"));
         assert!(t.contains(&"ab".repeat(32)) && t.contains("CN=bb dev CA"));
+    }
+
+    #[test]
+    fn settings_dialogs_are_one_at_a_time_and_back_off() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut g = SaveGate::default();
+        g.try_begin(t0).unwrap();
+        assert_eq!(
+            g.try_begin(t0),
+            Err("busy"),
+            "second dialog while one is open"
+        );
+        g.finish(t0, false);
+        assert_eq!(
+            g.try_begin(t0 + Duration::from_secs(1)),
+            Err("rate_limited")
+        );
+        g.try_begin(t0 + Duration::from_secs(2)).unwrap();
+        g.finish(t0 + Duration::from_secs(2), false);
+        assert_eq!(
+            g.try_begin(t0 + Duration::from_secs(5)),
+            Err("rate_limited"),
+            "pause grows"
+        );
+        g.try_begin(t0 + Duration::from_secs(6)).unwrap();
+        g.finish(t0 + Duration::from_secs(6), true);
+        g.try_begin(t0 + Duration::from_secs(6)).unwrap();
     }
 
     #[test]
