@@ -17,7 +17,8 @@ artifact and is not linked into the desktop app or any service.
   One source change: `VerifyingKey::to_encoded_point(true)` → `to_sec1_point(true)` (same SEC1 compressed
   33-byte encoding; `static_cert_binds_identity_to_static_key` passes).
 - Verification (rust 1.100 container, `cargo test --locked`): 27/27 adversarial tests pass;
-  `cargo tree -i crypto-bigint` → only `crypto-bigint v0.7.11`.
+  `cargo tree -i crypto-bigint` → only `crypto-bigint v0.7.11`. CI `supply-chain` on 9ba9dfc: `cargo audit` now reports
+  only `RUSTSEC-2026-0620` (curve25519-dalek); RUSTSEC-2026-0387 is gone.
 
 ## RUSTSEC-2026-0620 — curve25519-dalek 1.1.0–5.0.0: AVX-512 backend scalar-multiplication bug
 - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0620 · https://github.com/dalek-cryptography/curve25519-dalek/issues/934

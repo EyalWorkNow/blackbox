@@ -231,8 +231,12 @@ error: 2 vulnerabilities found!
 Crate: crypto-bigint     Version: 0.5.5  ID: RUSTSEC-2026-0387  Multiple timing variability issues in operations intended to be constant-time  Solution: >=0.7.6
 Crate: curve25519-dalek  Version: 4.1.3  ID: RUSTSEC-2026-0620  Scalar Multiplication Arithmetic Bug in AVX-512 Backend               Solution: >=5.1.0
 ```
-Not fixed here (E2EE track owns the crate; the dalek fix is 1 day old vs the 14-day rule). The job stays red and is
-not part of `ci-ok`.
+Triage (`docs/security/e2ee-proto-advisories.md`): RUSTSEC-2026-0387 **fixed** (p256 0.14.0 → crypto-bigint 0.7.11;
+38 changed crates all ≥ 14 days old; `cargo test --locked` 27/27 in a rust 1.100 container). RUSTSEC-2026-0620
+**unreachable, accepted, tracked, not ignored** (stable toolchain; fix eligible 2026-12-13; blocked on snow ^4.1.3).
+CI `supply-chain` on 9ba9dfc: `REPRODUCIBLE control 70ee6b1c…`, `license check: 651 components, 0 denied, 4 need review`,
+bbhelper govulncheck `No vulnerabilities found`, npm `found 0 vulnerabilities`, cargo audit: only
+`Crate: curve25519-dalek ID: RUSTSEC-2026-0620` → job red by design; not part of `ci-ok`.
 Not run locally: cargo SBOMs and `cargo audit` of `crates/e2ee-proto` (no Rust toolchain on this workstation);
 the `attest` job (runs only on a `desktop-v*` tag). They run in CI (`supply-chain` job) / at the first release.
 
