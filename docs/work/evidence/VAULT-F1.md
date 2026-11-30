@@ -1,7 +1,8 @@
 # VAULT-F1 evidence: capability-bound workload identity for the Secrets Broker
 
 - Date: 2026-11-30 · Author: Claude (workstream A2) · Branch `sec/vault-capability-binding` from `main` 42c0448
-- Evidence level: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local: OpenBao 2.7.3 pinned by digest + PostgreSQL 18.7). Not AI_REVIEWED (an independent reviewer audits the PR). Not HUMAN_REVIEWED.
+- Evidence level: **IMPLEMENTED · UNIT_TESTED · INTEGRATION_TESTED · ADVERSARIAL_TESTED** (local: OpenBao 2.7.3 pinned by digest + PostgreSQL 18.7). Independent AI review round 1 answered (last section); fixes not yet re-reviewed, so not AI_REVIEWED. Not HUMAN_REVIEWED.
+- Sections up to "Step 4" record the state at 35f2e2d; the last section (review round 1, af7b3fe and later) supersedes them where they differ (two JWT mounts, per-use pairing, issuer process, no `bb_device`).
 - Finding: VAULT F1 (`docs/work/evidence/VAULT.md`, open findings). Design, guarantee G15 and residuals: `docs/security/vault.md` §2, §3, §4, §9. Supervisor side: `docs/security/supervisor.md` §6.1. Decision: ADR-0007 addendum 2026-11-30.
 
 ## What changed
@@ -141,3 +142,36 @@ Each mutation was applied by a script that requires exactly one match, confirmed
 - `lease-admin` (Terminate) is not capability-bound (`Issuer.LeaseAdmin`): denial of service only.
 - No device binding is present in today's broker capabilities (passed through when a `device` constraint exists).
 - Not done: a network transport between broker and issuer (the issuer is a Go `IdentitySource`; the process boundary is a deployment item), TLS in tests, per-tenant operator identities.
+
+## Independent review round 1 (PR #31 @ 35f2e2d) → fixes (commit af7b3fe)
+| # | Finding | Fix | Test / mutation |
+|---|---|---|---|
+| F-A High | One JWT mount, one key: the rotator's key could sign agent-op JWTs; `JWTIssuer.Sign` verified nothing | Agent roles `agent-db`/`agent-kv` on `auth/jwt-agent` whose only key is the issuer process's; operator roles on `auth/jwt` with another key; `Provision` refuses equal or missing keys; `JWTIssuer` signs operator roles only; `AgentClaims` builds claims without a key | `operator_key_cannot_sign_agent_op` (operator-key agent-op JWT refused by OpenBao, positive control with agent key accepted, agent-key lease-admin refused); forged cases `operator (rotator) key signs agent-op`, `agent key signs lease-admin`; KI1 (agent mount trusts operator key) → `F-A: OpenBao accepted an agent-op JWT signed with the operator (rotator) key`; K6, K7 |
+| F-B Med | OpenBao bound only tenant/agent/db/kv; weak globs; bb_op not tied to db vs kv | One role per op: exact `bb_op`, required `db` (agent-db) or `kv` (agent-kv) claim; docs state OpenBao checks shape only and the guarantee rests on F-A | forged `db claims on the kv role`, `db role without db claim`; KI4b → `db role without db claim: login succeeded`; KI5b → `bb_op absent / not a brokered operation: login succeeded` |
+| F-C Med | Prefix capability: mint did not compare the resource the broker consumed | `sup.consume` records each use's resource and consumer (`sup.capability_uses`); `sup.mint_identity` pairs one unminted use with exactly the requested resource | `prefix_capability_binds_the_consumed_resource`; KI2 → `F-C: identity minted for a resource the broker did not consume` |
+| F-D Med | "Issuer outside the broker" had no code | `cmd/bbidissuer`; `brokerauth.Server` + `ListenUnix` (peer uid via SO_PEERCRED/LOCAL_PEERCRED, socket 0600); `secretsbroker.SocketIdentity`; key files must be 0600; production refuses broker uid == issuer uid. The IT builds and runs the binary as a separate process; the broker uses only the socket | `issuer_process_boundary` (broker → process works; process for another uid refuses; 0644 key refused at start), unit `TestIssuerSocketPeerCheck`, `TestLoadPrivateKeyRefusesLoosePermissions`; K1, K2. Limit: same OS user in tests, so OS isolation itself is not shown |
+| F-E | TTL not capped | `MaxJWTTTL` = 60 s enforced in `AgentClaims` and `JWTIssuer` | `TestAgentClaimsBinding`, `TestJWTIssuerOperatorOnly`, `TestIssuerTTLCap`; K3 |
+| F-F | `bb_device` passed through, not enforced | removed from claims and docs | — |
+| F-G | "neither component alone" overstated; any enforcer could satisfy mint | Binding kinds (`enforcer`/`secrets-broker`/`identity`, admin path `sup.bind_enforcer_kind`); mint requires caller `identity` and a use consumed by `secrets-broker`; docs rewritten (vault.md §9 "What each counter does") | `only_the_broker_enforcer_enables_a_mint`; KI3 → `F-G: identity minted for a use consumed by a non-broker enforcer`; broker role cannot change kinds (role_separation) |
+| F-H | lease-admin unbound (cross-tenant DoS); mint-then-sign burns a use | lease-admin only via a separate operator key (`Issuer.Ops`, must differ from the agent key), rate-limited (default 6/min) and logged; config/TTL/key checked before the mint; residual DoS documented strongly; capability-bound Terminate left for a human (needs a new operation in the closed vocabulary) | `TestIssuerRoles`; K4 → `third lease-admin within a minute (limit 2): <nil>`; K5b → `lease-admin signed with the agent key: <nil>`; `TestIssuerTTLCap` (refused config does not spend the use) |
+
+### Observed output (verbatim, af7b3fe)
+```
+make lint                       -> clean (staticcheck also with -tags vault on touched packages)
+make test                       -> 15 packages ok
+make secrets-broker-it SB_IT=bb-a2 SB_BAO_PORT=57350 SB_PG_PORT=57351
+    broker_bao_test.go:576: 27 over-scope probes denied; positive controls allowed
+--- PASS: TestOpenBaoSecretsBroker (45.37s)        ok services/secretsbroker 46.434s
+    f1_bao_test.go:478: JWT for capability 6c427bc0-…: 5 over-scope probes x 2 logins -> 403; own scope -> 200
+    f1_bao_test.go:789: refused world-readable key: bbidissuer: brokerauth: key file …/agent.pem must be a regular file with mode 0600 or stricter
+--- PASS: TestOpenBaoF1CapabilityBoundIdentity (52.63s)   14/14 subtests incl. operator_key_cannot_sign_agent_op ·
+    prefix_capability_binds_the_consumed_resource · only_the_broker_enforcer_enables_a_mint · issuer_process_boundary
+ok  services/control/internal/brokerauth 53.698s
+make integration IT=bb-a2-it IT_PG_PORT=57352 IT_S3_PORT=57353 IT_BAO_PORT=57354 IT_ARGS='-run TestPG -v'
+ok  services/control/internal/supervisor 163.989s   (16/16 TestPG*, sup.consume replaced in 0201)
+gitleaks v8.30.1 git --redact --log-opts=HEAD .     -> no leaks found (history reachable from this branch)
+```
+
+### Mutations (round 2; same harness, each reverted, worktree clean)
+Killed: K1 (peer uid check), K2 (key-file mode check), K3 (TTL cap), K4 (lease-admin rate limit), K5b (operator key may equal agent key; first variant did not compile, re-run), K6 (Provision equal keys), K7 (JWTIssuer signs agent-op), KI1 (agent mount trusts the operator key), KI2 (mint ignores resource), KI3 (mint ignores consumer kind), KI4b (agent role without db/kv claim), KI5b (agent role without bound bb_op); KI4/KI5 first variants did not compile and were re-run as b.
+Not mutation-tested: the mint caller-kind check (`identity` binding); the role lacks EXECUTE anyway, so a test needs a RoleIdentity-granted role bound with another kind.
