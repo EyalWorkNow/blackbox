@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Logical backup of the BLACKBOX control-plane databases (runbook: docs/ops/backup-restore.md).
 #   BB_PG_EXEC      command prefix that provides PostgreSQL 18 client tools and reaches the server,
-#                   e.g. "docker exec -i bb-pool-pg" or "env PGHOST=db.internal PGSSLMODE=verify-full"
+#                   e.g. "docker exec -i bb-pool-pg" or "env PGHOST=db.internal PGSSLMODE=verify-full PGPASSFILE=/secure/pgpass"
 #   BB_PG_USER      role for pg_dump: superuser or a dedicated BYPASSRLS + pg_read_all_data role
 #                   (FORCE RLS makes pg_dump as the schema owner fail; that is intended)
 #   BB_MAIN_DB      main database (e.g. bb_pool)       BB_LEDGER_DB   revocation ledger database (e.g. bb_ledger)
 #   BB_BACKUP_DIR   new, empty directory; created 0700. Backups contain key material
 #                   (bb.scope_key, ledger MAC keys): encrypt at rest and restrict like the keys themselves.
+#   BB_BACKUP_SIGN_KEY  optional (required in production): ssh private key file; writes MANIFEST.sig
+#                   (`ssh-keygen -Y sign -n bb-backup`). Unsigned MANIFESTs are integrity-only.
+#   Credentials: never on the command line. Use a ~/.pgpass / PGPASSFILE (mode 0600) or the server's local
+#   socket auth inside the container (`docker exec`), e.g. BB_PG_EXEC="env PGPASSFILE=/secure/pgpass PGHOST=db".
 # Order matters: the main DB is dumped FIRST, the ledger SECOND, so the ledger copy is never older than
 # the main copy (the reconciler refuses a ledger that is older than the database it reconciles).
 # Object storage is NOT copied here: it is protected by bucket versioning (+ replication / object lock in
@@ -35,5 +39,8 @@ version=$($exec_ pg_dump --version)
   (cd "$BB_BACKUP_DIR" && for f in main.dump ledger.dump globals.sql; do sha "$f"; done)
 } >"$BB_BACKUP_DIR/MANIFEST"
 for f in main.dump ledger.dump; do [ -s "$BB_BACKUP_DIR/$f" ] || { echo "backup: $f is empty" >&2; exit 1; }; done
+if [ -n "${BB_BACKUP_SIGN_KEY:-}" ]; then
+  ssh-keygen -Y sign -q -f "$BB_BACKUP_SIGN_KEY" -n bb-backup "$BB_BACKUP_DIR/MANIFEST" && echo "MANIFEST signed: MANIFEST.sig"
+fi
 cat "$BB_BACKUP_DIR/MANIFEST"
 echo "backup OK: $BB_BACKUP_DIR"

@@ -4,7 +4,7 @@
 (`infra/dev/opentdf`, TDF-GW evidence), which this workstream did not re-run (its port layout cannot fit the
 assigned range). Blockers:
 - OPEN-008: OpenTDF is not legally cleared for commercial distribution (docs/legal/).
-- OPS-F1: rollback anchor not wired into `bbkasdecide` (`BBKD_ROLLBACK_ANCHOR=disabled-dev-only` required).
+- OPS-F1: rollback anchor not wired into `bbkasdecide` (`BBKD_ROLLBACK_ANCHOR=disabled-dev-only` required; dev-environment gating in PR #30).
 - spof.md S5/S6: capability authority key is per process (no multi-instance JWKS); KAS HA not evaluated.
 - Dev CA only; no PKI with overlapping CA bundles (certificate-rotation.md OPS-C1).
 - KAS key rotation untested (key-rotation.md OPS-K3).

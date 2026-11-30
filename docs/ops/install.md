@@ -27,7 +27,7 @@ Details and raw output: `docs/work/evidence/OPS.md`.
 
 ## One command: complete development demonstration environment
 ```
-make demo-up      # stack + ledger + reconciler + control in the background; waits for /v1/readyz 200;
+make demo-up      # stack + ledger + reconciler + control in the background; waits for ops /readyz 200;
                   # seeds synthetic tenants acme-demo / globex-demo and test identities (Keycloak users)
 make demo-down    # stops it and removes containers + volumes (DEMO_PURGE=1 also deletes generated dev secrets)
 DEMO_WITH_ENT=1 make demo-up   # also the enterprise slice (make ent-up) — not exercised by workstream E

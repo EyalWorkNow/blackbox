@@ -14,7 +14,7 @@
 | 1a | Fresh installation runbook, `make demo-up/down` | INTEGRATION_TESTED (clean-env install; dev-demo acceptance A0–A7) | docs/ops/install.md, deploy/dev-demo |
 | 1b | `control config check` (refuses unsafe prod settings) | UNIT_TESTED + mutation-tested | cmd/control/configcheck.go |
 | 1c | Startup/shutdown | INTEGRATION_TESTED (dev) | docs/ops/startup-shutdown.md |
-| 1d | `/v1/readyz` (db, ledger, authz_ready, anchor) | INTEGRATION_TESTED + mutation-tested | cmd/control/ops.go |
+| 1d | `/readyz` on the ops listener only, cached 2 s (db, ledger, authz_ready, anchor) | INTEGRATION_TESTED + mutation-tested | cmd/control/ops.go |
 | 1e | `/metrics` (ops listener only) + alert rules | UNIT_TESTED; alert rules DESIGNED | docs/ops/health-monitoring.md |
 | 1f | Backup / restore (pg_dump/pg_restore main + ledger; object versions) + drill | INTEGRATION_TESTED | infra/ops/backup.sh, restore.sh, TestOpsBackupRestoreDrill |
 | 1g | Key rotation | PARTIALLY_IMPLEMENTED: supported vs gaps documented; nothing rotated | docs/ops/key-rotation.md |
@@ -261,6 +261,53 @@ integration mutations on a second copy with its own containers (`IT=bb-e2-mut`, 
 | S4 | reproducible build without `-trimpath` | differs: `38c16b33…` vs `dfd65847…` (with `-trimpath`: identical) |
 Reproducing the unit mutations: `python3 mutate.py` style edits listed above; each edit was asserted to match exactly once
 before the run and reverted after it; the unmutated tree passes (`ok …/cmd/control`, `ok …/internal/config`).
+
+## Review round 1 (orchestrator, on eef7208) — fixes
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 MED | public `/v1/readyz` hit DB+ledger per call (DoS) | readiness served only on the ops listener (`GET /readyz`), evaluation cached 2 s, one evaluator at a time; `/metrics` uses the cache; public API keeps dependency-free `/v1/healthz`; contract no longer lists `/readyz` | `TestReadinessCached` (51 probes → 1 evaluation), `TestMetricsOnlyOnOpsListener`, contract `GET /v1/readyz → 404`, `TestReadyzReflectsDependencies` |
+| 2 MED | verify-full substring match bypassable | shared `services/internal/pgtls.VerifyFull` (pgconn.ParseConfig: TLS, no InsecureSkipVerify, ServerName, every fallback; repeated `sslmode` refused); used by control `config.Load`/`config.Safety` and by `secretsbroker.checkDSN` | `TestVerifyFull` (incl. `?sslmode=verify-full&sslmode=disable`, `application_name=sslmode=verify-full`), `TestFallbackMustVerify`, secretsbroker unit tests |
+| 3 MED | prod-unsafe checks only in `config check` | `config.Safety` runs at startup of every command (serve, migrate, ledger-init, reconcile), strict unless `BLACKBOX_ENV=dev` (unset = strict); `up.sh` passes `BLACKBOX_ENV=dev`; BBKD anchor gating referenced to PR #30, bbidissuer to PR #35 | `TestSafety`, `scripts/smoke.sh` (3 new exit-2 cases on the real binary) |
+| 4 MED | license expressions/combination | recursive-descent SPDX parser (parentheses, AND tighter than OR, WITH), most restrictive across declared + evidence | `infra/ops/license_check_test.py` (24 expressions) — in CI `go` job |
+| 5 LOW/MED | restore MANIFEST | exact file set required; optional `ssh-keygen -Y` signature (`BB_BACKUP_SIGN_KEY` / `BB_BACKUP_ALLOWED_SIGNERS`); docs say integrity-only / naive tampering unless signed | `infra/ops/test-backup-scripts.sh` (9 cases) — in CI `go` job |
+| 6 LOW | attest wildcard | two downloads by exact artifact name | release invariants checker OK, workflow audit OK |
+| 7 LOW | passwords in argv | clean-env-test: `--env-file` (0600) + PGPASSFILE; kc-setup curl: password and bearer token via stdin; backup docs: PGPASSFILE / local socket. Remaining (dev-only, pre-existing pattern): `kcadm config credentials --password` and `psql -v ..._pw` inside dev containers in `up.sh`/`kc-setup.sh` | kc-setup change NOT executed (no Keycloak stacks allowed now) |
+| 8 LOW | proxies/ops bind/audit DSN/tenants file | proxies: no IPv4 < /8, IPv6 < /32 outside dev; ops listener all-interfaces outside dev only with `BLACKBOX_OPS_LISTEN_ALLOW_ANY=yes`; AUDIT_DSN TLS and TENANTS_FILE mode in Safety | `TestProxiesAndOpsBreadth`, `TestSafety` |
+| 9 LOW | govulncheck 13 days old | bbhelper CI step pins v1.9.0 until 2026-12-01; root `go.mod` pin (main) documented as exception | local run: no vulnerabilities called |
+| 10 doc | migration guard / 0007 | 0007 documented as permanently unusable once 0008 is applied | — |
+
+dev-demo evidence: smoke.sh/demo.sh/up.sh/kc-setup.sh changed in this round (readyz on ops port, BLACKBOX_ENV=dev for operator
+commands, credentials via stdin). Per orchestrator instruction (host load ~230) no Keycloak stack was run; the A0–A7
+result above is from the previous script version and must be re-run on integrated main (orchestrator).
+
+Mutations (scratch copy, each reverted):
+```
+KILLED R1 pgtls ignores InsecureSkipVerify | --- FAIL: TestVerifyFull (0.00s) / FAIL / FAIL	github.com/EyalWorkNow/blackbox/services/internal/pgtls	0.016s
+SURVIVED R2 pgtls ignores fallbacks (first run: no test reached the fallback loop) → TestFallbackMustVerify added; re-run: KILLED R2b | --- FAIL: TestFallbackMustVerify / plaintext fallback accepted
+KILLED R3 unset BLACKBOX_ENV not strict | --- FAIL: TestSafety (0.00s) / FAIL / FAIL	github.com/EyalWorkNow/blackbox/services/control/internal/config	0.023s
+KILLED R4 Safety skips AUDIT_DSN | --- FAIL: TestSafety (0.00s) / FAIL / FAIL	github.com/EyalWorkNow/blackbox/services/control/internal/config	0.046s
+KILLED R5 Safety skips tenants file | --- FAIL: TestSafety (0.01s) / FAIL / FAIL	github.com/EyalWorkNow/blackbox/services/control/internal/config	0.051s
+KILLED R6 broad trusted proxies accepted | --- FAIL: TestProxiesAndOpsBreadth (0.00s) / FAIL / FAIL	github.com/EyalWorkNow/blackbox/services/control/internal/config	0.017s
+KILLED R7 ops listener on all interfaces accepted | --- FAIL: TestProxiesAndOpsBreadth (0.00s) / FAIL / FAIL	github.com/EyalWorkNow/blackbox/services/control/internal/config	0.017s
+KILLED R8 readiness not cached | --- FAIL: TestReadinessCached (1.13s) / FAIL / FAIL	github.com/EyalWorkNow/blackbox/services/control/cmd/control	1.212s
+KILLED R9 readyz also on the public API | --- FAIL: TestResponsesMatchContract (0.01s) / --- FAIL: TestResponsesMatchContract/GET_/v1/readyz (0.00s) / --- FAIL: TestMetricsOnlyOnOpsListener (0.00s)
+KILLED R10 Safety not enforced at startup | FAIL: 'env BLACKBOX_ENV=prod BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only /tmp/bb-e2-mut-control migrate' exited 1, want 2
+KILLED R11 license AND/OR precedence swapped | FAIL: test_expressions (__main__.Verdict.test_expressions) (expr='MIT OR GPL-3.0-only') / AssertionError: 'deny' != 'allow' / FAIL: test_expressions (__main__.Verdict.test_expressions) (expr='MIT OR GPL-2.0-only AND AGPL-3.0-only')
+KILLED R12 license combine least restrictive | FAIL: test_most_restrictive_across_declared_and_evidence (__main__.Verdict.test_most_restrictive_across_declared_and_evidence) / AssertionError: 'allow' != 'deny' / FAILED (failures=1)
+KILLED R13 restore exact file set dropped | FAIL missing entry refused: want 'must list exactly' got: WARNING: MANIFEST not signature-checked (integrity only; set BB_BACKUP_ALLOWED_SIGNERS) / FAIL extra entry refused: want 'must list exactly' got: WARNING: MANIFEST not signature-checked (integrity only; set BB_BACKUP_ALLOWED_SIGNERS) / FAIL d
+KILLED R14 restore signature not verified | FAIL wrong signer refused: want 'does not verify' got: MANIFEST signature verified (bb-backup) / FAIL attacker rewrote dump AND MANIFEST → signature refuses: want 'does not verify' got: MANIFEST signature verified (bb-backup)
+```
+Integration re-run after the fixes (PG 18.7 + RustFS 1.0.6, `IT=bb-e2-it`):
+```
+--- PASS: TestReadyzReflectsDependencies (4.40s)
+--- PASS: TestMigrateRefusesPrivilegedOwner (0.04s)
+ok  	github.com/EyalWorkNow/blackbox/services/control/cmd/control	4.524s
+--- PASS: TestMigrateOrderingGuards (3.20s)
+--- PASS: TestOpsBackupRestoreDrill (21.50s)
+ok  	github.com/EyalWorkNow/blackbox/services/control/internal/db	24.773s
+```
+Real binary: `make smoke` → `smoke OK` (incl. the 3 startup refusals); `healthcheck.sh` against `control` (dev, ops listener)
+→ `readyz 200 {"status":"ready","checks":{}}`, `bb_ready 1`, exit 0; `GET /v1/readyz` on the API port → 404.
 
 ## Files changed outside docs
 - `services/control/cmd/control/{ops.go,configcheck.go,main.go,datapool.go}`, `internal/config/config.go`, `internal/db/db.go`

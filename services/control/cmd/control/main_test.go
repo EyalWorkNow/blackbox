@@ -38,7 +38,7 @@ func TestResponsesMatchContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	errSchema := doc.Components.Schemas["Error"].Value
-	h := Routes(quiet, (&Ops{Log: quiet}).Register)
+	h := Routes(quiet)
 	idRe := regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 	cases := []struct {
@@ -46,8 +46,8 @@ func TestResponsesMatchContract(t *testing.T) {
 		status       int
 	}{
 		{"GET", "/v1/healthz", 200},
-		{"GET", "/v1/readyz", 200},
-		{"POST", "/v1/readyz", 404},
+		{"GET", "/v1/readyz", 404}, // readiness is served on the ops listener only
+		{"GET", "/metrics", 404},
 		{"GET", "/v1/nope", 404},
 		{"GET", "/healthz", 404},
 		{"POST", "/v1/healthz", 404}, // wrong method reveals nothing

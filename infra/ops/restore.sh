@@ -9,6 +9,10 @@
 #   BB_I_UNDERSTAND_LEDGER_ROLLBACK=yes  required with BB_TARGET_LEDGER_DB: restoring the ledger rolls back
 #                            revocations made after the backup; without the rollback anchor (ADR-0010)
 #                            a joint DB+ledger restore is NOT detected and can resurrect revoked access.
+#   BB_BACKUP_ALLOWED_SIGNERS  optional (required in production): ssh allowed_signers file; MANIFEST.sig must then
+#                            verify (`ssh-keygen -Y verify`, namespace bb-backup, identity BB_BACKUP_SIGNER_ID,
+#                            default bb-backup). Without it the MANIFEST is INTEGRITY-ONLY: it detects accidental or
+#                            naive tampering, not an attacker who can rewrite the dumps AND the MANIFEST.
 # After the restore, authorization stays CLOSED (fingerprint changed) until `control reconcile` succeeds
 # against the live ledger.
 set -euo pipefail
@@ -20,12 +24,20 @@ for v in "$BB_TARGET_MAIN_DB" "$BB_MAIN_OWNER" "${BB_TARGET_LEDGER_DB:-x}" "${BB
 done
 cd "$BB_BACKUP_DIR"
 sha() { if sha256sum --version 2>/dev/null | grep -q GNU; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
-n=0
+if [ -n "${BB_BACKUP_ALLOWED_SIGNERS:-}" ]; then
+  [ -f MANIFEST.sig ] || { echo "restore: MANIFEST.sig missing (signature required by BB_BACKUP_ALLOWED_SIGNERS)" >&2; exit 1; }
+  ssh-keygen -Y verify -f "$BB_BACKUP_ALLOWED_SIGNERS" -I "${BB_BACKUP_SIGNER_ID:-bb-backup}" -n bb-backup -s MANIFEST.sig <MANIFEST >/dev/null 2>&1 \
+    || { echo "restore: MANIFEST signature does not verify" >&2; exit 1; }
+  echo "MANIFEST signature verified (${BB_BACKUP_SIGNER_ID:-bb-backup})"
+else
+  echo "WARNING: MANIFEST not signature-checked (integrity only; set BB_BACKUP_ALLOWED_SIGNERS)" >&2
+fi
+# The checksummed set must be EXACTLY main.dump, ledger.dump, globals.sql (no extra, no missing, no duplicates).
+files=$(grep -E '^[0-9a-f]{64}  ' MANIFEST | awk '{print $2}' | sort | tr '\n' ' ')
+[ "$files" = "globals.sql ledger.dump main.dump " ] || { echo "restore: MANIFEST must list exactly main.dump, ledger.dump, globals.sql (got: $files)" >&2; exit 1; }
 while read -r h f; do
   [ -f "$f" ] && [ "$(sha "$f" | cut -d' ' -f1)" = "$h" ] || { echo "restore: MANIFEST checksum mismatch ($f)" >&2; exit 1; }
-  n=$((n + 1))
 done < <(grep -E '^[0-9a-f]{64}  ' MANIFEST)
-[ "$n" = 3 ] || { echo "restore: MANIFEST checksum mismatch (expected 3 entries, got $n)" >&2; exit 1; }
 psql_() { $exec_ psql -X -qAt -v ON_ERROR_STOP=1 -U "$BB_PG_USER" -d postgres -c "$1"; }
 restore_one() { # db owner dumpfile
   local c

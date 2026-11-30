@@ -209,7 +209,7 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 	if v, _ := lookup("BLACKBOX_ROLLBACK_ANCHOR"); v != "disabled-dev-only" {
 		return errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in `control reconcile` (joint DB+ledger rollback is NOT detected)")
 	}
-	if err := anchorSetting(lookup); err != nil { // the opt-out is dev-only
+	if err := config.Safety(lookup); err != nil { // the opt-out is dev-only (also enforced in main)
 		return err
 	}
 	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: ledger.Store{Pool: lp, Key: lkey}, LedgerID: lid, DisableAnchor: true}

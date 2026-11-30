@@ -7,6 +7,13 @@ for security-relevant values; anything missing or unsafe refuses to start (exit 
 ```
 control config check     # same environment the process will get; no network connections
 ```
+The production-unsafe checks (`config.Safety`: secret-file modes, DSN TLS of every DSN, dev-only escape hatches)
+are ALSO enforced at startup by every command (`control`, `migrate`, `ledger-init`, `reconcile`) — exit 2 with
+`unsafe configuration`. They are strict unless `BLACKBOX_ENV=dev`: an unset environment is treated as production.
+DSN TLS is decided by parsing (`services/internal/pgtls.VerifyFull`, shared with the secrets broker): TLS with
+certificate and host-name verification on every candidate connection; repeated `sslmode`, `require`, `verify-ca`,
+`prefer`/`allow` fallbacks, Unix sockets and look-alike values such as `application_name=sslmode=verify-full` are
+refused (`TestVerifyFull`, `TestSafety`).
 Prints `config OK: env=… listen=… ops_listen=… datapool=…` (exit 0) or one `config error:` line per
 problem (exit 2). `deploy/dev-demo` runs it before starting the server (`infra/dev/datapool/up.sh`).
 
@@ -16,11 +23,12 @@ What it checks (unit tests: `TestConfigCheck`, `TestLoad`, `TestOpsListenAddr` i
 |---|---|---|
 | `BLACKBOX_ENV` ∈ dev, staging, prod | required | required |
 | `BLACKBOX_LISTEN_ADDR` IP literal + port (no hostnames) | loopback only | any IP |
-| `BLACKBOX_OPS_LISTEN_ADDR` (optional) as above, ≠ listen addr | loopback only | any IP |
+| `BLACKBOX_OPS_LISTEN_ADDR` (optional) as above, ≠ listen addr | loopback only | any specific IP; all-interfaces only with `BLACKBOX_OPS_LISTEN_ALLOW_ANY=yes` |
+| `BLACKBOX_TRUSTED_PROXY_CIDRS` | any | no IPv4 prefix shorter than /8, no IPv6 shorter than /32 |
 | Data pool: all of PG DSN, ledger DSN, scope key file, OIDC issuer/audience/allowed azp, step-up AMR/ACR + max age | required | required |
 | OIDC issuer | http allowed | https only |
-| `BLACKBOX_PG_DSN`, `BLACKBOX_LEDGER_DSN`, and (if set) `BLACKBOX_PG_OWNER_DSN`, `BLACKBOX_LEDGER_OWNER_DSN`, `BLACKBOX_LEDGER_READER_DSN` | any | `sslmode=verify-full` |
-| `BLACKBOX_SCOPE_KEY_FILE`, `BLACKBOX_LEDGER_KEY_FILE` (if set): hex, ≥ 32 bytes | required | + mode must not be group/other readable (POSIX; Windows ACLs not inspected) |
+| `BLACKBOX_PG_DSN`, `BLACKBOX_LEDGER_DSN`, and (if set) `BLACKBOX_PG_OWNER_DSN`, `BLACKBOX_LEDGER_OWNER_DSN`, `BLACKBOX_LEDGER_READER_DSN`, `BLACKBOX_AUDIT_DSN`, `BLACKBOX_IDISSUER_PG_DSN` | any | verified TLS (parsed) |
+| `BLACKBOX_SCOPE_KEY_FILE`, `BLACKBOX_LEDGER_KEY_FILE` (hex, ≥ 32 bytes), `BLACKBOX_IDISSUER_AGENT_KEY_FILE`, `_OPS_KEY_FILE`, `_TENANTS_FILE` (if set) | must exist | + mode must not be group/other readable (POSIX; Windows ACLs not inspected) |
 | `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only` | accepted | **refused** (the anchor is not wired into `control`) |
 | Redemption MFA (`BLACKBOX_REDEEM_STEPUP_AMR` or `_ACR`) | required | required |
 
@@ -43,7 +51,8 @@ equivalent production deployment. Prefixes: `BLACKBOX_` (control plane), `BBKD_`
 |---|---|---|---|---|
 | `BLACKBOX_ENV` | API, reconcile, config check | R | — | `dev`, `staging`, `prod`; reconcile needs `dev` while the anchor is unwired |
 | `BLACKBOX_LISTEN_ADDR` | API | R | — | IP literal:port; dev → loopback only |
-| `BLACKBOX_OPS_LISTEN_ADDR` | API | O | off | serves only `GET /metrics`; same rules; ≠ listen addr; bind to a monitoring network |
+| `BLACKBOX_OPS_LISTEN_ADDR` | API | O | off | serves only `GET /readyz` + `GET /metrics`; ≠ listen addr; not all-interfaces outside dev unless `BLACKBOX_OPS_LISTEN_ALLOW_ANY=yes` |
+| `BLACKBOX_OPS_LISTEN_ALLOW_ANY` | API | O | unset | `yes` permits an all-interfaces ops listener outside dev |
 | `BLACKBOX_DATAPOOL` | API | O | `disabled` | `enabled` turns on every C row below |
 | `BLACKBOX_PG_DSN` | API | C | — | runtime role (bb_app), never the owner; prod `sslmode=verify-full` |
 | `BLACKBOX_LEDGER_DSN` | API | C | — | ledger WRITER role; prod `verify-full` |
@@ -63,7 +72,7 @@ equivalent production deployment. Prefixes: `BLACKBOX_` (control plane), `BBKD_`
 | `BLACKBOX_LEDGER_ID` | reconcile | R | — | printed by `ledger-init` |
 | `BLACKBOX_RECONCILE_EVERY` | reconcile | R | — | duration in [1s, 30m] |
 | `BLACKBOX_ROLLBACK_ANCHOR` | reconcile, config check | R (reconcile) | — | only `disabled-dev-only`, only with `BLACKBOX_ENV=dev` (escape hatch refused in prod) |
-| `BLACKBOX_AUDIT_DSN` | `bbauditverify` | R | — | read-only access to the audit tables |
+| `BLACKBOX_AUDIT_DSN` | `bbauditverify` | R | — | read-only access to the audit tables; verified TLS outside dev (config.Safety, when set for control) |
 
 ### bbidissuer (`services/control/cmd/bbidissuer`; Secrets Broker workload-identity issuer, VAULT F1)
 | Variable | Req | Constraint / production rule |
@@ -71,11 +80,11 @@ equivalent production deployment. Prefixes: `BLACKBOX_` (control plane), `BBKD_`
 | `BLACKBOX_IDISSUER_SOCKET` | R | Unix socket path; directory owned by the issuer, no access for others |
 | `BLACKBOX_IDISSUER_SOCKET_GROUP` | R | group shared with the broker; socket 0660 |
 | `BLACKBOX_IDISSUER_BROKER_UID` | R | broker uid; never 0, never the issuer's uid |
-| `BLACKBOX_IDISSUER_ALLOW_SAME_UID` | O | `dev-only` removes the OS boundary. **bbidissuer refuses it only when `BLACKBOX_ENV=production`, a value `control` rejects (it uses `prod`) — finding OPS-C2.** `control config check` refuses it whenever `BLACKBOX_ENV` ≠ `dev` |
+| `BLACKBOX_IDISSUER_ALLOW_SAME_UID` | O | `dev-only` removes the OS boundary. bbidissuer itself is made dev/test-only fail-safe in PR #35 (OPS-C2). `control` (all commands, via `config.Safety`) refuses it whenever `BLACKBOX_ENV` ≠ `dev` |
 | `BLACKBOX_IDISSUER_AGENT_KEY_FILE` | R | PKCS#8 PEM Ed25519, mode 0600 (config check: exists, not group/other readable outside dev) |
 | `BLACKBOX_IDISSUER_OPS_KEY_FILE` | O | operator key for lease-admin; must differ from the agent key |
 | `BLACKBOX_IDISSUER_PG_DSN` | R | supervisor DB role bound as `identity`; config check: `verify-full` outside dev |
-| `BLACKBOX_IDISSUER_TENANTS_FILE` | R | JSON tenant → id + issuer key PEM |
+| `BLACKBOX_IDISSUER_TENANTS_FILE` | R | JSON tenant → id + issuer key PEM; mode 0600 outside dev (config.Safety) |
 | `BLACKBOX_IDISSUER_POLICY_VERSION` | R | current Supervisor policy version |
 | `BLACKBOX_IDISSUER_ISSUER` | R | JWT `iss` (OpenBao `bound_issuer`) |
 
@@ -88,7 +97,7 @@ equivalent production deployment. Prefixes: `BLACKBOX_` (control plane), `BBKD_`
 | `BBKD_SCOPE_KEY`, `BBKD_LEDGER_STATE_KEY` | R | hex keys (passed as values, not files — gap: prefer `*_FILE`) |
 | `BBKD_IDP_ISSUER`, `BBKD_IDP_JWKS`, `BBKD_IDP_AUDIENCE`, `BBKD_IDP_CLIENTS` | R | user IdP; clients non-empty list |
 | `BBKD_GATEWAY_URL`, `BBKD_CAP_ISSUER`, `BBKD_KAS_AUDIENCE` | R | no trailing `/`; capability TTL ≤ 5 min (code) |
-| `BBKD_ROLLBACK_ANCHOR` | R | only `disabled-dev-only` (anchor unwired) — dev only |
+| `BBKD_ROLLBACK_ANCHOR` | R | only `disabled-dev-only` (anchor unwired). Environment gating (`BBKD_ENV`, fail-safe) is added by PR #30 — not by this PR; on main today bbkasdecide accepts the opt-out without an environment check |
 | `BBKD_OWNER_DSN`, `BBKD_LEDGER_KEY`, `BBKD_LEDGER_ID`, `BBKD_RECONCILE_EVERY` | R (`reconcile`) | seconds 1..1800 |
 | `BBKD_SUPER_DSN`, `BBKD_OWNER_PASSWORD`, `BBKD_APP_PASSWORD`, `BBKD_LEDGER_OWNER_PASSWORD`, `BBKD_LEDGER_WRITER_PASSWORD` | R (`devbootstrap` only) | DEV bootstrap; superuser DSN must never exist in production |
 No `config check` subcommand yet (OPS-G6); validation happens at startup.

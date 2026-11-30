@@ -33,12 +33,13 @@ SELECT 'CREATE DATABASE bb_ledger OWNER bb_ledger_owner' WHERE NOT EXISTS (SELEC
 SQL
 (cd "$root" && go build -trimpath -o bin/control ./services/control/cmd/control)
 pg() { printf 'postgres://%s:%s@127.0.0.1:%s/%s?sslmode=disable' "$1" "$2" "$BB_POOL_PG_PORT" "$3"; }
-ledger_id=$(BLACKBOX_LEDGER_OWNER_DSN="$(pg bb_ledger_owner "$BB_LEDGER_OWNER_PASSWORD" bb_ledger)" \
+# Every control command enforces config.Safety at startup; BLACKBOX_ENV=dev permits these plaintext loopback DSNs.
+ledger_id=$(BLACKBOX_ENV=dev BLACKBOX_LEDGER_OWNER_DSN="$(pg bb_ledger_owner "$BB_LEDGER_OWNER_PASSWORD" bb_ledger)" \
   BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" BLACKBOX_LEDGER_WRITER_ROLE=bb_ledger_writer \
   "$root/bin/control" ledger-init | python3 -I -c 'import json,sys; print(json.loads(sys.stdin.read())["ledger_id"])')
 docker exec -i -e PGPASSWORD="$BB_LEDGER_OWNER_PASSWORD" "$pgc" psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 \
   -U bb_ledger_owner -d bb_ledger -c 'GRANT SELECT ON entries, ledger_meta TO bb_ledger_reader'
-BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_APP_ROLE=bb_app \
+BLACKBOX_ENV=dev BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_APP_ROLE=bb_app \
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_KEY_FILE="$here/secrets/ledger.key" "$root/bin/control" migrate
 # Reconciler worker (owner credentials, separate process). Without it every pool
 # request fails closed (DEPENDENCY_UNAVAILABLE) once max_staleness (60 s) passes.

@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestReadyz(t *testing.T) {
@@ -31,7 +34,7 @@ func TestReadyz(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			o := &Ops{Log: quiet, Checks: c.checks}
 			rec := httptest.NewRecorder()
-			Routes(quiet, o.Register).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/readyz", nil))
+			o.OpsHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
 			if rec.Code != c.status {
 				t.Fatalf("status %d want %d: %s", rec.Code, c.status, rec.Body)
 			}
@@ -60,28 +63,30 @@ func TestReadyz(t *testing.T) {
 
 func TestMetricsOnlyOnOpsListener(t *testing.T) {
 	o := &Ops{Log: quiet, Checks: []Check{{Name: "ledger", Run: func(context.Context) error { return errors.New("down") }}}}
-	api := o.Count(Routes(quiet, o.Register))
-	for _, p := range []string{"/v1/healthz", "/v1/healthz", "/v1/nope", "/v1/readyz"} {
+	api := o.Count(Routes(quiet))
+	for _, p := range []string{"/v1/healthz", "/v1/healthz", "/v1/nope"} {
 		api.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", p, nil))
 	}
-	rec := httptest.NewRecorder()
-	api.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
-	if rec.Code != 404 {
-		t.Fatalf("/metrics on the API listener: %d", rec.Code)
+	for _, p := range []string{"/metrics", "/v1/readyz", "/readyz"} {
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))
+		if rec.Code != 404 {
+			t.Fatalf("%s on the API listener: %d", p, rec.Code)
+		}
 	}
 	ops := o.OpsHandler()
-	for _, p := range []string{"/", "/v1/healthz", "/metrics/", "/debug/pprof/"} {
+	for _, p := range []string{"/", "/v1/healthz", "/v1/readyz", "/metrics/", "/readyz/", "/debug/pprof/"} {
 		rec := httptest.NewRecorder()
 		ops.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))
 		if rec.Code != 404 {
 			t.Fatalf("ops listener %s: %d", p, rec.Code)
 		}
 	}
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	ops.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
 	out := rec.Body.String()
-	for _, want := range []string{`bb_http_responses_total{class="2xx"} 2`, `bb_http_responses_total{class="4xx"} 2`,
-		`bb_http_responses_total{class="5xx"} 1`, "bb_ready 0", `bb_check_ok{check="ledger"} 0`, "bb_build_info{"} {
+	for _, want := range []string{`bb_http_responses_total{class="2xx"} 2`, `bb_http_responses_total{class="4xx"} 4`,
+		"bb_ready 0", `bb_check_ok{check="ledger"} 0`, "bb_build_info{"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, out)
 		}
@@ -189,4 +194,37 @@ func TestReconcileRefusesAnchorOptOutOutsideDev(t *testing.T) {
 
 func env(m map[string]string) func(string) (string, bool) {
 	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+}
+
+// A probe flood costs one evaluation per CacheTTL; callers share the result.
+func TestReadinessCached(t *testing.T) {
+	var calls atomic.Int64
+	o := &Ops{Log: quiet, CacheTTL: 200 * time.Millisecond, Checks: []Check{{Name: "database", Run: func(context.Context) error {
+		calls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return nil
+	}}}}
+	h := o.OpsHandler()
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+			if rec.Code != 200 {
+				t.Errorf("status %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/metrics", nil)) // metrics share the cache
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("51 probes within the TTL ran the checks %d times, want 1", n)
+	}
+	time.Sleep(250 * time.Millisecond)
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/readyz", nil))
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("after the TTL: %d evaluations, want 2", n)
+	}
 }

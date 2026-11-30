@@ -21,7 +21,7 @@ Inventory: `docs/security/crypto-inventory.md`. Statuses are about ROTATION, not
 1. Generate: `openssl rand -hex 32 > scope.key.new` (0600, same custody as the old one).
 2. Stop API servers and the reconciler (requests fail anyway once the DB key changes).
 3. `BLACKBOX_SCOPE_KEY_FILE=scope.key.new control migrate` (owner credentials) — upserts `bb.scope_key`.
-4. Start the reconciler and API servers with `scope.key.new`; `/v1/readyz` must reach 200.
+4. Start the reconciler and API servers with `scope.key.new`; ops-listener `/readyz` must reach 200.
 5. Destroy the old key file; it remains in old backups (backups are as sensitive as keys).
 Note the cursor key is derived from the scope key (`subKey(key, "cursor")`): pagination cursors issued before
 the rotation become invalid (clients restart pagination).

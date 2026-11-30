@@ -8,7 +8,7 @@
 | 3 | `control ledger-init` (first install only) | prints `ledger_id` → configure `BLACKBOX_LEDGER_ID` |
 | 4 | `control migrate` (every install/upgrade) | exit 0 |
 | 5 | `control reconcile` (long-running worker, owner credentials) | logs `reconciled …` |
-| 6 | `control config check`, then `control` (API) | `/v1/readyz` 200 |
+| 6 | `control config check`, then `control` (API) | ops-listener `/readyz` 200 |
 `control` itself starts without the reconciler, but reports `authz_ready: fail` (503) and every pool request fails
 closed until step 5 has reconciled within `max_staleness`.
 

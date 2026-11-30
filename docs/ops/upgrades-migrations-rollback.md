@@ -16,6 +16,9 @@ Naming: `NNNN_description.sql`. Numbers are allocated per area in hundred-blocks
 `docs/work/integration-registry.md` §2 (e.g. 0009–0011, 0104–0109, 0201–0205). A file may land in a lower block
 after a higher block is applied (0009 after 0200 is fine), but never below the newest applied file of its own
 block (0005 after 0008 is refused): out-of-order DDL within one area is not reviewed anywhere.
+Consequence for the registry: **0007 can no longer be used** on any database where 0008 is applied (it would be
+refused as out of order); it stays reserved-unused. Reservations must be above the newest applied file of their block
+(0009–0011, 0104–0109, 0201–0205 are). Override: none by design — renumber instead.
 Migrations are forward-only (no down migrations).
 
 ## Application upgrade (N → N+1)
@@ -23,7 +26,7 @@ Migrations are forward-only (no down migrations).
 2. Backup (backup-restore.md). Record the MANIFEST.
 3. `control migrate` with N+1 (applies pending files; old servers keep running only if the migration is
    backward compatible — expand/contract discipline is a review rule, not enforced; gap OPS-U1).
-4. Roll the reconciler, then API servers; each must reach `/v1/readyz` 200 before the next is replaced.
+4. Roll the reconciler, then API servers; each must reach ops-listener `/readyz` 200 before the next is replaced.
 
 ## Failed upgrade
 - Migration error: the failing file's transaction rolls back; earlier files of the same run stay applied

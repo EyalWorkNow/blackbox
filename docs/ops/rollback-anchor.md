@@ -22,7 +22,7 @@ Status: the procedures below are **DESIGNED**. Only the local setup (§2) has be
 | Public key | pinned PEM in config | Never fetched from the KMS at runtime |
 
 Wiring rule: set **both** `Lifecycle.Anchor` and `Reconciler.Anchor`, preferably the same instance. Without one, decisions and reconciles **fail** unless `DisableAnchor` is set. That flag is for tests and dev tools only, and it means a joint rollback is not detected.
-- `bbkasdecide` currently requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only` (set in `infra/dev/opentdf/compose.yaml`).
+- `bbkasdecide` currently requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only` (set in `infra/dev/opentdf/compose.yaml`); gating that opt-out on a dev environment (`BBKD_ENV`, fail-safe) is PR #30. `control` refuses its own opt-out outside dev (`config.Safety`).
 - Wiring a real anchor there is open.
 
 ## 2. Local / integration (simulation only)

@@ -45,6 +45,9 @@ jobs:
       - name: smoke (real binary)
         if: runner.os == 'Linux'
         run: make smoke
+      - name: ops script tests (license SPDX parser, restore pre-flight + MANIFEST signatures)
+        if: runner.os == 'Linux'
+        run: python3 -I infra/ops/license_check_test.py && bash infra/ops/test-backup-scripts.sh
       - name: build windows binary
         if: runner.os == 'Windows'
         shell: bash
@@ -346,7 +349,7 @@ jobs:
         run: python3 -I infra/ops/license-check.py "$RUNNER_TEMP"/sbom/*.cdx.json
       - name: govulncheck (services/bbhelper module; the root module is scanned by make vuln)
         working-directory: services/bbhelper
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./... # v1.10.0 (2026-11-17) becomes eligible under the 14-day rule on 2026-12-01
       - name: npm advisories (desktop lockfile)
         working-directory: apps/desktop
         run: npm audit --package-lock-only --audit-level=high

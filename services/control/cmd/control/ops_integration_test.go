@@ -27,9 +27,10 @@ func TestReadyzReflectsDependencies(t *testing.T) {
 	ctx := context.Background()
 	get := func(o *Ops) (int, map[string]string) {
 		t.Helper()
-		srv := httptest.NewServer(o.Count(Routes(quiet, o.Register)))
+		o.CacheTTL = time.Nanosecond // every probe re-evaluates (state changes between probes)
+		srv := httptest.NewServer(o.OpsHandler())
 		defer srv.Close()
-		resp, err := http.Get(srv.URL + "/v1/readyz")
+		resp, err := http.Get(srv.URL + "/readyz")
 		if err != nil {
 			t.Fatal(err)
 		}

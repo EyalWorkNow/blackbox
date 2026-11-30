@@ -4,7 +4,7 @@
 #   A0 make demo-up (demo.sh up): readiness reached, synthetic tenants seeded
 #   A1 control config check passes (up.sh runs it before starting the server)
 #   A2 GET /v1/healthz 200 {"status":"ok"}
-#   A3 GET /v1/readyz 200 with database, ledger, authz_ready = ok (after the first reconcile)
+#   A3 GET /readyz on the OPS listener 200 with database, ledger, authz_ready = ok; /v1/readyz is 404 on the API port
 #   A4 GET /metrics on the ops listener: bb_ready 1; /metrics is NOT served on the API port
 #   A5 unauthenticated GET /v1/me -> 401 in the standard error shape
 #   A6 backup.sh of bb_pool + bb_ledger, restore.sh into a new database, MANIFEST verified
@@ -32,7 +32,7 @@ teardown() {
   [ -n "${BB_DEMO_WORK:-}" ] || rm -rf "$work"
 }
 trap teardown EXIT
-# A0: the one-command demo environment (make demo-up): stack up, /v1/readyz 200, synthetic data seeded.
+# A0: the one-command demo environment (make demo-up): stack up, ops /readyz 200, synthetic data seeded.
 bash "$here/demo.sh" up >"$work/demo-up.log" 2>&1 || { cat "$work/demo-up.log"; die "A0 demo-up"; }
 grep -q '^demo-up OK' "$work/demo-up.log" || die "A0 demo-up"
 ok "A0 make demo-up: $(grep -c '^tenant ' "$state/tenants.txt") synthetic tenants seeded ($(cut -d' ' -f1,2 "$state/tenants.txt" | tr '\n' ' '))"
@@ -41,10 +41,11 @@ ok "A1 $(grep '^config OK' "$log")"
 [ "$(curl -fsS "$api/v1/healthz")" = '{"status":"ok"}' ] || die "A2 healthz"
 ok "A2 healthz"
 for _ in $(seq 90); do
-  code=$(curl -s -o "$work/ready" -w '%{http_code}' "$api/v1/readyz"); [ "$code" = 200 ] && break; sleep 1
+  code=$(curl -s -o "$work/ready" -w '%{http_code}' "$ops/readyz"); [ "$code" = 200 ] && break; sleep 1
 done
 [ "$code" = 200 ] || die "A3 readyz $code $(cat "$work/ready")"
-python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))["checks"]; assert all(c[k]=="ok" for k in ("database","ledger","authz_ready")), c; print("PASS A3 readyz", json.dumps(c, sort_keys=True))' "$work/ready"
+python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))["checks"]; assert all(c[k]=="ok" for k in ("database","ledger","authz_ready")), c; print("PASS A3 readyz (ops listener)", json.dumps(c, sort_keys=True))' "$work/ready"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$api/v1/readyz")" = 404 ] || die "A3 /v1/readyz must not be served on the API port"
 m=$(curl -fsS "$ops/metrics"); grep -qx 'bb_ready 1' <<<"$m" || die "A4 metrics: $m"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$api/metrics")" = 404 ] || die "A4 /metrics on the API port"
 ok "A4 metrics ($(grep -c '^bb_' <<<"$m") series; not on the API port)"

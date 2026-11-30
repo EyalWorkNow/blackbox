@@ -4,9 +4,16 @@
 
 | Endpoint | Listener | Meaning | Use for |
 |---|---|---|---|
-| `GET /v1/healthz` → 200 `{"status":"ok"}` | API | process is up; touches no dependency | liveness probe |
-| `GET /v1/readyz` → 200 `ready` / 503 `not_ready`, `checks` map | API | every readiness check passes | readiness probe, load-balancer membership |
-| `GET /metrics` (Prometheus text 0.0.4) | ops (`BLACKBOX_OPS_LISTEN_ADDR`) only | counters + readiness gauges | scraping |
+| `GET /v1/healthz` → 200 `{"status":"ok"}` | API (public) | process is up; touches no dependency | liveness probe |
+| `GET /readyz` → 200 `ready` / 503 `not_ready`, `checks` map | ops (`BLACKBOX_OPS_LISTEN_ADDR`) only | every readiness check passes | readiness probe, load-balancer membership |
+| `GET /metrics` (Prometheus text 0.0.4) | ops only | counters + readiness gauges | scraping |
+
+Readiness is **not** served on the public API listener (review finding: an unauthenticated, unthrottled endpoint
+that hits the database, ledger and authorization state per call is a pool-exhaustion DoS). On the ops listener the
+evaluation is cached for 2 s and computed by one caller at a time (`TestReadinessCached`: 51 concurrent probes →
+1 evaluation); `/metrics` reuses the cached result. Without `BLACKBOX_OPS_LISTEN_ADDR` there is no readiness
+endpoint at all. Outside dev the ops listener may not bind every interface unless
+`BLACKBOX_OPS_LISTEN_ALLOW_ANY=yes` (it has no authentication: bind it to a monitoring network).
 
 Readiness checks of a data-pool server (`poolChecks`):
 
@@ -25,7 +32,7 @@ Each check has a 5 s timeout. Tests: `TestReadyz` (unit, includes "no error deta
 `TestReadyzReflectsDependencies` (integration: real PostgreSQL + ledger; stale authz state → 503, reconcile → 200,
 ledger unreachable → 503, prod without anchor → 503, a wired healthy anchor → 200 in prod, a failing anchor → 503 in dev).
 
-Probe script: `infra/ops/healthcheck.sh <api-url> [ops-url]` — exit 0 ready, 1 live-not-ready, 2 not live.
+Probe script: `infra/ops/healthcheck.sh <api-url> <ops-url>` — exit 0 ready, 1 live-not-ready, 2 not live.
 
 ## Metrics
 
@@ -41,8 +48,8 @@ dead letters (`db.Relay.DeadLetters`), purge backlog, ledger append latency, anc
 decision rates. The reconciler worker logs `reconciled from_seq to_seq applied conflicts` and
 `reconcile failed (authorization fails closed)` as JSON lines — alert on the log until the metrics exist.
 
-The ops listener serves `/metrics` only (everything else 404, `TestMetricsOnlyOnOpsListener`); `/metrics` is
-not served on the API listener. It has no authentication: bind it to loopback or a monitoring-only network.
+The ops listener serves `/readyz` and `/metrics` only (everything else 404); neither is served on the API listener
+(`TestMetricsOnlyOnOpsListener`, contract test `GET /v1/readyz → 404`).
 
 ## Alert rules (DESIGNED, Prometheus syntax; not deployed anywhere)
 ```yaml

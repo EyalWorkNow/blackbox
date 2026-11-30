@@ -16,7 +16,7 @@ Never expose it beyond 127.0.0.1 and never load real data into it.
 
 ## Install / start / stop
 ```
-make demo-up        # one command: background stack, waits for /v1/readyz 200, seeds synthetic tenants + users
+make demo-up        # one command: background stack, waits for ops /readyz 200, seeds synthetic tenants + users
 make demo-down      # stop and remove containers + volumes (DEMO_PURGE=1: also generated dev secrets)
 infra/dev/datapool/up.sh                 # alternative: foreground; Ctrl-C stops control and the reconciler
 ```
@@ -33,7 +33,7 @@ ordering + checksum guards), restarts the reconciler. A schema newer than the bi
 | A0 | `make demo-up` (deploy/dev-demo/demo.sh up) reaches readiness and seeds the synthetic tenants `acme-demo`, `globex-demo` |
 | A1 | `control config check` passes with the demo configuration |
 | A2 | `GET /v1/healthz` → 200 `{"status":"ok"}` |
-| A3 | `GET /v1/readyz` → 200 with `database`, `ledger`, `authz_ready` = ok (after the first reconcile) |
+| A3 | `GET /readyz` (ops listener) → 200 with `database`, `ledger`, `authz_ready` = ok (after the first reconcile) |
 | A4 | `GET /metrics` on the ops port has `bb_ready 1`; `/metrics` is 404 on the API port |
 | A5 | unauthenticated `GET /v1/me` → 401 `AUTH_REQUIRED` (standard error shape) |
 | A6 | `infra/ops/backup.sh` of `bb_pool` + `bb_ledger` and `restore.sh` into a new database succeed, checksums verified |
@@ -45,7 +45,7 @@ BB_POOL_NAME=bb-demo deploy/dev-demo/smoke.sh       # PASS A0..A7, exit 0
 ## Troubleshooting
 | Symptom | Cause / fix |
 |---|---|
-| `/v1/readyz` 503 `authz_ready: fail` | reconciler not running or failing: see `infra/dev/datapool/secrets/reconcile.log` |
+| ops-listener `/readyz` 503 `authz_ready: fail` | reconciler not running or failing: see `infra/dev/datapool/secrets/reconcile.log` |
 | every pool call `DEPENDENCY_UNAVAILABLE` | same as above (fail closed after 60 s without reconcile) |
 | `control` exits 2 at start | `config error:` lines on stderr, or OIDC discovery unreachable (Keycloak still starting) |
 | port already allocated | another stack uses the ports: set `BB_POOL_NAME` and the `BB_POOL_*_PORT` overrides |

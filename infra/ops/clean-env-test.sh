@@ -15,15 +15,19 @@ DEBIAN=debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9c
 PG=$(sed -n 's/^PG_IMAGE := //p' Makefile) S3=$(sed -n 's/^S3_IMAGE := //p' Makefile)
 GO_VERSION=$(sed -n 's/^go //p' go.mod)
 cleanup() { docker rm -f "$n" "$n-pg" "$n-s3" >/dev/null 2>&1 || true; docker network rm "$n-net" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
 cleanup
+# Throwaway credentials travel in 0600 env files, never on a command line.
+envd=$(mktemp -d); chmod 700 "$envd"; trap 'cleanup; rm -rf "$envd"' EXIT
 pw=$(openssl rand -hex 16) s3pw=$(openssl rand -hex 16)
+(umask 077; printf 'POSTGRES_USER=bb_owner\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=blackbox\n' "$pw" >"$envd/pg.env"
+ printf 'RUSTFS_ACCESS_KEY=bb-it-access\nRUSTFS_SECRET_KEY=%s\n' "$s3pw" >"$envd/s3.env"
+ printf 'GO_VERSION=%s\nPGPW=%s\nS3PW=%s\nPGH=%s\nS3H=%s\n' "$GO_VERSION" "$pw" "$s3pw" "$n-pg" "$n-s3" >"$envd/test.env")
 docker network create "$n-net" >/dev/null
-docker run -d --name "$n-pg" --network "$n-net" -e POSTGRES_USER=bb_owner -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=blackbox "$PG" >/dev/null
-docker run -d --name "$n-s3" --network "$n-net" -e RUSTFS_ACCESS_KEY=bb-it-access -e RUSTFS_SECRET_KEY="$s3pw" "$S3" /data >/dev/null
+docker run -d --name "$n-pg" --network "$n-net" --env-file "$envd/pg.env" "$PG" >/dev/null
+docker run -d --name "$n-s3" --network "$n-net" --env-file "$envd/s3.env" "$S3" /data >/dev/null
 echo "== clean container $DEBIAN (Go $GO_VERSION from go.dev, verified by SHA-256)"
 git archive HEAD | docker run -i --name "$n" --network "$n-net" \
-  -e GO_VERSION="$GO_VERSION" -e PGPW="$pw" -e S3PW="$s3pw" -e PGH="$n-pg" -e S3H="$n-s3" \
+  --env-file "$envd/test.env" \
   "$DEBIAN" bash -euo pipefail -c '
 mkdir -p /src && tar -x -C /src
 step() { printf "\n== %s\n" "$*"; }
@@ -56,7 +60,8 @@ step "unit tests (services/control, packages/contracts)"
 go test -count=1 ./services/control/... ./packages/... 2>&1 | grep -v "no test files"
 step "integration subset (real PostgreSQL 18.7 + RustFS 1.0.6)"
 export BLACKBOX_TEST_PG_OWNER_DSN="postgres://bb_owner:$PGPW@$PGH:5432/blackbox?sslmode=disable"
-export BLACKBOX_TEST_PG_EXEC="env PGHOST=$PGH PGPASSWORD=$PGPW"
+(umask 077; printf "%s:5432:*:bb_owner:%s\n" "$PGH" "$PGPW" >/root/.pgpass)   # password via PGPASSFILE, not argv
+export PGPASSFILE=/root/.pgpass BLACKBOX_TEST_PG_EXEC="env PGHOST=$PGH"
 export BLACKBOX_TEST_S3_ENDPOINT=http://$S3H:9000 BLACKBOX_TEST_S3_ACCESS_KEY=bb-it-access BLACKBOX_TEST_S3_SECRET_KEY=$S3PW
 for i in $(seq 60); do pg_isready -q -h "$PGH" -U bb_owner && break; sleep 1; done
 for i in $(seq 60); do curl -s -o /dev/null "http://$S3H:9000/" && break; sleep 1; done

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"runtime/debug"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -22,21 +24,43 @@ type Check struct {
 	Info string
 }
 
-// Ops serves GET /v1/readyz on the API listener and, on the separate ops
-// listener only, GET /metrics (Prometheus text format, no client library).
-// /v1/healthz stays a liveness signal that never touches dependencies.
+// Ops serves GET /readyz and GET /metrics on the separate ops listener ONLY
+// (BLACKBOX_OPS_LISTEN_ADDR): readiness touches the database, the ledger and
+// the authorization state, so it must not be reachable, unthrottled, from the
+// public API listener. The public /v1/healthz stays a liveness signal that
+// never touches a dependency. Evaluations are cached for CacheTTL and computed
+// by one caller at a time, so a probe flood costs at most one evaluation per TTL.
 type Ops struct {
-	Log     *slog.Logger
-	Checks  []Check
-	Timeout time.Duration    // per check; 0 means 5 s
-	reqs    [6]atomic.Uint64 // responses by status class (index = code/100)
+	Log      *slog.Logger
+	Checks   []Check
+	Timeout  time.Duration    // per check; 0 means 5 s
+	CacheTTL time.Duration    // 0 means 2 s
+	reqs     [6]atomic.Uint64 // responses by status class (index = code/100)
+
+	mu        sync.Mutex // held while evaluating: concurrent callers wait and share the result
+	at        time.Time
+	last      map[string]string
+	lastReady bool
 }
 
-func (o *Ops) Register(mux *http.ServeMux) { mux.HandleFunc("GET /v1/readyz", o.readyz) }
-
-// evaluate runs every check (bounded) and reports per-check state. Error
-// details go to the log only: the response never carries them.
+// evaluate returns the cached readiness, re-running the checks at most once
+// per CacheTTL. Error details go to the log only: responses never carry them.
 func (o *Ops) evaluate(ctx context.Context) (map[string]string, bool) {
+	ttl := o.CacheTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Second
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.last != nil && time.Since(o.at) < ttl {
+		return maps.Clone(o.last), o.lastReady
+	}
+	out, ready := o.run(ctx)
+	o.at, o.last, o.lastReady = time.Now(), out, ready
+	return maps.Clone(out), ready
+}
+
+func (o *Ops) run(ctx context.Context) (map[string]string, bool) {
 	out, ready := map[string]string{}, true
 	for _, c := range o.Checks {
 		if c.Run == nil {
@@ -148,12 +172,13 @@ func (o *Ops) Count(h http.Handler) http.Handler {
 	})
 }
 
-// OpsHandler is the ops listener: GET /metrics and nothing else.
+// OpsHandler is the ops listener: GET /readyz, GET /metrics and nothing else.
 func (o *Ops) OpsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /metrics", o.metrics)
+	mux.HandleFunc("GET /readyz", o.readyz)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, p := mux.Handler(r); p == "" || r.URL.Path != "/metrics" {
+		if _, p := mux.Handler(r); p == "" || (r.URL.Path != "/metrics" && r.URL.Path != "/readyz") {
 			http.NotFound(w, r)
 			return
 		}

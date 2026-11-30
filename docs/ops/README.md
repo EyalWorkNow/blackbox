@@ -9,7 +9,7 @@ cloud environment. No item is HUMAN_REVIEWED or RELEASE_APPROVED.
 | [install.md](install.md) | Fresh installation, prerequisites, clean-environment test | `deploy/dev-demo/smoke.sh`, `infra/ops/clean-env-test.sh` | INTEGRATION_TESTED (clean env + dev-demo A0–A7) |
 | [configuration.md](configuration.md) | Every setting, `control config check`, unsafe-prod refusals | `control config check` | UNIT_TESTED |
 | [startup-shutdown.md](startup-shutdown.md) | Order of processes, graceful stop | `scripts/smoke.sh`, `deploy/dev-demo/smoke.sh` | INTEGRATION_TESTED (dev) |
-| [health-monitoring.md](health-monitoring.md) | `/v1/healthz`, `/v1/readyz`, `/metrics`, alert rules | `infra/ops/healthcheck.sh` | INTEGRATION_TESTED (endpoints); alert rules DESIGNED |
+| [health-monitoring.md](health-monitoring.md) | `/v1/healthz`, ops-listener `/readyz`, `/metrics`, alert rules | `infra/ops/healthcheck.sh` | INTEGRATION_TESTED (endpoints); alert rules DESIGNED |
 | [backup-restore.md](backup-restore.md) | pg_dump/pg_restore of main DB + ledger, object versions, restore drill | `infra/ops/backup.sh`, `restore.sh`, `restore-drill.sh` | INTEGRATION_TESTED |
 | [key-rotation.md](key-rotation.md) | Scope, ledger, capability, KAS, signing keys: supported vs gap | — | PARTIALLY_IMPLEMENTED (gaps listed) |
 | [certificate-rotation.md](certificate-rotation.md) | Dev mTLS CA/leaf rotation, expiry check | `infra/ops/cert-expiry.sh` | UNIT_TESTED (expiry check); rotation documented only |

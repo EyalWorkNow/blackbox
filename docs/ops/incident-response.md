@@ -24,7 +24,7 @@ for unusual subjects/volumes; rebuild the gateway from a verified artifact (`gh 
 
 ## 3. Rollback detected
 Signals: reconcile refused with `ledger rolled back` / `entry missing`; anchor `ErrRolledBack`;
-`/v1/readyz` `authz_ready` fail; `bb_check_ok{check="authz_ready"} 0`.
+ops-listener `/readyz` `authz_ready` fail; `bb_check_ok{check="authz_ready"} 0`.
 System behaviour (tested): decisions fail closed until a consistent, current state is reconciled
 (`TestRestoreReconciliation`, `TestOpsBackupRestoreDrill`, `TestRollbackAnchor` when wired).
 Human steps: do NOT re-bootstrap the anchor or point the reconciler at another ledger to "get green".

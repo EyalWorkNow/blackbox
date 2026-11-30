@@ -2,7 +2,7 @@
 
 Policy source: `docs/plan/MASTER_DIRECTIVE.md` (dependencies: pinning, SBOM, SCA; releases: provenance),
 ADR-0001 §6 (new versions ≥ 14 days old unless a security-patch exception is recorded). Nothing here relaxes
-that rule; every tool version added below is ≥ 14 days old on 2026-11-30.
+that rule. Exceptions are listed explicitly: `golang.org/x/vuln` v1.10.0 (2026-11-17) is pinned in the root `go.mod` `tool` block on main (not changed here) and is 13 days old on 2026-11-30; the new CI step for `services/bbhelper` pins **v1.9.0** (2026-10-11) until v1.10.0 is eligible on 2026-12-01. Every other tool version added here was ≥ 14 days old on 2026-11-30.
 
 ## Pinning — current state (audited 2026-11-30)
 | Ecosystem | Pin | Verified by |
@@ -45,7 +45,7 @@ OpenTDF patents and BSL notes: `docs/legal/`. This is an aid, not legal clearanc
 | Desktop Rust | `cargo audit` 0.22.2 | CI `desktop-linux` (existing) |
 | `crates/e2ee-proto` | `cargo audit` 0.22.2 | **added**: CI `supply-chain`. First run failed (OPS-S5): RUSTSEC-2026-0387 `crypto-bigint` 0.5.5 → **fixed** (p256 0.14.0, crypto-bigint 0.7.11, all changed crates ≥ 14 days old); RUSTSEC-2026-0620 `curve25519-dalek` 4.1.3 → **accepted, tracked, not ignored** (unreachable: stable toolchain, x-only X25519; fix 5.1.0 eligible 2026-12-13 and blocked on snow). Triage: `docs/security/e2ee-proto-advisories.md`. The job stays red on 0620 until a human decides; it is not in `ci-ok` |
 | Desktop npm | `npm audit --package-lock-only --audit-level=high` | **added**: CI `supply-chain` (local: 0 vulnerabilities) |
-| `services/bbhelper` Go module (desktop helper + KAS gateway) | `govulncheck` v1.10.0 (same version as the root `tool`) | **added**: CI `supply-chain`. It found 5 reachable `golang.org/x/net` v0.58.0 HTTP/2 advisories (GO-2026-6617, -6612, -6611, -6610, -6603; fixed in v0.60.0, released 2026-10-08). **Fixed here** by bumping `golang.org/x/net` to v0.60.0 (+ `x/crypto` v0.57.0, `x/sys` v0.48.0, `x/text` v0.42.0, all ≥ 14 days old); rescan: "Your code is affected by 0 vulnerabilities" |
+| `services/bbhelper` Go module (desktop helper + KAS gateway) | `govulncheck` v1.9.0 (v1.10.0 eligible 2026-12-01) | **added**: CI `supply-chain`. It found 5 reachable `golang.org/x/net` v0.58.0 HTTP/2 advisories (GO-2026-6617, -6612, -6611, -6610, -6603; fixed in v0.60.0, released 2026-10-08). **Fixed here** by bumping `golang.org/x/net` to v0.60.0 (+ `x/crypto` v0.57.0, `x/sys` v0.48.0, `x/text` v0.42.0, all ≥ 14 days old); rescan: "Your code is affected by 0 vulnerabilities" |
 | Container images | no image scanner (Trivy/Grype) | gap OPS-S2 |
 
 ## Provenance

@@ -18,6 +18,14 @@ Because the dumps contain MAC keys, **a backup is as sensitive as the keys**: en
 (e.g. age/KMS envelope), store it outside the database account's blast radius, restrict access to the
 key custodians. `backup.sh` creates the directory 0700 and files 0600; it does not encrypt (gap OPS-G2).
 
+**MANIFEST authenticity.** The SHA-256 MANIFEST is integrity-only: it catches accidental corruption and naive
+tampering, not an attacker who can rewrite a dump AND the MANIFEST. Optional signing closes that: `backup.sh` with
+`BB_BACKUP_SIGN_KEY=<ssh private key>` writes `MANIFEST.sig` (`ssh-keygen -Y sign -n bb-backup`), and `restore.sh`
+with `BB_BACKUP_ALLOWED_SIGNERS=<allowed_signers>` (identity `BB_BACKUP_SIGNER_ID`, default `bb-backup`) refuses a
+missing or non-verifying signature before touching the server. Production must set both and keep the signing key
+off the database hosts. Tested offline: `infra/ops/test-backup-scripts.sh` (9 cases incl. "attacker rewrote dump AND
+MANIFEST → signature refuses"). Encryption at rest remains OPS-G2.
+
 Ordering rule: the main DB is dumped first and the ledger second, so the ledger copy is never older than
 the main copy. A ledger older than the database it reconciles is refused by the reconciler
 ("ledger rolled back"), so the opposite order would make a joint restore unusable.
@@ -27,6 +35,7 @@ The role running `pg_dump` must bypass RLS (superuser, or a dedicated role with 
 
 ## Backup
 ```
+# credentials: local socket auth inside the container, or PGPASSFILE (0600) — never on the command line
 BB_PG_EXEC="docker exec -i bb-pool-pg" BB_PG_USER=bb_super BB_MAIN_DB=bb_pool BB_LEDGER_DB=bb_ledger \
 BB_BACKUP_DIR=/secure/backups/2026-11-30T0400Z infra/ops/backup.sh
 ```
@@ -36,13 +45,14 @@ Writes `main.dump`, `ledger.dump`, `globals.sql`, `MANIFEST` (start/end time, pg
 ## Restore (main database lost or corrupted; ledger intact) — the normal case
 1. Stop the API servers and the reconciler (or leave them: they fail closed).
 2. `BB_PG_EXEC=… BB_PG_USER=… BB_BACKUP_DIR=… BB_TARGET_MAIN_DB=bb_pool_restored BB_MAIN_OWNER=bb_owner infra/ops/restore.sh`
-   - verifies the MANIFEST checksums first (a tampered file is refused);
+   - verifies the MANIFEST signature when `BB_BACKUP_ALLOWED_SIGNERS` is set, requires the exact file set
+     {main.dump, ledger.dump, globals.sql}, then the checksums (naive tampering only, unless signed);
    - refuses an existing target database; creates it owned by the schema owner; `pg_restore --single-transaction --exit-on-error`.
 3. Point `BLACKBOX_PG_DSN` / `BLACKBOX_PG_OWNER_DSN` at the restored database (or rename it into place).
 4. Run `control migrate` (re-grants the runtime role; a restore from an older release applies pending migrations).
-5. Start `control reconcile` against the **live** ledger. Until it succeeds, `/v1/readyz` is 503 and every
+5. Start `control reconcile` against the **live** ledger. Until it succeeds, ops-listener `/readyz` is 503 and every
    decision fails closed: the restored database has a new fingerprint, so its own `authz_state` is not trusted.
-6. Start the API servers; wait for `/v1/readyz` 200.
+6. Start the API servers; wait for ops-listener `/readyz` 200.
 
 The reconciler replays every ledger entry newer than the restored database's state: revocations, membership
 removals, device revocations, tombstones, holds and purges made after the backup are re-applied. A purged
@@ -68,7 +78,7 @@ tools against PostgreSQL 18.7 and RustFS 1.0.6 (versioned bucket):
 backup → revoke a grant, tombstone + purge an asset (all object versions deleted) → restore.sh into a new DB →
 switch → decisions closed (fingerprint) → reconcile against the live ledger → revoked grant DENY, purged asset
 not active with 0 stored versions, positive control ALLOW → ledger restored from the backup is refused →
-back to the live ledger. Also: restore over an existing DB refused; tampered dump refused (checksum).
+back to the live ledger. Also: restore over an existing DB refused; tampered dump refused (checksum — naive tampering).
 Raw output: `docs/work/evidence/OPS.md`.
 
 Not covered: PITR / WAL archiving (physical backups, gap OPS-G3), object-store replication restore,

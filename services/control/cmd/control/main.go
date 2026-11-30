@@ -33,6 +33,12 @@ func main() {
 		fmt.Println(msg)
 		return
 	}
+	// Production-unsafe settings are refused by EVERY command, not only by
+	// `control config check` (key-file modes, DSN TLS, dev-only escape hatches).
+	if err := config.Safety(os.LookupEnv); err != nil {
+		log.Error("unsafe configuration", "err", err)
+		os.Exit(2)
+	}
 	if len(os.Args) == 2 {
 		ctx := context.Background()
 		var err error
@@ -68,7 +74,7 @@ func main() {
 		os.Exit(2)
 	}
 	ops := &Ops{Log: log}
-	extra := []func(*http.ServeMux){ops.Register}
+	var extra []func(*http.ServeMux)
 	if cfg.DataPool != nil {
 		svc, closeFn, err := dataPool(context.Background(), cfg, log)
 		if err != nil {
@@ -89,7 +95,7 @@ func main() {
 		}
 		go func() { _ = osrv.Serve(ln) }()
 		defer osrv.Close()
-		log.Info("ops listening (GET /metrics)", "addr", cfg.OpsListenAddr)
+		log.Info("ops listening (GET /readyz, GET /metrics)", "addr", cfg.OpsListenAddr)
 	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
