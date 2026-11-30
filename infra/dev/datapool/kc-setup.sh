@@ -13,10 +13,10 @@ set -a; . secrets/kc.env; . secrets/users.env; set +a
 # that (HTTP 401 mid-setup). Raise the dev master-realm token lifespan once via the REST API (curl is
 # fast), then log kcadm in once.
 kc_url=http://127.0.0.1:${BB_POOL_KC_PORT:-18220}
-tok=$(curl -fsS -m 30 "$kc_url/realms/master/protocol/openid-connect/token" --data-urlencode grant_type=password \
+tok=$(curl -fsS -m 600 --retry 5 --retry-all-errors "$kc_url/realms/master/protocol/openid-connect/token" --data-urlencode grant_type=password \
   --data-urlencode client_id=admin-cli --data-urlencode "username=$KC_BOOTSTRAP_ADMIN_USERNAME" \
   --data-urlencode "password=$KC_BOOTSTRAP_ADMIN_PASSWORD" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
-curl -fsS -m 30 -X PUT -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' \
+curl -fsS -m 600 --retry 5 --retry-all-errors -X PUT -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' \
   -d '{"accessTokenLifespan":3600}' "$kc_url/admin/realms/master" >/dev/null
 unset tok
 kc() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"; }
