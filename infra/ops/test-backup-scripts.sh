@@ -18,7 +18,7 @@ mk; expect "intact, unsigned → reaches server (with warning)" "cannot query th
 mk; printf X >>"$t/bk/main.dump"; expect "tampered dump refused" "checksum mismatch (main.dump)" "$(run env)"
 mk; sed -i.bak '/ledger.dump/d' "$t/bk/MANIFEST"; expect "missing entry refused" "must list exactly" "$(run env)"
 mk; (cd "$t/bk" && printf d >extra.sql && shasum -a 256 extra.sql >>MANIFEST); expect "extra entry refused" "must list exactly" "$(run env)"
-mk; grep main.dump "$t/bk/MANIFEST" >>"$t/bk/MANIFEST"; expect "duplicate entry refused" "must list exactly" "$(run env)"
+mk; grep main.dump "$t/bk/MANIFEST" >"$t/dup"; cat "$t/dup" >>"$t/bk/MANIFEST"; expect "duplicate entry refused" "must list exactly" "$(run env)"
 mk; ssh-keygen -Y sign -q -f "$t/key" -n bb-backup "$t/bk/MANIFEST"; expect "signed + verified → reaches server" "cannot query the server" "$(run env BB_BACKUP_ALLOWED_SIGNERS="$t/allowed")"
 mk; expect "signature required but missing" "MANIFEST.sig missing" "$(run env BB_BACKUP_ALLOWED_SIGNERS="$t/allowed")"
 mk; ssh-keygen -Y sign -q -f "$t/other" -n bb-backup "$t/bk/MANIFEST"; expect "wrong signer refused" "does not verify" "$(run env BB_BACKUP_ALLOWED_SIGNERS="$t/allowed")"
