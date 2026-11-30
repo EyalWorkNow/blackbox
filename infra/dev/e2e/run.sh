@@ -8,7 +8,7 @@
 # throwaway containers. Exit code = test result. BB_E2E_KEEP=1 leaves the stack running.
 #
 # Names and ports (override for parallel runs): BB_E2E_NAME (default bb-x), BB_E2E_PORT_BASE
-# (default 571 -> stack 57100-57181, RustFS 57190, OpenBao 57191, sandbox broker 57192).
+# (default 571 -> stack 57100-57181, RustFS 57190, OpenBao 57191, sandbox broker 57192, control API 57193).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -18,7 +18,7 @@ export BB_ENT_STATE="$HERE/.state/ent"
 STATE="$HERE/.state"
 S3_IMAGE=rustfs/rustfs:1.0.6 # same pin as the Makefile integration target
 BAO_IMAGE=openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
-export BB_E2E_S3_PORT=${BB_ENT_PORT_BASE}90 BB_E2E_BAO_PORT=${BB_ENT_PORT_BASE}91 BB_E2E_BROKER_PORT=${BB_ENT_PORT_BASE}92
+export BB_E2E_S3_PORT=${BB_ENT_PORT_BASE}90 BB_E2E_BAO_PORT=${BB_ENT_PORT_BASE}91 BB_E2E_BROKER_PORT=${BB_ENT_PORT_BASE}92 BB_E2E_CTL_API_PORT=${BB_ENT_PORT_BASE}93
 LOG="$STATE/e2e-run.log"
 export BB_E2E_SUMMARY="$STATE/e2e-summary.json" # machine-readable per-step statuses
 

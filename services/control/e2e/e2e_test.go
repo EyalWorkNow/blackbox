@@ -204,15 +204,24 @@ func (e *e2e) httpsClient(cert, key string) *http.Client {
 	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}
 }
 
-// admin calls the control plane's admin API with the bb-ent-admin mTLS identity.
-func (e *e2e) admin(path string, in any) (int, map[string]string) {
+// api calls the control API (services/control/cmd/control, Data Pool routes) as a user:
+// "Authorization: Bearer <token>" and the tenant selected with X-BB-Tenant.
+func (e *e2e) api(base, token, tenant, path string, in any) (int, map[string]any) {
 	b, _ := json.Marshal(in)
-	resp, err := e.httpsClient(e.must("BB_ADMIN_CERT"), e.must("BB_ADMIN_KEY")).Post(e.must("BB_CONTROL_URL")+path, "application/json", bytes.NewReader(b))
+	req, _ := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if tenant != "" {
+		req.Header.Set("X-BB-Tenant", tenant)
+	}
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return -1, map[string]string{"error": err.Error()}
+		return -1, map[string]any{"error": err.Error()}
 	}
 	defer resp.Body.Close()
-	out := map[string]string{}
+	out := map[string]any{}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return resp.StatusCode, out
 }
@@ -360,6 +369,11 @@ func (e *e2e) viewerOpen(u user, file string, session []byte) (openRes, []byte, 
 // pkce is an independent OIDC client: authorization code + PKCE S256 + DPoP-bound token
 // request (RFC 9449), against the real Keycloak. It returns the token and its claims.
 func (e *e2e) pkce(u user, client string, withVerifier bool) (string, map[string]any, string, error) {
+	return e.pkceLogin(u, client, withVerifier, true)
+}
+
+// pkceLogin: dpop=false requests a plain Bearer token (the control API does not verify DPoP).
+func (e *e2e) pkceLogin(u user, client string, withVerifier, dpop bool) (string, map[string]any, string, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", nil, "", err
@@ -413,7 +427,9 @@ func (e *e2e) pkce(u user, client string, withVerifier bool) (string, map[string
 	}
 	req, _ := http.NewRequest(http.MethodPost, e.must("BB_TOKEN_ENDPOINT"), strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("DPoP", string(proof))
+	if dpop {
+		req.Header.Set("DPoP", string(proof))
+	}
 	resp, err := e.httpsClient("", "").Do(req)
 	if err != nil {
 		return "", nil, "", err
@@ -706,6 +722,45 @@ func TestE2E(t *testing.T) {
 		secretsbroker.Request{Op: secretsbroker.OpHTTPCall, Target: "upstream"})
 	say("    OpenBao provisioned (agent mount accessor %s); bbidissuer on a Unix socket; secrets broker channel for %s on %s", acc, agentID, sbLn.Addr())
 
+	// Control API (services/control/cmd/control) with the Data Pool routes, against the SAME
+	// main database, ledger and IdP: tenant admins create and revoke grants through it.
+	// Tenant A's first admin (alice) is designated by the owner role, as a bootstrap does.
+	var aliceMemID string
+	e.noErr("setup", sc.InTenant(ctx, owner, tenantA, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `UPDATE bb.memberships SET role = 'admin' WHERE tenant_id = $1 AND subject_id = bb.lookup_subject($2, $3) RETURNING id::text`,
+			tenantA, idpIssuer, e.must("BB_ALICE_SUB")).Scan(&aliceMemID)
+	}), "designate tenant A admin")
+	keyFile := filepath.Join(e.dir, "scope.key")
+	e.noErr("setup", os.WriteFile(keyFile, []byte(e.must("BB_SCOPE_KEY")), 0o600), "scope key file")
+	e.bin["control"] = filepath.Join(e.dir, "control")
+	e.goBuild(e.root, e.bin["control"], nil, "./services/control/cmd/control")
+	ctlAPI := "http://127.0.0.1:" + e.must("BB_E2E_CTL_API_PORT")
+	ctlCmd := exec.Command(e.bin["control"])
+	ctlCmd.Env = append(os.Environ(), "BLACKBOX_ENV=dev", "BLACKBOX_LISTEN_ADDR=127.0.0.1:"+e.must("BB_E2E_CTL_API_PORT"), "BLACKBOX_DATAPOOL=enabled",
+		"BLACKBOX_PG_DSN="+e.dsn("bb_app", e.must("BB_APP_DB_PASSWORD"), "blackbox"),
+		"BLACKBOX_LEDGER_DSN="+e.dsn("bb_lgw", e.must("BB_LEDGER_WRITER_PASSWORD"), "bb_ledger"),
+		"BLACKBOX_SCOPE_KEY_FILE="+keyFile, "BLACKBOX_OIDC_ISSUER="+idpIssuer, "BLACKBOX_OIDC_AUDIENCE=bb-control",
+		"BLACKBOX_OIDC_ALLOWED_AZP=bb-portal", "BLACKBOX_OIDC_CA_FILE="+e.must("BB_CA_FILE"),
+		"BLACKBOX_REDEEM_STEPUP_AMR=otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m")
+	var ctlLog bytes.Buffer
+	ctlCmd.Stdout, ctlCmd.Stderr = &ctlLog, &ctlLog
+	e.noErr("setup", ctlCmd.Start(), "start control API")
+	t.Cleanup(func() { _ = ctlCmd.Process.Signal(os.Interrupt); _ = ctlCmd.Wait() })
+	ready := false
+	for i := 0; i < 120 && !ready; i++ {
+		if resp, err := http.Get(ctlAPI + "/v1/healthz"); err == nil {
+			resp.Body.Close()
+			ready = resp.StatusCode == 200
+		}
+		if !ready {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if !ready {
+		e.check("setup", false, "control API did not become ready: %s", trunc(ctlLog.String(), 400))
+	}
+	say("    control API (Data Pool routes) on %s; tenant A admin membership %s", ctlAPI, aliceMemID)
+
 	// auditCheck verifies audit integrity at a point of the lifecycle: the supervisor's
 	// per-tenant hash chains (cmd/bbauditverify, auditor role, no key) and the revocation
 	// ledger's hash chain and MACs from genesis. It returns tenant A's supervisor head.
@@ -746,7 +801,12 @@ func TestE2E(t *testing.T) {
 		}), "RLS query")
 	}
 	e.check("1", seen == [3]int{1, 0, 0}, "row-level security: asset A visible from tenant A/B/C scope = %v", seen)
-	e.result("1", "PARTIAL", "tenant creation is real at the DB layer (same path as the dev bootstrap) but there is no tenant-creation API; tenant C has no IdP users or OpenTDF attribute values, so the document flow uses tenants A/B")
+	var aliceRole string
+	e.noErr("1", sc.InTenant(ctx, app, tenantA, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT role FROM bb.memberships WHERE id = $1`, aliceMemID).Scan(&aliceRole)
+	}), "admin role")
+	e.check("1", aliceRole == "admin", "tenant A's admin: alice (membership %s, role %s), designated by the owner role at bootstrap", aliceMemID, aliceRole)
+	e.result("1", "PARTIAL", "tenant creation and the first admin are set at the DB layer (same path as the dev bootstrap): there is no tenant-creation API; tenant C has no IdP users or OpenTDF attribute values, so the document flow uses tenants A/B")
 
 	// ------------------------------------------------------------ STEP 2
 	e.step("2", "authenticate the user: Keycloak OIDC, authorization code + PKCE S256, DPoP-bound token")
@@ -846,17 +906,30 @@ func TestE2E(t *testing.T) {
 	e.check("6", r.Decision == "deny" && r.ReasonCode == "ACCESS_DENIED", "carol (tenant B) opens tenant A's document -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	r = e.open(alice, boxB)
 	e.check("6", r.Decision == "deny" && r.ReasonCode == "ACCESS_DENIED", "alice (tenant A) opens tenant B's document -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	code, gr := e.admin("/v1/admin/grants/create", map[string]any{"tenant": tenantA, "asset": assetA, "membership": e.must("BB_BOB_MEMBERSHIP_A"), "actions": []string{"view"}})
-	bobGrant := gr["grant"]
-	e.check("6", code == 200 && bobGrant != "", "POST /v1/admin/grants/create (mTLS bb-ent-admin) -> HTTP %d grant=%s", code, bobGrant)
-	code, _ = e.httpPost(e.httpsClient(e.must("BB_GATEWAY_CLIENT_CERT"), e.must("BB_GATEWAY_CLIENT_KEY")), e.must("BB_CONTROL_URL")+"/v1/admin/grants/create",
-		map[string]any{"tenant": tenantA, "asset": assetA, "membership": e.must("BB_BOB_MEMBERSHIP_A"), "actions": []string{"view"}})
-	e.check("6", code == 403, "same request with the GATEWAY's client certificate -> HTTP %d", code)
-	code, _ = e.admin("/v1/admin/grants/create", map[string]any{"tenant": tenantB, "asset": assetA, "membership": e.must("BB_BOB_MEMBERSHIP_A"), "actions": []string{"view"}})
-	e.check("6", code != 200, "grant on tenant A's asset for tenant A's member, submitted under tenant B -> HTTP %d (refused)", code)
+	// The grant is created by a PERSON: alice, tenant A's admin, through the control API's
+	// Data Pool route (CreateGrantTx + audit event in one transaction), with her own token.
+	aliceTok, _, _, err := e.pkceLogin(alice, "bb-portal", true, false)
+	e.noErr("6", err, "alice portal login")
+	bobTok, _, _, err := e.pkceLogin(bob, "bb-portal", true, false)
+	e.noErr("6", err, "bob portal login")
+	carolTok, _, _, err := e.pkceLogin(carol, "bb-portal", true, false)
+	e.noErr("6", err, "carol portal login")
+	grantPath := "/v1/assets/" + assetA + "/grants"
+	grantBody := map[string]any{"membership_id": e.must("BB_BOB_MEMBERSHIP_A"), "actions": []string{"view"}}
+	code, _ := e.api(ctlAPI, "", tenantA, grantPath, grantBody)
+	e.check("6", code == 401, "POST %s without a token -> HTTP %d", grantPath, code)
+	code, _ = e.api(ctlAPI, bobTok, tenantA, grantPath, grantBody)
+	e.check("6", code == 403, "bob (tenant-A member, not admin) grants himself access -> HTTP %d", code)
+	code, _ = e.api(ctlAPI, carolTok, tenantA, grantPath, grantBody)
+	e.check("6", code == 404 || code == 403, "carol (tenant B) selects tenant A -> HTTP %d", code)
+	code, _ = e.api(ctlAPI, carolTok, tenantB, grantPath, grantBody)
+	e.check("6", code == 404 || code == 403, "carol, in her own tenant B, grants on tenant A's asset -> HTTP %d", code)
+	code, gr := e.api(ctlAPI, aliceTok, tenantA, grantPath, grantBody)
+	bobGrant, _ := gr["id"].(string)
+	e.check("6", code == 201 && bobGrant != "", "alice (tenant-A admin, Bearer token from bb-portal) POST %s -> HTTP %d grant=%s", grantPath, code, bobGrant)
 	entries, err := ledger.Store{Pool: lw}.Find(ctx, tenantA, ledger.GrantCreate, bobGrant)
 	e.check("6", err == nil && len(entries) == 1, "revocation ledger has exactly one grant.create for %s: seq=%v", bobGrant, seqs(entries))
-	e.result("6", "IMPLEMENTED", "new admin endpoint POST /v1/admin/grants/create -> db.Lifecycle.CreateGrant; memberships are not yet ledger-bound (sec/membership-binding, in progress)")
+	e.result("6", "IMPLEMENTED", "control API POST /v1/assets/{id}/grants by tenant A's admin -> CreateGrantTx (ledger grant.create). The control API verifies Bearer tokens only (no DPoP); actor re-verification (#33 VerifyActorTx) and membership ledger-binding (sec/membership-binding) are not on main yet")
 
 	// ------------------------------------------------------------ STEP 7
 	e.step("7", "request and release the decryption key (control-plane capability -> KAS rewrap via the gateway)")
@@ -1032,14 +1105,18 @@ func TestE2E(t *testing.T) {
 
 	// ------------------------------------------------------------ STEP 11
 	e.step("11", "revoke authorization: RevokeGrant through the ledger; supervisor capability revoke and kill switch")
-	code, rv := e.admin("/v1/admin/grants/revoke", map[string]string{"tenant": tenantA, "grant": bobGrant})
-	e.check("11", code == 200 && rv["result"] == "change", "POST /v1/admin/grants/revoke bob's grant -> HTTP %d %v", code, rv)
+	code, _ = e.api(ctlAPI, bobTok, tenantA, "/v1/grants/"+bobGrant+"/revoke", map[string]any{})
+	e.check("11", code == 403, "bob (not admin) tries the revoke route -> HTTP %d", code)
+	aliceTok, _, _, err = e.pkceLogin(alice, "bb-portal", true, false) // fresh token: the first may have expired
+	e.noErr("11", err, "alice portal login")
+	code, rv := e.api(ctlAPI, aliceTok, tenantA, "/v1/grants/"+bobGrant+"/revoke", map[string]any{})
+	e.check("11", code == 200, "alice (tenant-A admin) POST /v1/grants/%s/revoke -> HTTP %d revoked_at=%v", bobGrant, code, rv["revoked_at"])
 	rvEntries, err := ledger.Store{Pool: lw}.Find(ctx, tenantA, ledger.GrantRevoke, bobGrant)
 	e.check("11", err == nil && len(rvEntries) == 1, "ledger has grant.revoke for %s at seq %v", bobGrant, seqs(rvEntries))
 	revokeSeq := rvEntries[0].Seq
 	e.noErr("11", supervisor.PGSupervisor{Pool: supPool}.RevokeCapability(ctx, tenantA, secretC.ID), "revoke capability")
 	e.check("11", true, "supervisor: secret.use capability %s revoked while it still has unused uses", secretC.ID)
-	e.result("11", "IMPLEMENTED", "grant revocation is ledgered (bbkasdecide -> db.Lifecycle.RevokeGrant); capability revoke and kill via sup.revoke_capability / sup.kill (kill in step 12)")
+	e.result("11", "IMPLEMENTED", "grant revocation by the tenant admin through the control API (ledger grant.revoke); capability revoke and kill via sup.revoke_capability / sup.kill (kill in step 12)")
 
 	// ------------------------------------------------------------ STEP 12
 	e.step("12", "subsequent access is denied (key release, desktop viewer session, secrets broker, sandbox broker)")
@@ -1222,17 +1299,6 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
-}
-
-func (e *e2e) httpPost(c *http.Client, u string, in any) (int, string) {
-	b, _ := json.Marshal(in)
-	resp, err := c.Post(u, "application/json", bytes.NewReader(b))
-	if err != nil {
-		return -1, err.Error()
-	}
-	defer resp.Body.Close()
-	rb, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(rb)
 }
 
 func detail(es []ledger.Entry) []string {

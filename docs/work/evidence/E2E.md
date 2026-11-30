@@ -1,9 +1,11 @@
 # E2E evidence: one reproducible integration run of the 13-step lifecycle
 
 - Date: 2026-11-30 · Author: Claude (integration agent) · Branch `integration/e2e-env-r2` (clean branch from main 42c0448; replaces `integration/e2e-env`, see "Failures met")
-- Evidence level: **INTEGRATION_TESTED (local dev stack: Colima/Docker on macOS arm64, Ubuntu 24.04 VM kernel 6.8, Go 1.27.4) · ADVERSARIAL_TESTED for the new adapters (unit mutants U1–U7, e2e mutants E1, E4, E5)**. Not AI_REVIEWED, not HUMAN_REVIEWED, not SEC-approved. Dev-stack demonstration only.
+- Evidence level: **INTEGRATION_TESTED (local dev stack: Colima/Docker on macOS arm64, Ubuntu 24.04 VM kernel 6.8, Go 1.27.4) · ADVERSARIAL_TESTED for the new adapters (unit mutants U1, C1, C2; e2e mutants E1, E4, E5 on an earlier revision)**. Not AI_REVIEWED, not HUMAN_REVIEWED, not SEC-approved. Dev-stack demonstration only.
 - Base: main 8665c88 merged (VAULT F1, VERIFY, COORD).
 - Directive: MASTER_DIRECTIVE follow-up §5 as refined by the owner (§4 lifecycle). The run is **not complete**: step 13b is BLOCKED on `rollback/anchor-wiring`, and steps 1, 3, 8 are PARTIAL (below).
+- **Since run 14, step 6/11 changed** (grant via the control API by the tenant admin instead of a bbkasdecide admin endpoint).
+  This revision has NOT been through a full run: the coordinator runs `make e2e` on the final merged main.
 - **Latest full clean run (run 14, merged tree with VAULT F1):** [`E2E-run.txt`](E2E-run.txt) — 77 `PASS [` lines; steps 1–12 and
   13a passed (statuses as in the table); then `FAIL [13b]` on the *precondition* of the joint restore: the reconciler, still
   running, reconciled the restored main DB against the not-yet-restored ledger and re-revoked the row. Fixed afterwards (the
@@ -18,7 +20,7 @@ make e2e                       # = bash infra/dev/e2e/run.sh ; exit code = resul
 make e2e-mutation              # E1, E4, E5: each a full clean run; MUTANTS=E1 for a subset
 BB_E2E_KEEP=1 make e2e         # leave the stack up afterwards (tear it down yourself: shared host)
 ```
-Names/ports: project and containers `bb-x-*`, ports 57100–57192 (`BB_E2E_NAME`, `BB_E2E_PORT_BASE`). Wall time is dominated by
+Names/ports: project and containers `bb-x-*`, ports 57100–57193 (control API 57193) (`BB_E2E_NAME`, `BB_E2E_PORT_BASE`). Wall time is dominated by
 the Keycloak boot (about 5 min on an idle host; up to 40 min on the shared host today).
 
 `run.sh`, from a clean state, with every secret generated per run (`openssl rand`; kept only in the gitignored
@@ -47,12 +49,12 @@ BLOCKED-ON-DEPENDENCY = needs a track that is not on main; the observed behaviou
 | 3 | Register an authorized device | PARTIAL | device row with alice's DPoP public key, approved via the ledger (`device.state=[approved]`, `bb.devices.state=approved`) | Key release does **not** check the device; bbhelper makes a fresh DPoP key per login. Depends on `desk/product-completion`. |
 | 4 | Upload + encrypt | IMPLEMENTED | `bbhelper protect` (OpenTDF SDK); `uploaded s3://bb-x-docs/<tenant>/<asset>/<sha>.blackbox` | The RustFS upload is done by the driver (no document-upload API). |
 | 5 | Protected file | IMPLEMENTED | object fetched back: byte-identical, plaintext marker/header absent; manifest policy names tenant A + asset A; KAO → gateway | — |
-| 6 | Document-specific authorization | IMPLEMENTED | bob/carol/alice cross-checks → `ACCESS_DENIED`; `POST /v1/admin/grants/create` → 200; gateway cert → 403; under tenant B → refused; `exactly one grant.create` | Memberships not ledger-bound yet (`sec/membership-binding`). |
+| 6 | Document-specific authorization | IMPLEMENTED (pending full run) | cross-checks → `ACCESS_DENIED`; control API `POST /v1/assets/{id}/grants`: no token → 401, bob (member) → 403, carol (tenant B) → refused, **alice (tenant-A admin, own token) → 201**; ledger `exactly one grant.create` | Created by a person through the control API (Data Pool route, `CreateGrantTx` + audit event). The control API verifies Bearer tokens only (no DPoP: `bb-portal` tokens). Actor re-verification `VerifyActorTx` (#33) and membership ledger-binding (`sec/membership-binding`) are not on main. Tenant A's first admin is set at the DB layer (bootstrap). |
 | 7 | Request + release key | IMPLEMENTED | `bob … -> allow`; control log `"capability issued"` with `cnf_jkt`; plaintext sha256 equal; audit check | Direct-KAS bypass / compromised-gateway probes are in `make ent-demo` (TDF-GW.md). |
 | 8 | Open via the desktop viewer | PARTIAL (viewer app BLOCKED on this host) | real `bbhelper open --session-stdin` with `BB_LOGIN_NONCE`: open #1 fresh login + session returned; open #2 reuses the session, 0 logins | Tauri app / `e2e_real_helper.rs` not run: no Rust toolchain on this host. Headless, nothing rendered, no OS keystore. |
 | 9 | Authorized agent in the sandbox | IMPLEMENTED (agent + approver device SIMULATED) | workspace read OK; outside file / direct TCP / non-allowlisted → denied; share.external: no capability, issuance without approval, issuer-key-minted capability, compromised-supervisor registration, wider target → refused; approved → partner receives once; replay → denied | Agent = scripted workload; approver = in-process Ed25519 key registered to alice's OIDC subject; request body not bound by the digest. |
 | 10 | Narrowly scoped secret via broker | IMPLEMENTED | agent → sandbox broker → Secrets Broker (`brokerauth.Authorizer`) → `bbidissuer` over a Unix socket (re-verifies the capability, signs a capability-bound JWT) → OpenBao `auth/jwt-agent` + KV → upstream `200 … quarterly-figures`; the credential is nowhere the agent can see; cross-tenant capability refused | Uses VAULT F1 from main (8665c88). DEV: OpenBao dev server over loopback HTTP; issuer and broker run as the same OS user (`ALLOW_SAME_UID=dev-only`), so the two-uid boundary is covered by `make brokerauth-two-uid-it`, not here. |
-| 11 | Revoke | IMPLEMENTED | `grants/revoke -> change`; ledger `grant.revoke`; `sup.revoke_capability` | — |
+| 11 | Revoke | IMPLEMENTED (pending full run) | bob (member) on the revoke route → 403; alice (admin) `POST /v1/grants/{id}/revoke` → 200; ledger `grant.revoke`; `sup.revoke_capability` | — |
 | 12 | Subsequent denial | IMPLEMENTED | bob → `ACCESS_DENIED`; **bob's cached viewer session → deny**; alice still allowed; revoked capability → 403; after kill → `capability_denied` | KAS honours an already-issued capability ≤ 60 s (ADR-0011 R5); not re-shown. |
 | 13 | Restore without resurrection | PARTIAL | B0 = `pg_dump -Fc` of both DBs while bob was granted. **13a** single-DB `pg_restore`: row active again, decision deny, reconciler re-revokes from the ledger. **13c** `bbauditverify -anchor` → `truncated or rolled back`. **13b** joint DB+ledger restore: **BLOCKED-ON-DEPENDENCY**, observed decision printed | The rollback anchor is not wired into `bbkasdecide` on main (owned by `rollback/anchor-wiring`). Without it a joint restore is the documented DATA-04 limitation. When the track lands, exporting `BB_E2E_ANCHOR_BUCKET`/`BB_E2E_ANCHOR_PUB` switches the test to *require* the denial (no test change). |
 | — | Audit integrity throughout | IMPLEMENTED | `bbauditverify` + ledger chain/MAC verification after steps 7, 10 and before the restore (`A`); supervisor event kinds; outbox `asset.tombstoned idem_key=ledger:<asset>:<seq>` | Grant/device changes emit no outbox rows (ledger facts); outbox shown for an asset tombstone. Audit heads are not anchored outside the test. |
@@ -64,8 +66,10 @@ No branch-specific switches. Coupling points to revisit when the other tracks la
   settings point there); the test then requires 13b = deny, a checkpoint covering the revocation, and that the newest
   checkpoint cannot be deleted.
 - **A1/A2/C** change what steps 6, 10 and 3 can assert (membership.create, JWT↔capability binding, device check at key release).
-- Shared contract changed: `bbkasdecide` gains `POST /v1/admin/grants/create`. `packages/contracts/openapi.yaml` documents only
-  the control API (no bbkasdecide endpoint is in it), so it is not updated here — flagged for the registry owner.
+- Shared contracts changed: no new endpoint (an earlier `bbkasdecide POST /v1/admin/grants/create`, authorized only by the global
+  admin client certificate, was removed after review: it let one certificate create grants in any tenant without a person).
+  New optional control variable `BLACKBOX_OIDC_CA_FILE` (trust anchor for an IdP behind a private CA). Keycloak dev realm: `bb-portal`
+  gains the `bb-control` audience mapper and the loopback redirect `http://127.0.0.1/callback`.
 - `infra/dev/opentdf/provision-keycloak.sh` now refreshes the master admin token when it is older than 30 s (a provisioning run
   on the overloaded host outlived the 60 s token: `keycloak admin call failed: HTTP 401`). Defaults unchanged.
 
@@ -74,17 +78,19 @@ No branch-specific switches. Coupling points to revisit when the other tracks la
   subject = the agent the launcher started, HTTP method bound as a parameter). It calls `Verifier.Verify` (signature, scope,
   digest, approval re-verification, online consume) with a 5 s context. Test `TestSandboxAuthorizer`. (An earlier
   `SecretsAuthorizer` was dropped in favour of main's `internal/brokerauth`, VAULT F1.)
-- `bbkasdecide`: `POST /v1/admin/grants/create` (mTLS `bb-ent-admin` only; UUIDs; 1–5 distinct actions from the `bb.grants` set)
-  → `db.Lifecycle.CreateGrant` (ledger `grant.create`). `TestHandler` extended.
+- `services/control` (control API): optional `BLACKBOX_OIDC_CA_FILE`; when set, OIDC discovery and JWKS trust ONLY that CA
+  (`oidcClient`, test `TestOIDCClientTrustsOnlyTheCAFile`; `TestLoadDataPool` extended). Needed because the dev IdP uses the
+  stack's private CA and Go on macOS ignores `SSL_CERT_FILE`.
+- The control API now runs in the E2E (same database, ledger and Keycloak); grants are created and revoked by the tenant admin.
 
 ## Mutations
 Unit mutants (package `go test`, restored after each):
 ```
 U1 method not bound: KILLED  authorizers_test.go:17: granted request refused: supervisor: denied: operation digest mismatch (parameters changed)
-U6 grant create admin-only: KILLED  main_test.go:235: gateway cert on grant create: 200 created=[view]
-U7 duplicate actions refused: KILLED  main_test.go:239: grant create with actions ["view","view"]: 200
+C1 IdP CA ignored (InsecureSkipVerify instead of RootCAs): KILLED  oidcca_test.go:66: a server NOT signed by the configured CA was trusted
+C2 PEM parse result ignored: KILLED  oidcca_test.go:44: CA file without a PEM certificate accepted
 ```
-(U2/U3 targeted the dropped `SecretsAuthorizer`, U4/U5 the removed anchor configuration; both were KILLED before removal.)
+(U2/U3 targeted the dropped `SecretsAuthorizer`, U4/U5 the removed anchor configuration, U6/U7 the removed bbkasdecide grant endpoint; all were KILLED before removal.)
 
 E2E mutants (full clean `run.sh` each; exact-count replacement, diff printed, sources compared byte-for-byte after).
 These ran on the previous revision of the test (same checks; old step numbers 8 = secret, 9 = approval, 11 = denial):

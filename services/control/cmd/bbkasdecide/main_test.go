@@ -35,7 +35,6 @@ type fake struct {
 	err     error
 	calls   int
 	revoked int
-	created []string
 	who     string // subject the last decision was asked about
 }
 
@@ -50,10 +49,6 @@ func (f *fake) Classification(context.Context, string, string) (string, error) {
 func (f *fake) Revoke(context.Context, string, string) (string, error) {
 	f.revoked++
 	return "change", nil
-}
-func (f *fake) CreateGrant(_ context.Context, _, _, _ string, actions []string) (string, error) {
-	f.created = append(f.created, actions...)
-	return aA, nil
 }
 
 const (
@@ -220,27 +215,6 @@ func TestHandler(t *testing.T) {
 	code, body = run(Handler(f, e.ca, idp, log), req("/v1/admin/grants/revoke", AdminClient, adm, `{"tenant":"`+tA+`","grant":"`+aA+`"}`))
 	if code != 200 || !strings.Contains(body, "change") || f.revoked != 1 {
 		t.Errorf("admin revoke: %d %s revoked=%d", code, body, f.revoked)
-	}
-	// grant create: admin only, validated, through the Decider (ledgered in the DB implementation).
-	g := func(actions string) string {
-		return `{"tenant":"` + tA + `","asset":"` + aA + `","membership":"` + aA + `","actions":` + actions + `}`
-	}
-	f = &fake{}
-	h = Handler(f, e.ca, idp, log)
-	if code, _ := run(h, req("/v1/admin/grants/create", GatewayClient, gw, g(`["view"]`))); code != 403 || len(f.created) != 0 {
-		t.Errorf("gateway cert on grant create: %d created=%v", code, f.created)
-	}
-	for _, bad := range []string{`[]`, `["view","view"]`, `["root"]`, `["view","metadata","download","share","write","view"]`} {
-		if code, _ := run(h, req("/v1/admin/grants/create", AdminClient, adm, g(bad))); code != 400 {
-			t.Errorf("grant create with actions %s: %d", bad, code)
-		}
-	}
-	if code, _ := run(h, req("/v1/admin/grants/create", AdminClient, adm, `{"tenant":"x","asset":"`+aA+`","membership":"`+aA+`","actions":["view"]}`)); code != 400 {
-		t.Errorf("grant create with a bad tenant: %d", code)
-	}
-	code, body = run(h, req("/v1/admin/grants/create", AdminClient, adm, g(`["view"]`)))
-	if code != 200 || !strings.Contains(body, aA) || strings.Join(f.created, ",") != "view" {
-		t.Errorf("admin grant create: %d %s created=%v", code, body, f.created)
 	}
 }
 

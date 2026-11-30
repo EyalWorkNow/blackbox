@@ -35,7 +35,11 @@ type DataPool struct {
 	OIDCIssuer   string   // exact issuer URL
 	OIDCAudience string   // resource-server client id (bb-control)
 	AllowedAZP   []string // client ids allowed to call the API
-	LedgerDSN    string   // revocation ledger (DATA-04), ledger WRITER role
+	// OIDCCAFile (BLACKBOX_OIDC_CA_FILE, optional): PEM trust anchor(s) for the
+	// IdP's HTTPS (discovery, JWKS) when it uses a private CA. When set, ONLY
+	// these CAs are trusted for the IdP; empty: the system roots.
+	OIDCCAFile string
+	LedgerDSN  string // revocation ledger (DATA-04), ledger WRITER role
 	// Step-up for invitation redemption (RFC 9470): an amr value in StepUpAMR
 	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
 	StepUpAMR, StepUpACR []string
@@ -85,6 +89,9 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			OIDCAudience: req("BLACKBOX_OIDC_AUDIENCE"),
 			LedgerDSN:    req("BLACKBOX_LEDGER_DSN"),
 			AllowedAZP:   list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
+		}
+		if v, _ := lookup("BLACKBOX_OIDC_CA_FILE"); strings.TrimSpace(v) != "" {
+			d.OIDCCAFile = strings.TrimSpace(v)
 		}
 		amr, _ := lookup("BLACKBOX_REDEEM_STEPUP_AMR")
 		acr, _ := lookup("BLACKBOX_REDEEM_STEPUP_ACR")

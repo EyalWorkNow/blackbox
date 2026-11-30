@@ -75,6 +75,12 @@ func TestLoadDataPool(t *testing.T) {
 	if len(c.DataPool.TrustedProxies) != 0 {
 		t.Fatal("trusted proxies without configuration")
 	}
+	if c.DataPool.OIDCCAFile != "" {
+		t.Fatal("IdP CA file without configuration")
+	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_OIDC_CA_FILE": " /etc/idp-ca.pem "}))); err != nil || c.DataPool.OIDCCAFile != "/etc/idp-ca.pem" {
+		t.Fatalf("IdP CA file: %v %+v", err, c.DataPool)
+	}
 	if c, err := Load(env(base(map[string]string{"BLACKBOX_DATAPOOL": "-"}))); err != nil || c.DataPool != nil {
 		t.Fatalf("disabled by default: %v", err)
 	}
