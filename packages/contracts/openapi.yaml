@@ -873,7 +873,7 @@ paths:
   /assets/{id}/uploads:
     post:
       operationId: startUpload
-      summary: "Reserve the next ciphertext version of an ACTIVE asset in an opaque-ingestion workspace (owner/admin). The BLACKBOX Desktop encrypts on the client; the server never sees plaintext or keys. CONFLICT if the asset is not active or the workspace is not in opaque ingestion mode."
+      summary: "Reserve the next ciphertext version of an ACTIVE asset in an opaque-ingestion workspace (owner/admin). The BLACKBOX Desktop (token azp in BLACKBOX_UPLOAD_CLIENTS) encrypts on the client; the server never handles keys and checks structure only (it cannot prove encryption). At most 3 open reservations per admin and asset. CONFLICT if the asset is not active or the workspace is not in opaque ingestion mode."
       parameters:
         - $ref: "#/components/parameters/Id"
         - $ref: "#/components/parameters/Tenant"
@@ -909,7 +909,7 @@ paths:
   /uploads/{id}:
     put:
       operationId: putUpload
-      summary: "The ciphertext (.blackbox, profile bbx-tdf3-v1) of a reserved version: same membership, before expiry, once, recent MFA (401 + insufficient_user_authentication otherwise). Size and SHA-256 must equal the reservation; the container's key-release policy must name exactly this tenant and asset, and its key access an allowed KAS (the bbx-meta version id is the client's, informational). Structure-only checks (ciphertext cannot be scanned). Publishes the version."
+      summary: "The ciphertext (.blackbox, profile bbx-tdf3-v1) of a reserved version: same membership, before expiry, once, recent MFA (401 + insufficient_user_authentication otherwise). Size and SHA-256 must equal the reservation; the container's key-release policy must name exactly this tenant and asset, and its key access an allowed KAS (the bbx-meta version id is the client's, informational). Structure-only checks (zip from offset 0, no comment, payload not a known plaintext format; best effort). A second PUT while one is in flight is CONFLICT; too many concurrent uploads in the tenant is QUOTA_EXCEEDED. Publishes the version."
       parameters:
         - $ref: "#/components/parameters/Id"
         - $ref: "#/components/parameters/Tenant"
