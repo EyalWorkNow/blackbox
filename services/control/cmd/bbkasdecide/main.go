@@ -262,7 +262,11 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, StateKey: lsk}}
+	noAnchor, err := anchorDisabled()
+	if err != nil {
+		return err
+	}
+	lc := db.Lifecycle{Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Pool: app, Ledger: ledger.Store{Pool: lp, StateKey: lsk}, DisableAnchor: noAnchor}
 	srv := &http.Server{Addr: e["BBKD_LISTEN"], Handler: Handler(dbDecider{lc: lc}, log), TLSConfig: tc,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {
@@ -276,6 +280,16 @@ func serve(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// anchorDisabled: the ROLLBACK anchor (WORM + KMS checkpoints, ADR-0010) is
+// not wired into this dev tool yet, so it refuses to run unless the operator
+// states explicitly that joint DB+ledger rollback detection is off.
+func anchorDisabled() (bool, error) {
+	if os.Getenv("BBKD_ROLLBACK_ANCHOR") != "disabled-dev-only" {
+		return false, errors.New("BBKD_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in bbkasdecide (joint DB+ledger rollback is NOT detected)")
+	}
+	return true, nil
 }
 
 // reconcileLoop runs db.Reconciler every BBKD_RECONCILE_EVERY seconds. When it stops
@@ -307,7 +321,11 @@ func reconcileLoop(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	defer lp.Close()
-	rec := db.Reconciler{Owner: owner, Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Ledger: ledger.Store{Pool: lp, Key: lk}, LedgerID: e["BBKD_LEDGER_ID"]}
+	noAnchor, err := anchorDisabled()
+	if err != nil {
+		return err
+	}
+	rec := db.Reconciler{Owner: owner, Sc: db.Scoper{Key: sk, TTL: 30 * time.Second}, Ledger: ledger.Store{Pool: lp, Key: lk}, LedgerID: e["BBKD_LEDGER_ID"], DisableAnchor: noAnchor}
 	t := time.NewTicker(time.Duration(every) * time.Second)
 	defer t.Stop()
 	for {

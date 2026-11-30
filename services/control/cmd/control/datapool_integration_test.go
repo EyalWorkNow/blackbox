@@ -175,7 +175,7 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.rec = db.Reconciler{Owner: e.owner, Sc: e.sc, Ledger: e.ledger, LedgerID: lid}
+	e.rec = db.Reconciler{Owner: e.owner, Sc: e.sc, Ledger: e.ledger, LedgerID: lid, DisableAnchor: true}
 	// One reconciliation establishes the authorization state; the staleness
 	// bound is raised for the suite (the fail-closed tests age it explicitly).
 	if _, err := e.owner.Exec(ctx, `UPDATE bb.authz_state SET max_staleness = '1 hour' WHERE id = 1`); err != nil {

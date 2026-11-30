@@ -89,8 +89,8 @@ func setupLifecycle(t *testing.T) *lc {
 		t.Fatal(err)
 	}
 	t.Cleanup(l.appPool.Close)
-	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger}
-	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger}
+	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger, DisableAnchor: true}
+	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger, DisableAnchor: true}
 	// The seed inserted one grant per tenant as the owner, after the migrations:
 	// a pending, non-legacy row. Mark it legacy as if it predated 0006
 	// (superuser, triggers off) and adopt it, i.e. ledger its creation (DATA-05).
@@ -102,7 +102,7 @@ func setupLifecycle(t *testing.T) *lc {
 			t.Fatalf("adopt seeded grant: %v", err)
 		}
 	}
-	l.rec = Reconciler{Owner: f.owner, Sc: f.sc, Ledger: l.ledger, LedgerID: l.ledgerID}
+	l.rec = Reconciler{Owner: f.owner, Sc: f.sc, Ledger: l.ledger, LedgerID: l.ledgerID, DisableAnchor: true}
 	l.s3 = newBucket(t)
 	return l
 }
@@ -669,7 +669,7 @@ func TestRestoreReconciliation(t *testing.T) {
 		return ledger.Store{Pool: p, Key: l.ledgerKey}
 	}
 	down := ledgerAt("no_such_ledger_db")
-	expectClosed("ledger unreachable", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: down, LedgerID: l.ledgerID}, nil)
+	expectClosed("ledger unreachable", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: down, LedgerID: l.ledgerID, DisableAnchor: true}, nil)
 
 	mustExec(t, l.super, fmt.Sprintf(`CREATE DATABASE %s_other OWNER %s`, l.ledgerDB, l.ownerRole))
 	oc, err := pgx.Connect(ctx, withUser(t, l.dsn, l.ledgerDB+"_other", l.ownerRole, l.ownerPass, ""))
@@ -688,7 +688,7 @@ func TestRestoreReconciliation(t *testing.T) {
 		t.Cleanup(p.Close)
 		return p
 	}(), Key: l.ledgerKey}
-	expectClosed("different ledger", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: otherLedger, LedgerID: l.ledgerID}, ErrWrongLedger)
+	expectClosed("different ledger", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: otherLedger, LedgerID: l.ledgerID, DisableAnchor: true}, ErrWrongLedger)
 
 	snapshot(l.ledgerDB, l.ledgerDB+"_tampered")
 	tc, err := pgx.Connect(ctx, onDB(t, l.dsn, l.ledgerDB+"_tampered")) // superuser: can disable triggers
@@ -702,7 +702,7 @@ func TestRestoreReconciliation(t *testing.T) {
 		}
 	}
 	tc.Close(ctx)
-	expectClosed("tampered ledger (superuser edited an entry)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(l.ledgerDB + "_tampered"), LedgerID: l.ledgerID}, ledger.ErrTampered)
+	expectClosed("tampered ledger (superuser edited an entry)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(l.ledgerDB + "_tampered"), LedgerID: l.ledgerID, DisableAnchor: true}, ledger.ErrTampered)
 
 	// ---- reconcile against the authoritative ledger ----
 	rep, err := l.rec.Run(ctx)
@@ -745,7 +745,7 @@ func TestRestoreReconciliation(t *testing.T) {
 	}
 
 	// Ledger restored from an older backup than the database → gap → closed.
-	expectClosed("ledger rolled back (older than the database)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(ledgerAtBackup), LedgerID: l.ledgerID}, ledger.ErrGap)
+	expectClosed("ledger rolled back (older than the database)", Reconciler{Owner: l.owner.Pool, Sc: l.sc, Ledger: ledgerAt(ledgerAtBackup), LedgerID: l.ledgerID, DisableAnchor: true}, ledger.ErrGap)
 	if _, err := l.rec.Run(ctx); err != nil {
 		t.Fatal(err)
 	}

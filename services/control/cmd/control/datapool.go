@@ -204,7 +204,12 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 		return err
 	}
 	defer lp.Close()
-	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: ledger.Store{Pool: lp, Key: lkey}, LedgerID: lid}
+	// The ROLLBACK anchor (ADR-0010) is not wired into this worker yet: refuse
+	// to run unless the operator states that joint rollback detection is off.
+	if v, _ := lookup("BLACKBOX_ROLLBACK_ANCHOR"); v != "disabled-dev-only" {
+		return errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in `control reconcile` (joint DB+ledger rollback is NOT detected)")
+	}
+	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: ledger.Store{Pool: lp, Key: lkey}, LedgerID: lid, DisableAnchor: true}
 	t := time.NewTicker(d)
 	defer t.Stop()
 	for {
