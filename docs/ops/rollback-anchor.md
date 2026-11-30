@@ -56,6 +56,8 @@ Environment (`P` = `BBKD_` for bbkasdecide, `BLACKBOX_` for control):
 
 Secret files (`…_WORM_CREDENTIALS_FILE`, `…_BAO_TOKEN_FILE`) are opened once without following symlinks and non-blocking (a FIFO is refused, not waited on); the opened file must be a regular file owned by the process user with no group/other permission bits.
 
+**Platforms:** the anchor runs on Linux/macOS only. On other systems (Windows) the secret-file checks are unavailable and every anchor configuration is refused at start-up (`unsupported on this OS`); only `disabled-dev-only` in dev/test works there.
+
 **Kubernetes:** projected/mounted Secret volumes present each key as a symlink into `..data/`, usually root-owned with mode 0440/0644, so they are refused as is. The supported pattern is an **init container** that copies the secret into an `emptyDir` (`medium: Memory`) as the service user with mode 0600 (e.g. `install -m 0600 -o <uid> /secret-src/worm.cred /secret/worm.cred`), and points `…_WORM_CREDENTIALS_FILE` / `…_BAO_TOKEN_FILE` at the copy. Following symlinks or accepting group-readable root-owned files was not implemented (simplest safe option). Credential rotation then needs a pod restart.
 
 `bbkasdecide serve` exposes `GET /v1/readyz` (mTLS, any verified client): `{"anchor":"ok"|"stale"|"denied"|"disabled"}`, 200 only for ok/disabled; no hashes or counters. Each decision is bounded by 10 s, including a wait for the anchor's refresh; each checkpoint write by 30 s.

@@ -2,21 +2,11 @@
 
 package anchorwire
 
-import (
-	"errors"
-	"io/fs"
-	"os"
-)
+import "errors"
 
-// Non-unix hosts: refuse symlinks via Lstat; ownership is not checked (the
-// control plane runs on Linux; this keeps the package building elsewhere).
-func openNoFollow(path string) (*os.File, error) {
-	if st, err := os.Lstat(path); err != nil {
-		return nil, err
-	} else if st.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("symlink refused")
-	}
-	return os.Open(path)
+// The rollback anchor's secret-file checks (O_NOFOLLOW, owner, mode bits) are
+// Unix semantics; the anchor services run on Linux/macOS only. On other
+// systems every secret file is refused, so anchor configuration fails closed.
+func readSecretFile(string) ([]byte, error) {
+	return nil, errors.New("rollback anchor secret files are unsupported on this OS (Linux/macOS only)")
 }
-
-func ownedBySelf(fs.FileInfo) bool { return true }

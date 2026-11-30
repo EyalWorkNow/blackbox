@@ -21,7 +21,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -277,30 +276,6 @@ func readCredentials(path string) (id, secret string, err error) {
 		return "", "", errors.New("needs access_key_id=… and secret_access_key=… lines")
 	}
 	return id, secret, nil
-}
-
-// readSecretFile reads a secret file opened once without following symlinks;
-// the opened file must be a regular file owned by this process's user with no
-// group/other permission bits.
-func readSecretFile(path string) ([]byte, error) {
-	f, err := openNoFollow(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case !st.Mode().IsRegular():
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	case st.Mode().Perm()&0o077 != 0:
-		return nil, fmt.Errorf("%s is readable by group/others (mode %o); chmod 600", path, st.Mode().Perm())
-	case !ownedBySelf(st):
-		return nil, fmt.Errorf("%s is not owned by this process's user", path)
-	}
-	return io.ReadAll(io.LimitReader(f, 64<<10))
 }
 
 // parsePub accepts a PEM block or the base64 of a DER SubjectPublicKeyInfo
