@@ -75,6 +75,9 @@ func TestLoadDataPool(t *testing.T) {
 	if len(c.DataPool.TrustedProxies) != 0 {
 		t.Fatal("trusted proxies without configuration")
 	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_WEB_DIR": "/w", "BLACKBOX_WEB_OIDC_CLIENT_ID": "bb-portal"}))); err != nil || c.DataPool.WebDir != "/w" {
+		t.Fatalf("web app: %v", err)
+	}
 	if c, err := Load(env(base(map[string]string{"BLACKBOX_DATAPOOL": "-"}))); err != nil || c.DataPool != nil {
 		t.Fatalf("disabled by default: %v", err)
 	}
@@ -95,6 +98,9 @@ func TestLoadDataPool(t *testing.T) {
 		"no tls ledger prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
 		"bad proxy cidr":      {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.0.0.0/8, nonsense"},
 		"non-canonical cidr":  {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.1.2.3/8"},
+		"web dir only":        {"BLACKBOX_WEB_DIR": "/w"},
+		"web client only":     {"BLACKBOX_WEB_OIDC_CLIENT_ID": "bb-portal"},
+		"web client not azp":  {"BLACKBOX_WEB_DIR": "/w", "BLACKBOX_WEB_OIDC_CLIENT_ID": "bb-other"},
 		"no tls dsn in prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b"},
 	} {
 		if _, err := Load(env(base(extra))); err == nil {

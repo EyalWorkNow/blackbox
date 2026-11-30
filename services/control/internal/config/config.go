@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,10 @@ type DataPool struct {
 	// of rate limits (BLACKBOX_TRUSTED_PROXY_CIDRS, comma-separated CIDRs).
 	// Empty: the TCP peer is the client.
 	TrustedProxies []netip.Prefix
+	// Web application (apps/datapool-web) served on the API origin: the built
+	// directory (BLACKBOX_WEB_DIR) and the public OIDC client it signs in with
+	// (BLACKBOX_WEB_OIDC_CLIENT_ID, must be one of AllowedAZP). Both or neither.
+	WebDir, WebClientID string
 }
 
 func list(v string) (out []string) {
@@ -109,6 +114,9 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 				d.TrustedProxies = append(d.TrustedProxies, p)
 			}
 		}
+		d.WebDir, _ = lookup("BLACKBOX_WEB_DIR")
+		d.WebClientID, _ = lookup("BLACKBOX_WEB_OIDC_CLIENT_ID")
+		d.WebDir, d.WebClientID = strings.TrimSpace(d.WebDir), strings.TrimSpace(d.WebClientID)
 		errs = append(errs, checkDataPool(c.Env, d))
 		c.DataPool = d
 	default:
@@ -162,6 +170,11 @@ func checkDataPool(env Env, d *DataPool) error {
 	}
 	if d.LedgerDSN != "" && env != EnvDev && !strings.Contains(d.LedgerDSN, "sslmode=verify-full") {
 		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
+	}
+	if (d.WebDir == "") != (d.WebClientID == "") {
+		errs = append(errs, errors.New("BLACKBOX_WEB_DIR and BLACKBOX_WEB_OIDC_CLIENT_ID go together"))
+	} else if d.WebClientID != "" && !slices.Contains(d.AllowedAZP, d.WebClientID) {
+		errs = append(errs, errors.New("BLACKBOX_WEB_OIDC_CLIENT_ID must be one of BLACKBOX_OIDC_ALLOWED_AZP"))
 	}
 	return errors.Join(errs...)
 }

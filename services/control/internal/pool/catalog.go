@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -72,6 +73,8 @@ type Asset struct {
 	Tags              []string   `json:"tags"`
 	Provenance        Provenance `json:"provenance"`
 	RetentionUntil    *string    `json:"retention_until"`
+	LegalHold         bool       `json:"legal_hold"`
+	PurgeAfter        *time.Time `json:"purge_after"`
 	CreatedAt         time.Time  `json:"created_at"`
 }
 
@@ -363,13 +366,14 @@ func (s *Service) createAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 }
 
 const assetCols = `a.id::text, m.dataset_id::text, m.folder_id::text, m.name, m.content_type, a.classification, a.lifecycle,
-	a.owner_id::text, m.tags, m.provenance_source, m.provenance_note, to_char(m.retention_until, 'YYYY-MM-DD'), m.created_at
+	a.owner_id::text, m.tags, m.provenance_source, m.provenance_note,
+	to_char((a.retain_until - interval '1 microsecond') AT TIME ZONE 'UTC', 'YYYY-MM-DD'), a.legal_hold, a.purge_after, m.created_at
 	FROM pool.asset_meta m JOIN bb.assets a ON a.tenant_id = m.tenant_id AND a.id = m.asset_id`
 
 func scanAsset(row pgx.CollectableRow) (Asset, error) {
 	var x Asset
 	err := row.Scan(&x.ID, &x.DatasetID, &x.FolderID, &x.Name, &x.ContentType, &x.Classification, &x.Lifecycle,
-		&x.OwnerMembershipID, &x.Tags, &x.Provenance.Source, &x.Provenance.Note, &x.RetentionUntil, &x.CreatedAt)
+		&x.OwnerMembershipID, &x.Tags, &x.Provenance.Source, &x.Provenance.Note, &x.RetentionUntil, &x.LegalHold, &x.PurgeAfter, &x.CreatedAt)
 	return x, err
 }
 
@@ -397,36 +401,42 @@ func (s *Service) getAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Respo
 	return nil
 }
 
-// GET /v1/assets?dataset_id=&folder_id=&tag=&limit=&cursor=  (+ total: the
+// GET /v1/assets?dataset_id=&folder_id=&tag=&q=&limit=&cursor=  (+ total: the
 // number of matching assets this caller may see, same predicate as the items).
 func (s *Service) listAssets(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
 	if err := requireCatalog(a); err != nil {
 		return err
 	}
 	q := r.URL.Query()
-	ds, folder, tag := q.Get("dataset_id"), q.Get("folder_id"), q.Get("tag")
-	if (ds != "" && !validUUID(ds)) || (folder != "" && !validUUID(folder)) || (tag != "" && !tagRe.MatchString(tag)) {
+	ds, folder, tag, name := q.Get("dataset_id"), q.Get("folder_id"), q.Get("tag"), q.Get("q")
+	if (ds != "" && !validUUID(ds)) || (folder != "" && !validUUID(folder)) || (tag != "" && !tagRe.MatchString(tag)) ||
+		(name != "" && !validName(name, 100)) {
 		return errInvalid
+	}
+	// q: case-insensitive substring of the name, LIKE metacharacters escaped.
+	like := ""
+	if name != "" {
+		like = "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(name) + "%"
 	}
 	limit, err := pageLimit(r)
 	if err != nil {
 		return err
 	}
-	kind := "assets\x00" + ds + "\x00" + folder + "\x00" + tag
+	kind := "assets\x00" + ds + "\x00" + folder + "\x00" + tag + "\x00" + name
 	after, err := s.parseCursor(a, kind, q.Get("cursor"))
 	if err != nil {
 		return err
 	}
 	filter := ` AND ($3 = '' OR m.dataset_id = nullif($3, '')::uuid) AND ($4 = '' OR m.folder_id = nullif($4, '')::uuid)
-		AND ($5 = '' OR $5 = ANY (m.tags))`
+		AND ($5 = '' OR $5 = ANY (m.tags)) AND ($6 = '' OR m.name ILIKE $6)`
 	var total int
 	if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM pool.asset_meta m JOIN bb.assets a ON a.tenant_id = m.tenant_id AND a.id = m.asset_id
-		WHERE `+visibleAsset+filter, a.MembershipID, a.IsAdmin(), ds, folder, tag).Scan(&total); err != nil {
+		WHERE `+visibleAsset+filter, a.MembershipID, a.IsAdmin(), ds, folder, tag, like).Scan(&total); err != nil {
 		return err
 	}
 	rows, err := tx.Query(ctx, `SELECT `+assetCols+` WHERE `+visibleAsset+filter+`
-		AND ($6 = '' OR a.id > nullif($6, '')::uuid) ORDER BY a.id LIMIT $7`,
-		a.MembershipID, a.IsAdmin(), ds, folder, tag, after, limit+1)
+		AND ($7 = '' OR a.id > nullif($7, '')::uuid) ORDER BY a.id LIMIT $8`,
+		a.MembershipID, a.IsAdmin(), ds, folder, tag, like, after, limit+1)
 	if err != nil {
 		return err
 	}

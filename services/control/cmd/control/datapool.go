@@ -88,7 +88,7 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, err
 	}
-	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
+	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
 		func() { p.Close(); lp.Close() }, nil
 }

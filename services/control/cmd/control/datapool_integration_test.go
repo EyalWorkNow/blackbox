@@ -194,7 +194,7 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
@@ -253,9 +253,13 @@ func (e *e2e) outboxEvents(t *testing.T, tenant string) []map[string]any {
 	return out
 }
 
+// token returns a cached access token, minted again when it is within a
+// minute of expiry (tokens live 5 minutes; a slow machine runs the suite longer).
 func (e *e2e) token(t *testing.T, user string) string {
 	if tok, ok := e.tokens[user]; ok {
-		return tok
+		if exp, _ := claims(t, tok)["exp"].(float64); time.Until(time.Unix(int64(exp), 0)) > time.Minute {
+			return tok
+		}
 	}
 	tok := e.idp.Token(t, user)
 	e.tokens[user] = tok
@@ -1143,6 +1147,11 @@ func TestDataPoolE2E(t *testing.T) {
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/invitations/"+inv.str("id")+"/revoke", nil), 200, "")
 	})
 
+	var nowait string
+	t.Run("web app management routes (members, hold, retention, purge, guest expiry, listings, audit export)", func(t *testing.T) {
+		nowait = exerciseManagementRoutes(t, e, acme, globex, dsID, roomID)
+	})
+
 	t.Run("audit: every mutation emitted a contract-valid audit.event in its tenant", func(t *testing.T) {
 		c := jsonschema.NewCompiler()
 		sch, err := c.Compile("../../../../packages/contracts/audit-event.schema.json")
@@ -1150,7 +1159,7 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 		actions := map[string]int{}
-		for _, tid := range []string{acme, globex} {
+		for _, tid := range []string{acme, globex, nowait} { // nowait: the due purge of the web-app routes
 			err := e.sc.InTenant(ctx, e.app, tid, func(tx pgx.Tx) error {
 				rows, err := tx.Query(ctx, `SELECT payload::text FROM bb.outbox WHERE kind = 'audit.event'`)
 				if err != nil {

@@ -53,10 +53,13 @@ type Service struct {
 	DB        *pgxpool.Pool // runtime role (bb_app) pool from db.NewPool
 	Scoper    db.Scoper
 	Verifier  TokenVerifier
-	CursorKey []byte       // >= 32 bytes; signs tenant-bound pagination cursors
-	Life      db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
-	StepUp    auth.StepUp  // required for invitation redemption (must be Valid)
-	Log       *slog.Logger
+	CursorKey []byte // >= 32 bytes; signs tenant-bound pagination cursors
+	// AccountKey (>= 32 bytes) MACs the account codes of GET /v1/me that
+	// POST /v1/members accepts; without it neither is offered.
+	AccountKey []byte
+	Life       db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
+	StepUp     auth.StepUp  // required for invitation redemption (must be Valid)
+	Log        *slog.Logger
 
 	// TrustedProxies: peers whose X-Forwarded-For is used for the client address.
 	TrustedProxies []netip.Prefix
@@ -108,6 +111,7 @@ func (s *Service) routes() []route {
 	return []route{
 		{"GET /v1/workspaces", s.listWorkspaces, "", "", ""},
 		{"GET /v1/members", s.listMembers, "", "", ""},
+		{"POST /v1/members", s.addMember, "membership.add", "tenant", ""},
 		{"POST /v1/members/{id}/remove", s.removeMember, "membership.remove", "membership", "id"},
 		{"POST /v1/datasets", s.createDataset, "dataset.create", "tenant", ""},
 		{"GET /v1/datasets", s.listDatasets, "", "", ""},
@@ -119,6 +123,10 @@ func (s *Service) routes() []route {
 		{"GET /v1/assets/{id}", s.getAsset, "", "", ""},
 		{"POST /v1/assets/{id}/tombstone", s.tombstoneAsset, "asset.tombstone", "asset", "id"},
 		{"POST /v1/assets/{id}/restore", s.restoreAsset, "asset.restore", "asset", "id"},
+		{"POST /v1/assets/{id}/legal-hold", s.holdAsset, "asset.hold", "asset", "id"},
+		{"POST /v1/assets/{id}/retention", s.extendRetention, "asset.retention", "asset", "id"},
+		{"POST /v1/assets/{id}/purge", s.purgeAsset, "asset.purge", "asset", "id"},
+		{"GET /v1/assets/{id}/grants", s.listAssetGrants, "", "", ""},
 		{"POST /v1/assets/{id}/grants", s.createGrant, "grant.create", "asset", "id"},
 		{"POST /v1/grants/{id}/revoke", s.revokeGrant, "grant.revoke", "grant", "id"},
 		{"POST /v1/rooms", s.createRoom, "room.create", "tenant", ""},
@@ -131,6 +139,10 @@ func (s *Service) routes() []route {
 		{"POST /v1/rooms/{id}/invitations", s.createInvitation, "invitation.create", "room", "id"},
 		{"POST /v1/invitations/{id}/revoke", s.revokeInvitation, "invitation.revoke", "invitation", "id"},
 		{"POST /v1/rooms/{id}/guests/{membership}/revoke", s.revokeGuest, "room.guest_revoke", "membership", "membership"},
+		{"POST /v1/rooms/{id}/guests/{membership}/expiry", s.expireGuest, "room.guest_expiry", "membership", "membership"},
+		{"GET /v1/rooms/{id}/guests", s.listRoomGuests, "", "", ""},
+		{"GET /v1/rooms/{id}/invitations", s.listInvitations, "", "", ""},
+		{"GET /v1/audit/events", s.listAudit, "", "", ""},
 		{"POST /v1/rooms/{id}/questions", s.askQuestion, "question.create", "room", "id"},
 		{"GET /v1/rooms/{id}/questions", s.listQuestions, "", "", ""},
 		{"POST /v1/questions/{id}/answers", s.answerQuestion, "answer.create", "tenant", ""},
@@ -503,7 +515,11 @@ func (s *Service) getMe(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"memberships": ms})
+	out := map[string]any{"memberships": ms}
+	if c := s.accountCode(sub); c != "" {
+		out["account_code"] = c
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ---- audit ------------------------------------------------------------------

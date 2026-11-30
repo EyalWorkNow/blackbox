@@ -4,10 +4,12 @@
 # users whose passwords come from secrets/users.env, enrols investor-one and
 # investor-two in TOTP (secrets/users.env *_OTP_SECRET) and adds the AMR mapper
 # so access tokens carry amr (pwd, otp). Idempotent.
-# Usage: kc-setup.sh [container]   (default bb-pool-kc)
+# Usage: kc-setup.sh [container [web-origin]]   (default $BB_POOL_PREFIX-kc; the web origin
+# is added to the bb-portal client's redirect URIs and web origins)
 set -euo pipefail
 cd "$(dirname "$0")"
-c=${1:-bb-pool-kc}
+. ./env.sh
+c=${1:-"$BB_POOL_PREFIX-kc"} web=${2:-}
 set -a; . secrets/kc.env; . secrets/users.env; set +a
 kc() { docker exec -i "$c" /opt/keycloak/bin/kcadm.sh "$@"; }
 kc config credentials --server http://127.0.0.1:8080 --realm master \
@@ -71,4 +73,9 @@ while IFS=, read -r eid provider cfg; do
     printf '%s' "$body" | kc create "authentication/executions/$eid/config" -r blackbox -f - >/dev/null
   fi
 done
+if [ -n "$web" ]; then
+  cid=$(kc get clients -r blackbox -q clientId=bb-portal --fields id --format csv --noquotes | head -1)
+  kc update "clients/$cid" -r blackbox -s "redirectUris=[\"http://127.0.0.1:18350/*\",\"$web/*\"]" \
+    -s "webOrigins=[\"http://127.0.0.1:18350\",\"$web\"]" -s "attributes.\"post.logout.redirect.uris\"=http://127.0.0.1:18350/*##$web/*"
+fi
 echo "keycloak realm 'blackbox' ready"

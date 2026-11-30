@@ -69,6 +69,24 @@ paths:
               schema: { $ref: "#/components/schemas/MemberList" }
         default:
           $ref: "#/components/responses/Error"
+    post:
+      operationId: addMember
+      summary: "Add a member or auditor (owner/admin; admin only by an owner) by the account code the person shows (GET /me). Existing or removed membership = CONFLICT."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MemberAdd" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Member" }
+        default:
+          $ref: "#/components/responses/Error"
   /datasets:
     post:
       operationId: createDataset
@@ -176,6 +194,7 @@ paths:
         - { name: dataset_id, in: query, schema: { type: string, format: uuid } }
         - { name: folder_id, in: query, schema: { type: string, format: uuid } }
         - { name: tag, in: query, schema: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" } }
+        - { name: q, in: query, description: "Case-insensitive substring of the asset name.", schema: { type: string, minLength: 1, maxLength: 100 } }
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/CursorParam"
         - $ref: "#/components/parameters/Tenant"
@@ -220,6 +239,20 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Grant" }
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      operationId: listAssetGrants
+      summary: "Ledgered grants on an asset, including expired and revoked ones (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GrantList" }
         default:
           $ref: "#/components/responses/Error"
   /grants/{id}/revoke:
@@ -267,6 +300,67 @@ paths:
               schema: { $ref: "#/components/schemas/Asset" }
         default:
           $ref: "#/components/responses/Error"
+  /assets/{id}/legal-hold:
+    post:
+      operationId: holdAsset
+      summary: "Place a legal hold (owner/admin; ledgered asset.hold on). Release is privileged and not offered. Already held = CONFLICT."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/retention:
+    post:
+      operationId: extendRetention
+      summary: "Extend the records-retention floor (owner/admin; ledgered). Shortening is privileged: CONFLICT."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [retention_until]
+              properties:
+                retention_until: { type: string, format: date }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/purge:
+    post:
+      operationId: purgeAsset
+      summary: "Start destruction of a tombstoned asset (owner/admin; ledgered asset.purge). CONFLICT unless tombstoned, not held, and past purge_after and the retention floor."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, lifecycle]
+                properties:
+                  id: { type: string, format: uuid }
+                  lifecycle: { type: string, enum: [purging, purged] }
+        default:
+          $ref: "#/components/responses/Error"
   /members/{id}/remove:
     post:
       operationId: removeMember
@@ -299,6 +393,54 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/GuestRevocation" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/guests/{membership}/expiry:
+    post:
+      operationId: expireGuest
+      summary: "End a guest's room access at expires_at (owner/admin; each room grant shortened through the ledger, grant.expiry). Lengthening an existing expiry = CONFLICT."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - { name: membership, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expires_at]
+              properties:
+                expires_at: { type: string, format: date-time }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [room_id, membership_id, expires_at]
+                properties:
+                  room_id: { type: string, format: uuid }
+                  membership_id: { type: string, format: uuid }
+                  expires_at: { type: string, format: date-time }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/guests:
+    get:
+      operationId: listRoomGuests
+      summary: "Holders of unrevoked room grants (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoomGuestList" }
         default:
           $ref: "#/components/responses/Error"
   /rooms:
@@ -434,6 +576,20 @@ paths:
               schema: { $ref: "#/components/schemas/Invitation" }
         default:
           $ref: "#/components/responses/Error"
+    get:
+      operationId: listInvitations
+      summary: "The room's invitations and their state (owner/admin). Tokens are never returned."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationInfoList" }
+        default:
+          $ref: "#/components/responses/Error"
   /invitations/{id}/revoke:
     post:
       operationId: revokeInvitation
@@ -542,6 +698,29 @@ paths:
               schema: { $ref: "#/components/schemas/Answer" }
         default:
           $ref: "#/components/responses/Error"
+  /audit/events:
+    get:
+      operationId: listAuditEvents
+      summary: "The tenant's audit events, newest first (owner/admin/auditor). format=csv returns a CSV export of the same events."
+      parameters:
+        - { name: format, in: query, schema: { type: string, enum: [json, csv], default: json } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 5000, default: 200 } }
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items: { type: array, items: { type: object, description: "audit.event (packages/contracts/audit-event.schema.json)" } }
+            text/csv:
+              schema: { type: string }
+        default:
+          $ref: "#/components/responses/Error"
 components:
   parameters:
     Tenant:
@@ -622,6 +801,7 @@ components:
               tenant_slug: { type: string }
               membership_id: { type: string, format: uuid }
               role: { type: string, enum: [owner, admin, member, auditor, guest] }
+        account_code: { type: string, pattern: "^bbu1\\.[0-9a-f-]{36}\\.[0-9a-f]{32}$", description: "Shown only to its subject; an admin adds the person with it (POST /members)." }
     WorkspaceList:
       type: object
       additionalProperties: false
@@ -653,6 +833,55 @@ components:
         role: { type: string, enum: [owner, admin, member, auditor, guest] }
         display_name: { type: string }
         status: { type: string, enum: [active, suspended, removed] }
+    MemberAdd:
+      type: object
+      additionalProperties: false
+      required: [account_code, role, display_name]
+      properties:
+        account_code: { type: string, maxLength: 128 }
+        role: { type: string, enum: [member, auditor, admin] }
+        display_name: { type: string, minLength: 1, maxLength: 200 }
+    RoomGuestList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [membership_id, display_name, role, status, grant_id, expires_at, expired]
+            properties:
+              membership_id: { type: string, format: uuid }
+              display_name: { type: string }
+              role: { type: string, enum: [owner, admin, member, auditor, guest] }
+              status: { type: string, enum: [active, suspended, removed] }
+              grant_id: { type: string, format: uuid }
+              expires_at: { type: string, format: date-time, nullable: true }
+              expired: { type: boolean }
+    InvitationInfoList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, email, expires_at, status]
+            properties:
+              id: { type: string, format: uuid }
+              email: { type: string }
+              expires_at: { type: string, format: date-time }
+              status: { type: string, enum: [pending, redeemed, revoked, expired] }
+    GrantList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Grant" } }
     GuestRevocation:
       type: object
       additionalProperties: false
@@ -736,7 +965,7 @@ components:
     Asset:
       type: object
       additionalProperties: false
-      required: [id, dataset_id, folder_id, name, content_type, classification, lifecycle, owner_membership_id, tags, provenance, retention_until, created_at]
+      required: [id, dataset_id, folder_id, name, content_type, classification, lifecycle, owner_membership_id, tags, provenance, retention_until, legal_hold, purge_after, created_at]
       properties:
         id: { type: string, format: uuid }
         dataset_id: { type: string, format: uuid }
@@ -748,7 +977,9 @@ components:
         owner_membership_id: { type: string, format: uuid }
         tags: { type: array, items: { type: string } }
         provenance: { $ref: "#/components/schemas/Provenance" }
-        retention_until: { type: string, format: date, nullable: true }
+        retention_until: { type: string, format: date, nullable: true, description: "Records-retention floor (last retained day, UTC): no tombstone or purge before its end." }
+        legal_hold: { type: boolean }
+        purge_after: { type: string, format: date-time, nullable: true, description: "Tombstoned assets: earliest purge." }
         created_at: { type: string, format: date-time }
     AssetList:
       type: object
