@@ -4,38 +4,24 @@
 #   gateway -> revoke -> decrypt denied, driven through the viewer's open pipeline
 #   (src-tauri/examples/e2e_real_helper.rs) with the OS keystore as session cache.
 #
-# The OpenTDF stack (infra/dev/opentdf) is started from a generated copy with ports
-# shifted to 56500-56599 and containers/images/network named bb-d-* so it cannot collide
-# with other stacks (the TLS client identities bb-ent-gateway/bb-ent-admin are kept: the
-# control plane authorises those names). The copy lives in apps/desktop/.e2e-stack/
-# (gitignored, removed at the end with the stack). BB_E2E_KEEP=1 leaves the stack up.
+# The OpenTDF stack (infra/dev/opentdf) runs with its own name and ports
+# (BB_ENT_NAME=bb-d, BB_ENT_PORT_BASE=565 -> 565xx, ports.sh) and its dev keys/secrets in
+# apps/desktop/.e2e-stack/ (gitignored, removed at the end). BB_E2E_KEEP=1 leaves it up.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd -P)"
 root="$(cd "$here/../.." && pwd -P)"
-stack="$here/.e2e-stack"
+stack="$root/infra/dev/opentdf"
 step() { printf '\n[e2e] %s\n' "$*"; }
-
-step "generating port-shifted stack copy (18100->56500 ... 18180->56580, bb-ent-* -> bb-d-*)"
-rm -rf "$stack"; mkdir -p "$stack"
-cp "$root"/infra/dev/opentdf/{compose.yaml,up.sh,down.sh,opentdf.yaml,provision-keycloak.sh} "$stack/"
-for f in "$stack"/*; do
-  sed -i.bak -e 's/18100/56500/g; s/18101/56501/g; s/18102/56502/g; s/18103/56503/g; s/18180/56580/g; s/18181/56581/g; s/18199/56599/g' \
-    -e 's/container_name: bb-ent-/container_name: bb-d-/; s/bb-ent-\([a-z]*\):dev/bb-d-\1:dev/g; s/"bb-ent-\$i:dev"/"bb-d-$i:dev"/' \
-    -e 's/bb-ent-net/bb-d-net/; s/bb-ent-gw-state/bb-d-gw-state/; s/-p bb-ent/-p bb-d/; s/^name: bb-ent$/name: bb-d/' \
-    -e "s#ROOT=\$(cd \"\$HERE/../../..\" && pwd)#ROOT='$root'#" "$f"
-  rm -f "$f.bak"
-done
+export BB_ENT_NAME=bb-d BB_ENT_PORT_BASE=565 BB_ENT_STATE="$here/.e2e-stack/state"
 # The Docker VM is shared with other workstreams; Keycloak's first start can take minutes.
-sed -i.bak 's/for _ in $(seq 120)/for _ in $(seq 600)/' "$stack/up.sh" && rm -f "$stack/up.sh.bak"
-chmod +x "$stack"/*.sh
-if grep -nE '181[0-9]{2}' "$stack"/compose.yaml "$stack"/up.sh "$stack"/opentdf.yaml; then echo "unshifted port left" >&2; exit 1; fi
+export BB_ENT_WAIT_ITER=600
 
 cleanup() {
   local rc=$?
   if [ "${BB_E2E_KEEP:-0}" != 1 ]; then
     step "tearing down bb-d stack"
     BB_ENT_PURGE=1 bash "$stack/down.sh" >/dev/null 2>&1 || true
-    rm -rf "$stack"
+    rm -rf "$here/.e2e-stack"
   fi
   exit "$rc"
 }
@@ -43,13 +29,13 @@ trap cleanup EXIT
 BB_ENT_PURGE=1 bash "$stack/down.sh" >/dev/null 2>&1 || true
 
 # Colima's port forwarder can hold a host port for a while after a teardown.
-for p in 56500 56501 56502 56503 56580; do
+for p in 56500 56501 56502 56503 56504 56580; do
   for _ in $(seq 60); do lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 2; done
 done
-step "starting stack"
+step "starting stack (bb-d, ports 565xx)"
 bash "$stack/up.sh"
 # shellcheck disable=SC1091
-source "$stack/.state/env"
+source "$BB_ENT_STATE/env"
 
 work="$(mktemp -d)"
 bin="$work/bin"; mkdir -p "$bin" "$work/tmp" "$work/audit"

@@ -215,3 +215,22 @@ UNSIGNED payload: blackbox-viewer.exe in BLACKBOX Viewer_0.1.0_x64_en-US.msi
   build=no, env=desktop-release, scripts=trusted).
 - Local real E2E on the round-2 code (run 10; run 9 hit a Colima port still bound from a previous stack and
   was retried): all E2E-1…7 PASS, `result: CLEAN`, unified log 0, Spotlight 0, `e2e-real: PASS`.
+
+## Merge with main after #24 (TDF-GW key-release capability), 2026-11-30
+
+- `services/bbhelper/main.go` conflict resolved keeping both: session reuse (`--session-stdin`), nonce login
+  line, `session_rejected`, core-dump hardening, and #24's capability flow. The capability request moved into
+  `decrypt()`, so every key release (including the retry after a re-login) first obtains a fresh
+  capability for exactly this tenant/asset with the user's own token + DPoP proof; there is no path to KAS
+  without one.
+- `scripts/e2e-real.sh` now uses the stack's own parameterisation from #24 (`BB_ENT_NAME=bb-d`,
+  `BB_ENT_PORT_BASE=565`, `BB_ENT_STATE` under `apps/desktop/.e2e-stack/`) instead of a sed-shifted copy.
+- Local results on merge `f153dea`: bbhelper `go test -race ./...` ok (6 packages); `make lint` rc 0;
+  `make test` rc 0; cargo test all suites ok; vitest 24 passed.
+- `make ent-demo` (default bb-ent / 181xx, `BB_ENT_WAIT_ITER=600`): `ALL STEPS PASSED (0, T, P, 1-10, E1-E6,
+  I1-I6, G0-G8, U)` · `--- PASS: TestEnterpriseDemo (42.96s)` · `ent-demo: exit 0`.
+- Desktop E2E through the capability path (`bash apps/desktop/scripts/e2e-real.sh`, run 11): E2E-1…7 all
+  PASS (allow with matching sha256, keystore reuse without a 2nd login, bob ACCESS_DENIED, revoke
+  `{"result":"change"}`, alice ACCESS_DENIED with a reused session, 58550 temp scans 0 hits, no
+  token/key/plaintext in run files, keystore cleared), forensic `result: CLEAN`, unified log 0, Spotlight 0,
+  `e2e-real: PASS`.
