@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/auth"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/config"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
@@ -81,6 +82,12 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, fmt.Errorf("ledger: %w", err)
 	}
+	sk, err := readKey(d.LedgerStateKeyFile)
+	if err != nil {
+		p.Close()
+		lp.Close()
+		return nil, nil, fmt.Errorf("ledger state key: %w", err)
+	}
 	sc := db.Scoper{Key: key, TTL: 30 * time.Second}
 	su := auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.StepUpMaxAge}
 	if err := su.Valid(); err != nil {
@@ -88,8 +95,16 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, err
 	}
+	// ROLLBACK anchor (ADR-0010) for the Data Pool decisions that consult the
+	// Lifecycle (see readerAnchor). Mandatory unless BLACKBOX_ENV=dev|test opts out.
+	an, off, err := readerAnchor(ctx, os.LookupEnv, log, checkpoint.HashChain{Pool: lp})
+	if err != nil {
+		p.Close()
+		lp.Close()
+		return nil, nil, err
+	}
 	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
-			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp}}},
+			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, Anchor: an, DisableAnchor: off}},
 		func() { p.Close(); lp.Close() }, nil
 }
 
@@ -139,6 +154,40 @@ func migrate(ctx context.Context, lookup func(string) (string, bool)) error {
 	return db.SetScopeKey(ctx, c, key)
 }
 
+// memberCreate: `control member-create` creates one membership through the
+// revocation ledger (DATA-06), bound to the person (issuer, subject). Operator
+// command standing in for IAM provisioning (infra/dev/datapool/provision.sh).
+func memberCreate(ctx context.Context, lookup func(string) (string, bool)) (string, error) {
+	get := envGetter(lookup)
+	dsn, err1 := get("BLACKBOX_PG_OWNER_DSN")
+	kf, err2 := get("BLACKBOX_SCOPE_KEY_FILE")
+	ldsn, err3 := get("BLACKBOX_LEDGER_DSN")
+	tenant, err4 := get("BLACKBOX_TENANT_ID")
+	iss, err5 := get("BLACKBOX_MEMBER_ISSUER")
+	sub, err6 := get("BLACKBOX_MEMBER_SUBJECT")
+	role, err7 := get("BLACKBOX_MEMBER_ROLE")
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7); err != nil {
+		return "", err
+	}
+	name, _ := lookup("BLACKBOX_MEMBER_DISPLAY_NAME")
+	key, err := readKey(kf)
+	if err != nil {
+		return "", err
+	}
+	p, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return "", err
+	}
+	defer p.Close()
+	lp, err := pgxpool.New(ctx, ldsn)
+	if err != nil {
+		return "", err
+	}
+	defer lp.Close()
+	l := db.Lifecycle{Sc: db.Scoper{Key: key, TTL: 30 * time.Second}, Pool: p, Ledger: ledger.Store{Pool: lp}}
+	return l.CreateMembership(ctx, tenant, db.MembershipSpec{Issuer: iss, Subject: sub, Role: role, DisplayName: name})
+}
+
 // ledgerInit: `control ledger-init` creates the revocation-ledger schema in its
 // SEPARATE database as the ledger owner, installs the MAC key and lets the
 // writer role append. Prints the ledger id (configure it as BLACKBOX_LEDGER_ID).
@@ -147,10 +196,15 @@ func ledgerInit(ctx context.Context, lookup func(string) (string, bool)) (string
 	dsn, err1 := get("BLACKBOX_LEDGER_OWNER_DSN")
 	kf, err2 := get("BLACKBOX_LEDGER_KEY_FILE")
 	writer, err3 := get("BLACKBOX_LEDGER_WRITER_ROLE")
-	if err := errors.Join(err1, err2, err3); err != nil {
+	skf, err4 := get("BLACKBOX_LEDGER_STATE_KEY_FILE")
+	if err := errors.Join(err1, err2, err3, err4); err != nil {
 		return "", err
 	}
 	key, err := readKey(kf)
+	if err != nil {
+		return "", err
+	}
+	skey, err := readKey(skf)
 	if err != nil {
 		return "", err
 	}
@@ -159,7 +213,7 @@ func ledgerInit(ctx context.Context, lookup func(string) (string, bool)) (string
 		return "", err
 	}
 	defer c.Close(ctx)
-	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, key), ledger.GrantWriter(ctx, c, writer)); err != nil {
+	if err := errors.Join(ledger.Init(ctx, c), ledger.SetKey(ctx, c, key), ledger.SetStateKey(ctx, c, skey), ledger.GrantWriter(ctx, c, writer)); err != nil {
 		return "", err
 	}
 	var id string
@@ -204,12 +258,13 @@ func reconcileLoop(ctx context.Context, lookup func(string) (string, bool), log 
 		return err
 	}
 	defer lp.Close()
-	// The ROLLBACK anchor (ADR-0010) is not wired into this worker yet: refuse
-	// to run unless the operator states that joint rollback detection is off.
-	if v, _ := lookup("BLACKBOX_ROLLBACK_ANCHOR"); v != "disabled-dev-only" {
-		return errors.New("BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only required: rollback anchor wiring not implemented in `control reconcile` (joint DB+ledger rollback is NOT detected)")
+	// ROLLBACK anchor (ADR-0010): mandatory; this worker also runs the checkpoint writer.
+	st := ledger.Store{Pool: lp, Key: lkey}
+	an, off, err := writerAnchor(ctx, lookup, log, st)
+	if err != nil {
+		return err
 	}
-	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: ledger.Store{Pool: lp, Key: lkey}, LedgerID: lid, DisableAnchor: true}
+	rec := db.Reconciler{Owner: op, Sc: db.Scoper{Key: key, TTL: time.Minute}, Ledger: st, LedgerID: lid, Anchor: an, DisableAnchor: off}
 	t := time.NewTicker(d)
 	defer t.Stop()
 	for {

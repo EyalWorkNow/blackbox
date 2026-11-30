@@ -7,6 +7,7 @@
     get_state: ["{}"],
     pick_file: ["{}"],
     sign_out: ["{}"],
+    enroll_device: ["{}"],
     take_document: ["token"],
     "plugin:event|listen": null,
     "plugin:event|unlisten": null,

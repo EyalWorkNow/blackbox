@@ -27,7 +27,8 @@ fn capability_is_minimal() {
             "allow-get-state",
             "allow-take-document",
             "allow-pick-file",
-            "allow-sign-out"
+            "allow-sign-out",
+            "allow-enroll-device"
         ]
     );
     assert_eq!(c["windows"], serde_json::json!(["main"]));
@@ -99,6 +100,7 @@ fn only_one_capability_file_and_it_is_the_enabled_one() {
     assert_eq!(
         autogen,
         [
+            "enroll_device.toml",
             "get_state.toml",
             "pick_file.toml",
             "sign_out.toml",
@@ -172,4 +174,44 @@ fn built_page_has_no_remote_or_inline_scripts() {
         );
         rest = &rest[close..];
     }
+}
+
+/// Secure updates (DESKTOP-PRODUCT): there is NO update path until release signing keys
+/// exist. When one is added it must be Tauri's updater with a pinned minisign public key
+/// (signature verified before install) over HTTPS; this test then has to be changed
+/// deliberately (docs/ops/code-signing.md "Updates").
+#[test]
+fn no_unsigned_update_path() {
+    let t = load("tauri.conf.json");
+    assert!(t["plugins"].get("updater").is_none(), "updater configured");
+    assert!(
+        t["bundle"].get("createUpdaterArtifacts").is_none(),
+        "updater artifacts configured"
+    );
+    let cargo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+    )
+    .unwrap();
+    assert!(
+        !cargo.contains("tauri-plugin-updater"),
+        "updater plugin linked"
+    );
+    let pkg = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../package.json"),
+    )
+    .unwrap();
+    assert!(!pkg.contains("plugin-updater"), "updater JS API present");
+}
+
+/// File association (DESKTOP-PRODUCT): .blackbox opens in this viewer on every bundle
+/// (MSI/NSIS ProgId, macOS CFBundleDocumentTypes, Linux .desktop MimeType).
+#[test]
+fn blackbox_files_are_associated_with_the_viewer() {
+    let t = load("tauri.conf.json");
+    let assocs = t["bundle"]["fileAssociations"].as_array().unwrap();
+    assert_eq!(assocs.len(), 1);
+    let a = &assocs[0];
+    assert_eq!(a["ext"], serde_json::json!(["blackbox"]));
+    assert_eq!(a["role"], "Viewer");
+    assert_eq!(a["mimeType"], "application/vnd.blackbox");
 }

@@ -166,6 +166,7 @@ fn remote_and_foreign_origins_cannot_call_any_command() {
             ("take_document", json!({"token": "0".repeat(32)})),
             ("pick_file", json!({})),
             ("sign_out", json!({})),
+            ("enroll_device", json!({})),
         ] {
             assert_acl_denied(call(&w, cmd, o, body), &format!("{cmd} from {o}"));
         }
@@ -177,7 +178,13 @@ fn other_windows_get_no_ipc() {
     let app = app_with(forbidden_picker);
     let _main = window(&app, MAIN_WINDOW);
     let other = window(&app, "popup");
-    for cmd in ["get_state", "take_document", "pick_file", "sign_out"] {
+    for cmd in [
+        "get_state",
+        "take_document",
+        "pick_file",
+        "sign_out",
+        "enroll_device",
+    ] {
         assert_acl_denied(
             call(&other, cmd, local_origin(), json!({})),
             &format!("{cmd} from window 'popup'"),
@@ -285,7 +292,7 @@ fn requests_without_the_invoke_key_are_dropped() {
     let w = window(&app, MAIN_WINDOW);
 
     for key in ["", "wrong", "__TAURI_INVOKE_KEY__"] {
-        for cmd in ["get_state", "pick_file", "sign_out"] {
+        for cmd in ["get_state", "pick_file", "sign_out", "enroll_device"] {
             let (tx, rx) = mpsc::channel();
             w.as_ref().clone().on_message(
                 req(cmd, local_origin(), json!({}), key),

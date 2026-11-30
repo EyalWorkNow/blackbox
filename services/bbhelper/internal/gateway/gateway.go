@@ -64,6 +64,7 @@ const (
 	rewrapPath   = "/kas.AccessService/Rewrap"
 	tokenPath    = "/bb/v1/admin-token"
 	capPrefix    = "/bb/v1/kas-capability/"
+	enrollPrefix = "/bb/v1/device-enroll/"
 	maxBodyBytes = 1 << 20
 	proofMaxAge  = 60 * time.Second
 	// AdminRole is the IdP realm role required for the admin endpoints.
@@ -151,6 +152,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(path, capPrefix) && r.Method == http.MethodPost:
 		g.capability(w, r)
+	case strings.HasPrefix(path, enrollPrefix) && r.Method == http.MethodPost:
+		g.enroll(w, r)
 	case path == rewrapPath && r.Method == http.MethodPost:
 		g.rewrap(w, r)
 	case path == tokenPath && r.Method == http.MethodPost:
@@ -369,27 +372,87 @@ func policyUUID(b64 string) string {
 // relay forwards the caller's IdP token and DPoP proof to a control-plane capability
 // endpoint after the gateway's own pre-check, and returns the control plane's answer.
 func (g *Gateway) relay(w http.ResponseWriter, r *http.Request, ctlPath, tenant, asset string) (int, bool, string) {
+	return g.relayWith(w, r, ctlPath, map[string]any{"tenant": tenant, "asset": asset})
+}
+
+// relayWith is relay with arbitrary extra request fields (empty strings are omitted). It
+// returns the control plane's status, whether it was 200, and the pre-checked subject.
+func (g *Gateway) relayWith(w http.ResponseWriter, r *http.Request, ctlPath string, extra map[string]any) (int, bool, string) {
+	code, _, ok, sub := g.relayBody(w, r, ctlPath, extra)
+	return code, ok, sub
+}
+
+func (g *Gateway) relayBody(w http.ResponseWriter, r *http.Request, ctlPath string, extra map[string]any) (int, []byte, bool, string) {
 	u, _, err := g.authenticate(r, g.cfg.Users)
 	if err != nil {
 		g.cfg.Log.Warn("capability request refused by gateway pre-check", "error", err)
 		connectError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-		return http.StatusUnauthorized, false, ""
+		return http.StatusUnauthorized, nil, false, ""
 	}
 	_, raw, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	in := map[string]string{"access_token": raw, "dpop": r.Header.Get("DPoP")}
-	if tenant != "" {
-		in["tenant"], in["asset"] = tenant, asset
+	in := map[string]any{"access_token": raw, "dpop": r.Header.Get("DPoP")}
+	for k, v := range extra {
+		if s, isStr := v.(string); !isStr || s != "" {
+			in[k] = v
+		}
 	}
 	code, body, err := g.cfg.Control.Forward(r.Context(), ctlPath, in)
 	if err != nil {
 		connectError(w, http.StatusServiceUnavailable, "unavailable", "control plane unavailable")
-		return http.StatusServiceUnavailable, false, u.Subject
+		return http.StatusServiceUnavailable, nil, false, u.Subject
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
-	return code, code == http.StatusOK, u.Subject
+	return code, body, code == http.StatusOK, u.Subject
+}
+
+// controlReason returns the control plane's denial reason when it is one of the bounded
+// contract codes, else def.
+func controlReason(body []byte, def string) string {
+	var v struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.Unmarshal(body, &v)
+	switch v.Reason {
+	case errs.AccessRevoked, errs.PolicyExpired, errs.DeviceNotEnrolled, errs.DeviceUnapproved, errs.DeviceRevoked:
+		return v.Reason
+	}
+	return def
+}
+
+// enroll relays POST /bb/v1/device-enroll/{tenant} {"public_jwk":{...}} to the control
+// plane, which verifies the user's proof itself and registers the proof key as a PENDING
+// device. The gateway adds nothing the control plane trusts.
+func (g *Gateway) enroll(w http.ResponseWriter, r *http.Request) {
+	tenant := strings.TrimPrefix(r.URL.Path, enrollPrefix)
+	if !profile.ValidTenant(tenant) {
+		connectError(w, http.StatusBadRequest, "invalid_argument", "tenant must be a lowercase UUID")
+		return
+	}
+	var in struct {
+		PublicJWK json.RawMessage `json:"public_jwk"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 8<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil || len(in.PublicJWK) == 0 {
+		connectError(w, http.StatusBadRequest, "invalid_argument", "public_jwk required")
+		return
+	}
+	corr := audit.NewCorrelationID()
+	code, body, ok, actor := g.relayBody(w, r, "/v1/devices/enroll", map[string]any{"tenant": tenant, "public_jwk": in.PublicJWK})
+	decision, rc := "allow", ""
+	if !ok {
+		decision, rc = "deny", controlReason(body, errs.AccessDenied)
+		switch code {
+		case http.StatusUnauthorized:
+			rc = errs.AuthRequired
+		case http.StatusServiceUnavailable:
+			rc = errs.DependencyUnavailable
+		}
+	}
+	_ = g.emit(audit.New(tenant, audit.Actor{Type: "user", ID: actor}, "device.enroll", audit.Target{Type: "tenant", ID: tenant}, decision, rc, corr))
 }
 
 // capability relays POST /bb/v1/kas-capability/{tenant}/{asset} to the control plane.
@@ -400,10 +463,10 @@ func (g *Gateway) capability(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	corr := audit.NewCorrelationID()
-	code, ok, actor := g.relay(w, r, "/v1/kas/capability", tenant, asset)
+	code, body, ok, actor := g.relayBody(w, r, "/v1/kas/capability", map[string]any{"tenant": tenant, "asset": asset})
 	decision, rc := "allow", ""
 	if !ok {
-		decision, rc = "deny", errs.AccessDenied
+		decision, rc = "deny", controlReason(body, errs.AccessDenied)
 		switch code {
 		case http.StatusUnauthorized:
 			rc = errs.AuthRequired

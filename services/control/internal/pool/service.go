@@ -323,7 +323,7 @@ type tenantHandler func(ctx context.Context, tx pgx.Tx, a actor, w http.Response
 func (s *Service) tenant(rt route) http.HandlerFunc {
 	fn := rt.fn
 	return func(w http.ResponseWriter, r *http.Request) {
-		_, sub, ok := s.authenticate(w, r)
+		p, sub, ok := s.authenticate(w, r)
 		if !ok {
 			return
 		}
@@ -398,6 +398,15 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 				return errDenied
 			}
 			if err != nil {
+				return err
+			}
+			// DATA-06 review R1: the acting membership must be backed by the
+			// revocation ledger, bound to the token's identity and its role;
+			// the main database alone (a DBA) can forge, leave pending or
+			// escalate a row. Checked online for every tenant request.
+			if err := s.Life.VerifyActorTx(ctx, tx, tid, p.Issuer, p.Subject, m.MembershipID); errors.Is(err, db.ErrActorNotLedgered) {
+				return errDenied
+			} else if err != nil {
 				return err
 			}
 			resp = &buffered{h: http.Header{}}

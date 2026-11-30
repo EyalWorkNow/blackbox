@@ -18,7 +18,7 @@ security-sensitive merge the affected suites are re-run on the merged main (see 
 |---|---|---|
 | 0001–0006, 0008 | core / DATA-05 / TDF-GW | on main |
 | 0007 | (reserved, unused) | — |
-| **0009** | A1 `sec/membership-binding` (membership.create ledger) | reserved |
+| **0009** | A1 `sec/membership-binding` (membership.create ledger) | in PR #33 (A1) |
 | **0010** | C `desk/product-completion` (device enrollment, if a schema change is needed) | reserved |
 | **0011** | F-anchor `rollback/anchor-wiring` (if needed) | reserved |
 | 0100–0103 | POOL | on main |
@@ -50,8 +50,18 @@ and the catalog tripwire test in the same PR.
 ## 4. Authorization semantics (authoritative boundaries — do not redefine without coordination)
 - Key release = `Lifecycle.AccessAllowedAs(tenant, issuer, subject, asset, membership, action)` AND online ledger facts
   (`ledgerPermits`): exactly one matching `grant.create`/`grant.adopt`, no revoke, minimum expiry (later of host and DB clock),
-  membership not removed, (A1 adds: matching `membership.create`), rollback anchor snapshot verified (unless DisableAnchor in dev).
+  membership not removed, exactly one matching `membership.create`/`membership.adopt` for the grantee membership bound to the
+  decided person (tenant, id, issuer, subject, role; A1/DATA-06), rollback anchor snapshot verified (unless DisableAnchor in dev).
 - Every tracked change goes through `Lifecycle.Op/OpTx` with a ledger receipt; grants only via `CreateGrant[Tx]`.
+- Memberships only via `Lifecycle.CreateMembership[Tx](tenant, MembershipSpec{Issuer, Subject, Role, DisplayName})` (A1/DATA-06;
+  `bb_app` has no INSERT on `bb.memberships`). Owner-side SQL that inserts a membership must be followed, in the same
+  transaction, by `LedgerStagedMembershipTx(tenant, membership, issuer, subject, role)` with the verified token identity; on a
+  failed transaction resolve the outcome first (`Lifecycle.ResolveLostMembership`), never abandon blindly. `bb.stage_grant`
+  refuses grants for pending memberships. Role is immutable. Pre-0009 memberships: `control adopt` then `control close-adoption`.
+- API actions taken as a membership (every `pool.Service` tenant route): `auth.Load` requires a ledger-created row and
+  `Lifecycle.VerifyActorTx(tenant, token issuer, token subject, membership)` must pass (online ledger check of the actor's
+  membership.create/adopt incl. role, anchor snapshot verified unless DisableAnchor; A1/DATA-06 R1/R2). A new tenant-scoped
+  endpoint outside `pool.Service.tenant` must call it too. Ledger unreachable → every tenant request fails closed (503).
 - Agent/privileged operations: Supervisor `Verifier.Verify(capability, op, resource)` with online consume; sensitive ops need a
   human approval bound to the operation digest; one approval → one capability.
 - Secrets broker (A2): capability op `secret.use`, subject = broker agent id, resource = `secretsbroker.Resource(w, r)`
@@ -66,19 +76,24 @@ and the catalog tripwire test in the same PR.
 ## 5. Ledger kinds and event schemas
 - Ledger kinds (closed set, `internal/ledger/ledger.go`): asset.tombstone, asset.restore, asset.purge, asset.hold, asset.retention,
   version.object_deleted, grant.create, grant.adopt, grant.revoke, grant.expiry, membership.status, device.state,
-  tenant.offboard, tenant.adoption_close. New kinds: A1 `membership.create` (+ adopt), others must be requested here.
+  tenant.offboard, tenant.adoption_close, membership.create, membership.adopt, tenant.membership_adoption_close (A1/DATA-06).
+  Others must be requested here. A new kind that targets a tenant, membership, asset or grant must also be added to the known-kind
+  lists of `ledgerPermits` and `memberPermits` (`internal/db/lifecycle.go`): unknown kinds deny every decision (fail closed).
 - Detail alphabet `^[a-z0-9_]{0,32}$`. Audit events: `audit-event.schema.json`; outbox via `bb.outbox` (at-least-once).
   Supervisor audit: per-tenant hash chain verified by `cmd/bbauditverify`.
 
 ## 6. Configuration variables (by component)
 - control: `BLACKBOX_*` (ENV, PG_DSN, PG_OWNER_DSN, LEDGER_*, SCOPE_KEY_FILE, OIDC_*, DATAPOOL, AUDIT_DSN, RECONCILE_EVERY,
-  ROLLBACK_ANCHOR, TRUSTED_PROXY_CIDRS, REDEEM_STEPUP_*, LISTEN_ADDR, APP_ROLE).
+  ROLLBACK_ANCHOR, TRUSTED_PROXY_CIDRS, REDEEM_STEPUP_*, LISTEN_ADDR, APP_ROLE, LEDGER_STATE_KEY_FILE [A1: required with
+  DATAPOOL=enabled and for `control ledger-init`]). The Data Pool server's reader Anchor (#30, `anchorwire`) also
+  serves A1's per-request actor check (`VerifyActorTx`).
+  Operator commands: migrate, ledger-init, member-create, adopt, close-adoption, reconcile, anchor-bootstrap.
 - bbkasdecide: `BBKD_*` (TLS/CA, APP/OWNER/SUPER DSN, LEDGER_{DSN,ID,KEY,STATE_KEY}, SCOPE_KEY, IDP_{ISSUER,AUDIENCE,JWKS,CLIENTS},
   CAP_ISSUER, KAS_AUDIENCE, GATEWAY_URL, PUBLIC_LISTEN, RECONCILE_EVERY, ROLLBACK_ANCHOR).
 - gateway: `BBKASGW_*`. desktop/helper: `BB_*` (AUTH_ENDPOINT, TOKEN_ENDPOINT, CLIENT_ID, KAS_URL, PLATFORM_URL, CA_FILE,
   CONTROL_URL, LOGIN_NONCE, SESSION). sandbox: `BB_PROXY_SOCK`, `BB_SESSION`, `BBINIT_REPORT`.
 - Known inconsistency: three prefixes (BLACKBOX_, BBKD_, BB_). Do not add a fourth; E (ops) documents the full table with
-  required/optional, defaults and production constraints. `*_ENV`/`BLACKBOX_ENV=production` must refuse dev escape hatches
+  required/optional, defaults and production constraints. `*_ENV`/`BLACKBOX_ENV` other than `dev`/`test` (canonical production value: `prod`) must refuse dev escape hatches
   (`*_ROLLBACK_ANCHOR=disabled-dev-only`, AllowInsecureTransport).
 - Test-only variables (`BLACKBOX_TEST_*`, `BB_*_PASSWORD`, `BB_TENANT_*`, `BB_RL_*`) must never be read by product code paths.
 

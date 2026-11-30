@@ -77,6 +77,9 @@ type e2e struct {
 	ledgerDB string
 	ledger   ledger.Store // writer pool + verification key
 	rec      db.Reconciler
+
+	// operator-command environment (control adopt / close-adoption)
+	opEnv map[string]string
 }
 
 // testStepUp is the redemption requirement used by the suite (production
@@ -137,7 +140,9 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lkey), ledger.GrantWriter(ctx, lc, lgWriter)); err != nil {
+	skey := make([]byte, 32)
+	_, _ = rand.Read(skey)
+	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lkey), ledger.SetStateKey(ctx, lc, skey), ledger.GrantWriter(ctx, lc, lgWriter)); err != nil {
 		t.Fatal(err)
 	}
 	lc.Close(ctx)
@@ -146,7 +151,7 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	t.Cleanup(lp.Close)
-	e.ledger = ledger.Store{Pool: lp, Key: lkey}
+	e.ledger = ledger.Store{Pool: lp, Key: lkey, StateKey: skey}
 	oc, err := pgx.Connect(ctx, pgURL(t, dsn, dbName, ownerRole, ownerPass))
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +169,12 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	e.sc = db.Scoper{Key: key, TTL: 30 * time.Second}
+	kf := t.TempDir() + "/scope.key"
+	if err := os.WriteFile(kf, []byte(hex.EncodeToString(key)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.opEnv = map[string]string{"BLACKBOX_PG_OWNER_DSN": pgURL(t, dsn, dbName, ownerRole, ownerPass), "BLACKBOX_SCOPE_KEY_FILE": kf,
+		"BLACKBOX_LEDGER_DSN": pgURL(t, dsn, e.ledgerDB, lgWriter, lgWriterPass)}
 	if e.owner, err = pgxpool.New(ctx, pgURL(t, dsn, dbName, ownerRole, ownerPass)); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +207,7 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
-		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
+		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp, StateKey: skey}, DisableAnchor: true},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
 		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
@@ -373,12 +384,21 @@ func (e *e2e) subject(t *testing.T, user string) string {
 	return id
 }
 
+// spec is the membership of user with role, bound to the user's (iss, sub).
+func (e *e2e) spec(t *testing.T, user, role string) db.MembershipSpec {
+	c := claims(t, e.token(t, user))
+	iss, _ := c["iss"].(string)
+	sub, _ := c["sub"].(string)
+	return db.MembershipSpec{Issuer: iss, Subject: sub, Role: role, DisplayName: user}
+}
+
 // provision creates a tenant with one workspace and an owner membership: the
-// IAM provisioning path (out of scope here), done as the schema owner.
+// IAM provisioning path (out of scope here), done as the schema owner. The
+// membership is created through the ledger (DATA-06).
 func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 	ctx := context.Background()
 	tenant = randUUID()
-	sub := e.subject(t, admin)
+	sp := e.spec(t, admin, "owner")
 	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO bb.tenants(id, slug, product) VALUES ($1, $2, 'data_pool')`, tenant, slug); err != nil {
 			return err
@@ -386,7 +406,7 @@ func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 		if err := tx.QueryRow(ctx, `INSERT INTO bb.workspaces(tenant_id, name) VALUES ($1, 'main') RETURNING id::text`, tenant).Scan(&ws); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name) VALUES ($1, $2, 'owner', $3)`, tenant, sub, admin)
+		_, err := e.svc.Life.CreateMembershipTx(ctx, tx, tenant, sp)
 		return err
 	})
 	if err != nil {
@@ -396,12 +416,7 @@ func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 }
 
 func (e *e2e) addMember(t *testing.T, tenant, user, role string) string {
-	ctx := context.Background()
-	var id string
-	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name) VALUES ($1, $2, $3, $4) RETURNING id::text`,
-			tenant, e.subject(t, user), role, user).Scan(&id)
-	})
+	id, err := e.svc.Life.CreateMembership(context.Background(), tenant, e.spec(t, user, role))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1044,7 +1059,8 @@ func TestDataPoolE2E(t *testing.T) {
 		if ms := e.do(t, "investor-two", "GET", "/v1/me", nil).body["memberships"].([]any); len(ms) != 0 {
 			t.Fatalf("removed guest still has memberships %v", ms)
 		}
-		if k := e.ledgerKinds(t, inv2Mem); !slices.Equal(k, []string{"membership.status:removed"}) {
+		// DATA-06: the guest membership's creation (bound to the person) is ledgered too
+		if k := e.ledgerKinds(t, inv2Mem); len(k) != 2 || !strings.HasPrefix(k[0], "membership.create:") || k[1] != "membership.status:removed" {
 			t.Fatalf("membership ledger %v", k)
 		}
 		tok = invite(t, "acme-admin", roomID, "investor-two@example.test")

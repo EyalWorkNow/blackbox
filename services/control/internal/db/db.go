@@ -83,7 +83,7 @@ func Migrate(ctx context.Context, owner *pgx.Conn) error {
 var appPrivileges = map[string]string{
 	"tenants":        "SELECT",
 	"workspaces":     "SELECT, INSERT (tenant_id, id, name), UPDATE (name)",                                                            // ingestion_mode: owner only (DATA-03)
-	"memberships":    "SELECT, INSERT, UPDATE (display_name, version)",                                                                 // status only via bb.apply_entry
+	"memberships":    "SELECT, UPDATE (display_name, version)",                                                                         // creation only via bb.stage_membership + bb.apply_entry (DATA-06); status only via bb.apply_entry
 	"devices":        "SELECT, INSERT",                                                                                                 // state only via bb.apply_entry
 	"assets":         "SELECT, INSERT (tenant_id, id, workspace_id, owner_id, classification), UPDATE (classification, version)",       // lifecycle/hold/retention only via bb.apply_entry (DATA-04)
 	"asset_versions": "SELECT, INSERT (tenant_id, id, asset_id, seq, object_key, sha256, size_bytes, scan_state), UPDATE (scan_state)", // publication only via bb.publish_version
@@ -110,7 +110,7 @@ func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 		"GRANT USAGE ON SCHEMA bb TO " + r,
 		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.lookup_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid), " +
 			"bb.apply_entry(bigint, text, uuid, text, timestamptz, bytea, text), bb.purge_target(uuid), bb.access_allowed(uuid, uuid, text), " +
-			"bb.stage_grant(uuid, uuid, uuid, text[], timestamptz, uuid), bb.grantee(uuid) TO " + r,
+			"bb.stage_grant(uuid, uuid, uuid, text[], timestamptz, uuid), bb.grantee(uuid), bb.stage_membership(text, text, text, text) TO " + r,
 	}
 	for tbl, priv := range appPrivileges {
 		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))

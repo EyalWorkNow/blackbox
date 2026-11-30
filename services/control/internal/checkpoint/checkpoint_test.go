@@ -553,3 +553,72 @@ type ecdsaSigner struct{ k *ecdsa.PrivateKey }
 func (s ecdsaSigner) Sign(_ context.Context, msg []byte) ([]byte, error) {
 	return ecdsa.SignASN1(rand.Reader, s.k, sha256Sum(msg))
 }
+
+// Status mirrors what decisions see: not ready before a verified checkpoint,
+// ready when fresh, not ready when stale or after an integrity failure.
+func TestAnchorStatus(t *testing.T) {
+	e := newEnv(t)
+	if s := e.a.Status(); s.Ready || s.Error == "" {
+		t.Fatalf("cold: %+v", s)
+	}
+	e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 4})
+	if _, err := e.latest(); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.a.Status(); !s.Ready || s.Counter != 1 || s.Seq != 4 || s.Error != "" {
+		t.Fatalf("fresh: %+v", s)
+	}
+	e.now = e.now.Add(2 * time.Minute)
+	if s := e.a.Status(); s.Ready || !strings.Contains(s.Error, "too old") {
+		t.Fatalf("stale: %+v", s)
+	}
+	e = newEnv(t)
+	seed := make([]byte, 32)
+	seed[0] = 9
+	other, _ := NewDevEd25519(seed)
+	e.put(t, other, Checkpoint{Counter: 1})
+	_, _ = e.latest()
+	if s := e.a.Status(); s.Ready || !strings.Contains(s.Error, "not authentic") {
+		t.Fatalf("forged: %+v", s)
+	}
+}
+
+// ROLLBACK-WIRING (found by the enterprise demo): after an idle period longer
+// than MaxAge the cached checkpoint is stale; the first decision must wait for
+// the refresh instead of denying although a fresh checkpoint exists.
+func TestAnchorFirstDecisionAfterIdle(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 10})
+	if _, err := e.a.Snapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(5 * time.Minute) // idle > MaxAge; the writer kept writing
+	e.put(t, e.dev, Checkpoint{Counter: 2, Seq: 10})
+	if s, err := e.a.Snapshot(context.Background()); err != nil || s.Seq != 10 {
+		t.Fatalf("first decision after idle: %+v %v", s, err)
+	}
+	e.now = e.now.Add(5 * time.Minute) // and no new checkpoint: still denies
+	if _, err := e.a.Snapshot(context.Background()); !errors.Is(err, ErrStale) {
+		t.Fatalf("no fresh checkpoint: %v", err)
+	}
+}
+
+// L3: a caller that waited for a refresh checks the age against the time
+// AFTER the wait, not the time it arrived.
+func TestAnchorAgeAfterWait(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 10})
+	var clock atomic.Pointer[time.Time]
+	start := e.now
+	clock.Store(&start)
+	e.a.Now = func() time.Time { return *clock.Load() }
+	e.w.block = make(chan struct{})
+	go func() {
+		later := start.Add(2 * time.Minute) // > MaxAge passes while the refresh hangs
+		clock.Store(&later)
+		close(e.w.block)
+	}()
+	if _, err := e.a.Snapshot(context.Background()); !errors.Is(err, ErrStale) {
+		t.Fatalf("age measured before the wait: %v", err)
+	}
+}

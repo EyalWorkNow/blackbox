@@ -51,6 +51,8 @@ type ctl struct {
 	calls    int
 	forwards int
 	lastCap  string
+	lastPath string
+	lastIn   any
 }
 
 func (c *ctl) Allowed(_ context.Context, capability string) (bool, error) {
@@ -58,8 +60,9 @@ func (c *ctl) Allowed(_ context.Context, capability string) (bool, error) {
 	c.lastCap = capability
 	return c.allow, nil
 }
-func (c *ctl) Forward(context.Context, string, any) (int, []byte, error) {
+func (c *ctl) Forward(_ context.Context, path string, in any) (int, []byte, error) {
 	c.forwards++
+	c.lastPath, c.lastIn = path, in
 	return 200, []byte(`{"access_token":"x"}`), nil
 }
 
@@ -211,5 +214,30 @@ func TestCapabilityRelay(t *testing.T) {
 	}
 	if code := f.do(http.MethodPost, capPrefix+tenant+"/"+asset, f.idp.mint("bb-gateway", f.jkt, nil), ""); code != 200 || f.c.forwards != 1 {
 		t.Errorf("control: relay: %d forwards=%d", code, f.c.forwards)
+	}
+}
+
+func TestDeviceEnrollRelay(t *testing.T) {
+	f := newFixture(t)
+	tok := f.idp.mint("bb-gateway", f.jkt, nil)
+	jwkBody := `{"public_jwk":{"kty":"EC","crv":"P-256","x":"a","y":"b"}}`
+	if code := f.do(http.MethodPost, enrollPrefix+"not-a-uuid", tok, jwkBody); code != 400 || f.c.forwards != 0 {
+		t.Errorf("bad tenant: %d", code)
+	}
+	if code := f.do(http.MethodPost, enrollPrefix+tenant, tok, `{"public_jwk":{},"extra":1}`); code != 400 || f.c.forwards != 0 {
+		t.Errorf("unknown field: %d", code)
+	}
+	if code := f.do(http.MethodPost, enrollPrefix+tenant, "", jwkBody); code != 401 || f.c.forwards != 0 {
+		t.Errorf("no token: %d", code)
+	}
+	if code := f.do(http.MethodPost, enrollPrefix+tenant, tok, jwkBody); code != 200 || f.c.forwards != 1 || f.c.lastPath != "/v1/devices/enroll" {
+		t.Fatalf("relay: %d forwards=%d path=%s", code, f.c.forwards, f.c.lastPath)
+	}
+	in := f.c.lastIn.(map[string]any)
+	if in["tenant"] != tenant || in["public_jwk"] == nil || in["access_token"] != tok || in["dpop"] == "" {
+		t.Errorf("relayed body: %v", in)
+	}
+	if controlReason([]byte(`{"reason":"DEVICE_REVOKED"}`), "X") != "DEVICE_REVOKED" || controlReason([]byte(`{"reason":"<x>"}`), "X") != "X" {
+		t.Error("controlReason")
 	}
 }
