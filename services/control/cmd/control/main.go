@@ -32,6 +32,11 @@ func main() {
 			if id, err = ledgerInit(ctx, os.LookupEnv); err == nil {
 				log.Info("ledger ready", "ledger_id", id)
 			}
+		case "member-create":
+			var id string
+			if id, err = memberCreate(ctx, os.LookupEnv); err == nil {
+				log.Info("membership created through the ledger", "membership_id", id)
+			}
 		case "reconcile":
 			sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 			err = reconcileLoop(sctx, os.LookupEnv, log)
@@ -40,7 +45,7 @@ func main() {
 				err = nil
 			}
 		default:
-			err = errors.New("unknown command (migrate | ledger-init | reconcile)")
+			err = errors.New("unknown command (migrate | ledger-init | member-create | reconcile)")
 		}
 		if err != nil {
 			log.Error(os.Args[1]+" failed", "err", err)

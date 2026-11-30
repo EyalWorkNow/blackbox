@@ -139,6 +139,40 @@ func migrate(ctx context.Context, lookup func(string) (string, bool)) error {
 	return db.SetScopeKey(ctx, c, key)
 }
 
+// memberCreate: `control member-create` creates one membership through the
+// revocation ledger (DATA-06), bound to the person (issuer, subject). Operator
+// command standing in for IAM provisioning (infra/dev/datapool/provision.sh).
+func memberCreate(ctx context.Context, lookup func(string) (string, bool)) (string, error) {
+	get := envGetter(lookup)
+	dsn, err1 := get("BLACKBOX_PG_OWNER_DSN")
+	kf, err2 := get("BLACKBOX_SCOPE_KEY_FILE")
+	ldsn, err3 := get("BLACKBOX_LEDGER_DSN")
+	tenant, err4 := get("BLACKBOX_TENANT_ID")
+	iss, err5 := get("BLACKBOX_MEMBER_ISSUER")
+	sub, err6 := get("BLACKBOX_MEMBER_SUBJECT")
+	role, err7 := get("BLACKBOX_MEMBER_ROLE")
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7); err != nil {
+		return "", err
+	}
+	name, _ := lookup("BLACKBOX_MEMBER_DISPLAY_NAME")
+	key, err := readKey(kf)
+	if err != nil {
+		return "", err
+	}
+	p, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return "", err
+	}
+	defer p.Close()
+	lp, err := pgxpool.New(ctx, ldsn)
+	if err != nil {
+		return "", err
+	}
+	defer lp.Close()
+	l := db.Lifecycle{Sc: db.Scoper{Key: key, TTL: 30 * time.Second}, Pool: p, Ledger: ledger.Store{Pool: lp}}
+	return l.CreateMembership(ctx, tenant, db.MembershipSpec{Issuer: iss, Subject: sub, Role: role, DisplayName: name})
+}
+
 // ledgerInit: `control ledger-init` creates the revocation-ledger schema in its
 // SEPARATE database as the ledger owner, installs the MAC key and lets the
 // writer role append. Prints the ledger id (configure it as BLACKBOX_LEDGER_ID).

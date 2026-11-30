@@ -108,7 +108,7 @@ func (l Lifecycle) opTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, de
 		// The append may have committed in the ledger even though we got an
 		// error (lost reply). For a creation that is an orphan create entry, so
 		// treat it as appended: the caller abandons the id (review F5).
-		return "", kind == ledger.GrantCreate, fmt.Errorf("ledger append: %w", err)
+		return "", kind == ledger.GrantCreate || kind == ledger.MembershipCreate, fmt.Errorf("ledger append: %w", err)
 	}
 	if l.Notify != nil {
 		l.Notify()
@@ -307,34 +307,42 @@ func (l Lifecycle) abandon(ctx context.Context, tenant, id string, cause error) 
 // adoption of this row with the same digest (an earlier attempt whose commit
 // was lost), that entry is applied instead of appending a second one.
 func (l Lifecycle) AdoptGrant(ctx context.Context, tenant, grant string) (string, error) {
+	return l.adopt(ctx, tenant, ledger.GrantAdopt, grant, func(tx pgx.Tx) (string, error) {
+		g, err := scanGrant(tx.QueryRow(ctx, grantCols+` WHERE g.id = $1`, grant))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return grantDigest(tenant, g), err
+	})
+}
+
+// adopt ledgers a legacy row with an adoption kind (grant.adopt,
+// membership.adopt). digest reads the row's material in the transaction.
+func (l Lifecycle) adopt(ctx context.Context, tenant, kind, target string, digest func(pgx.Tx) (string, error)) (string, error) {
 	var res string
 	appended := false
 	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
-		g, err := scanGrant(tx.QueryRow(ctx, grantCols+` WHERE g.id = $1`, grant))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
+		d, err := digest(tx)
 		if err != nil {
 			return err
 		}
-		d := grantDigest(tenant, g)
-		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, ledger.GrantAdopt, grant, d).Scan(&res); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT bb.apply_entry(NULL, $1, $2, $3, NULL, NULL, 'check')`, kind, target, d).Scan(&res); err != nil {
 			return err // locks the row: concurrent adoptions serialize here
 		}
-		prior, err := l.Ledger.Find(ctx, tenant, ledger.GrantAdopt, grant)
+		prior, err := l.Ledger.Find(ctx, tenant, kind, target)
 		if err != nil {
 			return fmt.Errorf("ledger: %w", err)
 		}
 		var e ledger.Entry
 		switch {
 		case len(prior) > 1:
-			return errors.New("db: several adoption entries for this grant; it can never be effective")
+			return errors.New("db: several adoption entries for this target; it can never be effective")
 		case len(prior) == 1 && prior[0].Detail != d:
 			return errors.New("db: the recorded adoption has other material; the row changed")
 		case len(prior) == 1:
 			e = prior[0] // an earlier attempt's entry: apply it, never append a second one
 		default:
-			if e, err = l.Ledger.Append(ctx, tenant, ledger.GrantAdopt, grant, d); err != nil {
+			if e, err = l.Ledger.Append(ctx, tenant, kind, target, d); err != nil {
 				return fmt.Errorf("ledger append: %w", err)
 			}
 			appended = true
@@ -344,7 +352,7 @@ func (l Lifecycle) AdoptGrant(ctx context.Context, tenant, grant string) (string
 				}
 			}
 		}
-		return tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`, e.Seq, ledger.GrantAdopt, grant, d, e.At, e.MAC).Scan(new(string))
+		return tx.QueryRow(ctx, `SELECT bb.apply_entry($1, $2, $3, $4, $5, $6, 'live')`, e.Seq, kind, target, d, e.At, e.MAC).Scan(new(string))
 	})
 	if err != nil && appended {
 		return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
@@ -357,6 +365,150 @@ func (l Lifecycle) AdoptGrant(ctx context.Context, tenant, grant string) (string
 // main database says.
 func (l Lifecycle) CloseAdoption(ctx context.Context, tenant string) (string, error) {
 	return l.Op(ctx, tenant, ledger.AdoptionClose, tenant, "")
+}
+
+// DATA-06 (review DATA-05 F2(a)): the binding of a membership to a person is
+// ledgered. bb_app cannot INSERT into bb.memberships; bb.stage_membership
+// writes a PENDING row and bb.apply_entry('membership.create') makes it
+// effective. The entry's detail is membershipDigest(tenant, id, issuer,
+// subject, role), and AccessAllowed/AccessAllowedAs require exactly one such
+// entry matching the identity used for the decision. A membership re-pointed
+// or a subject edited in the main database, before or after a grant is
+// created, therefore never serves another person.
+
+// MembershipSpec is the material of a new membership.
+type MembershipSpec struct {
+	Issuer, Subject string // the person, as the IdP names them; bound in the ledger entry
+	Role            string // owner, admin, member, auditor or guest; immutable afterwards
+	DisplayName     string // optional; not bound
+}
+
+// CreateMembership creates a membership in its own tenant transaction and
+// returns its id. On ErrOutcomeUnknown the id is abandoned (a
+// membership.status removed entry is appended): create a new one.
+func (l Lifecycle) CreateMembership(ctx context.Context, tenant string, s MembershipSpec) (string, error) {
+	var id string
+	appended := false
+	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) (err error) {
+		id, appended, err = l.createMembershipTx(ctx, tx, tenant, s)
+		return err
+	})
+	if err != nil && appended {
+		return "", l.abandonMembership(ctx, tenant, id, err)
+	}
+	return id, mapLifecycleErr(err)
+}
+
+// CreateMembershipTx is CreateMembership inside the caller's transaction,
+// which must be scoped to tenant. Same rule as OpTx: every check before,
+// nothing fallible after. If the caller's transaction then does not commit,
+// call AbandonMembership with the returned id.
+func (l Lifecycle) CreateMembershipTx(ctx context.Context, tx pgx.Tx, tenant string, s MembershipSpec) (string, error) {
+	id, appended, err := l.createMembershipTx(ctx, tx, tenant, s)
+	if err != nil && appended {
+		return "", l.abandonMembership(ctx, tenant, id, err)
+	}
+	return id, mapLifecycleErr(err)
+}
+
+func (l Lifecycle) createMembershipTx(ctx context.Context, tx pgx.Tx, tenant string, s MembershipSpec) (id string, appended bool, err error) {
+	var digest string
+	if err = tx.QueryRow(ctx, `SELECT membership_id::text, digest FROM bb.stage_membership($1, $2, $3, $4)`,
+		s.Issuer, s.Subject, s.Role, nullable(s.DisplayName)).Scan(&id, &digest); err != nil {
+		return "", false, err
+	}
+	appended, err = l.ledgerMembershipTx(ctx, tx, tenant, id, s.Issuer, s.Subject, digest)
+	return id, appended, err
+}
+
+// LedgerStagedMembershipTx ledgers a membership that owner-side SQL inserted
+// in THIS transaction (pool.redeem_invitation), for the identity the caller
+// authenticated (issuer, subject). created is false, with no error, when the
+// membership is already effective. A pending row staged in another
+// transaction is refused before the ledger (pre-0009 rows: AdoptMembership).
+// If the caller's transaction then does not commit, call AbandonMembership.
+func (l Lifecycle) LedgerStagedMembershipTx(ctx context.Context, tx pgx.Tx, tenant, membership, issuer, subject string) (created bool, err error) {
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT created_seq IS NULL FROM bb.memberships WHERE id = $1`, membership).Scan(&pending); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	if !pending {
+		return false, nil
+	}
+	appended, err := l.ledgerMembershipTx(ctx, tx, tenant, membership, issuer, subject, "")
+	if err != nil && appended {
+		return false, l.abandonMembership(ctx, tenant, membership, err)
+	}
+	return err == nil, mapLifecycleErr(err)
+}
+
+// memberCols reads a membership's role and its person (bb.grantee).
+const memberCols = `SELECT m.role, i.issuer, i.subject FROM bb.memberships m CROSS JOIN LATERAL bb.grantee(m.id) i WHERE m.id = $1`
+
+// ledgerMembershipTx appends membership.create for a row staged in this
+// transaction, after checking in Go that the row names the intended person
+// and, when given, that the SQL digest equals the Go one.
+func (l Lifecycle) ledgerMembershipTx(ctx context.Context, tx pgx.Tx, tenant, id, issuer, subject, staged string) (appended bool, err error) {
+	var role, gi, gs string
+	if err := tx.QueryRow(ctx, memberCols, id).Scan(&role, &gi, &gs); err != nil {
+		return false, err
+	}
+	if gi != issuer || gs != subject {
+		return false, errors.New("db: the staged membership does not name the requested person; creation refused")
+	}
+	d := membershipDigest(tenant, id, issuer, subject, role)
+	if staged != "" && staged != d {
+		return false, errors.New("db: SQL and Go membership digests disagree; creation refused")
+	}
+	_, appended, err = l.opTx(ctx, tx, tenant, ledger.MembershipCreate, id, d)
+	return appended, err
+}
+
+// AbandonMembership records in the ledger that membership must never be
+// effective: a membership.status removed appended directly (the row may not
+// exist). Removal is permanent in the decision.
+func (l Lifecycle) AbandonMembership(ctx context.Context, tenant, membership string) error {
+	_, err := l.Ledger.Append(ctx, tenant, ledger.MembershipState, membership, "removed")
+	return err
+}
+
+func (l Lifecycle) abandonMembership(ctx context.Context, tenant, id string, cause error) error {
+	if err := l.AbandonMembership(context.WithoutCancel(ctx), tenant, id); err != nil {
+		return fmt.Errorf("%w: %v; abandoning membership %s FAILED (%v): its create entry stays in the ledger", ErrOutcomeUnknown, cause, id, err)
+	}
+	return fmt.Errorf("%w: %v; membership %s abandoned (removal recorded in the ledger)", ErrOutcomeUnknown, cause, id)
+}
+
+// AdoptMembership ledgers (membership.adopt) a LEGACY membership: one listed
+// in bb.membership_legacy_ids, which migration 0009 filled once. It binds the
+// person the main database names NOW: run it at upgrade over a reviewed list,
+// then CloseMembershipAdoption. Idempotent like AdoptGrant.
+func (l Lifecycle) AdoptMembership(ctx context.Context, tenant, membership string) (string, error) {
+	return l.adopt(ctx, tenant, ledger.MembershipAdopt, membership, func(tx pgx.Tx) (string, error) {
+		var role, iss, sub string
+		err := tx.QueryRow(ctx, memberCols, membership).Scan(&role, &iss, &sub)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return membershipDigest(tenant, membership, iss, sub, role), err
+	})
+}
+
+// CloseMembershipAdoption permanently ends membership.adopt for tenant (owner
+// pool only). Adoptions recorded after it never authorize.
+func (l Lifecycle) CloseMembershipAdoption(ctx context.Context, tenant string) (string, error) {
+	return l.Op(ctx, tenant, ledger.MembershipAdoptionClose, tenant, "")
+}
+
+// membershipDigest is the detail of a membership.create/adopt entry. Must
+// equal bb.membership_digest (SQL). Every free-text field is length-framed.
+func membershipDigest(tenant, id, issuer, subject, role string) string {
+	framed := func(s string) string { return strconv.Itoa(len(s)) + ":" + s }
+	h := sha256.Sum256([]byte(strings.Join([]string{"membership.v1", tenant, id, framed(issuer), framed(subject), framed(role)}, "|")))
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h[:20]))
 }
 
 type grantRow struct {
@@ -437,6 +589,7 @@ func (l Lifecycle) accessAllowed(ctx context.Context, tenant, asset, membership,
 	var dbOK bool
 	var cands []grantCandidate
 	var dbNow time.Time
+	var memberDigest string
 	err := l.Sc.InTenant(ctx, l.Pool, tenant, func(tx pgx.Tx) error {
 		// Every name below is schema-qualified, and the search path is pinned
 		// anyway: a role-level search_path cannot shadow now() or operators.
@@ -446,6 +599,15 @@ func (l Lifecycle) accessAllowed(ctx context.Context, tenant, asset, membership,
 		if err := tx.QueryRow(ctx, `SELECT bb.access_allowed($1, $2, $3), pg_catalog.now()`, asset, membership, action).Scan(&dbOK, &dbNow); err != nil || !dbOK {
 			return err
 		}
+		// DATA-06: the membership's create entry must bind the person decided for.
+		var role, iss, sub string
+		if err := tx.QueryRow(ctx, memberCols, membership).Scan(&role, &iss, &sub); err != nil {
+			return err
+		}
+		if as != nil {
+			iss, sub = as[0], as[1]
+		}
+		memberDigest = membershipDigest(tenant, membership, iss, sub, role)
 		rows, err := tx.Query(ctx, grantCols+` WHERE g.asset_id = $1 AND g.membership_id = $2 AND g.created_seq IS NOT NULL
 			AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > pg_catalog.now()) AND $3 = ANY (g.actions)`, asset, membership, action)
 		if err != nil {
@@ -505,7 +667,7 @@ func (l Lifecycle) accessAllowed(ctx context.Context, tenant, asset, membership,
 	if h := hostClock(); h.After(now) {
 		now = h
 	}
-	return ledgerPermits(facts, tenant, asset, membership, cands, now), nil
+	return ledgerPermits(facts, tenant, asset, membership, memberDigest, cands, now), nil
 }
 
 // grantCandidate is a grant row the main database offers for a decision.
@@ -515,13 +677,16 @@ type grantCandidate struct {
 }
 
 // ledgerPermits evaluates the ledger's facts (in seq order) for one decision.
-// Anything unexpected denies.
-func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants []grantCandidate, now time.Time) bool {
+// memberDigest is membershipDigest of the membership for the person decided
+// for. Anything unexpected denies.
+func ledgerPermits(facts []ledger.Fact, tenant, asset, membership, memberDigest string, grants []grantCandidate, now time.Time) bool {
 	revoked := map[string]bool{}
 	expiry := map[string]int64{}
 	created := map[string][]string{} // grant → details (digests) of its create/adopt entries
 	lateAdopt := map[string]bool{}   // adopted after the tenant closed adoption
 	adoptionClosed := false
+	var memberCreated []string                       // details of the membership's create/adopt entries
+	memberLate, memberAdoptionClosed := false, false // membership adopted after its tenant closed membership adoption
 	assetGone, purged, offboarded, removed := false, false, false, false
 	member := ""
 	for _, f := range facts {
@@ -546,6 +711,13 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 				member = f.Detail
 				removed = removed || f.Detail == "removed" // permanent, whatever follows
 			}
+		case ledger.MembershipCreate, ledger.MembershipAdopt:
+			if f.TargetID == membership {
+				memberCreated = append(memberCreated, f.Detail)
+				memberLate = memberLate || (f.Kind == ledger.MembershipAdopt && memberAdoptionClosed)
+			}
+		case ledger.MembershipAdoptionClose:
+			memberAdoptionClosed = memberAdoptionClosed || f.TargetID == tenant
 		case ledger.GrantCreate:
 			created[f.TargetID] = append(created[f.TargetID], f.Detail)
 		case ledger.GrantAdopt:
@@ -570,6 +742,10 @@ func ledgerPermits(facts []ledger.Fact, tenant, asset, membership string, grants
 		}
 	}
 	if offboarded || assetGone || removed || (member != "" && member != "active") {
+		return false
+	}
+	// Exactly one creation of the membership, bound to this person (DATA-06).
+	if len(memberCreated) != 1 || memberCreated[0] != memberDigest || memberLate {
 		return false
 	}
 	for _, g := range grants {

@@ -9,7 +9,7 @@ import (
 )
 
 func TestLedgerPermits(t *testing.T) {
-	const tn, as, m, g1, g2, d1, d2 = "t", "a", "m", "g1", "g2", "digest1", "digest2"
+	const tn, as, m, g1, g2, d1, d2, md = "t", "a", "m", "g1", "g2", "digest1", "digest2", "memberdigest"
 	now := time.Now()
 	f := func(kind, target, detail string) ledger.Fact {
 		return ledger.Fact{TenantID: tn, Kind: kind, TargetID: target, Detail: detail}
@@ -61,7 +61,33 @@ func TestLedgerPermits(t *testing.T) {
 		{"created and adopted", []ledger.Fact{c1, f(ledger.GrantAdopt, g1, d1)}, one, false},
 		{"shortest expiry wins", []ledger.Fact{c1, past, {TenantID: tn, Kind: ledger.GrantExpiry, TargetID: g1, Detail: "99999999999999999"}}, one, false},
 	} {
-		if got := ledgerPermits(c.facts, tn, as, m, c.grants, now); got != c.want {
+		// Every case above holds a ledgered membership (DATA-06): its create entry comes first.
+		facts := append([]ledger.Fact{f(ledger.MembershipCreate, m, md)}, c.facts...)
+		if got := ledgerPermits(facts, tn, as, m, md, c.grants, now); got != c.want {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+	// DATA-06: the membership must have exactly one creation bound to the person decided for.
+	for _, c := range []struct {
+		name  string
+		facts []ledger.Fact
+		want  bool
+	}{
+		{"membership created", []ledger.Fact{f(ledger.MembershipCreate, m, md), c1}, true},
+		{"membership never ledgered", []ledger.Fact{c1}, false},
+		{"membership created for another person", []ledger.Fact{f(ledger.MembershipCreate, m, "otherperson"), c1}, false},
+		{"another membership's creation", []ledger.Fact{f(ledger.MembershipCreate, "m2", md), c1}, false},
+		{"membership created twice", []ledger.Fact{f(ledger.MembershipCreate, m, md), f(ledger.MembershipCreate, m, md), c1}, false},
+		{"membership created and adopted", []ledger.Fact{f(ledger.MembershipCreate, m, md), f(ledger.MembershipAdopt, m, md), c1}, false},
+		{"membership adopted (pre-0009 row)", []ledger.Fact{f(ledger.MembershipAdopt, m, md), c1}, true},
+		{"membership adopted after its window closed", []ledger.Fact{f(ledger.MembershipAdoptionClose, tn, ""), f(ledger.MembershipAdopt, m, md), c1}, false},
+		{"membership adopted before its window closed", []ledger.Fact{f(ledger.MembershipAdopt, m, md), f(ledger.MembershipAdoptionClose, tn, ""), c1}, true},
+		{"grant window close does not close membership adoption", []ledger.Fact{f(ledger.AdoptionClose, tn, ""), f(ledger.MembershipAdopt, m, md), c1}, true},
+		{"membership created after its window closed", []ledger.Fact{f(ledger.MembershipAdoptionClose, tn, ""), f(ledger.MembershipCreate, m, md), c1}, true},
+		{"foreign tenant membership creation", []ledger.Fact{{TenantID: "other", Kind: ledger.MembershipCreate, TargetID: m, Detail: md}, c1}, false},
+		{"abandoned membership (removed)", []ledger.Fact{f(ledger.MembershipCreate, m, md), c1, f(ledger.MembershipState, m, "removed")}, false},
+	} {
+		if got := ledgerPermits(c.facts, tn, as, m, md, one, now); got != c.want {
 			t.Errorf("%s: got %v want %v", c.name, got, c.want)
 		}
 	}
@@ -72,15 +98,15 @@ func TestLedgerPermits(t *testing.T) {
 func TestLedgerPermitsClock(t *testing.T) {
 	dbNow := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	exp := dbNow.Add(-time.Microsecond).UnixMicro() // expired one µs ago by the DB clock
-	c := []ledger.Fact{{TenantID: "t", Kind: ledger.GrantCreate, TargetID: "g", Detail: "d"}}
+	c := []ledger.Fact{{TenantID: "t", Kind: ledger.MembershipCreate, TargetID: "m", Detail: "md"}, {TenantID: "t", Kind: ledger.GrantCreate, TargetID: "g", Detail: "d"}}
 	g := []grantCandidate{{ID: "g", Digest: "d", Expiry: exp}}
-	if ledgerPermits(c, "t", "a", "m", g, dbNow) {
+	if ledgerPermits(c, "t", "a", "m", "md", g, dbNow) {
 		t.Fatal("expired by the DB clock must deny")
 	}
-	if !ledgerPermits(c, "t", "a", "m", g, dbNow.Add(-time.Hour)) {
+	if !ledgerPermits(c, "t", "a", "m", "md", g, dbNow.Add(-time.Hour)) {
 		t.Fatal("control: an hour earlier it was valid")
 	}
-	if ledgerPermits(c, "t", "a", "m", []grantCandidate{{ID: "g", Digest: "d", Expiry: dbNow.UnixMicro()}}, dbNow) {
+	if ledgerPermits(c, "t", "a", "m", "md", []grantCandidate{{ID: "g", Digest: "d", Expiry: dbNow.UnixMicro()}}, dbNow) {
 		t.Fatal("expiry equal to now must deny (strictly later required, like the SQL check)")
 	}
 }
@@ -119,5 +145,27 @@ func TestGrantDigest(t *testing.T) {
 	}
 	if grantDigest("00000000-0000-4000-8000-000000000009", g) == d {
 		t.Error("changing the tenant must change the digest")
+	}
+}
+
+// membershipDigest must stay stable and fit the ledger's detail alphabet; every
+// bound field changes it, and length framing keeps field boundaries.
+func TestMembershipDigest(t *testing.T) {
+	const tn, id = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+	d := membershipDigest(tn, id, "https://idp.test", "alice", "member")
+	if !regexp.MustCompile(`^[a-z0-9_]{32}$`).MatchString(d) {
+		t.Fatalf("digest %q not in ^[a-z0-9_]{32}$", d)
+	}
+	for name, x := range map[string]string{
+		"tenant":  membershipDigest("00000000-0000-4000-8000-000000000009", id, "https://idp.test", "alice", "member"),
+		"id":      membershipDigest(tn, "00000000-0000-4000-8000-000000000009", "https://idp.test", "alice", "member"),
+		"issuer":  membershipDigest(tn, id, "https://idp.evil", "alice", "member"),
+		"subject": membershipDigest(tn, id, "https://idp.test", "mallory", "member"),
+		"role":    membershipDigest(tn, id, "https://idp.test", "alice", "admin"),
+		"framing": membershipDigest(tn, id, "https://idp.test|5:alice", "", "member"),
+	} {
+		if x == d {
+			t.Errorf("changing %s must change the digest", name)
+		}
 	}
 }

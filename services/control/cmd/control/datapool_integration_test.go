@@ -365,12 +365,21 @@ func (e *e2e) subject(t *testing.T, user string) string {
 	return id
 }
 
+// spec is the membership of user with role, bound to the user's (iss, sub).
+func (e *e2e) spec(t *testing.T, user, role string) db.MembershipSpec {
+	c := claims(t, e.token(t, user))
+	iss, _ := c["iss"].(string)
+	sub, _ := c["sub"].(string)
+	return db.MembershipSpec{Issuer: iss, Subject: sub, Role: role, DisplayName: user}
+}
+
 // provision creates a tenant with one workspace and an owner membership: the
-// IAM provisioning path (out of scope here), done as the schema owner.
+// IAM provisioning path (out of scope here), done as the schema owner. The
+// membership is created through the ledger (DATA-06).
 func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 	ctx := context.Background()
 	tenant = randUUID()
-	sub := e.subject(t, admin)
+	sp := e.spec(t, admin, "owner")
 	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO bb.tenants(id, slug, product) VALUES ($1, $2, 'data_pool')`, tenant, slug); err != nil {
 			return err
@@ -378,7 +387,7 @@ func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 		if err := tx.QueryRow(ctx, `INSERT INTO bb.workspaces(tenant_id, name) VALUES ($1, 'main') RETURNING id::text`, tenant).Scan(&ws); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name) VALUES ($1, $2, 'owner', $3)`, tenant, sub, admin)
+		_, err := e.svc.Life.CreateMembershipTx(ctx, tx, tenant, sp)
 		return err
 	})
 	if err != nil {
@@ -388,12 +397,7 @@ func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 }
 
 func (e *e2e) addMember(t *testing.T, tenant, user, role string) string {
-	ctx := context.Background()
-	var id string
-	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name) VALUES ($1, $2, $3, $4) RETURNING id::text`,
-			tenant, e.subject(t, user), role, user).Scan(&id)
-	})
+	id, err := e.svc.Life.CreateMembership(context.Background(), tenant, e.spec(t, user, role))
 	if err != nil {
 		t.Fatal(err)
 	}

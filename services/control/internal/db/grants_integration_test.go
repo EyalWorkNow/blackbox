@@ -113,12 +113,7 @@ func (l *lc) dbNow(t *testing.T) (now time.Time) {
 
 func (l *lc) newMember(t *testing.T, tenant string) (mem string) {
 	t.Helper()
-	var subj string
-	if err := l.app.Pool.QueryRow(context.Background(), `SELECT bb.resolve_subject('https://idp.test', $1)::text`, "u-"+randHex(6)).Scan(&subj); err != nil {
-		t.Fatal(err)
-	}
-	l.query(t, tenant, []any{&mem}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, tenant, subj)
-	return
+	return l.mkMember(t, tenant, "u-"+randHex(6))
 }
 
 func (l *lc) bareAsset(t *testing.T, tn tenantRows) (asset string) {
@@ -962,14 +957,7 @@ func TestGrantReviewR1(t *testing.T) {
 		t.Fatal(err)
 	}
 	const iss = "https://idp.test"
-	member := func(sub string) string { // a membership of a.id for subject sub
-		var sid, mem string
-		if err := l.app.Pool.QueryRow(ctx, `SELECT bb.resolve_subject($1, $2)::text`, iss, sub).Scan(&sid); err != nil {
-			t.Fatal(err)
-		}
-		l.query(t, a.id, []any{&mem}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, a.id, sid)
-		return mem
-	}
+	member := func(sub string) string { return l.mkMember(t, a.id, sub) } // a membership of a.id for subject sub
 	as := func(sub, asset, mem string) bool {
 		t.Helper()
 		ok, err := l.app.AccessAllowedAs(ctx, a.id, iss, sub, asset, mem, "view")

@@ -123,7 +123,7 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 	strong := s.StepUp.Satisfied(p, time.Now())
 	h := sha256.Sum256([]byte(in.Token))
 	var status, tenant, room, mem *string
-	refused := false
+	refused, newMem := false, false
 	grant := ""
 	// A refusal is zero rows, not an error: the transaction must COMMIT so the
 	// deny event the function wrote into the inviting tenant is kept.
@@ -143,15 +143,25 @@ func (s *Service) redeemInvitation(w http.ResponseWriter, r *http.Request) {
 		if err != nil || *status != "ok" {
 			return err
 		}
-		// DATA-05: the room grant needs a grant.create ledger entry. Same
-		// transaction, scoped to the tenant the function derived from the token;
-		// nothing fallible follows but COMMIT.
+		// DATA-05/06: a guest membership the function created needs a
+		// membership.create entry bound to the authenticated person, and the
+		// room grant a grant.create entry. Same transaction, scoped to the
+		// tenant the function derived from the token; nothing fallible follows but COMMIT.
 		if err := s.Scoper.BindTenant(r.Context(), tx, *tenant); err != nil {
+			return err
+		}
+		if newMem, err = s.Life.LedgerStagedMembershipTx(r.Context(), tx, *tenant, *mem, p.Issuer, p.Subject); err != nil {
 			return err
 		}
 		grant, err = s.Life.CreateGrantTx(r.Context(), tx, *tenant, db.GrantSpec{Room: *room, Membership: *mem, Actions: []string{"metadata", "view"}})
 		return err
 	})
+	if err != nil && newMem {
+		if aerr := s.Life.AbandonMembership(context.WithoutCancel(r.Context()), *tenant, *mem); aerr != nil {
+			s.Log.Error("abandoning membership failed: its create entry stays in the ledger", "correlation_id", corrID(w), "membership", *mem, "err", aerr)
+		}
+		err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
+	}
 	if err != nil && grant != "" {
 		s.abandon(r.Context(), *tenant, []string{grant}, corrID(w))
 		err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
