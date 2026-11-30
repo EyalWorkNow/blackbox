@@ -24,7 +24,7 @@ security-sensitive merge the affected suites are re-run on the merged main (see 
 | 0100–0103 | POOL | on main |
 | **0104–0109** | D `pool/web-ui` (backend additions for the web app/admin console) | reserved |
 | 0200 | Supervisor | on main |
-| **0201–0205** | A2 `sec/vault-capability-binding` | 0201 `0201_supervisor_identity.sql` used (sup.capabilities.identities, sup.mint_identity); 0202–0205 unused |
+| **0201–0205** | A2 `sec/vault-capability-binding` | 0201 `0201_supervisor_identity.sql` used (enforcer_bindings.kind, capability_uses, identities, consume replaced, mint_identity, bind_enforcer_kind); 0202–0205 unused |
 Rule: never edit a migration that is on main; add a new one. A migration that changes privileges must update `db.GrantApp`
 and the catalog tripwire test in the same PR.
 
@@ -32,12 +32,15 @@ and the catalog tripwire test in the same PR.
 - End users: Keycloak OIDC Authorization Code + PKCE (S256), DPoP-bound access tokens (`cnf.jkt`), azp allow-list
   (`BBKD_IDP_CLIENTS`, `BLACKBOX_OIDC_ALLOWED_AZP`). Desktop: system browser + loopback `127.0.0.1/callback`, nonce-framed login line.
 - Services: mTLS between gateway ↔ bbkasdecide; KAS trusts only the bbkasdecide capability issuer (ADR-0011).
-- Workloads (agents): Supervisor capabilities (Ed25519) → secrets-broker workload JWT. **A2 (`sec/vault-capability-binding`):**
-  every agent-op JWT is minted only by `brokerauth.Issuer` after it verified the capability itself and `sup.mint_identity`
-  (migration 0201, role `RoleIdentity`) recorded one identity per use the broker consumed; claims `jti=<cap id>.<rand>`,
-  `bb_cap`, `bb_tenant_id`, `bb_op`, `bb_resource`, `bb_device`, `exp ≤ capability exp`; OpenBao `agent-op` role requires
-  `bb_cap`/`bb_op`. `secretsbroker.IdentitySource.Token(ctx, w, Grant)` and `Authorizer.Verify(ctx, Grant)` changed signature;
-  `JWTIssuer.Token` refuses agent-op. `lease-admin` (Terminate) stays unbound (DoS-only).
+- Workloads (agents): Supervisor capabilities (Ed25519) → secrets-broker workload JWT. **A2 (`sec/vault-capability-binding`,
+  revised after review round 1):** agent-op JWTs are signed only by the issuer process `cmd/bbidissuer` (`brokerauth.Issuer`) after it
+  verified the capability and `sup.mint_identity` paired the JWT with one use the broker role consumed for the exact resource.
+  OpenBao: agent roles `agent-db`/`agent-kv` on mount `auth/jwt-agent` (only the issuer's key); operator roles `lease-admin`/`rotator`
+  on `auth/jwt` (different key; `Provision` refuses equal keys; new field `Provision.AgentKeyPEM`). Broker ↔ issuer: Unix socket,
+  peer-uid checked (`secretsbroker.SocketIdentity`, `brokerauth.ListenUnix`). Claims `jti=<cap id>.<rand>`, `bb_cap`, `bb_tenant_id`,
+  `bb_op`, `bb_resource`, `exp ≤ min(cap exp, 60 s)`; no `bb_device`. Go API changes: `IdentitySource.Token(ctx, w, Grant)`,
+  `Authorizer.Verify(ctx, Grant)`, `Resource(w, r)`, `LoginJWT` picks the mount by role; `JWTIssuer` signs operator roles only.
+  New env prefix use: `BLACKBOX_IDISSUER_*` (existing BLACKBOX_ prefix). `lease-admin` stays unbound (rate-limited, logged).
 - Step-up: `BLACKBOX_REDEEM_STEPUP_*` for invitation redemption.
 
 ## 4. Authorization semantics (authoritative boundaries — do not redefine without coordination)
@@ -49,9 +52,11 @@ and the catalog tripwire test in the same PR.
   human approval bound to the operation digest; one approval → one capability.
 - Secrets broker (A2): capability op `secret.use`, subject = broker agent id, resource = `secretsbroker.Resource(w, r)`
   (`<tenant>/<agent>/db/<alias>/<query>#<argshash>` or `<tenant>/<agent>/kv/<secret>/<target>#<argshash>`; scope may be a
-  `/`-terminated prefix). Two enforcement points per op: broker (`RoleEnforcer`, `sup.consume`) then issuer (`RoleIdentity`,
-  `sup.mint_identity`: identities ≤ uses ≤ max_uses; revocation/kill re-checked at mint). Supervisor Go APIs (`Supervisor`,
-  `Verifier`, `PGSupervisor`, `PGEnforcer`, `PGAdmin`, `Grant`) unchanged; added `RoleIdentity`, `PGIdentity`.
+  `/`-terminated prefix). Enforcer binding kinds (0201): `enforcer` (default, all existing), `secrets-broker`, `identity`
+  (`PGAdmin.BindEnforcerKind`, admin only). `sup.consume` (replaced in 0201, same checks) records each use's resource and consumer;
+  `sup.mint_identity` (RoleIdentity, caller bound `identity`) needs an unminted use consumed by a `secrets-broker` role for the
+  exact resource. Supervisor Go APIs (`Supervisor`, `Verifier`, `PGSupervisor`, `PGEnforcer`, `PGAdmin`, `Grant`) unchanged;
+  added `RoleIdentity`, `PGIdentity`, `PGAdmin.BindEnforcerKind`, binding-kind constants.
 - Client-side (web/desktop) checks are usability only; the backend is the boundary.
 
 ## 5. Ledger kinds and event schemas
