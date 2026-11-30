@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +40,10 @@ func TestPoolDesktopCatalogAgainstControl(t *testing.T) {
 	ds := e.do(t, "acme-admin", "POST", "/v1/datasets", map[string]any{"workspace_id": ws, "name": "d"}).str("id")
 	e.newAsset(t, "acme-admin", ds, "deck.pdf", map[string]any{"classification": "confidential"})
 	e.newAsset(t, "acme-admin", ds, "memo.pdf", map[string]any{"classification": "internal"})
+	// More than one page (limit 100): the helper must follow next_cursor.
+	for i := 0; i < 101; i++ {
+		e.newAsset(t, "acme-admin", ds, fmt.Sprintf("bulk-%03d.pdf", i), map[string]any{"classification": "internal"})
+	}
 	e.addMember(t, acme, "acme-analyst", "auditor")
 	e.addMember(t, acme, "investor-one", "guest")
 	beta, bws := e.provision(t, "globex", "globex-admin")
@@ -52,13 +58,20 @@ func TestPoolDesktopCatalogAgainstControl(t *testing.T) {
 		want[u] = map[string][]string{}
 		for _, m := range e.do(t, u, "GET", "/v1/me", nil).body["memberships"].([]any) {
 			tn := m.(map[string]any)["tenant_id"].(string)
-			r := e.do(t, u, "GET", "/v1/assets?limit=100", nil, "X-BB-Tenant", tn)
 			var got []string
-			if r.status == 200 {
+			for path := "/v1/assets?limit=100"; path != ""; {
+				r := e.do(t, u, "GET", path, nil, "X-BB-Tenant", tn)
+				path = ""
+				if r.status != 200 {
+					break
+				}
 				for _, it := range r.items() {
 					if it["lifecycle"] == "active" {
 						got = append(got, it["id"].(string))
 					}
+				}
+				if c := r.str("next_cursor"); c != "" {
+					path = "/v1/assets?limit=100&cursor=" + url.QueryEscape(c)
 				}
 			}
 			slices.Sort(got)
@@ -116,7 +129,9 @@ func TestPoolDesktopCatalogAgainstControl(t *testing.T) {
 			t.Fatalf("%s: %v %s", user, err, js)
 		}
 		seen++
-		t.Logf("%s: %s", user, js)
+		if len(js) < 4096 {
+			t.Logf("%s: %s", user, js)
+		}
 		if res.Code != "" {
 			t.Errorf("%s: catalog failed globally with %s", user, res.Code)
 			continue
@@ -130,6 +145,9 @@ func TestPoolDesktopCatalogAgainstControl(t *testing.T) {
 				got = append(got, a.ID)
 			}
 			slices.Sort(got)
+			if user == "acme-admin" && tn.TenantID == acme && len(got) != 103 {
+				t.Errorf("owner must see all 103 documents (two pages), got %d (notice %q)", len(got), tn.Notice)
+			}
 			if exp, ok := want[user][tn.TenantID]; !ok || (tn.Notice == "" && !slices.Equal(got, exp)) {
 				t.Errorf("%s in %s (%s): helper %v, server %v, notice %q", user, tn.TenantID, tn.Role, got, exp, tn.Notice)
 			}

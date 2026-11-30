@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -61,6 +62,8 @@ type mockAPI struct {
 	stall     bool          // download: send part of the body, then stop sending
 	trickle   bool          // download: send the body slowly but steadily
 	stallHead bool          // with stall: send only the headers, then stop
+	pages     int           // GET /v1/assets for tA: this many pages of 100, linked by next_cursor
+	guestMore bool          // GET /v1/assets for tB (guest): signals more with a next_cursor
 	slowHead  time.Duration // PUT and download: the server works this long before answering
 	calls     []string
 }
@@ -119,6 +122,38 @@ func (m *mockAPI) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"total": 0, "items": []any{}})
+			return
+		}
+		if r.Header.Get("X-BB-Tenant") == tA && m.pages > 0 {
+			if r.URL.Query().Get("limit") != "100" {
+				w.WriteHeader(400)
+				return
+			}
+			p := 0
+			if c := r.URL.Query().Get("cursor"); c != "" {
+				if _, err := fmt.Sscanf(c, "pg:%d", &p); err != nil || p < 1 || p >= m.pages {
+					w.WriteHeader(400)
+					return
+				}
+			}
+			items := []map[string]string{}
+			for i := 0; i < 100; i++ {
+				items = append(items, map[string]string{"id": fmt.Sprintf("a0a0a0a0-0000-4000-8000-%012d", p*100+i), "name": "doc", "classification": "internal", "lifecycle": "active"})
+			}
+			out := map[string]any{"total": m.pages * 100, "items": items}
+			if p+1 < m.pages {
+				out["next_cursor"] = fmt.Sprintf("pg:%d", p+1)
+			}
+			_ = json.NewEncoder(w).Encode(out)
+			return
+		}
+		if r.Header.Get("X-BB-Tenant") == tB && r.URL.Query().Get("cursor") != "" {
+			w.WriteHeader(400) // guests/auditors: cursors are refused
+			return
+		}
+		if r.Header.Get("X-BB-Tenant") == tB && m.guestMore {
+			_ = json.NewEncoder(w).Encode(map[string]any{"total": 1, "next_cursor": "more", "items": []map[string]any{
+				{"id": "f6f6f6f6-0000-4000-8000-00000000000f", "name": "Shared memo", "classification": "internal", "lifecycle": "active"}}})
 			return
 		}
 		if r.Header.Get("X-BB-Tenant") == tB { // a guest: one shared document
@@ -611,5 +646,30 @@ func TestUploadWaitsForTheServerAfterTheLastByte(t *testing.T) {
 	m.slowHead = 900 * time.Millisecond
 	if res, code := uploadWith(t, m, testSession(t, m), pdfFile(t)); code != "" || res.Result != "uploaded" {
 		t.Fatalf("upload aborted while the server worked: %+v %s", res, code)
+	}
+}
+
+// The catalog follows next_cursor for owners/admins/members (bounded) so documents beyond
+// the first page can be opened and uploaded; a guest list is never paged (the server
+// refuses cursors) and a "more" signal there becomes a truncation notice.
+func TestCatalogFollowsCursorsBounded(t *testing.T) {
+	key, _ := dpop.NewKey()
+	m := newMockAPI(t, key)
+	a := testSession(t, m).client(m.srv.URL)
+	a.hc = m.srv.Client()
+	m.pages = 3
+	ts, code := catalog(context.Background(), a)
+	if code != "" || len(ts[0].Assets) != 300 || ts[0].Notice != "" || ts[0].Assets[299].ID != "a0a0a0a0-0000-4000-8000-000000000299" {
+		t.Fatalf("paged catalog: code=%s n=%d notice=%q", code, len(ts[0].Assets), ts[0].Notice)
+	}
+	m.pages = catalogMaxPages + 1
+	ts, _ = catalog(context.Background(), a)
+	if len(ts[0].Assets) != catalogMaxPages*100 || ts[0].Notice != "CATALOG_TRUNCATED" {
+		t.Fatalf("bounded paging: n=%d notice=%q", len(ts[0].Assets), ts[0].Notice)
+	}
+	m.pages, m.guestMore = 1, true
+	ts, _ = catalog(context.Background(), a)
+	if ts[1].Role != "guest" || len(ts[1].Assets) != 1 || ts[1].Notice != "CATALOG_TRUNCATED" {
+		t.Fatalf("guest list must not be paged; more -> notice: %+v", ts[1])
 	}
 }

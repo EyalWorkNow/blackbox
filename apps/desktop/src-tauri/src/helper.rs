@@ -653,8 +653,14 @@ pub fn ca_check(helper: &Path, ca: &Path) -> Result<CaInfo, String> {
 }
 
 /// Tenants of the user and the active assets each lets it see, strictly re-validated.
+/// Documents per company in the catalog (the helper pages up to 50 x 100).
+pub const MAX_CATALOG_ASSETS: usize = 5000;
+
 pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, String> {
-    let obj = data_pool(cfg, &["catalog".into()])?;
+    Ok(parse_catalog(&data_pool(cfg, &["catalog".into()])?))
+}
+
+fn parse_catalog(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<CatalogTenant> {
     let mut out = Vec::new();
     for t in obj
         .get("tenants")
@@ -673,13 +679,10 @@ pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, Str
             continue;
         }
         let mut assets = Vec::new();
-        for a in t
-            .get("assets")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .take(200)
-        {
+        let listed = t.get("assets").and_then(|v| v.as_array());
+        // The helper lists at most MAX_CATALOG_ASSETS per company (then CATALOG_TRUNCATED).
+        let cut = listed.is_some_and(|l| l.len() > MAX_CATALOG_ASSETS);
+        for a in listed.into_iter().flatten().take(MAX_CATALOG_ASSETS) {
             let g = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("");
             if valid_uuid(g("id")) && CLASSES.contains(&g("classification")) {
                 assets.push(CatalogAsset {
@@ -705,11 +708,12 @@ pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, Str
             assets,
             notice: Some(s("notice"))
                 .filter(|n| sane_reason_code(n))
+                .or(cut.then_some("CATALOG_TRUNCATED"))
                 .unwrap_or("")
                 .to_string(),
         });
     }
-    Ok(out)
+    out
 }
 
 /// Encrypts `file` (PDF) in the helper and uploads the ciphertext as a new version.
@@ -874,6 +878,26 @@ pub fn sidecar_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_keeps_up_to_the_helper_cap_and_flags_more() {
+        let asset = |i: usize| serde_json::json!({"id": format!("a0a0a0a0-0000-4000-8000-{i:012}"), "name": "d", "classification": "internal"});
+        let obj = |n: usize| {
+            let v = serde_json::json!({"tenants": [{"tenant_id": "a1a1a1a1-0000-4000-8000-00000000000a", "role": "member",
+                "assets": (0..n).map(asset).collect::<Vec<_>>()}]});
+            v.as_object().unwrap().clone()
+        };
+        let t = parse_catalog(&obj(MAX_CATALOG_ASSETS));
+        assert_eq!(
+            t[0].assets.len(),
+            MAX_CATALOG_ASSETS,
+            "documents past the first page must stay openable"
+        );
+        assert!(t[0].notice.is_empty());
+        let t = parse_catalog(&obj(MAX_CATALOG_ASSETS + 1));
+        assert_eq!(t[0].assets.len(), MAX_CATALOG_ASSETS);
+        assert_eq!(t[0].notice, "CATALOG_TRUNCATED");
+    }
 
     fn b64(b: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(b)

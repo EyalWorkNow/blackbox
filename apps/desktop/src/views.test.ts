@@ -391,6 +391,17 @@ describe("catalog can_open", () => {
   });
 });
 
+describe("catalog truncation", () => {
+  it("a truncated company says so and still lists its documents", () => {
+    renderCatalog(root, { tenants: [
+      { tenant_id: "a1a1a1a1-0000-4000-8000-00000000000a", tenant_slug: "acme", role: "admin", notice: "CATALOG_TRUNCATED",
+        assets: [{ id: "c3c3c3c3-0000-4000-8000-00000000000c", name: "Deck", classification: "internal" }] },
+    ] }, actions);
+    expect(root.querySelector('[data-testid="tenant-notice"]')!.textContent).toBe("Only the first 1 documents of this company are shown.");
+    expect(root.querySelector('[data-testid="open-c3c3c3c3-0000-4000-8000-00000000000c"]')).not.toBeNull();
+  });
+});
+
 describe("catalog notices", () => {
   it("a company that could not be listed shows a notice; others still render", () => {
     renderCatalog(root, { tenants: [

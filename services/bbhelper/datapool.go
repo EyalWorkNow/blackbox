@@ -315,22 +315,48 @@ func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 		if !uuidRe.MatchString(m.TenantID) || !knownRole(m.Role) || len(out) >= 50 {
 			continue
 		}
-		var list struct {
-			Items []apiAsset `json:"items"`
-		}
 		t := catalogTenant{TenantID: m.TenantID, TenantSlug: m.TenantSlug, Role: m.Role, Assets: []catalogAsset{}}
 		if !labelOK.MatchString(t.TenantSlug) {
 			t.TenantSlug = ""
 		}
 		// One company's failure is isolated: it is listed with a notice and the others are
 		// still shown. An expired session is global (the caller signs in again).
-		if code := a.getJSON(ctx, "/v1/assets?limit=100", m.TenantID, &list); code != "" {
+		if code := listTenantAssets(ctx, a, &t); code != "" {
 			if code == errs.AuthRequired || code == codeStepUp {
 				return nil, errs.AuthRequired
 			}
 			t.Notice = code
-			out = append(out, t)
-			continue
+		}
+		out = append(out, t)
+	}
+	return out, ""
+}
+
+const (
+	catalogPageSize = 100
+	catalogMaxPages = 50 // at most 5000 documents per company, then a notice
+	// codeTruncated: the company has more documents than the catalog lists.
+	codeTruncated = "CATALOG_TRUNCATED"
+)
+
+// listTenantAssets pages through GET /v1/assets for one company. Owners, admins and members
+// follow next_cursor (bounded); guests and auditors get one server-capped list without
+// cursors (the server refuses them), so a next_cursor there only marks truncation.
+func listTenantAssets(ctx context.Context, a *apiClient, t *catalogTenant) string {
+	pageable := t.Role == "owner" || t.Role == "admin" || t.Role == "member"
+	cursor := ""
+	for page := 0; ; page++ {
+		path := fmt.Sprintf("/v1/assets?limit=%d", catalogPageSize)
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var list struct {
+			Items      []apiAsset `json:"items"`
+			Total      int        `json:"total"`
+			NextCursor string     `json:"next_cursor"`
+		}
+		if code := a.getJSON(ctx, path, t.TenantID, &list); code != "" {
+			return code
 		}
 		for _, as := range list.Items {
 			if !uuidRe.MatchString(as.ID) || as.Lifecycle != "active" || !profile.ValidClassification(as.Classification) {
@@ -342,9 +368,14 @@ func catalog(ctx context.Context, a *apiClient) ([]catalogTenant, string) {
 			}
 			t.Assets = append(t.Assets, catalogAsset{ID: as.ID, Name: name, Classification: as.Classification, CanOpen: as.CanOpen})
 		}
-		out = append(out, t)
+		if list.NextCursor == "" {
+			return ""
+		}
+		if !pageable || page+1 >= catalogMaxPages || len(list.NextCursor) > 1024 || list.NextCursor == cursor {
+			return codeTruncated
+		}
+		cursor = list.NextCursor
 	}
-	return out, ""
 }
 
 func cmdCatalog(ctx context.Context, args []string, stdout io.Writer) error {

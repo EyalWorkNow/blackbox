@@ -238,7 +238,11 @@ export function renderCatalog(root: HTMLElement, state: { tenants: CatalogTenant
   for (const t of state.tenants) {
     const sec = el("section", "bb-tenant");
     sec.append(el("h2", undefined, t.tenant_slug || t.tenant_id));
-    if (t.notice) {
+    if (t.notice === "CATALOG_TRUNCATED") {
+      const n = el("p", "bb-reason", `Only the first ${t.assets.length} documents of this company are shown.`);
+      n.dataset.testid = "tenant-notice";
+      sec.append(n);
+    } else if (t.notice) {
       const n = el("p", "bb-reason", `Documents of this company could not be listed: ${reasonCopy(t.notice).title}.`);
       n.dataset.testid = "tenant-notice";
       sec.append(n);
