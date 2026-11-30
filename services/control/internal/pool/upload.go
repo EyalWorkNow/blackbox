@@ -94,6 +94,9 @@ func (s *Service) startUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 	if lifecycle != "active" || mode != "opaque" {
 		return errConflict // only active assets of opaque-ingestion workspaces accept ciphertext versions
 	}
+	if err := s.reapUploads(ctx, tx, a, cfg); err != nil {
+		return err
+	}
 	sum, _ := hex.DecodeString(in.SHA256)
 	k := make([]byte, 32)
 	_, _ = rand.Read(k)
@@ -189,7 +192,15 @@ func (s *Service) putUpload(ctx context.Context, tx pgx.Tx, a actor, w http.Resp
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if err := cfg.Objects.Put(ctx, objectPath(a.TenantID, objectKey), f, size, tdfContentType); err != nil {
+	key := objectPath(a.TenantID, objectKey)
+	// From here on a failure (publication refused, COMMIT) must not leave the
+	// stored ciphertext behind: deleted best effort; the reaper retries.
+	a.fx.onFail = append(a.fx.onFail, func() {
+		if err := cfg.Objects.Delete(context.WithoutCancel(ctx), key); err != nil {
+			s.Log.Warn("upload: stored object not removed after failure (the reaper retries)", "correlation_id", a.Corr, "err", err)
+		}
+	})
+	if err := cfg.Objects.Put(ctx, key, f, size, tdfContentType); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `SELECT bb.publish_version($1)`, ver); err != nil {
@@ -315,6 +326,37 @@ func (s *Service) downloadContent(ctx context.Context, tx pgx.Tx, a actor, w htt
 		defer body.Close()
 		if _, err := io.Copy(w, io.LimitReader(body, size)); err != nil && !errors.Is(err, context.Canceled) {
 			s.Log.Warn("protected download interrupted", "correlation_id", a.Corr, "err", err)
+		}
+	}
+	return nil
+}
+
+// reapUploads ends this tenant's expired, never-completed reservations: their
+// version is marked failed (scan_state quarantined: never publishable) and any
+// object a failed PUT left behind is deleted (best effort; a failure is
+// retried on the next reservation). Bounded per call. It runs at every new
+// reservation of the tenant (no cross-tenant sweep: the runtime role only sees
+// one tenant at a time).
+func (s *Service) reapUploads(ctx context.Context, tx pgx.Tx, a actor, cfg *UploadConfig) error {
+	rows, err := tx.Query(ctx, `SELECT v.id::text, v.object_key FROM pool.uploads u
+		JOIN bb.asset_versions v ON v.tenant_id = u.tenant_id AND v.id = u.version_id
+		WHERE u.expires_at <= now() AND v.published_at IS NULL AND v.scan_state <> 'quarantined'
+		ORDER BY u.expires_at LIMIT 50 FOR UPDATE OF v SKIP LOCKED`)
+	if err != nil {
+		return err
+	}
+	type stale struct{ ID, Key string }
+	olds, err := pgx.CollectRows(rows, pgx.RowToStructByPos[stale])
+	if err != nil {
+		return err
+	}
+	for _, o := range olds {
+		if err := cfg.Objects.Delete(ctx, objectPath(a.TenantID, o.Key)); err != nil {
+			s.Log.Warn("upload reaper: object not removed (retried later)", "correlation_id", a.Corr, "err", err)
+			continue
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bb.asset_versions SET scan_state = 'quarantined' WHERE id = $1 AND published_at IS NULL`, o.ID); err != nil {
+			return err
 		}
 	}
 	return nil

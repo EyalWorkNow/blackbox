@@ -270,7 +270,7 @@ func errCode(err error) apierr.Code {
 		switch pe.Code {
 		case "23503": // reference to a row that is not in this tenant (RLS) or does not exist
 			return apierr.NotFound
-		case "23505", "BB409", "40001", "40P01":
+		case "23505", "BB409", "BB422", "40001", "40P01":
 			return apierr.Conflict
 		case "23514", "22P02", "22001", "22007", "22008":
 			return apierr.InvalidRequest
@@ -341,6 +341,9 @@ type effects struct {
 	// flushed, i.e. after COMMIT and with the database connection released
 	// (downloads). It must not touch the database.
 	after func(w http.ResponseWriter)
+	// onFail runs (best effort) when the request transaction did not commit:
+	// it undoes side effects outside the database (a stored upload object).
+	onFail []func()
 }
 
 type trackedOp struct{ kind, target, detail string }
@@ -522,6 +525,9 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			return nil
 		})
 		if err != nil {
+			for _, f := range fx.onFail {
+				f()
+			}
 			s.abandon(ctx, tid, fx.created, corrID(w))
 			for _, m := range fx.members {
 				if aerr := s.Life.AbandonMembership(context.WithoutCancel(ctx), tid, m); aerr != nil {

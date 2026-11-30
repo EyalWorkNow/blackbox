@@ -98,3 +98,8 @@ func (o Objects) Get(ctx context.Context, key string) (io.ReadCloser, int64, err
 	}
 	return out.Body, aws.ToInt64(out.ContentLength), nil
 }
+
+// Delete removes every version of key (absent key = success).
+func (o Objects) Delete(ctx context.Context, key string) error {
+	return S3{Client: o.Client, Bucket: o.Bucket}.DeleteAllVersions(ctx, key)
+}

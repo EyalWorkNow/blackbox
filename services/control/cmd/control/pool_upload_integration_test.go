@@ -232,6 +232,63 @@ func TestPoolProtectedUpload(t *testing.T) {
 		}
 	})
 
+	objectExists := func(tenant, ver string) bool {
+		var key string
+		if err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT object_key FROM bb.asset_versions WHERE id = $1`, ver).Scan(&key)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cl.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String("t/" + tenant + "/" + key + ".blackbox")})
+		return err == nil
+	}
+	t.Run("a failure after storing deletes the object; the reaper ends expired reservations", func(t *testing.T) {
+		// publication refused after the object was stored (asset tombstoned meanwhile)
+		a2 := e.newAsset(t, "acme-admin", ds, "late.pdf", nil)["id"].(string)
+		c2 := container(t, acme, a2, randUUID(), testKAS, nil)
+		s2 := sha256.Sum256(c2)
+		r := e.do(t, "acme-admin", "POST", "/v1/assets/"+a2+"/uploads", map[string]any{"size_bytes": len(c2), "sha256": hex.EncodeToString(s2[:]), "format": "tdf3-zip"})
+		e.want(t, r, 201, "")
+		e.want(t, e.do(t, "acme-admin", "POST", "/v1/assets/"+a2+"/tombstone", nil), 200, "")
+		if res, b := put("acme-admin", r.str("upload_url"), c2); res.StatusCode != 409 {
+			t.Fatalf("PUT to a tombstoned asset: %d %s", res.StatusCode, b)
+		}
+		if objectExists(acme, r.str("upload_id")) {
+			t.Fatal("stored object left behind after the request failed")
+		}
+		// an orphan of an expired reservation is deleted and the version marked failed at the next reservation
+		r3 := start("acme-admin", good)
+		e.want(t, r3, 201, "")
+		var key string
+		_ = e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT object_key FROM bb.asset_versions WHERE id = $1`, r3.str("upload_id")).Scan(&key)
+		})
+		if _, err := cl.PutObject(ctx, &s3.PutObjectInput{Bucket: &e.svc.Uploads.Objects.Bucket, Key: aws.String("t/" + acme + "/" + key + ".blackbox"),
+			Body: bytes.NewReader(good)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.sc.InTenant(ctx, e.owner, acme, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE pool.uploads SET expires_at = now() - interval '1 second' WHERE version_id = $1`, r3.str("upload_id"))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.want(t, start("acme-admin", good), 201, "") // triggers the reaper for this tenant
+		if objectExists(acme, r3.str("upload_id")) {
+			t.Fatal("reaper left the orphan object")
+		}
+		vs := e.do(t, "acme-admin", "GET", "/v1/assets/"+asset+"/versions", nil)
+		found := false
+		for _, v := range vs.items() {
+			if v["seq"].(float64) == r3.body["version_seq"].(float64) {
+				found = v["state"] == "rejected"
+			}
+		}
+		if !found {
+			t.Fatalf("reaped version not marked failed: %s", vs.raw)
+		}
+	})
+
 	t.Run("download: admins, and members/guests with a view grant on THIS asset only", func(t *testing.T) {
 		get := func(user string, hdr ...string) (*http.Response, []byte) {
 			req, _ := http.NewRequest("GET", e.srv.URL+"/v1/assets/"+asset+"/versions/latest/content", nil)

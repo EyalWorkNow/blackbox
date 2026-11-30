@@ -44,6 +44,8 @@ MUT = [
     ("P6 download: no access decision for non-admins", UP, "\tif !a.IsAdmin() {\n\t\tok, err := s.Life.AccessAllowedAsTx", "\tif false {\n\t\tok, err := s.Life.AccessAllowedAsTx", [C] + UT),
     ("P7 upload: workspace ingestion mode not checked", UP, "if lifecycle != \"active\" || mode != \"opaque\" {", "if lifecycle != \"active\" {", [C] + UT),
     ("P8 upload: single use not enforced", UP, "if published || scan == \"quarantined\" {", "if false {", [C] + UT),
+    ("P9 failed upload leaves its stored object", UP, "\ta.fx.onFail = append(a.fx.onFail, func() {", "\t_ = append(a.fx.onFail, func() {", [C] + UT),
+    ("P10 reaper disabled", UP, "\tif err := s.reapUploads(ctx, tx, a, cfg); err != nil {", "\tif err := error(nil); err != nil {", [C] + UT),
     ("U10 kill switch open to every role", S, "\tif err := requireAdmin(a); err != nil {\n\t\treturn err\n\t}\n\tvar in struct {\n\t\tSubject", "\tvar in struct {\n\t\tSubject", [C] + E2E),
     ("U11 account code expiry not checked", P, "if now.Unix() >= exp || time.Unix(exp, 0).Sub(now) > accountCodeTTL {", "if false {", [U, "-run", "TestAccountCode"]),
     ("S1 tenant_kill without tenant binding (SQL)", M, "  PERFORM sup.require_tenant_role(p_tenant, 'kill');\n", "", [C] + E2E),
