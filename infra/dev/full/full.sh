@@ -8,9 +8,12 @@
 # Everything binds to 127.0.0.1. Every secret is generated per install into $STATE (git-ignored, 0700).
 #
 #   DEMO_PURGE=1 make demo-down       also delete the generated state (CA, keys, passwords)
-#   DEMO_TRUST_CA=1 make demo-up      add the stack's dev CA to your login keychain (asks for your password)
+#   DEMO_TRUST_CA=1 make demo-up      trust the demo CA in your login keychain for TLS only (asks for your password);
+#                                     make demo-down removes that trust again
 #   DEMO_DESKTOP_SETTINGS=1 make demo-up   write the desktop app's settings.json for this stack
 #   DEMO_SEED_HOOK=<script>           synthetic-data seed script (default: infra/dev/full/seed-demo.sh if present)
+#   make demo-invitee EMAIL=<address> a sign-in for that address in the demo realm (e-mail verified, authenticator
+#                                     enrolled at first sign-in, temporary password printed) to accept an invitation
 #
 # Ports (fixed): gateway/KAS 19000, KAS bypass probe 19001, key-release authority 19002, PostgreSQL 19003,
 # capability issuer 19004, WORM 19005, Keycloak 19080 (mgmt 19081), web app + control API (TLS) 19030,
@@ -55,8 +58,22 @@ status() {
   echo "credentials: $STATE/CREDENTIALS.md (local only)"
 }
 
+KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+trust_ca() { # TLS policy only (-p ssl); the fingerprint is recorded so demo-down removes exactly this certificate
+  local fp; fp=$(openssl x509 -noout -fingerprint -sha1 -in "$PUB/ca.pem" | cut -d= -f2 | tr -d :)
+  security add-trusted-cert -r trustRoot -p ssl -k "$KEYCHAIN" "$PUB/ca.pem" && echo "$fp" >"$STATE/trusted-ca" &&
+    say "demo CA (localhost only, TLS only) trusted in your login keychain; make demo-down removes it"
+}
+untrust_ca() {
+  [ -f "$STATE/trusted-ca" ] || return 0
+  security delete-certificate -t -Z "$(cat "$STATE/trusted-ca")" "$KEYCHAIN" >/dev/null 2>&1 && say "demo CA removed from your login keychain" ||
+    say "demo CA was not in your login keychain any more"
+  rm -f "$STATE/trusted-ca"
+}
+
 down() {
   stop_procs
+  untrust_ca
   docker rm -f "$BB_ENT_NAME-bao" >/dev/null 2>&1
   BB_ENT_PURGE=0 bash "$ROOT/infra/dev/opentdf/down.sh" >/dev/null 2>&1
   if [ "${DEMO_PURGE:-0}" = 1 ]; then rm -rf "$STATE"; say "state deleted"; fi
@@ -84,9 +101,14 @@ up() {
   # shellcheck disable=SC1091
   source "$STATE/ent/env"
   local T="$STATE/ent/tls" IDP=https://localhost:19080/auth/realms/blackbox
-  bash "$HERE/public-ca.sh" "$PUB" || return 1
-  [ -f "$PUB/front.pem" ] || bash "$HERE/public-ca.sh" "$PUB" leaf front || return 1
-  local front=(-cert "$PUB/front.pem" -key "$PUB/front-key.pem")
+  local had=0 renewed; [ -f "$PUB/ca.pem" ] && had=1
+  renewed=$(bash "$HERE/public-ca.sh" "$PUB") || return 1
+  if [ -n "$renewed" ] && [ "$had" = 1 ]; then
+    untrust_ca
+    say "NOTICE: the demo CA was RE-CREATED (expired or within 7 days of expiry; its key is never kept). Browsers, the keychain"
+    say "        and the desktop app must trust the NEW $PUB/ca.pem (DEMO_TRUST_CA=1 make demo-up, or accept the warning again)."
+  fi
+  local front=(-cert "$PUB/leaf.pem" -key "$PUB/leaf-key.pem")
   "$STATE/bin/tlsproxy" -listen 127.0.0.1:19080 "${front[@]}" -upstream https://127.0.0.1:19082 -upstream-ca "$BB_CA_FILE" >"$STATE/logs/front-idp.log" 2>&1 &
   echo $! >"$STATE/front-idp.pid"
   "$STATE/bin/tlsproxy" -listen 127.0.0.1:19000 "${front[@]}" -upstream https://127.0.0.1:19006 -upstream-ca "$BB_CA_FILE" >"$STATE/logs/front-gw.log" 2>&1 &
@@ -127,7 +149,7 @@ up() {
   fi
 
   say "5/8 accounts: erin (tenant administrator, ledgered memberships), Supervisor console roles"
-  BB_IDP_ISSUER=$IDP "$STATE/bin/demoprovision" >"$STATE/console.env" || return 1
+  BLACKBOX_ENV=dev BB_IDP_ISSUER=$IDP "$STATE/bin/demoprovision" >"$STATE/console.env" || return 1
   set -a; source "$STATE/console.env"; set +a
 
   say "6/8 control API + web app (DPoP, rollback anchor) behind TLS on $WEB"
@@ -181,9 +203,7 @@ PY
     DEMO_ENV_FILE="$STATE/demo.env" bash "$hook" >"$STATE/logs/seed.log" 2>&1 && touch "$STATE/seeded" && say "seeded ($hook)" ||
       say "seed hook FAILED (log: $STATE/logs/seed.log)"
   elif [ ! -x "$hook" ]; then say "no seed hook ($hook): tenants A/B and their bootstrap assets only"; fi
-  if [ "${DEMO_TRUST_CA:-0}" = 1 ]; then
-    security add-trusted-cert -r trustRoot -k "$HOME/Library/Keychains/login.keychain-db" "$PUB/ca.pem" && say "demo CA (localhost only) trusted in your login keychain"
-  fi
+  [ "${DEMO_TRUST_CA:-0}" = 1 ] && [ ! -f "$STATE/trusted-ca" ] && trust_ca
 
   cat <<EOF
 
@@ -194,10 +214,9 @@ PY
  Sign-in (Keycloak) . $IDP
  Key gateway ........ https://localhost:19000
  Users + passwords .. $STATE/CREDENTIALS.md  (erin = tenant administrator with an authenticator code)
- Browser trust ...... the stack's demo CA is NAME-CONSTRAINED (valid only for localhost, 127.0.0.1, ::1). Accept the browser
-                      warning once per site, or trust it:
-                      security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "$PUB/ca.pem"
-                      (undo: security delete-certificate -c "BLACKBOX local demo CA (localhost only)")
+ Browser trust ...... the demo CA is valid only for TLS servers named localhost, 127.0.0.1, ::1, and its key is deleted.
+                      Accept the browser warning once per site, or trust it for TLS only (demo-down removes it again):
+                      DEMO_TRUST_CA=1 make demo-up
  Status / stop ...... make demo-status   |   make demo-down   (DEMO_PURGE=1 also deletes keys and passwords)
 EOF
 }
@@ -241,9 +260,49 @@ Tenants: A = $BB_TENANT_A, B = $BB_TENANT_B. Identity provider admin console: ht
 EOF
 }
 
+invitee() { # DEV ONLY: a Keycloak user for an e-mail address, so its owner can accept a demo invitation
+  local email=${1:-}
+  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { echo "usage: make demo-invitee EMAIL=<address>" >&2; return 2; }
+  [ -f "$STATE/ent/secrets.env" ] && [ -f "$PUB/ca.pem" ] || { echo "demo not installed (make demo-up)" >&2; return 1; }
+  # shellcheck disable=SC1091
+  KC_PW=$(source "$STATE/ent/secrets.env" && echo "$BB_ENT_KC_ADMIN_PASSWORD") EMAIL=$email CA=$PUB/ca.pem python3 -I - <<'PY'
+import json, os, secrets, ssl, sys, urllib.error, urllib.parse, urllib.request
+kc, email = "https://localhost:19080/auth", os.environ["EMAIL"]
+ctx = ssl.create_default_context(cafile=os.environ["CA"])
+def call(method, path, body=None, form=None, tok=None):
+    data = urllib.parse.urlencode(form).encode() if form else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(kc + path, data=data, method=method)
+    req.add_header("Content-Type", "application/x-www-form-urlencoded" if form else "application/json")
+    if tok: req.add_header("Authorization", "Bearer " + tok)
+    with urllib.request.urlopen(req, context=ctx, timeout=20) as r:
+        b = r.read()
+        return json.loads(b) if b else None
+try:
+    tok = call("POST", "/realms/master/protocol/openid-connect/token",
+               form={"grant_type": "password", "client_id": "admin-cli", "username": "bb-dev-admin", "password": os.environ["KC_PW"]})["access_token"]
+except urllib.error.URLError as e:
+    sys.exit(f"identity provider not reachable at {kc} ({e}); is the demo up (make demo-status)?")
+pw = secrets.token_urlsafe(12)
+users = call("GET", "/admin/realms/blackbox/users?exact=true&email=" + urllib.parse.quote(email), tok=tok)
+if users:
+    uid, what = users[0]["id"], "existing user: password reset"
+else:
+    call("POST", "/admin/realms/blackbox/users", tok=tok, body={"username": email, "email": email, "emailVerified": True, "enabled": True})
+    uid, what = call("GET", "/admin/realms/blackbox/users?exact=true&email=" + urllib.parse.quote(email), tok=tok)[0]["id"], "created"
+call("PUT", f"/admin/realms/blackbox/users/{uid}", tok=tok, body={"emailVerified": True, "enabled": True, "requiredActions": ["CONFIGURE_TOTP"]})
+call("PUT", f"/admin/realms/blackbox/users/{uid}/reset-password", tok=tok, body={"type": "password", "value": pw, "temporary": True})
+print(f"""[demo] invitee {what} (DEV ONLY, local demo realm)
+ sign in at ......... https://localhost:19030  (Keycloak: https://localhost:19080/auth/realms/blackbox)
+ user ............... {email}
+ temporary password . {pw}   (you choose a new one, then enrol an authenticator app, at first sign-in)
+ identity ........... sub {uid}  (the invitation must be addressed to {email})""")
+PY
+}
+
 case ${1:-} in
+invitee) invitee "${2:-}" ;;
 up) up ;;
 down) down ;;
 status) status ;;
-*) echo "usage: full.sh up|down|status" >&2; exit 2 ;;
+*) echo "usage: full.sh up|down|status|invitee <email>" >&2; exit 2 ;;
 esac

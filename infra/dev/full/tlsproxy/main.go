@@ -3,7 +3,8 @@
 // loopback. It terminates TLS with a certificate from the demo's name-constrained CA
 // (public-ca.sh) and forwards to one fixed loopback upstream: plain HTTP, or HTTPS verified
 // against -upstream-ca for the name localhost (Keycloak, the key gateway). The Host header is
-// kept, so the upstream sees the public origin. Not a production component.
+// kept, so the upstream sees the public origin. X-Forwarded-For is REPLACED by the real peer
+// address (a client cannot inject one). Not a production component.
 //
 //	tlsproxy -listen 127.0.0.1:19030 -cert c.pem -key k.pem -upstream http://127.0.0.1:19032
 //	tlsproxy -listen 127.0.0.1:19080 -cert c.pem -key k.pem -upstream https://127.0.0.1:19082 -upstream-ca internal-ca.pem
@@ -55,7 +56,7 @@ func run(listen, cert, key, upstream, upCA string) error {
 	if err != nil {
 		return err
 	}
-	rp := httputil.NewSingleHostReverseProxy(u)
+	rp := proxy(u)
 	if upCA != "" {
 		b, err := os.ReadFile(upCA)
 		if err != nil {
@@ -74,4 +75,16 @@ func run(listen, cert, key, upstream, upCA string) error {
 	srv := &http.Server{Addr: listen, Handler: rp, ReadHeaderTimeout: 10 * time.Second,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{kp}, MinVersion: tls.VersionTLS12}}
 	return srv.ListenAndServeTLS("", "")
+}
+
+// proxy forwards to u keeping the Host header. Rewrite (unlike Director) starts from an outbound
+// request with every incoming X-Forwarded-* header removed; only X-Forwarded-For is set, to the peer.
+func proxy(u *url.URL) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+		r.SetURL(u)
+		r.Out.Host = r.In.Host
+		if ip, _, err := net.SplitHostPort(r.In.RemoteAddr); err == nil {
+			r.Out.Header.Set("X-Forwarded-For", ip)
+		}
+	}}
 }

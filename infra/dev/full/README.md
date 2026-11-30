@@ -7,8 +7,12 @@ make demo-up       # one command; several minutes (the identity provider is the 
 make demo-status   # what is running, readiness, URLs
 make demo-down     # stop and remove containers; keeps the generated CA/keys/passwords (DEMO_PURGE=1 deletes them)
 ```
-Options for `make demo-up`: `DEMO_DESKTOP_SETTINGS=1` writes the desktop app's `settings.json`; `DEMO_TRUST_CA=1` adds the
-stack's development CA to your login keychain (macOS asks for your password); `DEMO_SEED_HOOK=<script>` seeds synthetic data.
+`make demo-invitee EMAIL=<address>` (stack running) creates a sign-in for that address in the demo realm: e-mail
+verified, a temporary password printed, a new password and an authenticator app enrolled at first sign-in
+(Keycloak required action `CONFIGURE_TOTP`). Use it to accept an invitation sent to your own address; no mail server.
+
+Options for `make demo-up`: `DEMO_DESKTOP_SETTINGS=1` writes the desktop app's `settings.json`; `DEMO_TRUST_CA=1` trusts the
+demo CA in your login keychain for TLS only (macOS asks for your password; `make demo-down` removes it); `DEMO_SEED_HOOK=<script>` seeds synthetic data.
 
 ## What runs (one stack, one identity provider, one database)
 | Part | Where | Notes |
@@ -39,13 +43,17 @@ A device must be enrolled by the app and approved by a tenant administrator (dav
 
 ## Browser trust (two CAs)
 Everything a person or the desktop app talks to (19080, 19000, 19030) is served by `infra/dev/full/tlsproxy` with a
-certificate from the **demo CA** (`public-ca.sh`). That CA is **name-constrained** (critical `nameConstraints`: permitted
-`DNS:localhost`, `IP:127.0.0.1/32`, `IP:::1/128`, nothing else), so trusting it in the keychain cannot be abused to
-intercept any other site; Go's x509 verification refuses a certificate it signs for `example.com`
-(`TestPublicCAIsNameConstrained`, which fails when the constraint is removed). Its key is 0600 in `.state/public-ca`.
+certificate from the **demo CA** (`public-ca.sh`). It vouches for TLS servers on this machine and nothing else:
+critical `nameConstraints` (permitted `DNS:localhost`, `IP:127.0.0.1/32`, `IP:::1/128`, e-mail only under `.invalid`),
+`extendedKeyUsage=serverAuth` on the CA itself (no code signing, S/MIME or client certificates), and its private key is
+deleted as soon as the one TLS leaf is issued. `TestPublicCAIsNameConstrained` signs, with a kept test key, certificates
+for `example.com`, `10.0.0.1`, an e-mail address and code signing, and Go's x509 verification must refuse each.
+CA and leaf live 30/29 days; `make demo-up` re-creates both when fewer than 7 days remain: a NEW CA, so trust it again
+(the old keychain trust is removed and a notice is printed).
 The stack's internal CA (container names `keycloak`, `control`, `db`, client identities) never leaves `.state/ent/tls` and is
-never meant to be trusted by a person. Either accept the browser warning once per site, or trust the demo CA (printed
-command, or `DEMO_TRUST_CA=1`; undo: `security delete-certificate -c "BLACKBOX local demo CA (localhost only)"`).
+never meant to be trusted by a person. Either accept the browser warning once per site, or `DEMO_TRUST_CA=1 make demo-up`:
+it trusts the demo CA in the login keychain for the TLS policy only (`security add-trusted-cert -p ssl`) and records it, and
+`make demo-down` removes it again.
 `DEMO_PURGE=1 make demo-down` deletes both CAs.
 
 ## Seed hook contract

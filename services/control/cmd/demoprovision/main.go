@@ -2,12 +2,15 @@
 // Against the integrated stack's main database it:
 //   - creates erin's tenant-administrator membership in every demo tenant THROUGH THE LEDGER
 //     (db.Lifecycle.CreateMembershipTx: membership.create bound to her IdP identity), as a
-//     bootstrap does; idempotent;
+//     bootstrap does; idempotent. An effective membership must be bound to her (VerifyActorTx); a
+//     row that is NOT ledgered (pending, abandoned by a failed create, or a never-adopted legacy row)
+//     is repaired through the ledger: abandoned there (membership.status removed) and re-created;
 //   - creates the Data Pool console's Supervisor roles (tenant_kill, tenant_audit: least privilege
 //     via supervisor.Grant) and binds them to every demo tenant (sup.bind_tenant_role);
 //
 // and prints the console DSN passwords as shell assignments. Every input comes from the stack's
-// generated state (environment); nothing is hard-coded. Not a production tool.
+// generated state (environment); nothing is hard-coded. Not a production tool: it refuses to run
+// unless BLACKBOX_ENV is dev or test and BB_DB_ADDR is a loopback IP.
 package main
 
 import (
@@ -16,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -48,7 +52,22 @@ func dsn(addr, ca, user, pass, dbName string) string {
 	return u.String()
 }
 
+// devLoopback refuses anything but a dev/test run against a database on this machine.
+func devLoopback(env, addr string) error {
+	if env != "dev" && env != "test" {
+		return errors.New("BLACKBOX_ENV must be dev or test (this is a demo-only tool)")
+	}
+	h, _, err := net.SplitHostPort(addr)
+	if ip := net.ParseIP(h); err != nil || ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("BB_DB_ADDR %q must be a loopback IP:port (this is a demo-only tool)", addr)
+	}
+	return nil
+}
+
 func run(ctx context.Context) error {
+	if err := devLoopback(os.Getenv("BLACKBOX_ENV"), os.Getenv("BB_DB_ADDR")); err != nil {
+		return err
+	}
 	e := map[string]string{}
 	for _, k := range []string{"BB_DB_ADDR", "BB_CA_FILE", "BB_ENT_DB_PASSWORD", "BB_OWNER_DB_PASSWORD", "BB_LEDGER_WRITER_PASSWORD",
 		"BB_SCOPE_KEY", "BB_TENANT_A", "BB_TENANT_B", "BB_IDP_ISSUER", "BB_ERIN_SUB"} {
@@ -78,17 +97,9 @@ func run(ctx context.Context) error {
 	sc := db.Scoper{Key: key, TTL: 30 * time.Second}
 	life := db.Lifecycle{Sc: sc, Pool: owner, Ledger: ledger.Store{Pool: lw}}
 	tenants := []string{e["BB_TENANT_A"], e["BB_TENANT_B"]}
+	iss, sub := e["BB_IDP_ISSUER"], e["BB_ERIN_SUB"]
 	for _, t := range tenants {
-		err := sc.InTenant(ctx, owner, t, func(tx pgx.Tx) error {
-			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bb.memberships WHERE tenant_id = $1 AND subject_id = bb.lookup_subject($2, $3))`,
-				t, e["BB_IDP_ISSUER"], e["BB_ERIN_SUB"]).Scan(&exists); err != nil || exists {
-				return err
-			}
-			_, err := life.CreateMembershipTx(ctx, tx, t, db.MembershipSpec{Issuer: e["BB_IDP_ISSUER"], Subject: e["BB_ERIN_SUB"], Role: "admin"})
-			return err
-		})
-		if err != nil {
+		if err := ensureMembership(ctx, life, t, iss, sub); err != nil {
 			return fmt.Errorf("erin's membership in %s: %w", t, err)
 		}
 	}
@@ -134,4 +145,39 @@ func run(ctx context.Context) error {
 		fmt.Printf("%s=%s\n", r.env, pw)
 	}
 	return nil
+}
+
+// ensureMembership makes (iss, sub) a ledgered admin of tenant t. Only the ledger path is used:
+// an existing effective row must already be bound to that identity; an unledgered row is abandoned
+// in the ledger (permanent) and re-created under a new id. ponytail: no adoption path for legacy
+// rows (whether adoption is still open is a ledger question); re-creating is correct either way.
+func ensureMembership(ctx context.Context, life db.Lifecycle, t, iss, sub string) error {
+	var id string
+	var pending bool
+	err := life.Sc.InTenant(ctx, life.Pool, t, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `SELECT id, created_seq IS NULL FROM bb.memberships
+			WHERE tenant_id = $1 AND subject_id = bb.lookup_subject($2, $3)`, t, iss, sub).Scan(&id, &pending)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			id = ""
+			_, err = life.CreateMembershipTx(ctx, tx, t, db.MembershipSpec{Issuer: iss, Subject: sub, Role: "admin"})
+			return err
+		case err != nil || pending:
+			return err
+		}
+		return life.VerifyActorTx(ctx, tx, t, iss, sub, id)
+	})
+	if err != nil || !pending {
+		return err
+	}
+	if err := life.AbandonMembership(ctx, t, id); err != nil {
+		return fmt.Errorf("abandon unledgered membership %s: %w", id, err)
+	}
+	return life.Sc.InTenant(ctx, life.Pool, t, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM bb.memberships WHERE tenant_id = $1 AND id = $2 AND created_seq IS NULL`, t, id); err != nil {
+			return fmt.Errorf("remove unledgered membership %s (still referenced?): %w", id, err)
+		}
+		_, err := life.CreateMembershipTx(ctx, tx, t, db.MembershipSpec{Issuer: iss, Subject: sub, Role: "admin"})
+		return err
+	})
 }
