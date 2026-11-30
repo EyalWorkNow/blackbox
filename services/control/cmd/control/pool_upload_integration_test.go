@@ -203,7 +203,12 @@ func TestPoolProtectedUpload(t *testing.T) {
 		if res, _ := put("acme-admin", path, append(append([]byte{}, good...), 0)); res.StatusCode != 400 {
 			t.Fatalf("body longer than reserved: %d", res.StatusCode)
 		}
-		// a rejected body (after an authorized claim) is audited
+		// a rejected body (after an authorized claim: right length, not the declared bytes) is audited
+		flipped := append([]byte{}, good...)
+		flipped[len(flipped)/2] ^= 0xff
+		if res, _ := put("acme-admin", path, flipped); res.StatusCode != 400 {
+			t.Fatalf("body with another hash: %d", res.StatusCode)
+		}
 		bodyAudited := false
 		for _, ev := range e.outboxEvents(t, acme) {
 			bodyAudited = bodyAudited || (ev["action"] == "asset.version_upload" && ev["reason_code"] == "INVALID_REQUEST")
