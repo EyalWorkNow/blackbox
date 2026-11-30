@@ -439,15 +439,19 @@ type Snapshot struct {
 // Refreshes are single-flight and run detached, bounded by Timeout (or
 // ColdStartTimeout before the first success). A warm caller never waits: it
 // uses the cached state, bounded by MaxAge. A caller with nothing verified
-// (cold, or after an integrity failure) waits for the in-flight refresh up to
-// its own ctx deadline, then denies.
+// (cold, after an integrity failure, or with a cached checkpoint already older
+// than MaxAge) waits for the in-flight refresh up to its own ctx deadline,
+// then denies.
 func (a *Anchor) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err := a.validate(); err != nil {
 		return Snapshot{}, err
 	}
 	now := a.now()
 	a.mu.RLock()
-	ready := a.cur != nil && a.bad == nil
+	// A cache whose checkpoint is already older than MaxAge is not "warm": the
+	// caller waits for the refresh (bounded by its ctx) instead of being denied
+	// on the first request after an idle period longer than MaxAge.
+	ready := a.cur != nil && a.bad == nil && now.Sub(time.UnixMicro(a.cur.At)) <= a.MaxAge
 	due := !ready || now.Sub(a.read) >= a.Refresh || now.Before(a.read)
 	a.mu.RUnlock()
 	if due {

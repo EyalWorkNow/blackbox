@@ -582,3 +582,23 @@ func TestAnchorStatus(t *testing.T) {
 		t.Fatalf("forged: %+v", s)
 	}
 }
+
+// ROLLBACK-WIRING (found by the enterprise demo): after an idle period longer
+// than MaxAge the cached checkpoint is stale; the first decision must wait for
+// the refresh instead of denying although a fresh checkpoint exists.
+func TestAnchorFirstDecisionAfterIdle(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 10})
+	if _, err := e.a.Snapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(5 * time.Minute) // idle > MaxAge; the writer kept writing
+	e.put(t, e.dev, Checkpoint{Counter: 2, Seq: 10})
+	if s, err := e.a.Snapshot(context.Background()); err != nil || s.Seq != 10 {
+		t.Fatalf("first decision after idle: %+v %v", s, err)
+	}
+	e.now = e.now.Add(5 * time.Minute) // and no new checkpoint: still denies
+	if _, err := e.a.Snapshot(context.Background()); !errors.Is(err, ErrStale) {
+		t.Fatalf("no fresh checkpoint: %v", err)
+	}
+}
