@@ -69,12 +69,35 @@ go test -count=1 -tags integration -timeout 40m -run 'TestMembership|TestLedgerP
 BB_ENT_NAME=bb-a1 BB_ENT_PORT_BASE=573 BB_ENT_WAIT_ITER=600 make ent-demo
 ```
 
+## Full runs (head ee385f3, host load average ~70 on 8 cores)
+```
+make lint                → gofmt/vet/staticcheck clean (also vet + staticcheck with -tags integration)
+make test                → all packages ok
+make integration IT=bb-a1-it IT_PG_PORT=57301 IT_S3_PORT=57302 IT_BAO_PORT=57303 IT_ARGS='-timeout 120m'
+ok  …/services/control/cmd/bbkasdecide        0.029s
+ok  …/services/control/cmd/control            625.187s
+ok  …/services/control/internal/db            1114.957s
+ok  …/packages/contracts, prototypes/vault, internal/{apierr,auth,checkpoint,config,kascap,pool}, services/secretsbroker
+FAIL …/services/control/internal/supervisor   TestPGExpiryUsesDatabaseClock: register capability: supervisor: denied: capability expiry out of range
+FAIL …/services/sandbox                       TestSandboxMutations: 1 mutation row(s) did not behave as expected
+```
+The two failures are in packages this branch does not touch (no diff under `internal/supervisor`, `services/sandbox`; neither reads memberships). The supervisor test issues a 1-second capability and is timing-sensitive under load; the sandbox row differed between two runs (8 rows wrong, then 1). Recorded as environmental, **not** re-verified on main by me.
+
+**`make ent-demo` did NOT pass** (`BB_ENT_NAME=bb-a1 BB_ENT_PORT_BASE=573 BB_ENT_WAIT_ITER=600`), and both failures were environmental:
+- Run 1 stopped in Keycloak provisioning: `keycloak admin call failed: HTTP 401 (client in bb-other)`. The master-realm admin token expired during slow provisioning.
+- Run 2 came up. `bbkasdecide bootstrap` ran: it now creates the seed memberships with `CreateMembershipTx` and then the grants, and the stack proceeded past it. Steps 0 and T passed, then the run failed at `[P2] could not obtain a code … Client.Timeout exceeded while awaiting headers` (Keycloak authorization endpoint, before any membership- or grant-dependent step).
+- The key-release steps of the demo were therefore not exercised on this branch. Their Go side is covered by `go test ./services/control/cmd/bbkasdecide` and by the db integration suite.
+
+An earlier full run (before ee385f3) had BB503 staleness failures under the same load, plus three real fixture interactions fixed in ee385f3 (`TestTenantIsolation` error precedence, `TestGrantReviewR1/F1` forged-ledger control, `TestGrantReviewR1/F4` extra tenant) and the `TestDataPoolE2E` ledger-history expectation. `TestDeletionLifecycle/concurrent_legal_hold_and_purge` failed once in a partial rerun and passed in the next (the flake already recorded in DATA-05 evidence).
+
 ## Changes to existing tests
 - `setupLifecycle` marks the seeded owner membership legacy and adopts it (`AdoptMembership`) before adopting the seeded grant, the same pattern DATA-05 used for grants.
 - Helpers that inserted memberships directly (`newMember`, `TestGrantReviewR1.member`, `TestRevocationDeniesImmediately` second user) call `CreateMembership`.
 - `TestTenantIsolation` catalog tripwire: `bb.membership_legacy_ids` added to the no-app-access tables (count +1).
 - `TestLedgerPermits`: every existing case gets a matching membership creation first (otherwise all would deny for the new reason); 13 new membership cases.
-- POOL e2e fixtures (`provision`, `addMember`) create memberships through the ledger.
+- POOL e2e fixtures (`provision`, `addMember`) create memberships through the ledger; `TestDataPoolE2E` expects a removed guest's ledger history to be `membership.create:<digest>, membership.status:removed` (was only the removal).
+- `TestGrantReviewR1/F1`: the attacker-controlled ledger also forges the membership's creation, so the pre-fix control still ALLOWS (the forgery must cover every fact the decision needs).
+- `TestGrantReviewR1/F4 close`: the extra seeded tenant's owner membership is adopted, like `setupLifecycle`.
 No case was removed or weakened.
 
 ## Personal data
