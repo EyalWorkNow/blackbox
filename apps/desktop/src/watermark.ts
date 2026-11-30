@@ -1,8 +1,11 @@
-// WATER-01: dynamic overlay with pseudonymous session id + timestamp at a
-// varying position. A deterrent and a trace aid, not an access control.
+// WATER-01: dynamic overlay naming the signed-in user, the device (enrolled key id),
+// a per-view session id and the current time, at a varying position. A deterrent
+// and a trace aid, not an access control (a camera or a cropped capture defeats it).
 
 export interface WatermarkOptions {
   sessionId: string;
+  user?: string;
+  device?: string;
   intervalMs?: number;
   now?: () => Date;
   random?: () => number; // [0,1)
@@ -20,8 +23,10 @@ export function nextPosition(random: () => number): { leftPct: number; topPct: n
   return { leftPct: clamp(random()), topPct: clamp(random()) };
 }
 
-export function watermarkText(sessionId: string, at: Date): string {
-  return `BLACKBOX · session ${sessionId} · ${at.toISOString()}`;
+export function watermarkText(sessionId: string, at: Date, user = "", device = ""): string {
+  const who = user ? `${user} · ` : "";
+  const dev = device ? `device ${device} · ` : "";
+  return `BLACKBOX · ${who}${dev}session ${sessionId} · ${at.toISOString()}`;
 }
 
 export function startWatermark(container: HTMLElement, opts: WatermarkOptions): () => void {
@@ -48,7 +53,7 @@ export function startWatermark(container: HTMLElement, opts: WatermarkOptions): 
   container.appendChild(layer);
 
   const tick = () => {
-    const text = watermarkText(opts.sessionId, now());
+    const text = watermarkText(opts.sessionId, now(), opts.user, opts.device);
     for (const t of tiles) t.textContent = text;
     mover.textContent = text;
     const p = nextPosition(random);

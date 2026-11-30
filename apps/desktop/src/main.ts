@@ -11,6 +11,8 @@ const actions = {
   pickFile: () => void invoke("pick_file"),
   // Deletes the cached login session from the OS keystore (native side).
   signOut: () => void invoke("sign_out"),
+  // Registers this device's key (native side; tenant of the last opened file).
+  enrollDevice: () => void invoke("enroll_device"),
 };
 let shownKey = "";
 

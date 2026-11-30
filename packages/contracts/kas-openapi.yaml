@@ -1,0 +1,376 @@
+openapi: 3.0.3
+info:
+  title: BLACKBOX key-release authority (bbkasdecide) and KAS gateway
+  version: 0.1.0
+  description: |
+    Key-release surface (ADR-0006, ADR-0011, DESKTOP-PRODUCT). Separate from the control API
+    (openapi.yaml). Two servers:
+
+    - bbkasdecide (control plane): every /v1 route requires mTLS; the client certificate's CN
+      (also a DNS SAN) selects who may call it: `bb-ent-gateway` or `bb-ent-admin`. A second,
+      public TLS listener serves only the capability issuer's discovery document and JWKS.
+    - KAS gateway (client-facing, https): the /bb/v1 routes below; it authenticates the end
+      user's DPoP-bound IdP token as a pre-check and relays token + proof to bbkasdecide, which
+      re-verifies both and decides. The gateway's own refusals use the Connect error shape.
+
+    Denials carry `{"reason": <KeyReleaseReason>}`. With BBKD_DEVICE_BINDING=required a
+    capability is minted only for an APPROVED device whose key is the DPoP key the capability
+    binds (cnf.jkt). BBKD_DEVICE_BINDING=disabled-dev-only is accepted only when BBKD_ENV is
+    exactly "dev" or "test"; any other value (unset, "prod", typos) is production and refuses it.
+servers:
+  - url: https://control.example.invalid
+    description: bbkasdecide (mTLS)
+  - url: https://gateway.example.invalid
+    description: KAS gateway (/bb/v1 routes)
+paths:
+  /v1/healthz:
+    get:
+      summary: Liveness (any verified client certificate).
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { status: { type: string, enum: [ok] } }
+  /v1/kas/capability:
+    post:
+      summary: "Mint a KAS capability for (user, tenant, asset). mTLS client bb-ent-gateway only. Verifies the user's IdP token and DPoP proof (htu = gateway /bb/v1/kas-capability/{tenant}/{asset}), then the device (if binding is required), then the grant decision (bb.access_allowed + ledger)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserProofForAsset" }
+      responses:
+        "200": { $ref: "#/components/responses/Capability" }
+        "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "500": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/Denied" }
+  /v1/kas/admin-token:
+    post:
+      summary: "Mint a policy-API token for the admin service account. mTLS client bb-ent-gateway only."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserProof" }
+      responses:
+        "200": { $ref: "#/components/responses/Capability" }
+        "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+  /v1/kas/recheck:
+    post:
+      summary: "Execution-time re-check of a capability this process signed (grant still allowed; device still approved when binding is required). mTLS client bb-ent-gateway only."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [capability]
+              properties:
+                capability: { type: string, maxLength: 8192 }
+      responses:
+        "200":
+          description: Decision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [allow]
+                properties: { allow: { type: boolean } }
+        "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/Denied" }
+  /v1/admin/grants/revoke:
+    post:
+      summary: "Revoke a grant through the revocation ledger (db.Lifecycle.RevokeGrant). mTLS client bb-ent-admin only."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tenant, grant]
+              properties:
+                tenant: { $ref: "#/components/schemas/UUID" }
+                grant: { $ref: "#/components/schemas/UUID" }
+      responses:
+        "200": { $ref: "#/components/responses/Result" }
+        "400": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/Denied" }
+  /v1/devices/enroll:
+    post:
+      summary: "Register the user's DPoP public key as a PENDING device of their membership in tenant (db.Lifecycle.EnrollDevice). mTLS client bb-ent-gateway only. The proof (htu = gateway /bb/v1/device-enroll/{tenant}) must be signed by exactly this key; private keys and non-P-256 keys are refused. Re-enrolling a key returns its existing device (a revoked device stays revoked)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [access_token, dpop, tenant, public_jwk]
+              properties:
+                access_token: { type: string, maxLength: 8192 }
+                dpop: { type: string, maxLength: 4096 }
+                tenant: { $ref: "#/components/schemas/UUID" }
+                public_jwk: { $ref: "#/components/schemas/PublicJWK" }
+      responses:
+        "200": { $ref: "#/components/responses/Device" }
+        "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/Denied" }
+  /v1/admin/devices/{tenant}/{device}/state/{state}:
+    post:
+      summary: "Approve, suspend or revoke a device. Two factors: mTLS client bb-ent-admin AND an administrator's own IdP token + DPoP proof over POST {gateway}/bb/v1/admin/devices/{tenant}/{device}/state/{state} — the htu binds tenant, device and target state, so a relayed proof cannot be reused for another device, tenant or state; single use. The person must be a ledger-verified (DATA-06 VerifyActor: membership.create/adopt bound to the person and the owner/admin role, not removed/suspended) administrator of the tenant and must not own the device. Approval ledgers a digest of (tenant, device, membership, owner identity, key thumbprint); suspension/revocation the state word. Revocation is permanent. The approver is logged (structured audit line)."
+      parameters:
+        - { name: tenant, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: device, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: state, in: path, required: true, schema: { type: string, enum: [approved, suspended, revoked] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserProof" }
+      responses:
+        "200": { $ref: "#/components/responses/Result" }
+        "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "404": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/Denied" }
+  /v1/admin/devices/{tenant}:
+    get:
+      summary: "List the tenant's devices for an administrator, paged by device id (same two factors; proof over GET {gateway}/bb/v1/admin/devices/{tenant}, sent as Authorization: DPoP <token> + DPoP header). For the web admin console."
+      parameters:
+        - { name: tenant, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: after, in: query, required: false, schema: { $ref: "#/components/schemas/UUID" }, description: "Return devices with id greater than this (the previous page's next_after)." }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: Authorization, in: header, required: true, schema: { type: string } }
+        - { name: DPoP, in: header, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: One page of devices ordered by device id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices, next_after]
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: "#/components/schemas/DeviceInfo" }
+                  next_after: { type: string, description: "Cursor for the next page; empty when this page was not full." }
+        "400": { $ref: "#/components/responses/Denied" }
+        "401": { $ref: "#/components/responses/Denied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/Denied" }
+  /.well-known/openid-configuration:
+    get:
+      summary: "Capability issuer discovery (public TLS listener, no client certificate)."
+      responses:
+        "200":
+          description: OIDC discovery document (issuer, jwks_uri).
+          content:
+            application/json:
+              schema: { type: object }
+  /v1/kas/jwks:
+    get:
+      summary: "Capability issuer public keys (public TLS listener)."
+      responses:
+        "200":
+          description: JWK set.
+          content:
+            application/json:
+              schema: { type: object }
+  /bb/v1/kas-capability/{tenant}/{asset}:
+    post:
+      summary: "Gateway: relay the end user's capability request (Authorization: DPoP <IdP token>, DPoP proof for this URL) to /v1/kas/capability; answers with the control plane's status and body."
+      parameters:
+        - { name: tenant, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+        - { name: asset, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+      responses:
+        "200": { $ref: "#/components/responses/Capability" }
+        "400": { $ref: "#/components/responses/GatewayOrDenied" }
+        "401": { $ref: "#/components/responses/GatewayOrDenied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/GatewayOrDenied" }
+  /bb/v1/device-enroll/{tenant}:
+    post:
+      summary: "Gateway: relay a device enrollment (Authorization: DPoP <IdP token>, DPoP proof for this URL signed by the key being enrolled) to /v1/devices/enroll. Audited as device.enroll."
+      parameters:
+        - { name: tenant, in: path, required: true, schema: { $ref: "#/components/schemas/UUID" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [public_jwk]
+              properties:
+                public_jwk: { $ref: "#/components/schemas/PublicJWK" }
+      responses:
+        "200": { $ref: "#/components/responses/Device" }
+        "400": { $ref: "#/components/responses/GatewayOrDenied" }
+        "401": { $ref: "#/components/responses/GatewayOrDenied" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "503": { $ref: "#/components/responses/GatewayOrDenied" }
+  /bb/v1/admin-token:
+    post:
+      summary: "Gateway: relay the admin service account's proof to /v1/kas/admin-token."
+      responses:
+        "200": { $ref: "#/components/responses/Capability" }
+        "401": { $ref: "#/components/responses/GatewayOrDenied" }
+components:
+  schemas:
+    UUID:
+      type: string
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    UserProof:
+      type: object
+      additionalProperties: false
+      required: [access_token, dpop]
+      properties:
+        access_token: { type: string, maxLength: 8192 }
+        dpop: { type: string, maxLength: 4096 }
+    UserProofForAsset:
+      type: object
+      additionalProperties: false
+      required: [access_token, dpop, tenant, asset]
+      properties:
+        access_token: { type: string, maxLength: 8192 }
+        dpop: { type: string, maxLength: 4096 }
+        tenant: { $ref: "#/components/schemas/UUID" }
+        asset: { $ref: "#/components/schemas/UUID" }
+    PublicJWK:
+      type: object
+      description: "Public EC P-256 JWK; a private member (d) is refused."
+      required: [kty, crv, x, y]
+      properties:
+        kty: { type: string, enum: [EC] }
+        crv: { type: string, enum: [P-256] }
+        x: { type: string }
+        y: { type: string }
+    DeviceInfo:
+      type: object
+      required: [device_id, membership_id, issuer, subject, key_thumbprint, enrolled_at, row_state, state]
+      properties:
+        device_id: { $ref: "#/components/schemas/UUID" }
+        membership_id: { $ref: "#/components/schemas/UUID" }
+        issuer: { type: string }
+        subject: { type: string }
+        key_thumbprint: { type: string, description: "RFC 7638 thumbprint; the viewer shows the same value on its enrollment screen for out-of-band comparison." }
+        enrolled_at: { type: string, format: date-time }
+        row_state: { type: string, enum: [pending, approved, suspended, revoked] }
+        state: { type: string, enum: [pending, approved, suspended, revoked], description: "Effective: approved only when the row and the ledgered approval digest agree." }
+    KeyReleaseReason:
+      description: "Denial reasons of bbkasdecide (body {\"reason\": <code>})."
+      type: string
+      enum:
+        - AUTH_REQUIRED
+        - ACCESS_DENIED
+        - ACCESS_REVOKED
+        - POLICY_EXPIRED
+        - DEVICE_NOT_ENROLLED
+        - DEVICE_UNAPPROVED
+        - DEVICE_REVOKED
+        - DEVICE_LIMIT
+        - MEMBERSHIP_INACTIVE
+        - NOT_FOUND
+        - AUTHZ_PENDING
+        - INVALID_REQUEST
+        - DEPENDENCY_UNAVAILABLE
+        - INTERNAL
+    DesktopReasonCode:
+      description: |
+        `reason_code` of a bbhelper deny result and of the viewer's denial state
+        (SHARED-CONTRACTS §8). OFFLINE is produced by the client only (no response from the
+        key-release path); SESSION_EXPIRED, DEVICE_KEY_CORRUPT, DEVICE_KEY_UNAVAILABLE and INVALID_PATH by the viewer only.
+      type: string
+      enum:
+        - AUTH_REQUIRED
+        - SESSION_EXPIRED
+        - ACCESS_DENIED
+        - ACCESS_REVOKED
+        - POLICY_EXPIRED
+        - DEVICE_NOT_ENROLLED
+        - DEVICE_UNAPPROVED
+        - DEVICE_REVOKED
+        - DEVICE_LIMIT
+        - MEMBERSHIP_INACTIVE
+        - DEVICE_KEY_CORRUPT
+        - DEVICE_KEY_UNAVAILABLE
+        - OFFLINE
+        - UNSUPPORTED_FORMAT
+        - QUARANTINED
+        - INVALID_PATH
+        - INVALID_REQUEST
+        - DEPENDENCY_UNAVAILABLE
+        - INTERNAL
+    Denied:
+      type: object
+      required: [reason]
+      properties:
+        reason: { $ref: "#/components/schemas/KeyReleaseReason" }
+    GatewayError:
+      description: "Connect-style error written by the gateway itself (pre-check failed, bad path, control plane unreachable)."
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+  responses:
+    Capability:
+      description: DPoP-bound token minted by bbkasdecide.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [access_token, token_type, expires_in]
+            properties:
+              access_token: { type: string }
+              token_type: { type: string, enum: [DPoP] }
+              expires_in: { type: integer }
+              jti: { type: string }
+    Device:
+      description: The device registered for this key.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [device_id, state]
+            properties:
+              device_id: { $ref: "#/components/schemas/UUID" }
+              state: { type: string, enum: [pending, approved, suspended, revoked] }
+    Result:
+      description: Ledgered change result.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [result]
+            properties:
+              result: { type: string, enum: [change, noop] }
+    Denied:
+      description: Denial with a bounded reason.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Denied" }
+    GatewayOrDenied:
+      description: The control plane's denial, or the gateway's own Connect error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - { $ref: "#/components/schemas/Denied" }
+              - { $ref: "#/components/schemas/GatewayError" }

@@ -122,7 +122,7 @@ fn allow_returns_pdf_in_memory_and_leaves_file_unchanged() {
     let before = fingerprint(&f);
     let entries_before = std::fs::read_dir(&d).unwrap().count();
     match open_pipeline(Some(&cfg()), &f) {
-        Outcome::Allow { mime, content } => {
+        Outcome::Allow { mime, content, .. } => {
             assert_eq!(mime, "application/pdf");
             assert!(content.starts_with(b"%PDF-"));
         }

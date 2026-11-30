@@ -7,8 +7,14 @@
 //! on Windows 10 2004+ while DWM composes; it does not stop cameras, kernel or
 //! driver capture, VMs, or every remote-desktop path.
 //!
-//! Elsewhere: a no-op implementation that reports `Unsupported` and never
-//! claims protection.
+//! macOS: `NSWindow.sharingType = NSWindowSharingNone`, read back the same way.
+//! Apple documents this as excluding the window from other apps' window
+//! capture; newer ScreenCaptureKit-based capture paths are reported NOT to
+//! honour it, and it never stops cameras or a second machine. Not verified in
+//! CI (no interactive capture there).
+//!
+//! Elsewhere (Linux): a no-op implementation that reports `Unsupported` and
+//! never claims protection.
 
 use serde::Serialize;
 
@@ -44,6 +50,48 @@ impl CaptureProtection for NoopCaptureProtection {
 
 #[cfg(windows)]
 pub use win::WindowsCaptureProtection;
+
+#[cfg(target_os = "macos")]
+pub use mac::MacCaptureProtection;
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{CaptureProtection, CaptureStatus};
+    use objc2_app_kit::{NSWindow, NSWindowSharingType};
+
+    pub struct MacCaptureProtection {
+        ns_window: *mut std::ffi::c_void,
+    }
+
+    impl MacCaptureProtection {
+        /// `ns_window`: the window's `NSWindow*` (tauri `WebviewWindow::ns_window`).
+        /// Must be applied on the main thread (Tauri's setup hook runs there).
+        pub fn new(ns_window: *mut std::ffi::c_void) -> Self {
+            Self { ns_window }
+        }
+    }
+
+    impl CaptureProtection for MacCaptureProtection {
+        fn mechanism(&self) -> &'static str {
+            "NSWindow.sharingType = NSWindowSharingNone"
+        }
+        fn apply(&self) -> CaptureStatus {
+            if self.ns_window.is_null() {
+                return CaptureStatus::Failed;
+            }
+            // SAFETY: a live NSWindow owned by this process, used on the main thread.
+            unsafe {
+                let w: &NSWindow = &*(self.ns_window as *const NSWindow);
+                w.setSharingType(NSWindowSharingType::None);
+                if w.sharingType() == NSWindowSharingType::None {
+                    CaptureStatus::Active
+                } else {
+                    CaptureStatus::Failed
+                }
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 mod win {

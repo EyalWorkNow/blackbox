@@ -48,6 +48,9 @@ type demo struct {
 	t   *testing.T
 	dir string
 	bin map[string]string
+	// keys: each user's persistent DPoP key = their enrolled device key (device binding is
+	// required on the demo stack). bbhelper open/enroll receive it via --session-stdin.
+	keys map[string]jwk.Key
 }
 
 func (d *demo) must(k string) string {
@@ -100,7 +103,16 @@ type openRes struct {
 // helper runs bbhelper as u. bbhelper prints its PKCE authorization URL on stderr; the test
 // plays the user's browser against the real Keycloak login form.
 func (d *demo) helper(u login, args ...string) (string, error) {
+	var stdin []byte
+	if k := d.keys[u.user]; k != nil && len(args) > 0 && (args[0] == "open" || args[0] == "enroll") {
+		raw, _ := json.Marshal(k)
+		stdin, _ = json.Marshal(map[string]json.RawMessage{"dpop_jwk": raw})
+		args = append(args, "--session-stdin")
+	}
 	cmd := exec.Command(d.bin["bbhelper"], args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	cmd.Env = append(os.Environ(), "BB_CLIENT_ID="+u.client, "BB_AUTH_ENDPOINT="+u.authEP, "BB_TOKEN_ENDPOINT="+u.tokEP,
 		"BB_AUDIT_LOG="+filepath.Join(d.dir, "client-audit.jsonl"))
 	var so bytes.Buffer
@@ -153,6 +165,36 @@ func (d *demo) admin(args ...string) string {
 		d.t.Fatalf("bbent-admin %v: %v\n%s", args, err, b)
 	}
 	return strings.TrimSpace(string(b))
+}
+
+// adminAs runs bbent-admin for a command that logs a person in (device administration):
+// the login line on stderr is answered by the test browser agent as u.
+func (d *demo) adminAs(u login, args ...string) (string, error) {
+	cmd := exec.Command(d.bin["bbent-admin"], args...)
+	cmd.Env = append(os.Environ(), "BB_AUDIT_LOG="+filepath.Join(d.dir, "admin-audit.jsonl"))
+	var so bytes.Buffer
+	cmd.Stdout = &so
+	pr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var se strings.Builder
+	sc := bufio.NewScanner(pr)
+	for sc.Scan() {
+		if au, ok := strings.CutPrefix(sc.Text(), "BB_LOGIN_URL "); ok {
+			go func() { _ = agentFor(u.user, u.pass)(context.Background(), au) }()
+			continue
+		}
+		se.WriteString(sc.Text() + "\n")
+	}
+	err = cmd.Wait()
+	if err != nil {
+		return so.String(), fmt.Errorf("%v: %s", err, strings.TrimSpace(se.String()))
+	}
+	return strings.TrimSpace(so.String()), nil
 }
 
 func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -424,6 +466,7 @@ func TestEnterpriseDemo(t *testing.T) {
 	grantAliceA := d.must("BB_GRANT_ALICE_A")
 	aliceSub := d.must("BB_ALICE_SUB")
 	aliceP, bobP, carolP := d.must("BB_ALICE_PASSWORD"), d.must("BB_BOB_PASSWORD"), d.must("BB_CAROL_PASSWORD")
+	dave := login{"dave", d.must("BB_DAVE_PASSWORD"), "bb-dev-cli", authEP, tokEP}
 	allow := strings.Split(d.must("BB_KAS_ALLOWLIST"), ",")
 	if err := devtls.InstallDefault(caFile); err != nil { // the test's own HTTP clients trust only the dev CA
 		t.Fatal(err)
@@ -435,6 +478,8 @@ func TestEnterpriseDemo(t *testing.T) {
 	carol := login{"carol", carolP, "bb-dev-cli", authEP, tokEP}
 	aliceKey, _ := dpop.NewKey()
 	carolKey, _ := dpop.NewKey()
+	bobKey, _ := dpop.NewKey()
+	d.keys = map[string]jwk.Key{"alice": aliceKey, "bob": bobKey, "carol": carolKey}
 	tokenFor := func(u login, key jwk.Key) string {
 		tk, err := pkceToken(ctx, u.authEP, u.tokEP, u.client, u.user, u.pass, key)
 		if err != nil {
@@ -460,6 +505,37 @@ func TestEnterpriseDemo(t *testing.T) {
 
 	tlsChecks(d, caFile)
 	pkceChecks(d, authEP, tokEP, aliceP)
+
+	d.step("D", "device binding (BBKD_DEVICE_BINDING=required): only an enrolled key that a tenant administrator approved gets a capability")
+	dc := gwCapability(t, gw, tokenFor(alice, aliceKey), aliceKey, tenantA, assetA)
+	d.check("D", dc.token == "" && strings.Contains(dc.String(), "DEVICE_NOT_ENROLLED"), "alice's key before enrollment -> %s", dc)
+	devices := map[string]string{}
+	for _, e := range []struct {
+		u      login
+		tenant string
+	}{{alice, tenantA}, {bob, tenantA}, {carol, tenantB}} {
+		out, err := d.helper(e.u, "enroll", "--tenant", e.tenant)
+		var er struct{ Result, DeviceID, State string }
+		_ = json.Unmarshal([]byte(out), &er) // Result, State
+		er.DeviceID = jsonField(out, "device_id")
+		d.check("D", err == nil && er.Result == "enrolled" && er.State == "pending", "bbhelper enroll %s -> %s", e.u.user, strings.TrimSpace(out))
+		devices[e.u.user] = er.DeviceID
+	}
+	dc = gwCapability(t, gw, tokenFor(alice, aliceKey), aliceKey, tenantA, assetA)
+	d.check("D", dc.token == "" && strings.Contains(dc.String(), "DEVICE_UNAPPROVED"), "enrolled but not approved -> %s", dc)
+	{
+		out, err := d.adminAs(bob, "device-state", "--tenant", tenantA, "--device", devices["alice"], "--state", "approved")
+		d.check("D", err != nil && !strings.Contains(out, "result"), "bob (member, not an administrator) cannot approve -> %v", err)
+	}
+	for _, e := range []struct{ user, tenant string }{{"alice", tenantA}, {"bob", tenantA}, {"carol", tenantB}} {
+		out, err := d.adminAs(dave, "device-state", "--tenant", e.tenant, "--device", devices[e.user], "--state", "approved")
+		d.check("D", err == nil && strings.Contains(out, `"result":"change"`), "dave (tenant administrator) approves %s's device -> %s", e.user, out)
+	}
+	fresh, _ := dpop.NewKey()
+	dc = gwCapability(t, gw, tokenFor(alice, fresh), fresh, tenantA, assetA)
+	d.check("D", dc.token == "" && strings.Contains(dc.String(), "DEVICE_NOT_ENROLLED"), "alice with ANOTHER (unapproved) key -> %s", dc)
+	dc = gwCapability(t, gw, tokenFor(alice, aliceKey), aliceKey, tenantA, assetA)
+	d.check("D", dc.token != "", "alice's approved device key -> capability issued (%s)", dc)
 
 	d.step("1", "generate synthetic PDF fixture")
 	pdf := filepath.Join(d.dir, "fixture.pdf")
@@ -527,7 +603,7 @@ func TestEnterpriseDemo(t *testing.T) {
 	r = d.open(box, login{"alice", aliceP, "bb-dev-cli", otherAuth, otherTok})
 	d.check("E4", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "AUTH_REQUIRED", "-> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	d.step("E5", "expired token: bb-dev-short (10 s lifetime), used after 17 s (10 s lifetime + 5 s gateway clock skew + margin)")
-	sk, _ := dpop.NewKey()
+	sk := aliceKey // the short-lived token is bound to alice's approved device key
 	stok := tokenFor(login{"alice", aliceP, "bb-dev-short", authEP, tokEP}, sk)
 	sc := claims(stok)
 	life, _ := sc["exp"].(float64)
@@ -582,7 +658,6 @@ func TestEnterpriseDemo(t *testing.T) {
 	r = d.open(boxB, carol)
 	d.check("I5", r.Decision == "allow" && r.ContentB64 != "", "control: carol opens her own tenant-B container -> decision=%s", r.Decision)
 
-	bobKey, _ := dpop.NewKey()
 	attackerKey, _ := dpop.NewKey()
 	atk := &attacker{t: t, ctl: control, c: mtlsClient(t, caFile, d.must("BB_GATEWAY_CLIENT_CERT"), d.must("BB_GATEWAY_CLIENT_KEY")), key: attackerKey, kas: direct}
 	idpIss, _ := cl["iss"].(string)
@@ -640,7 +715,7 @@ ALTER DATABASE bb_ledger ALLOW_CONNECTIONS true;`)
 
 	d.step("8-9", "alice requests the key again -> must be denied")
 	r = d.open(box, alice)
-	d.check("9", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_DENIED", "bbhelper open after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	d.check("9", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "ACCESS_REVOKED", "bbhelper open after revocation -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
 	d.check("9", rr.status == 403 && !rr.permit, "hand-built capability request via gateway after revocation -> %s", rr)
 	rr = rawRewrap(t, gw, pre.token, aliceKey, box)
@@ -722,4 +797,12 @@ UPDATE bb.authz_state SET reconciled_at = now(), max_staleness = interval '1 hou
 	d.check("R", strings.Contains(ctlLog, "rollback detected"), "control decision log names the rollback anchor (checkpoint: ... rollback detected): the decision-time check denies on its own")
 
 	say("\nALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U, R). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
+}
+
+// jsonField returns a top-level string field of a JSON object ("" if absent).
+func jsonField(raw, k string) string {
+	var m map[string]any
+	_ = json.Unmarshal([]byte(raw), &m)
+	v, _ := m[k].(string)
+	return v
 }
