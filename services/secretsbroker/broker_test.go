@@ -84,7 +84,10 @@ func resOf(tenant, agent string, r Request) string {
 // (brokerauth.Issuer, which cannot be imported here): it binds agent-op JWTs
 // to a made-up capability id WITHOUT verifying anything. These package tests
 // exercise the broker and OpenBao; the F1 binding is tested in brokerauth.
-type testIssuer struct{ *JWTIssuer }
+type testIssuer struct {
+	*JWTIssuer                    // operator key (auth/jwt)
+	agent      ed25519.PrivateKey // agent key (auth/jwt-agent); stands in for brokerauth's key
+}
 
 func newCapID() string {
 	b := make([]byte, 16)
@@ -97,7 +100,12 @@ func (i testIssuer) Token(ctx context.Context, w Workload, g Grant) (string, err
 	if w.Role != RoleAgentOp {
 		return i.JWTIssuer.Token(ctx, w, g)
 	}
-	return i.Sign(w, Binding{CapID: newCapID(), Op: g.Op, Resource: g.Resource, NotAfter: time.Now().Add(time.Minute)})
+	now := time.Now()
+	c, err := AgentClaims(w, newCapID(), "", g.Op, g.Resource, i.Issuer, i.Audience, MaxJWTTTL, now, now.Add(time.Minute))
+	if err != nil {
+		return "", err
+	}
+	return SignJWT(i.agent, c)
 }
 
 func unitBroker(t *testing.T) (*Broker, *grantAuthorizer, *countingIdentity, *bytes.Buffer) {
@@ -264,84 +272,75 @@ func TestWorkloadValidation(t *testing.T) {
 	}
 }
 
-func TestJWTIssuerSignsVerifiableToken(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	iss := &JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60e9}
+func TestAgentClaimsBinding(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
 	w := Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "reporting"}
-	res := Resource(w, Request{Query: "count_orders"})
+	res := Resource(w, Request{Query: "q"})
 	capID := newCapID()
-	tok, err := iss.Sign(w, Binding{CapID: capID, TenantID: "t-uuid", Op: OpDBQuery, Resource: res, NotAfter: time.Now().Add(time.Hour)})
+	c, err := AgentClaims(w, capID, "t-uuid", OpDBQuery, res, "i", "openbao", MaxJWTTTL, now, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c["sub"] != "tenant-a/agent-1/db/reporting" || c["bb_role"] != RoleAgentDB || c["db"] != "reporting" || c["kv"] != nil ||
+		c["bb_cap"] != capID || c["bb_op"] != OpDBQuery || c["bb_resource"] != res || c["bb_tenant_id"] != "t-uuid" ||
+		!strings.HasPrefix(c["jti"].(string), capID+".") || c["exp"] != now.Add(MaxJWTTTL).Unix() {
+		t.Fatalf("claims %v", c)
+	}
+	if c, _ := AgentClaims(w, capID, "", OpDBQuery, res, "i", "a", MaxJWTTTL, now, now.Add(10*time.Second)); c["exp"] != now.Add(10*time.Second).Unix() {
+		t.Fatalf("JWT exp %v outlives the capability", c["exp"])
+	}
+	type args struct {
+		capID, op, res string
+		ttl            time.Duration
+		notAfter       time.Time
+	}
+	good := args{capID, OpDBQuery, res, MaxJWTTTL, now.Add(time.Hour)}
+	mut := func(f func(*args)) args { a := good; f(&a); return a }
+	for name, a := range map[string]args{
+		"no capability id":    mut(func(a *args) { a.capID = "" }),
+		"capability id shape": mut(func(a *args) { a.capID = "----" }),
+		"no expiry":           mut(func(a *args) { a.notAfter = time.Time{} }),
+		"expired capability":  mut(func(a *args) { a.notAfter = now }),
+		"ttl above 60s":       mut(func(a *args) { a.ttl = 61 * time.Second }),
+		"other agent resource": mut(func(a *args) {
+			a.res = Resource(Workload{Tenant: "tenant-a", Agent: "agent-2", DB: "reporting"}, Request{Query: "q"})
+		}),
+		"other scope resource": mut(func(a *args) {
+			a.res = Resource(Workload{Tenant: "tenant-a", Agent: "agent-1", KV: "billing-token"}, Request{Target: "x"})
+		}),
+		"op mismatch": mut(func(a *args) { a.op = OpHTTPCall }),
+	} {
+		if _, err := AgentClaims(w, a.capID, "", a.op, a.res, "i", "a", a.ttl, now, a.notAfter); err == nil {
+			t.Errorf("%s: claims built", name)
+		}
+	}
+}
+
+// The shipped JWTIssuer signs operator identities only, with TTL <= 60 s.
+func TestJWTIssuerOperatorOnly(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	iss := &JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: MaxJWTTTL}
+	w := Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "reporting"}
+	if _, err := iss.Token(context.Background(), w, Grant{Op: OpDBQuery, Resource: Resource(w, Request{Query: "q"})}); !errors.Is(err, ErrUnbound) {
+		t.Fatalf("JWTIssuer signed an agent-op JWT: %v", err)
+	}
+	tok, err := iss.Token(context.Background(), Workload{Role: RoleLeaseAdmin}, Grant{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := strings.Split(tok, ".")
-	if len(p) != 3 {
-		t.Fatalf("not a compact JWS: %d parts", len(p))
-	}
 	sig, _ := base64.RawURLEncoding.DecodeString(p[2])
-	if !ed25519.Verify(pub, []byte(p[0]+"."+p[1]), sig) {
+	if len(p) != 3 || !ed25519.Verify(pub, []byte(p[0]+"."+p[1]), sig) {
 		t.Fatal("signature does not verify")
 	}
 	raw, _ := base64.RawURLEncoding.DecodeString(p[1])
 	var c map[string]any
 	_ = json.Unmarshal(raw, &c)
-	if c["sub"] != "tenant-a/agent-1/db/reporting" || c["tenant"] != "tenant-a" || c["bb_role"] != RoleAgentOp || c["kv"] != nil {
+	if c["bb_role"] != RoleLeaseAdmin || c["exp"].(float64)-c["iat"].(float64) != 60 || c["bb_cap"] != nil {
 		t.Fatalf("claims %v", c)
 	}
-	if c["exp"].(float64)-c["iat"].(float64) != 60 {
-		t.Fatalf("ttl %v", c["exp"].(float64)-c["iat"].(float64))
-	}
-	if c["bb_cap"] != capID || c["bb_op"] != OpDBQuery || c["bb_resource"] != res || c["bb_tenant_id"] != "t-uuid" ||
-		!strings.HasPrefix(c["jti"].(string), capID+".") {
-		t.Fatalf("capability binding claims %v", c)
-	}
-}
-
-// The signer refuses an agent-op JWT that is not bound to a capability for
-// exactly that workload, and never outlives the capability.
-func TestJWTIssuerBinding(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	now := time.Unix(1_800_000_000, 0)
-	iss := &JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute, Now: func() time.Time { return now }}
-	w := Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-1", DB: "reporting"}
-	good := Binding{CapID: newCapID(), Op: OpDBQuery, Resource: Resource(w, Request{Query: "q"}), NotAfter: now.Add(time.Hour)}
-	if _, err := iss.Token(context.Background(), w, Grant{Op: good.Op, Resource: good.Resource}); !errors.Is(err, ErrUnbound) {
-		t.Fatalf("Token signed an agent-op JWT without verifying a capability: %v", err)
-	}
-	mut := func(f func(*Binding)) Binding { b := good; f(&b); return b }
-	for name, b := range map[string]Binding{
-		"no binding":          {},
-		"no capability id":    mut(func(b *Binding) { b.CapID = "" }),
-		"capability id shape": mut(func(b *Binding) { b.CapID = "*" }),
-		"no expiry":           mut(func(b *Binding) { b.NotAfter = time.Time{} }),
-		"expired capability":  mut(func(b *Binding) { b.NotAfter = now }),
-		"other agent resource": mut(func(b *Binding) {
-			b.Resource = Resource(Workload{Tenant: "tenant-a", Agent: "agent-2", DB: "reporting"}, Request{Query: "q"})
-		}),
-		"other scope resource": mut(func(b *Binding) {
-			b.Resource = Resource(Workload{Tenant: "tenant-a", Agent: "agent-1", KV: "billing-token"}, Request{Target: "x"})
-		}),
-		"op mismatch": mut(func(b *Binding) { b.Op = OpHTTPCall }),
-	} {
-		if _, err := iss.Sign(w, b); err == nil {
-			t.Errorf("%s: signed", name)
-		}
-	}
-	tok, err := iss.Sign(w, mut(func(b *Binding) { b.NotAfter = now.Add(10 * time.Second) }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := base64.RawURLEncoding.DecodeString(strings.Split(tok, ".")[1])
-	var c map[string]any
-	_ = json.Unmarshal(raw, &c)
-	if c["exp"].(float64) != float64(now.Add(10*time.Second).Unix()) {
-		t.Fatalf("JWT exp %v outlives the capability", c["exp"])
-	}
-	// Operator roles carry no binding.
-	if _, err := iss.Sign(Workload{Role: RoleLeaseAdmin}, good); err == nil {
-		t.Error("lease-admin JWT accepted a capability binding")
-	}
-	if _, err := iss.Token(context.Background(), Workload{Role: RoleLeaseAdmin}, Grant{}); err != nil {
-		t.Fatal(err)
+	iss.TTL = 61 * time.Second
+	if _, err := iss.Token(context.Background(), Workload{Role: RoleLeaseAdmin}, Grant{}); err == nil {
+		t.Fatal("TTL above 60 s accepted")
 	}
 }

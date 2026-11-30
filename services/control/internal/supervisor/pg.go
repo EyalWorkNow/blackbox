@@ -34,7 +34,7 @@ var roleFuncs = map[Role][]string{
 		"sup.approver_key(uuid, text)"},
 	RoleIdentity: {"sup.mint_identity(uuid, uuid, text, text, uuid, bytea, text)", "sup.log_deny(uuid, uuid, text, text)",
 		"sup.approver_key(uuid, text)"},
-	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
+	RoleAdmin: {"sup.register_approver(uuid, text, text, bytea)", "sup.bind_enforcer_kind(name, uuid, text)", "sup.revoke_approver(uuid, text)", "sup.unkill(uuid, text)",
 		"sup.bind_enforcer(name, uuid)", "sup.revoke_capability(uuid, uuid)", "sup.revoke_all(uuid, text)", "sup.kill(uuid, text)"},
 }
 
@@ -143,9 +143,10 @@ func (p PGEnforcer) Consume(ctx context.Context, c *Capability, tokenSHA []byte,
 }
 
 // PGIdentity is the workload-identity issuer's online check (Online): its
-// pool logs in as a RoleIdentity role bound to the tenant. Consume calls
-// sup.mint_identity, which requires a use the broker already consumed and
-// records that one identity was minted for it.
+// pool logs in as a RoleIdentity role bound to the tenant with BindIdentity.
+// Consume calls sup.mint_identity, which pairs the identity with one use that
+// a BindSecretsBroker role consumed for exactly this resource and that has no
+// identity yet.
 type PGIdentity struct{ Pool *pgxpool.Pool }
 
 func (p PGIdentity) Consume(ctx context.Context, c *Capability, tokenSHA []byte, resource string) error {
@@ -214,6 +215,21 @@ func (p PGAdmin) RevokeApprover(ctx context.Context, tenant, keyID string) error
 // BindEnforcer lets login role act as the enforcement point of tenant.
 func (p PGAdmin) BindEnforcer(ctx context.Context, role, tenant string) error {
 	_, err := p.Pool.Exec(ctx, `SELECT sup.bind_enforcer($1, $2)`, role, tenant)
+	return err
+}
+
+// Binding kinds (migration 0201). sup.mint_identity requires its caller to be
+// bound as BindIdentity and pairs each identity with a use consumed by a role
+// bound as BindSecretsBroker for the same tenant.
+const (
+	BindEnforcer      = "enforcer"
+	BindSecretsBroker = "secrets-broker"
+	BindIdentity      = "identity"
+)
+
+// BindEnforcerKind binds login role to tenant with a kind (insert or change).
+func (p PGAdmin) BindEnforcerKind(ctx context.Context, role, tenant, kind string) error {
+	_, err := p.Pool.Exec(ctx, `SELECT sup.bind_enforcer_kind($1, $2, $3)`, role, tenant, kind)
 	return err
 }
 

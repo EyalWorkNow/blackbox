@@ -35,7 +35,7 @@ func newFakeBao(t *testing.T) *fakeBao {
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/v1/")
 		switch {
-		case p == "auth/jwt/login":
+		case p == "auth/jwt/login", p == "auth/jwt-agent/login":
 			n := f.n.Add(1)
 			fmt.Fprintf(w, `{"auth":{"client_token":"faketok-%d-xxxxxxxxxxxxxxxx","accessor":"acc-%d"}}`, n, n)
 		case p == "auth/token/revoke-self", strings.HasPrefix(p, "sys/leases/revoke-prefix/"):
@@ -71,7 +71,7 @@ func fakeBroker(t *testing.T, f *fakeBao, upstreamURL string) (*Broker, *grantAu
 	g := newGrants()
 	b, err := New(Config{
 		BaoAddr: f.srv.URL, JWTMountAccessor: "acc-jwt", AllowInsecureTransport: true, Authz: g,
-		Identity: testIssuer{&JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute}},
+		Identity: testIssuer{&JWTIssuer{Key: priv, Issuer: "i", Audience: "openbao", TTL: time.Minute}, priv},
 		Agents: map[string]Agent{"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true},
 			HTTP: map[string]bool{"billing": true, "slow": true}}},
 		DBs: map[string]DBTarget{"tenant-a/reporting": {DSN: "postgres://127.0.0.1:1/x", Queries: map[string]string{"q": "SELECT 1"}}},
@@ -274,7 +274,15 @@ func TestProvisionAndRotatorTransport(t *testing.T) {
 	}
 	// A caller-supplied client is wrapped: the provisioning token is never
 	// re-sent to a redirect target.
-	if _, err := (Provision{Addr: redir.URL, Token: "provisioning-token-xxxxxxxx", HTTP: &http.Client{}, AllowInsecureTransport: true}).Run(ctx); err == nil {
+	// F1: agent and operator JWT keys must differ (checked before any request).
+	if _, err := (Provision{Addr: "https://bao.internal", IssuerKeyPEM: "k", AgentKeyPEM: "k"}).Run(ctx); !errors.Is(err, ErrConfig) {
+		t.Errorf("Provision with one key for agent and operator JWTs: %v", err)
+	}
+	if _, err := (Provision{Addr: "https://bao.internal", IssuerKeyPEM: "k"}).Run(ctx); !errors.Is(err, ErrConfig) {
+		t.Errorf("Provision without an agent key: %v", err)
+	}
+	if _, err := (Provision{Addr: redir.URL, Token: "provisioning-token-xxxxxxxx", HTTP: &http.Client{}, AllowInsecureTransport: true,
+		IssuerKeyPEM: "ops", AgentKeyPEM: "agent"}).Run(ctx); err == nil {
 		t.Error("Provision succeeded against a redirecting server")
 	}
 	if err := (Rotator{BaoAddr: redir.URL, Identity: id, HTTPClient: &http.Client{}, AllowInsecureTransport: true}).RotateDBRoot(ctx, "tenant-a"); err == nil {

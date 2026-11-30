@@ -130,7 +130,23 @@ func (e *itEnv) leak(role string, w Workload) (tok, acc string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	tok, acc, err = LoginJWT(context.Background(), e.hc, e.addr, role, jwt)
+	if role == RoleAgentOp {
+		role = LoginRole(w)
+	}
+	mount := OpsJWTMount
+	if strings.HasPrefix(role, "agent-") {
+		mount = AgentJWTMount
+	}
+	var out struct {
+		Auth struct {
+			ClientToken string `json:"client_token"`
+			Accessor    string `json:"accessor"`
+		} `json:"auth"`
+	}
+	if code := e.call("POST", "", "auth/"+mount+"/login", map[string]string{"role": role, "jwt": jwt}, &out); code != 200 {
+		err = fmt.Errorf("login HTTP %d", code)
+	}
+	tok, acc = out.Auth.ClientToken, out.Auth.Accessor
 	if err != nil {
 		e.t.Fatalf("login %s %+v: %v", role, w, err)
 	}
@@ -141,6 +157,9 @@ func (e *itEnv) leak(role string, w Workload) (tok, acc string) {
 // mint signs a JWT for w as the test issuer does (agent-op bound to a made-up
 // capability id for w's own scope; see testIssuer).
 func (e *itEnv) mint(w Workload) (string, error) {
+	if w.Role != RoleAgentOp {
+		return e.issuer.Token(context.Background(), w, Grant{})
+	}
 	r := Request{Op: OpDBQuery, Query: "leak"}
 	if w.KV != "" {
 		r = Request{Op: OpHTTPCall, Target: "leak"}
@@ -188,7 +207,8 @@ func newEnv(t *testing.T) *itEnv {
 	}
 	t.Logf("OpenBao %s", health.Version)
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	e.issuer = testIssuer{&JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}}
+	_, agentKey, _ := ed25519.GenerateKey(rand.Reader)
+	e.issuer = testIssuer{&JWTIssuer{Key: priv, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}, agentKey}
 	return e
 }
 
@@ -213,8 +233,10 @@ func (e *itEnv) provision(cfg Config) {
 			ConnectionURL: "postgresql://{{username}}:{{password}}@" + e.netAddr + "/blackbox?sslmode=disable"})
 	}
 	der, _ := x509.MarshalPKIXPublicKey(e.issuer.Key.Public())
+	derA, _ := x509.MarshalPKIXPublicKey(e.issuer.agent.Public())
 	e.prov = Provision{Addr: e.addr, Token: e.root, IssuerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
-		Issuer: e.issuer.Issuer, Tenants: tenants, Agents: cfg.Agents, HTTPTargets: cfg.HTTP, DBTTL: "60s", DBMaxTTL: "120s",
+		AgentKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: derA})),
+		Issuer:      e.issuer.Issuer, Tenants: tenants, Agents: cfg.Agents, HTTPTargets: cfg.HTTP, DBTTL: "60s", DBMaxTTL: "120s",
 		AllowInsecureTransport: true}
 	acc, err := e.prov.Run(context.Background())
 	if err != nil {
@@ -354,11 +376,14 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			name, want     string
 			tamper, revert func()
 		}{
-			{"preset token_period on the agent-op JWT role", "auth/jwt/role/agent-op differs",
+			{"preset token_period on the agent-db JWT role", "auth/jwt-agent/role/agent-db differs",
 				func() {
-					e.ok("POST", e.root, "auth/jwt/role/agent-op", with(JWTRole(RoleAgentOp), "token_period", "1h"), nil)
+					e.ok("POST", e.root, "auth/jwt-agent/role/agent-db", with(JWTRole(RoleAgentDB), "token_period", "1h"), nil)
 				},
-				func() { e.ok("DELETE", e.root, "auth/jwt/role/agent-op", nil, nil) }},
+				func() { e.ok("DELETE", e.root, "auth/jwt-agent/role/agent-db", nil, nil) }},
+			{"operator role on the agent mount", `unexpected JWT role "lease-admin"`,
+				func() { e.ok("POST", e.root, "auth/jwt-agent/role/lease-admin", JWTRole(RoleLeaseAdmin), nil) },
+				func() { e.ok("DELETE", e.root, "auth/jwt-agent/role/lease-admin", nil, nil) }},
 			{"groups_claim preset on lease-admin", "auth/jwt/role/lease-admin differs",
 				func() {
 					e.ok("POST", e.root, "auth/jwt/role/lease-admin", with(JWTRole(RoleLeaseAdmin), "groups_claim", "groups"), nil)
@@ -516,7 +541,8 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			{tokDB, "POST", "database/rotate-root/tenant-a", map[string]any{}},
 			{tokDB, "POST", "database/roles/tenant-a.agent-1.reporting", map[string]any{"db_name": "tenant-a", "creation_statements": []string{`CREATE ROLE "{{name}}" SUPERUSER LOGIN PASSWORD '{{password}}';`}}},
 			{tokDB, "POST", "sys/policies/acl/agent-op", map[string]string{"policy": `path "*" { capabilities = ["sudo","read","update","create","delete","list"] }`}},
-			{tokDB, "POST", "auth/jwt/role/agent-op", map[string]any{"token_policies": []string{"root"}}},
+			{tokDB, "POST", "auth/jwt-agent/role/agent-db", map[string]any{"token_policies": []string{"root"}}},
+			{tokDB, "POST", "auth/jwt-agent/config", map[string]any{"jwt_validation_pubkeys": []string{"x"}}},
 			{tokDB, "POST", "auth/jwt/config", map[string]any{"jwt_validation_pubkeys": []string{"x"}}},
 			{tokDB, "POST", "auth/token/create", map[string]any{"policies": []string{"agent-op"}}},
 			{tokDB, "POST", "identity/lookup/entity", map[string]string{"alias_name": "tenant-b/agent-9/db/reporting", "alias_mount_accessor": e.jwtAcc}},
@@ -597,7 +623,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		now := time.Now().Unix()
 		claims := func(mod func(map[string]any)) map[string]any {
 			c := map[string]any{"iss": "blackbox-supervisor", "sub": w.Subject(), "aud": "openbao", "iat": now, "nbf": now, "exp": now + 60,
-				"bb_role": RoleAgentOp, "tenant": "tenant-a", "agent": "agent-1", "db": "reporting",
+				"bb_role": RoleAgentDB, "tenant": "tenant-a", "agent": "agent-1", "db": "reporting",
 				"bb_cap": newCapID(), "bb_op": OpDBQuery}
 			if mod != nil {
 				mod(c)
@@ -607,7 +633,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		sign := func(k ed25519.PrivateKey, c map[string]any) string { s, _ := SignJWT(k, c); return s }
 		// Positive control: the template itself logs in, so each case below is
 		// refused for its one change.
-		tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentOp, sign(e.issuer.Key, claims(nil)))
+		tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentDB, sign(e.issuer.agent, claims(nil)))
 		if err != nil {
 			t.Fatalf("positive control: %v", err)
 		}
@@ -615,19 +641,25 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		e.call("POST", tok, "auth/token/revoke-self", nil, nil)
 		for name, tc := range map[string]struct{ role, jwt string }{
 			// VAULT F1, OpenBao side: an agent-op JWT must carry a capability binding.
-			"no capability binding (bb_cap absent)": {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { delete(c, "bb_cap") }))},
-			"bb_cap not capability-id shaped":       {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["bb_cap"] = "any" }))},
-			"no brokered operation (bb_op absent)":  {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { delete(c, "bb_op") }))},
-			"bb_op not a brokered operation":        {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["bb_op"] = "kv.read" }))},
-			"attacker key":                          {RoleAgentOp, sign(evil, claims(nil))},
-			"attacker key as lease-admin":           {RoleLeaseAdmin, sign(evil, claims(func(c map[string]any) { c["bb_role"] = RoleLeaseAdmin }))},
-			"wrong audience":                        {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["aud"] = "other" }))},
-			"wrong issuer":                          {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["iss"] = "evil" }))},
-			"expired":                               {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["exp"] = now - 30; c["iat"] = now - 90; c["nbf"] = now - 90 }))},
-			"not yet valid":                         {RoleAgentOp, sign(e.issuer.Key, claims(func(c map[string]any) { c["nbf"] = now + 300; c["exp"] = now + 400 }))},
-			"agent-op token for lease-adm":          {RoleLeaseAdmin, good},
-			"agent-op token for rotator":            {RoleRotator, good},
-			"alg none": {RoleAgentOp, func() string {
+			"no capability binding (bb_cap absent)": {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { delete(c, "bb_cap") }))},
+			"bb_cap not capability-id shaped":       {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { c["bb_cap"] = "any" }))},
+			"no brokered operation (bb_op absent)":  {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { delete(c, "bb_op") }))},
+			"bb_op not a brokered operation":        {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { c["bb_op"] = "kv.read" }))},
+			"attacker key":                          {RoleAgentDB, sign(evil, claims(nil))},
+			// F1 review F-A: OpenBao enforces the key split between the two mounts.
+			"operator (rotator) key signs agent-op": {RoleAgentDB, sign(e.issuer.Key, claims(nil))},
+			"agent key signs lease-admin": {RoleLeaseAdmin, sign(e.issuer.agent, map[string]any{"iss": "blackbox-supervisor", "sub": "ops/lease-admin",
+				"aud": "openbao", "iat": now, "nbf": now, "exp": now + 60, "bb_role": RoleLeaseAdmin})},
+			"db claims on the kv role":     {RoleAgentKV, sign(e.issuer.agent, claims(func(c map[string]any) { c["bb_role"] = RoleAgentKV }))},
+			"db role without db claim":     {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { delete(c, "db"); c["kv"] = "billing-token" }))},
+			"attacker key as lease-admin":  {RoleLeaseAdmin, sign(evil, claims(func(c map[string]any) { c["bb_role"] = RoleLeaseAdmin }))},
+			"wrong audience":               {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { c["aud"] = "other" }))},
+			"wrong issuer":                 {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { c["iss"] = "evil" }))},
+			"expired":                      {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { c["exp"] = now - 30; c["iat"] = now - 90; c["nbf"] = now - 90 }))},
+			"not yet valid":                {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { c["nbf"] = now + 300; c["exp"] = now + 400 }))},
+			"agent-op token for lease-adm": {RoleLeaseAdmin, good},
+			"agent-op token for rotator":   {RoleRotator, good},
+			"alg none": {RoleAgentDB, func() string {
 				p := strings.Split(good, ".")
 				return "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0." + p[1] + "."
 			}()},
@@ -674,9 +706,9 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 
 	t.Run("observation_role_delete_does_not_revoke_tokens", func(t *testing.T) {
 		// PROVISIONING (root): a throwaway role with the same binding.
-		e.ok("POST", e.root, "auth/jwt/role/agent-op-tmp", JWTRole(RoleAgentOp), nil)
-		tok, acc := e.leak("agent-op-tmp", Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-2", DB: "reporting"})
-		e.ok("DELETE", e.root, "auth/jwt/role/agent-op-tmp", nil, nil)
+		e.ok("POST", e.root, "auth/jwt-agent/role/agent-db-tmp", with(JWTRole(RoleAgentDB), "bound_claims", map[string]any{"bb_role": RoleAgentDB}), nil)
+		tok, acc := e.leak("agent-db-tmp", Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-2", DB: "reporting"})
+		e.ok("DELETE", e.root, "auth/jwt-agent/role/agent-db-tmp", nil, nil)
 		_, code := e.creds(tok, "tenant-a.agent-2.reporting")
 		t.Logf("OBSERVED: creds with a token whose JWT role was deleted -> HTTP %d", code)
 		if code != 200 {
@@ -778,7 +810,7 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		// the pre-provisioned entity is disabled, so the token is useless.
 		jwt, _ := e.mint(Workload{Role: RoleAgentOp, Tenant: "tenant-a", Agent: "agent-z", DB: "reporting"})
 		e.secrets = append(e.secrets, jwt)
-		tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentOp, jwt)
+		tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentDB, jwt)
 		if err != nil {
 			t.Logf("OBSERVED: login for a disabled entity is refused (%v)", err)
 			return

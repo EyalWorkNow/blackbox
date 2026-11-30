@@ -4,9 +4,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +79,7 @@ func newFixture(t *testing.T) *fixture {
 	return &fixture{
 		sup:    &supervisor.Supervisor{ID: "sup", Keys: map[string]ed25519.PrivateKey{tA: priv}, Store: memStore{}, PolicyVersion: 1, MaxTTL: time.Hour},
 		authz:  &Authorizer{Tenants: ts, Online: shared, PolicyVersion: 1},
-		issuer: &Issuer{Tenants: ts, Online: idn, PolicyVersion: 1, Signer: &sb.JWTIssuer{Key: sk, Issuer: "i", Audience: "openbao", TTL: time.Minute}},
+		issuer: &Issuer{Tenants: ts, Online: idn, PolicyVersion: 1, AgentKey: sk, Iss: "i", Aud: "openbao", TTL: time.Minute},
 		enf:    shared, idn: idn,
 	}
 }
@@ -147,12 +153,118 @@ func TestIssuerRoles(t *testing.T) {
 	if _, err := f.issuer.Token(ctx, sb.Workload{Role: sb.RoleRotator}, sb.Grant{}); !errors.Is(err, ErrDenied) {
 		t.Errorf("rotator: %v", err)
 	}
-	if _, err := f.issuer.Token(ctx, sb.Workload{Role: sb.RoleLeaseAdmin}, sb.Grant{}); !errors.Is(err, ErrDenied) {
-		t.Errorf("lease-admin without LeaseAdmin: %v", err)
+	la := sb.Workload{Role: sb.RoleLeaseAdmin}
+	if _, err := f.issuer.Token(ctx, la, sb.Grant{}); !errors.Is(err, ErrDenied) {
+		t.Errorf("lease-admin without an operator signer: %v", err)
 	}
-	f.issuer.LeaseAdmin = true
-	if _, err := f.issuer.Token(ctx, sb.Workload{Role: sb.RoleLeaseAdmin}, sb.Grant{}); err != nil {
-		t.Errorf("lease-admin: %v", err)
+	// The operator signer may not reuse the agent key.
+	f.issuer.Ops = &sb.JWTIssuer{Key: f.issuer.AgentKey, Issuer: "i", Audience: "openbao", TTL: time.Minute}
+	if _, err := f.issuer.Token(ctx, la, sb.Grant{}); !errors.Is(err, ErrDenied) {
+		t.Errorf("lease-admin signed with the agent key: %v", err)
+	}
+	_, ops, _ := ed25519.GenerateKey(rand.Reader)
+	var logs strings.Builder
+	f.issuer.Ops, f.issuer.LeaseAdminPerMinute, f.issuer.Log = &sb.JWTIssuer{Key: ops, Issuer: "i", Audience: "openbao", TTL: time.Minute}, 2, &logs
+	for i := 0; i < 2; i++ {
+		if _, err := f.issuer.Token(ctx, la, sb.Grant{}); err != nil {
+			t.Fatalf("lease-admin %d: %v", i, err)
+		}
+	}
+	if _, err := f.issuer.Token(ctx, la, sb.Grant{}); !errors.Is(err, ErrDenied) {
+		t.Errorf("third lease-admin within a minute (limit 2): %v", err)
+	}
+	if strings.Count(logs.String(), `"decision":"issue"`) != 2 || !strings.Contains(logs.String(), `"decision":"deny"`) {
+		t.Errorf("operator issuance not logged: %s", logs.String())
+	}
+}
+
+// The agent JWT TTL is capped at 60 s; a misconfigured issuer refuses before
+// spending a consumed use.
+func TestIssuerTTLCap(t *testing.T) {
+	f, ctx := newFixture(t), context.Background()
+	res := sb.Resource(w1, q)
+	g := sb.Grant{Cap: f.cap(t, "agent-1", res), Op: sb.OpDBQuery, Resource: res}
+	if err := f.authz.Verify(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	f.issuer.TTL = 61 * time.Second
+	if _, err := f.issuer.Token(ctx, w1, g); !errors.Is(err, ErrDenied) || f.idn.calls != 0 {
+		t.Fatalf("TTL 61s: err=%v online calls=%d", err, f.idn.calls)
+	}
+	f.issuer.TTL = sb.MaxJWTTTL
+	if _, err := f.issuer.Token(ctx, w1, g); err != nil {
+		t.Fatalf("use was spent by the refused request: %v", err)
+	}
+}
+
+// The issuer socket accepts only the configured broker uid.
+func TestIssuerSocketPeerCheck(t *testing.T) {
+	f, ctx := newFixture(t), context.Background()
+	dir, err := os.MkdirTemp("/tmp", "bbid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	for _, tc := range []struct {
+		uid  int
+		want bool
+	}{{os.Getuid() + 1, false}, {os.Getuid(), true}} {
+		path := filepath.Join(dir, fmt.Sprintf("s%d", tc.uid))
+		l, err := ListenUnix(path, tc.uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+			t.Errorf("socket mode %v", fi.Mode().Perm())
+		}
+		srv := &http.Server{Handler: Server(f.issuer)}
+		go func() { _ = srv.Serve(l) }()
+		// A lease-admin request needs no capability: it shows whether the
+		// connection itself is served.
+		f.issuer.Ops = &sb.JWTIssuer{Key: func() ed25519.PrivateKey { _, k, _ := ed25519.GenerateKey(rand.Reader); return k }(), Issuer: "i", Audience: "openbao", TTL: time.Minute}
+		_, err = sb.SocketIdentity{Path: path, Timeout: 2 * time.Second}.Token(ctx, sb.Workload{Role: sb.RoleLeaseAdmin}, sb.Grant{})
+		if (err == nil) != tc.want {
+			t.Errorf("broker uid %d (caller %d): err=%v", tc.uid, os.Getuid(), err)
+		}
+		_ = srv.Close()
+	}
+	// Agent-op through the socket: same binding as in process.
+	path := filepath.Join(dir, "agent")
+	l, _ := ListenUnix(path, os.Getuid())
+	srv := &http.Server{Handler: Server(f.issuer)}
+	go func() { _ = srv.Serve(l) }()
+	defer srv.Close()
+	res := sb.Resource(w1, q)
+	g := sb.Grant{Cap: f.cap(t, "agent-1", res), Op: sb.OpDBQuery, Resource: res}
+	if err := f.authz.Verify(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	cli := sb.SocketIdentity{Path: path}
+	if _, err := cli.Token(ctx, w2, g); err == nil {
+		t.Error("confused deputy over the socket")
+	}
+	if _, err := cli.Token(ctx, w1, g); err != nil {
+		t.Errorf("own scope over the socket: %v", err)
+	}
+	if _, err := ListenUnix(path, os.Getuid()); err == nil {
+		t.Error("existing socket path reused")
+	}
+}
+
+func TestLoadPrivateKeyRefusesLoosePermissions(t *testing.T) {
+	_, k, _ := ed25519.GenerateKey(rand.Reader)
+	der, _ := x509.MarshalPKCS8PrivateKey(k)
+	path := filepath.Join(t.TempDir(), "agent.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPrivateKey(path); err == nil {
+		t.Error("group-readable key accepted")
+	}
+	_ = os.Chmod(path, 0o600)
+	got, err := LoadPrivateKey(path)
+	if err != nil || !got.Equal(k) {
+		t.Fatalf("0600 key: %v", err)
 	}
 }
 

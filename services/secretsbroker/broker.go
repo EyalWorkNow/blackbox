@@ -77,7 +77,7 @@ type HTTPTarget struct {
 // Config wires the broker. It contains no vault token.
 type Config struct {
 	BaoAddr string // must be https:// unless AllowInsecureTransport
-	// JWTMountAccessor of auth/jwt (not a credential). Terminate checks that
+	// JWTMountAccessor of the agent mount auth/jwt-agent (not a credential). Terminate checks that
 	// each disabled entity really holds the scope's alias on this mount.
 	JWTMountAccessor string
 	Identity         IdentitySource
@@ -345,7 +345,7 @@ func (b *Broker) withToken(ctx context.Context, agent string, w Workload, g Gran
 	if err != nil {
 		return ErrBackend
 	}
-	tok, acc, err := LoginJWT(ctx, b.cfg.HTTPClient, b.cfg.BaoAddr, RoleAgentOp, jwt)
+	tok, acc, err := LoginJWT(ctx, b.cfg.HTTPClient, b.cfg.BaoAddr, LoginRole(w), jwt)
 	if err != nil {
 		return ErrBackend
 	}

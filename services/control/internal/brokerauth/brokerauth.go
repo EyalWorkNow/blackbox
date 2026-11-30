@@ -6,16 +6,19 @@
 // Two enforcement points verify the same capability, each with the
 // Supervisor's Verifier and its own database role:
 //
-//   - Authorizer (in the broker; RoleEnforcer): offline checks, then
-//     sup.consume (one use, atomically).
-//   - Issuer (the workload-identity issuer; RoleIdentity; holds the JWT
-//     signing key, which the broker never sees): offline checks again, derives
-//     the workload from the capability's resource (refusing a broker-named
-//     workload that differs), then sup.mint_identity (at most one identity per
-//     consumed use, revocation and kill re-checked), then signs a JWT bound to
-//     the capability: jti/bb_cap = capability id, bb_tenant_id, bb_op,
-//     bb_resource, bb_device, exp <= capability expiry. OpenBao maps the scope
-//     claims into the templated ACL, so the JWT reaches only that scope.
+//   - Authorizer (in the broker; RoleEnforcer bound "secrets-broker"): offline
+//     checks, then sup.consume (one use, atomically; records the resource).
+//   - Issuer (process cmd/bbidissuer; RoleIdentity bound "identity"; the only
+//     holder of the agent JWT key, which OpenBao's auth/jwt-agent mount alone
+//     trusts): offline checks again, derives the workload from the
+//     capability's resource (refusing a broker-named workload that differs),
+//     then sup.mint_identity (one JWT per use the broker consumed, for exactly
+//     that resource; revocation and kill re-checked), then signs claims from
+//     secretsbroker.AgentClaims (jti/bb_cap = capability id, bb_tenant_id,
+//     bb_op, bb_resource; exp <= capability expiry and <= 60 s).
+//
+// The broker reaches the Issuer over a Unix socket (Server, ListenUnix with a
+// peer-uid check, secretsbroker.SocketIdentity).
 //
 // The capability operation is "secret.use"; the brokered operation and the
 // vault scope are part of the resource (secretsbroker.Resource).
@@ -25,6 +28,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"io"
+	"sync"
 	"time"
 
 	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
@@ -83,36 +89,53 @@ func (a *Authorizer) Verify(ctx context.Context, g secretsbroker.Grant) error {
 	return err
 }
 
-// Issuer implements secretsbroker.IdentitySource. It holds the JWT signing key
-// and runs outside the broker (Supervisor side). Online is
-// supervisor.PGIdentity with the issuer's RoleIdentity role.
+// Issuer implements secretsbroker.IdentitySource. It is the ONLY holder of
+// AgentKey, the single validation key of OpenBao's auth/jwt-agent mount
+// (Provision.AgentKeyPEM). It runs as its own process (cmd/bbidissuer) and the
+// broker reaches it over a peer-checked Unix socket (Server, ListenUnix,
+// secretsbroker.SocketIdentity). Online is supervisor.PGIdentity with the
+// issuer's RoleIdentity role bound as supervisor.BindIdentity.
 type Issuer struct {
 	Tenants       Tenants
 	Online        supervisor.Online
 	PolicyVersion int
-	Signer        *secretsbroker.JWTIssuer
-	// LeaseAdmin lets the issuer sign the lease-admin identity the broker uses
-	// for Terminate. That identity can only revoke and disable (denial of
-	// service), so it is not capability-bound; see vault.md §3.
-	LeaseAdmin bool
-	Now        func() time.Time
+	AgentKey      ed25519.PrivateKey
+	Iss, Aud      string
+	TTL           time.Duration // 0 < TTL <= secretsbroker.MaxJWTTTL
+	// Ops, when set, signs the lease-admin identity the broker uses for
+	// Terminate, with the OPERATOR key (auth/jwt), which must differ from
+	// AgentKey. That identity is not capability-bound (vault.md §3): it is
+	// rate-limited (LeaseAdminPerMinute, default 6) and every issuance is logged.
+	Ops                 *secretsbroker.JWTIssuer
+	LeaseAdminPerMinute int
+	Log                 io.Writer
+	Now                 func() time.Time
+
+	mu      sync.Mutex
+	opsSent []time.Time
+}
+
+func (i *Issuer) now() time.Time {
+	if i.Now != nil {
+		return i.Now()
+	}
+	return time.Now()
 }
 
 // Token signs an agent-op JWT only for the workload the verified capability
 // names. Rotator identities are never signed here.
 func (i *Issuer) Token(ctx context.Context, w secretsbroker.Workload, g secretsbroker.Grant) (string, error) {
-	if i.Signer == nil {
-		return "", ErrDenied
-	}
 	switch w.Role {
 	case secretsbroker.RoleLeaseAdmin:
-		if !i.LeaseAdmin || g.Cap != nil || g.Resource != "" {
-			return "", ErrDenied
-		}
-		return i.Signer.Token(ctx, w, secretsbroker.Grant{})
+		return i.leaseAdmin(ctx, w, g)
 	case secretsbroker.RoleAgentOp:
 	default:
 		return "", ErrDenied
+	}
+	// Everything that can make signing fail is checked BEFORE the online step,
+	// so a consumed use is not spent on a JWT that is never produced.
+	if len(i.AgentKey) != ed25519.PrivateKeySize || i.TTL <= 0 || i.TTL > secretsbroker.MaxJWTTTL {
+		return "", errors.Join(ErrDenied, errors.New("issuer misconfigured"))
 	}
 	// Confused deputy: the broker may not ask for a workload other than the
 	// one the capability's resource names. Checked before the online step, so
@@ -127,6 +150,49 @@ func (i *Issuer) Token(ctx context.Context, w secretsbroker.Workload, g secretsb
 	if pw != w || c.Subject != w.Agent {
 		return "", ErrDenied
 	}
-	return i.Signer.Sign(w, secretsbroker.Binding{CapID: c.ID, TenantID: c.Tenant, Op: g.Op, Resource: g.Resource,
-		Device: c.Constraints["device"], NotAfter: time.Unix(c.ExpiresAt, 0)})
+	// After the mint, AgentClaims can fail only if the capability expired in
+	// between (Verify checked it just before) or crypto/rand fails; that use
+	// then has no JWT (documented in vault.md §3).
+	claims, err := secretsbroker.AgentClaims(w, c.ID, c.Tenant, g.Op, g.Resource, i.Iss, i.Aud, i.TTL, i.now(), time.Unix(c.ExpiresAt, 0))
+	if err != nil {
+		return "", errors.Join(ErrDenied, err)
+	}
+	return secretsbroker.SignJWT(i.AgentKey, claims)
+}
+
+func (i *Issuer) leaseAdmin(ctx context.Context, w secretsbroker.Workload, g secretsbroker.Grant) (string, error) {
+	if i.Ops == nil || g.Cap != nil || g.Resource != "" {
+		return "", ErrDenied
+	}
+	if pub, ok := i.Ops.Key.Public().(ed25519.PublicKey); !ok || (len(i.AgentKey) == ed25519.PrivateKeySize && pub.Equal(i.AgentKey.Public())) {
+		return "", errors.Join(ErrDenied, errors.New("operator key must differ from the agent key"))
+	}
+	limit := i.LeaseAdminPerMinute
+	if limit <= 0 {
+		limit = 6
+	}
+	now := i.now()
+	i.mu.Lock()
+	kept := i.opsSent[:0]
+	for _, t := range i.opsSent {
+		if now.Sub(t) < time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	i.opsSent = kept
+	if len(i.opsSent) >= limit {
+		i.mu.Unlock()
+		i.log("deny", "lease-admin rate limit")
+		return "", errors.Join(ErrDenied, errors.New("lease-admin rate limit"))
+	}
+	i.opsSent = append(i.opsSent, now)
+	i.mu.Unlock()
+	i.log("issue", "lease-admin")
+	return i.Ops.Token(ctx, w, secretsbroker.Grant{})
+}
+
+func (i *Issuer) log(decision, what string) {
+	if i.Log != nil {
+		fmt.Fprintf(i.Log, "{\"msg\":\"bbidissuer.operator\",\"decision\":%q,\"what\":%q,\"at\":%q}\n", decision, what, i.now().UTC().Format(time.RFC3339))
+	}
 }

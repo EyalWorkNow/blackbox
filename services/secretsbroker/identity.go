@@ -1,6 +1,7 @@
 package secretsbroker
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -8,6 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"regexp"
 	"time"
 )
@@ -41,12 +45,46 @@ func (w Workload) Subject() string {
 	return s
 }
 
-// JWT roles configured in OpenBao (bound_claims bb_role = role name).
+// Workload roles. RoleAgentOp is also the name of the templated ACL policy.
 const (
 	RoleAgentOp    = "agent-op"
 	RoleLeaseAdmin = "lease-admin"
 	RoleRotator    = "rotator"
 )
+
+// OpenBao JWT roles. Agent-op workloads log in on their own auth mount
+// (AgentJWTMount), whose ONLY validation key is the capability-verifying
+// issuer's (brokerauth). Operator roles log in on OpsJWTMount with a different
+// key. A JWT signed with the operator key is therefore refused for every
+// agent-op role by OpenBao itself (VAULT F1 review F-A).
+const (
+	RoleAgentDB   = "agent-db" // agent-op, db.query scope
+	RoleAgentKV   = "agent-kv" // agent-op, http.call (KV) scope
+	OpsJWTMount   = "jwt"
+	AgentJWTMount = "jwt-agent"
+)
+
+// MaxJWTTTL caps every workload JWT the shipped signers produce.
+const MaxJWTTTL = 60 * time.Second
+
+// LoginRole is the OpenBao JWT role w logs in with.
+func LoginRole(w Workload) string {
+	if w.Role != RoleAgentOp {
+		return w.Role
+	}
+	if w.KV != "" {
+		return RoleAgentKV
+	}
+	return RoleAgentDB
+}
+
+// JWTMount is the auth mount of a JWT role.
+func JWTMount(role string) string {
+	if role == RoleAgentDB || role == RoleAgentKV {
+		return AgentJWTMount
+	}
+	return OpsJWTMount
+}
 
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
@@ -103,92 +141,81 @@ type IdentitySource interface {
 	Token(ctx context.Context, w Workload, g Grant) (string, error)
 }
 
-// Binding is what a capability-verifying issuer embeds into an agent-op JWT.
-type Binding struct {
-	CapID    string    // Supervisor capability id (UUID); jti = CapID + "." + random
-	TenantID string    // Supervisor tenant id (UUID)
-	Op       string    // brokered operation (db.query, http.call)
-	Resource string    // the canonical resource the capability authorized
-	Device   string    // optional device binding from the capability constraints
-	NotAfter time.Time // capability expiry: the JWT never outlives it
+// ErrUnbound is returned when an agent-op JWT is requested from a signer that
+// does not verify capabilities, or with claims not bound to the workload.
+var ErrUnbound = errors.New("agent-op identity requires a verified capability binding")
+
+var capIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// AgentClaims builds the claims of an agent-op JWT bound to capability capID
+// for exactly w's scope: resource must be a canonical Resource naming w and op.
+// exp is capped at notAfter (the capability expiry) and at now + MaxJWTTTL. It
+// holds no key: only the holder of the agent mount key (brokerauth.Issuer)
+// can turn the claims into a JWT OpenBao accepts.
+func AgentClaims(w Workload, capID, tenantID, op, resource, iss, aud string, ttl time.Duration, now, notAfter time.Time) (map[string]any, error) {
+	pw, pop, err := ParseResource(resource)
+	if err != nil || w.Validate() != nil || pw != w || pop != op || !capIDRE.MatchString(capID) || notAfter.IsZero() ||
+		ttl <= 0 || ttl > MaxJWTTTL {
+		return nil, ErrUnbound
+	}
+	exp := now.Add(ttl)
+	if notAfter.Before(exp) {
+		exp = notAfter
+	}
+	if !exp.After(now) {
+		return nil, ErrUnbound
+	}
+	rnd := make([]byte, 8)
+	if _, err := rand.Read(rnd); err != nil {
+		return nil, err
+	}
+	c := map[string]any{"iss": iss, "sub": w.Subject(), "aud": aud, "bb_role": LoginRole(w),
+		"iat": now.Unix(), "nbf": now.Unix(), "exp": exp.Unix(), "jti": capID + "." + hex.EncodeToString(rnd),
+		"bb_cap": capID, "bb_op": op, "bb_resource": resource, "tenant": w.Tenant, "agent": w.Agent}
+	if tenantID != "" {
+		c["bb_tenant_id"] = tenantID
+	}
+	if w.DB != "" {
+		c["db"] = w.DB
+	} else {
+		c["kv"] = w.KV
+	}
+	return c, nil
 }
 
-var (
-	capIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	// ErrUnbound is returned when an agent-op identity is requested without a
-	// verified capability binding.
-	ErrUnbound = errors.New("agent-op identity requires a verified capability binding")
-)
-
-// JWTIssuer is a minimal EdDSA (Ed25519, crypto/ed25519) JWT signer. It does
-// NOT verify capabilities: as an IdentitySource it signs only the operator
-// roles (lease-admin, rotator). Agent-op JWTs are signed through Sign by an
-// issuer that verified the capability first (brokerauth.Issuer).
+// JWTIssuer is a minimal EdDSA (Ed25519, crypto/ed25519) JWT signer for the
+// OPERATOR roles (lease-admin, rotator) on OpsJWTMount. It never signs an
+// agent-op identity; its key must differ from the agent mount key.
 type JWTIssuer struct {
 	Key      ed25519.PrivateKey
 	Issuer   string
 	Audience string
-	TTL      time.Duration
+	TTL      time.Duration // 0 < TTL <= MaxJWTTTL
 	Now      func() time.Time
 }
 
 // Token implements IdentitySource for operator roles only.
-func (j *JWTIssuer) Token(_ context.Context, w Workload, _ Grant) (string, error) {
-	if w.Role == RoleAgentOp {
+func (j *JWTIssuer) Token(_ context.Context, w Workload, g Grant) (string, error) {
+	if w.Role == RoleAgentOp || g.Cap != nil || g.Resource != "" {
 		return "", ErrUnbound
 	}
-	return j.Sign(w, Binding{})
-}
-
-// Sign signs a JWT for w with exp = now + TTL, capped at b.NotAfter. For
-// RoleAgentOp, b must name a capability, its operation and resource, and the
-// resource must be exactly w's scope; the binding becomes claims (bb_cap,
-// bb_tenant_id, bb_op, bb_resource, bb_device) and jti starts with the
-// capability id. OpenBao's agent-op role refuses JWTs without bb_cap/bb_op.
-func (j *JWTIssuer) Sign(w Workload, b Binding) (string, error) {
 	if err := w.Validate(); err != nil {
 		return "", err
+	}
+	if j.TTL <= 0 || j.TTL > MaxJWTTTL {
+		return "", ErrConfig
 	}
 	now := time.Now
 	if j.Now != nil {
 		now = j.Now
 	}
 	t := now()
-	exp := t.Add(j.TTL)
 	rnd := make([]byte, 16)
 	if _, err := rand.Read(rnd); err != nil {
 		return "", err
 	}
-	jti := hex.EncodeToString(rnd)
-	claims := map[string]any{"iss": j.Issuer, "sub": w.Subject(), "aud": j.Audience, "bb_role": w.Role}
-	if w.Role == RoleAgentOp {
-		pw, op, err := ParseResource(b.Resource)
-		if err != nil || pw != w || op != b.Op || !capIDRE.MatchString(b.CapID) || b.NotAfter.IsZero() {
-			return "", ErrUnbound
-		}
-		if b.NotAfter.Before(exp) {
-			exp = b.NotAfter
-		}
-		jti = b.CapID + "." + jti[:16]
-		claims["bb_cap"], claims["bb_op"], claims["bb_resource"] = b.CapID, b.Op, b.Resource
-		for k, v := range map[string]string{"bb_tenant_id": b.TenantID, "bb_device": b.Device} {
-			if v != "" {
-				claims[k] = v
-			}
-		}
-	} else if b != (Binding{}) {
-		return "", ErrBadWorkload
-	}
-	if !exp.After(t) {
-		return "", ErrUnbound
-	}
-	claims["iat"], claims["nbf"], claims["exp"], claims["jti"] = t.Unix(), t.Unix(), exp.Unix(), jti
-	for k, v := range map[string]string{"tenant": w.Tenant, "agent": w.Agent, "db": w.DB, "kv": w.KV} {
-		if v != "" {
-			claims[k] = v
-		}
-	}
-	return SignJWT(j.Key, claims)
+	return SignJWT(j.Key, map[string]any{"iss": j.Issuer, "sub": w.Subject(), "aud": j.Audience, "bb_role": w.Role,
+		"iat": t.Unix(), "nbf": t.Unix(), "exp": t.Add(j.TTL).Unix(), "jti": hex.EncodeToString(rnd)})
 }
 
 // SignJWT encodes and signs claims as a compact JWS with alg EdDSA.
@@ -201,4 +228,52 @@ func SignJWT(key ed25519.PrivateKey, claims map[string]any) (string, error) {
 	enc := base64.RawURLEncoding
 	signing := enc.EncodeToString(hdr) + "." + enc.EncodeToString(body)
 	return signing + "." + enc.EncodeToString(ed25519.Sign(key, []byte(signing))), nil
+}
+
+// TokenRequest is the wire form of IdentitySource.Token between the broker
+// and the issuer process (brokerauth.Server).
+type TokenRequest struct {
+	Workload Workload `json:"workload"`
+	Grant    Grant    `json:"grant"`
+}
+
+// SocketIdentity is the broker's IdentitySource when the capability-verifying
+// issuer runs as its own process (cmd/bbidissuer) behind a Unix socket. The
+// broker holds no signing key.
+type SocketIdentity struct {
+	Path    string
+	Timeout time.Duration // default 10 s
+}
+
+// Token asks the issuer process for a JWT.
+func (s SocketIdentity) Token(ctx context.Context, w Workload, g Grant) (string, error) {
+	to := s.Timeout
+	if to <= 0 {
+		to = 10 * time.Second
+	}
+	hc := &http.Client{Timeout: to, Transport: &http.Transport{Proxy: nil,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", s.Path)
+		}}}
+	body, err := json.Marshal(TokenRequest{Workload: w, Grant: g})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://bbidissuer/v1/token", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		JWT string `json:"jwt"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out) != nil || out.JWT == "" {
+		return "", ErrUnbound
+	}
+	return out.JWT, nil
 }

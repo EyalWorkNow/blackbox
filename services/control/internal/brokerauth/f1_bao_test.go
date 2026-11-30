@@ -22,6 +22,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -48,9 +51,11 @@ type f1Env struct {
 	hc                        *http.Client
 	sup                       *supervisor.Supervisor
 	supPool, enfPool, idPool  *pgxpool.Pool
+	enfxPool                  *pgxpool.Pool
+	idDSN                     string
+	agentKey, opsKey          ed25519.PrivateKey
 	admin                     supervisor.PGAdmin
 	tenants                   Tenants
-	signer                    *sb.JWTIssuer
 	issuer                    *Issuer
 	jwtAcc                    string
 	secrets                   []string
@@ -90,8 +95,8 @@ func (e *f1Env) supSetup() {
 	dbName, suffix := "bb_f1_"+rh(5), rh(4)
 	pass := map[string]string{}
 	kinds := map[string]supervisor.Role{"supervisor": supervisor.RoleSupervisor, "enforcer": supervisor.RoleEnforcer,
-		"identity": supervisor.RoleIdentity, "admin": supervisor.RoleAdmin}
-	for _, r := range []string{"owner", "supervisor", "enforcer", "identity", "admin"} {
+		"enforcerx": supervisor.RoleEnforcer, "identity": supervisor.RoleIdentity, "admin": supervisor.RoleAdmin}
+	for _, r := range []string{"owner", "supervisor", "enforcer", "enforcerx", "identity", "admin"} {
 		pass[r] = rh(16)
 		if _, err := super.Exec(ctx, fmt.Sprintf("CREATE ROLE bb_%s_%s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS", r, suffix, pass[r])); err != nil {
 			t.Fatal(err)
@@ -126,12 +131,16 @@ func (e *f1Env) supSetup() {
 		t.Cleanup(p.Close)
 		return p
 	}
-	e.supPool, e.enfPool, e.idPool = pool("supervisor"), pool("enforcer"), pool("identity")
+	e.supPool, e.enfPool, e.idPool, e.enfxPool = pool("supervisor"), pool("enforcer"), pool("identity"), pool("enforcerx")
+	e.idDSN = dsn("identity")
 	e.admin = supervisor.PGAdmin{Pool: pool("admin")}
 	e.enfRole, e.idRole = "bb_enforcer_"+suffix, "bb_identity_"+suffix
-	for _, role := range []string{e.enfRole, e.idRole} {
+	// The broker's enforcer is bound as 'secrets-broker', the issuer as
+	// 'identity'; enforcerx is an ordinary enforcement point of the tenant.
+	for role, kind := range map[string]string{e.enfRole: supervisor.BindSecretsBroker, e.idRole: supervisor.BindIdentity,
+		"bb_enforcerx_" + suffix: supervisor.BindEnforcer} {
 		for _, tn := range []string{uuidA, uuidB} {
-			if err := e.admin.BindEnforcer(ctx, role, tn); err != nil {
+			if err := e.admin.BindEnforcerKind(ctx, role, tn, kind); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -260,15 +269,23 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 	queries := func(s string) map[string]string {
 		return map[string]string{"count_orders": "SELECT count(*) FROM " + s + ".orders"}
 	}
-	_, signKey, _ := ed25519.GenerateKey(rand.Reader)
-	e.signer = &sb.JWTIssuer{Key: signKey, Issuer: "blackbox-supervisor", Audience: "openbao", TTL: 60 * time.Second}
-	der, _ := x509.MarshalPKIXPublicKey(signKey.Public())
+	// Two keys (F1 review F-A): the agent key only the issuer process holds
+	// (auth/jwt-agent), the operator key for lease-admin/rotator (auth/jwt).
+	_, e.agentKey, _ = ed25519.GenerateKey(rand.Reader)
+	_, e.opsKey, _ = ed25519.GenerateKey(rand.Reader)
+	const issName = "blackbox-supervisor"
+	der, _ := x509.MarshalPKIXPublicKey(e.opsKey.Public())
+	derA, _ := x509.MarshalPKIXPublicKey(e.agentKey.Public())
 	authz := &hookAuthz{real: &Authorizer{Tenants: e.tenants, Online: supervisor.PGEnforcer{Pool: e.enfPool}, PolicyVersion: pv}}
-	e.issuer = &Issuer{Tenants: e.tenants, Online: supervisor.PGIdentity{Pool: e.idPool}, PolicyVersion: pv, Signer: e.signer, LeaseAdmin: true}
+	// In-process issuer with the same key and DB role as the issuer process,
+	// for direct adversarial calls; the broker itself uses the process.
+	e.issuer = &Issuer{Tenants: e.tenants, Online: supervisor.PGIdentity{Pool: e.idPool}, PolicyVersion: pv,
+		AgentKey: e.agentKey, Iss: issName, Aud: "openbao", TTL: sb.MaxJWTTTL}
+	proc := e.startIssuerProcess(t, issName, os.Getuid(), 0o600)
 	var logs bytes.Buffer
 	var logMu sync.Mutex
 	cfg := sb.Config{
-		BaoAddr: e.addr, AllowInsecureTransport: true, Identity: e.issuer, Authz: authz,
+		BaoAddr: e.addr, AllowInsecureTransport: true, Identity: sb.SocketIdentity{Path: proc.sock}, Authz: authz,
 		Log: writerFunc(func(p []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logs.Write(p) }),
 		Agents: map[string]sb.Agent{
 			"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
@@ -285,7 +302,7 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 		},
 	}
 	prov := sb.Provision{Addr: e.addr, Token: e.root, IssuerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
-		Issuer: e.signer.Issuer, Tenants: tenants, Agents: cfg.Agents, HTTPTargets: cfg.HTTP, DBTTL: "60s", DBMaxTTL: "120s",
+		AgentKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: derA})), Issuer: issName, Tenants: tenants, Agents: cfg.Agents, HTTPTargets: cfg.HTTP, DBTTL: "60s", DBMaxTTL: "120s",
 		AllowInsecureTransport: true}
 	if e.jwtAcc, err = prov.Run(ctx); err != nil {
 		t.Fatalf("provision: %v", err)
@@ -321,11 +338,15 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 	}
 	// login models the compromised broker: whatever JWT it obtained, it logs in.
 	login := func(jwt string) (string, error) {
-		tok, _, err := sb.LoginJWT(ctx, e.hc, e.addr, sb.RoleAgentOp, jwt)
-		if err == nil {
-			e.secrets = append(e.secrets, tok, jwt)
+		var err error
+		for _, role := range []string{sb.RoleAgentDB, sb.RoleAgentKV} {
+			var tok string
+			if tok, _, err = sb.LoginJWT(ctx, e.hc, e.addr, role, jwt); err == nil {
+				e.secrets = append(e.secrets, tok, jwt)
+				return tok, nil
+			}
 		}
-		return tok, err
+		return "", err
 	}
 
 	t.Run("positive_controls", func(t *testing.T) {
@@ -467,7 +488,7 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 		}
 		// Issuer side: the one consumed use already has its identity.
 		g := sb.Grant{Cap: c, Op: sb.OpDBQuery, Resource: resA1}
-		if _, err := e.issuer.Token(ctx, wDB("tenant-a", "agent-1"), g); err == nil || !strings.Contains(err.Error(), "already minted") {
+		if _, err := e.issuer.Token(ctx, wDB("tenant-a", "agent-1"), g); err == nil || !strings.Contains(err.Error(), "no unminted use consumed by the secrets broker") {
 			t.Errorf("replay at the issuer: %v", err)
 		}
 		// A broker that skips its own consume gets no identity.
@@ -646,11 +667,9 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 		}
 		// Audience / issuer mismatch: OpenBao refuses a correctly bound JWT
 		// signed with the right key but the wrong aud or iss.
-		for name, s := range map[string]*sb.JWTIssuer{
-			"wrong audience": {Key: signKey, Issuer: e.signer.Issuer, Audience: "other", TTL: time.Minute},
-			"wrong issuer":   {Key: signKey, Issuer: "evil", Audience: "openbao", TTL: time.Minute},
-		} {
-			iss := &Issuer{Tenants: e.tenants, Online: supervisor.PGIdentity{Pool: e.idPool}, PolicyVersion: pv, Signer: s}
+		for name, ia := range map[string][2]string{"wrong audience": {issName, "other"}, "wrong issuer": {"evil", "openbao"}} {
+			iss := &Issuer{Tenants: e.tenants, Online: supervisor.PGIdentity{Pool: e.idPool}, PolicyVersion: pv,
+				AgentKey: e.agentKey, Iss: ia[0], Aud: ia[1], TTL: sb.MaxJWTTTL}
 			c := e.capFor(t, uuidA, "agent-1", []string{resA1}, time.Minute, 1)
 			g := sb.Grant{Cap: c, Op: sb.OpDBQuery, Resource: resA1}
 			if err := authz.Verify(ctx, g); err != nil {
@@ -683,6 +702,94 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 		}
 	})
 
+	// F1 review F-A: whoever holds the operator key (the rotator, Terminate's
+	// lease-admin signer) cannot produce an agent-op JWT OpenBao accepts.
+	t.Run("operator_key_cannot_sign_agent_op", func(t *testing.T) {
+		ops := &sb.JWTIssuer{Key: e.opsKey, Issuer: issName, Audience: "openbao", TTL: sb.MaxJWTTTL}
+		w := wDB("tenant-a", "agent-2")
+		if _, err := ops.Token(ctx, w, sb.Grant{Op: sb.OpDBQuery, Resource: resA2}); err == nil {
+			t.Error("operator JWTIssuer signed an agent-op identity")
+		}
+		// Hand-built, correctly shaped agent-op claims signed with the operator key.
+		claims, err := sb.AgentClaims(w, "00000000-0000-4000-8000-000000000001", uuidA, sb.OpDBQuery, resA2, issName, "openbao",
+			sb.MaxJWTTTL, time.Now(), time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		forged, _ := sb.SignJWT(e.opsKey, claims)
+		if _, err := login(forged); err == nil {
+			t.Error("F-A: OpenBao accepted an agent-op JWT signed with the operator (rotator) key")
+		}
+		// Positive control: the same claims signed with the agent key log in.
+		good, _ := sb.SignJWT(e.agentKey, claims)
+		tok, err := login(good)
+		if err != nil {
+			t.Fatalf("positive control: %v", err)
+		}
+		e.call("POST", tok, "auth/token/revoke-self", nil, nil)
+		// The agent key cannot act as lease-admin on the operator mount.
+		now := time.Now().Unix()
+		la, _ := sb.SignJWT(e.agentKey, map[string]any{"iss": issName, "sub": "ops/lease-admin", "aud": "openbao",
+			"iat": now, "nbf": now, "exp": now + 60, "bb_role": sb.RoleLeaseAdmin})
+		if _, _, err := sb.LoginJWT(ctx, e.hc, e.addr, sb.RoleLeaseAdmin, la); err == nil {
+			t.Error("F-A: OpenBao accepted a lease-admin JWT signed with the agent key")
+		}
+	})
+
+	// F1 review F-C: with a prefix capability the issuer mints only for the
+	// exact resource the broker consumed.
+	t.Run("prefix_capability_binds_the_consumed_resource", func(t *testing.T) {
+		resX := sb.Resource(wDB("tenant-a", "agent-1"), sb.Request{Query: "count_orders", Args: []string{"1"}})
+		c := e.capFor(t, uuidA, "agent-1", []string{"tenant-a/agent-1/db/reporting/"}, time.Minute, 1)
+		if err := authz.Verify(ctx, sb.Grant{Cap: c, Op: sb.OpDBQuery, Resource: resA1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.issuer.Token(ctx, wDB("tenant-a", "agent-1"), sb.Grant{Cap: c, Op: sb.OpDBQuery, Resource: resX}); err == nil {
+			t.Error("F-C: identity minted for a resource the broker did not consume")
+		} else {
+			t.Logf("refused (other resource under the prefix): %v", err)
+		}
+		if _, err := e.issuer.Token(ctx, wDB("tenant-a", "agent-1"), sb.Grant{Cap: c, Op: sb.OpDBQuery, Resource: resA1}); err != nil {
+			t.Fatalf("consumed resource: %v", err)
+		}
+	})
+
+	// F1 review F-G: a use consumed by an ordinary enforcement point of the
+	// tenant (not the broker) does not satisfy the issuer.
+	t.Run("only_the_broker_enforcer_enables_a_mint", func(t *testing.T) {
+		c := e.capFor(t, uuidA, "agent-1", []string{resA1}, time.Minute, 1)
+		other := &Authorizer{Tenants: e.tenants, Online: supervisor.PGEnforcer{Pool: e.enfxPool}, PolicyVersion: pv}
+		if err := other.Verify(ctx, sb.Grant{Cap: c, Op: sb.OpDBQuery, Resource: resA1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.issuer.Token(ctx, wDB("tenant-a", "agent-1"), sb.Grant{Cap: c, Op: sb.OpDBQuery, Resource: resA1}); err == nil {
+			t.Error("F-G: identity minted for a use consumed by a non-broker enforcer")
+		} else {
+			t.Logf("refused (consumed by a non-broker enforcer): %v", err)
+		}
+	})
+
+	// F1 review F-D: the issuer is its own process; the broker reaches it only
+	// over the peer-checked socket and holds no key.
+	t.Run("issuer_process_boundary", func(t *testing.T) {
+		if _, err := do("agent-1", count, e.capFor(t, uuidA, "agent-1", []string{resA1}, time.Minute, 1)); err != nil {
+			t.Fatalf("broker -> bbidissuer process: %v", err)
+		}
+		wrong := e.startIssuerProcess(t, issName, os.Getuid()+1, 0o600)
+		g := sb.Grant{Cap: e.capFor(t, uuidA, "agent-1", []string{resA1}, time.Minute, 1), Op: sb.OpDBQuery, Resource: resA1}
+		if err := authz.Verify(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (sb.SocketIdentity{Path: wrong.sock, Timeout: 3 * time.Second}).Token(ctx, wDB("tenant-a", "agent-1"), g); err == nil {
+			t.Error("issuer process served a peer that is not the configured broker uid")
+		}
+		if out, err := e.runIssuerExpectExit(t, issName, 0o644); err == nil {
+			t.Errorf("issuer process started with a world-readable key: %s", out)
+		} else {
+			t.Logf("refused world-readable key: %s", strings.TrimSpace(out))
+		}
+	})
+
 	t.Run("role_separation", func(t *testing.T) {
 		probe := e.capFor(t, uuidA, "agent-1", []string{resA1}, time.Minute, 1)
 		if _, err := e.idPool.Exec(ctx, `SELECT sup.consume($1,$2,'agent-1','secret.use',NULL,$3,'x')`, capID(probe), uuidA, make([]byte, 32)); err == nil {
@@ -690,6 +797,9 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 		}
 		if _, err := e.enfPool.Exec(ctx, `SELECT sup.mint_identity($1,$2,'agent-1','secret.use',NULL,$3,'x')`, capID(probe), uuidA, make([]byte, 32)); err == nil {
 			t.Error("enforcer (broker) role can mint identities")
+		}
+		if _, err := e.enfPool.Exec(ctx, `SELECT sup.bind_enforcer_kind($1,$2,'identity')`, e.enfRole, uuidA); err == nil {
+			t.Error("broker role can change binding kinds")
 		}
 		if _, err := e.idPool.Exec(ctx, `SELECT count(*) FROM sup.audit`); err == nil {
 			t.Error("identity role can read the audit table")
@@ -705,4 +815,118 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 			}
 		}
 	})
+}
+
+type issuerProc struct{ sock string }
+
+// issuerFiles writes the issuer process's key files (agent key with keyMode)
+// and tenants file into a fresh short directory (Unix socket path limit).
+func (e *f1Env) issuerFiles(t *testing.T, keyMode os.FileMode) (string, []string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "bbid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	writeKey := func(name string, k ed25519.PrivateKey, mode os.FileMode) string {
+		der, _ := x509.MarshalPKCS8PrivateKey(k)
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	ts := map[string]map[string]string{}
+	for name, tn := range e.tenants {
+		der, _ := x509.MarshalPKIXPublicKey(tn.IssuerKey)
+		ts[name] = map[string]string{"id": tn.ID, "issuer_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))}
+	}
+	tj, _ := json.Marshal(ts)
+	if err := os.WriteFile(filepath.Join(dir, "tenants.json"), tj, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir, []string{
+		"BLACKBOX_IDISSUER_AGENT_KEY_FILE=" + writeKey("agent.pem", e.agentKey, keyMode),
+		"BLACKBOX_IDISSUER_OPS_KEY_FILE=" + writeKey("ops.pem", e.opsKey, 0o600),
+		"BLACKBOX_IDISSUER_PG_DSN=" + e.idDSN,
+		"BLACKBOX_IDISSUER_TENANTS_FILE=" + filepath.Join(dir, "tenants.json"),
+		"BLACKBOX_IDISSUER_POLICY_VERSION=" + strconv.Itoa(pv),
+	}
+}
+
+var (
+	buildIssuer sync.Once
+	issuerBin   string
+	issuerErr   error
+)
+
+func issuerBinary(t *testing.T) string {
+	t.Helper()
+	buildIssuer.Do(func() {
+		dir, err := os.MkdirTemp("", "bbidissuer-bin")
+		if err != nil {
+			issuerErr = err
+			return
+		}
+		issuerBin = filepath.Join(dir, "bbidissuer")
+		if out, err := exec.Command("go", "build", "-o", issuerBin, "github.com/EyalWorkNow/blackbox/services/control/cmd/bbidissuer").CombinedOutput(); err != nil {
+			issuerErr = fmt.Errorf("build bbidissuer: %v: %s", err, out)
+		}
+	})
+	if issuerErr != nil {
+		t.Fatal(issuerErr)
+	}
+	return issuerBin
+}
+
+func (e *f1Env) issuerCmd(t *testing.T, iss string, brokerUID int, keyMode os.FileMode) (*exec.Cmd, string) {
+	dir, envs := e.issuerFiles(t, keyMode)
+	sock := filepath.Join(dir, "s")
+	cmd := exec.Command(issuerBinary(t))
+	cmd.Env = append(envs, "BLACKBOX_IDISSUER_SOCKET="+sock, "BLACKBOX_IDISSUER_BROKER_UID="+strconv.Itoa(brokerUID),
+		"BLACKBOX_IDISSUER_ISSUER="+iss)
+	return cmd, sock
+}
+
+// startIssuerProcess runs cmd/bbidissuer as a separate process that serves
+// only brokerUID on a fresh socket, and waits until it listens.
+func (e *f1Env) startIssuerProcess(t *testing.T, iss string, brokerUID int, keyMode os.FileMode) issuerProc {
+	t.Helper()
+	cmd, sock := e.issuerCmd(t, iss, brokerUID, keyMode)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Signal(os.Interrupt); _ = cmd.Wait() })
+	for i := 0; i < 300; i++ {
+		if _, err := os.Stat(sock); err == nil {
+			return issuerProc{sock: sock}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("bbidissuer did not start: %s", stderr.String())
+	return issuerProc{}
+}
+
+// runIssuerExpectExit runs the issuer process and returns its output and exit error.
+func (e *f1Env) runIssuerExpectExit(t *testing.T, iss string, keyMode os.FileMode) (string, error) {
+	cmd, _ := e.issuerCmd(t, iss, os.Getuid(), keyMode)
+	done := make(chan error, 1)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return out.String(), err
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		return out.String(), nil // still running: it accepted the key
+	}
 }
