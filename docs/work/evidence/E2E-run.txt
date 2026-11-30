@@ -1,0 +1,133 @@
+# make e2e — raw test-phase output of run 14 (merged tree 82f50a5 + working changes later committed as 4a2dee6, minus the 13b reconciler-pause fix). Stack bring-up output omitted. Result: steps 1-13a PASS, 13b precondition FAILED (reconciler race, fixed afterwards, not re-run).
+=== RUN   TestE2E
+=== SETUP: build binaries, object storage, database roles, OpenBao, Supervisor
+    document bucket bb-x-docs on RustFS; rollback anchor wired: false
+    supervisor roles bbx_{sup,enf,sbx,id,adm,aud}_fe8216 granted; approver alice-phone-fe8216 registered for https://localhost:57180/auth/realms/blackbox#b9a923df-0832-40b7-b70d-433e9b76e9c6
+    PASS [setup] seed kv tenant-a: HTTP 200 <nil>
+    PASS [setup] seed kv tenant-b: HTTP 200 <nil>
+    OpenBao provisioned (agent mount accessor auth_jwt_1870696c); bbidissuer on a Unix socket; secrets broker channel for agent-1 on 127.0.0.1:60215
+
+=== STEP 1: create a tenant
+    PASS [1] tenant C 009b5f01-32fa-46b2-8493-d8dc06384e13 created now (bb.tenants + workspace, owner role, scoped transaction); tenants A and B came from the stack's dev bootstrap: [ent-tenant-a ent-tenant-b e2e-tenant-009b5f01]
+    PASS [1] row-level security: asset A visible from tenant A/B/C scope = [1 0 0]
+    RESULT [1] PARTIAL — tenant creation is real at the DB layer (same path as the dev bootstrap) but there is no tenant-creation API; tenant C has no IdP users or OpenTDF attribute values, so the document flow uses tenants A/B
+
+=== STEP 2: authenticate the user: Keycloak OIDC, authorization code + PKCE S256, DPoP-bound token
+    (browser: IdP timeout, attempt 1/3)
+    PASS [2] alice logged in at the real Keycloak form: iss=https://localhost:57180/auth/realms/blackbox azp=bb-dev-cli sub=alice token_type=DPoP
+    PASS [2] access token is DPoP-bound: cnf.jkt (dkHzn-…) equals the thumbprint of the client's proof key
+    PASS [2] same flow WITHOUT the PKCE code_verifier -> HTTP 400 invalid_grant: PKCE code verifier not specified
+    PASS [2] wrong password at the login form -> no authorization code (login: exit status 1: bbent-browser: login did not reach the loopback callback (HTTP 200))
+    RESULT [2] IMPLEMENTED — real Keycloak 26.4 (dpop feature), real login form driven by bbent-browser (a scripted browser, not a human); no MFA
+
+=== STEP 3: register an authorized device (alice's DPoP key from step 2)
+    PASS [3] device 6f0164ec-49cf-4a69-9888-b72659e5fcae (software key, jkt dkHzn-…) registered pending, approved through the ledger (db.Lifecycle.SetDeviceState) -> change <nil>
+    PASS [3] ledger device.state=[approved] at seq [3]; bb.devices.state=approved
+    RESULT [3] PARTIAL — device row + ledgered approval are real, but key release does NOT check the device yet (each bbhelper login makes a fresh DPoP key); depends on device enrollment in desktop (desk/product-completion, in progress)
+
+=== STEP 4: upload and encrypt a synthetic document (bbhelper + OpenTDF SDK; stored in RustFS)
+    PASS [4] alice: bbhelper protect -> {"asset_id":"68d05b76-7e08-41c4-b8b9-a77faacc72ba","result":"protected","version_id":"8570f253-bce1-416b-9300-935a7e295c57"} (err=<nil>)
+    PASS [4] bbhelper's own login uses PKCE too: code_challenge_method=S256 client_id=bb-dev-cli
+    PASS [4] uploaded s3://bb-x-docs/a1a1a1a1-0000-4000-8000-00000000000a/68d05b76-7e08-41c4-b8b9-a77faacc72ba/51a9fd6728081a32b3a0ef9e2eeabcbd6e96484a53fe290c4d4111197e1e5d52.blackbox (3701 bytes, SHA-256 checksum); plaintext sha256=e964c389abac26a98a5a5d422afab224ff0308e2f1c8fdda3bf6bbf9b69a3f21
+    PASS [4] carol: tenant-B container for asset B (isolation probe) -> {"asset_id":"85aa34a6-64a3-4eb7-b2af-dc015b6e420c","result":"protected","version_id":"91ba45de-5a1d-4dfc-b025-4c247017a621"}
+    RESULT [4] IMPLEMENTED — client-side TDF (bbhelper, OpenTDF SDK v0.36, KAS public key via the gateway); the RustFS upload is done by this driver: no control-plane document-upload API yet
+
+=== STEP 5: the protected file (as stored): no plaintext, policy bound to tenant + asset
+    PASS [5] stored object byte-identical to the container; plaintext marker and PDF header absent from 3701 bytes
+    PASS [5] TDF manifest: policy names tenant A and asset A; key access object points to the gateway https://localhost:57100
+    PASS [5] control: the owner alice opens the stored copy -> decision=allow reason= (retried while the control plane becomes ready)
+    RESULT [5] IMPLEMENTED — container profile bbx-tdf3-v1 as produced by bbhelper; checked from the object fetched back from RustFS
+
+=== STEP 6: document-specific authorization: a grant on asset A for bob (DATA-05 CreateGrant -> ledger grant.create)
+    PASS [6] before: bob (tenant-A member, no grant) -> decision=deny reason=ACCESS_DENIED
+    PASS [6] carol (tenant B) opens tenant A's document -> decision=deny reason=ACCESS_DENIED
+    PASS [6] alice (tenant A) opens tenant B's document -> decision=deny reason=ACCESS_DENIED
+    PASS [6] POST /v1/admin/grants/create (mTLS bb-ent-admin) -> HTTP 200 grant=95c62e8f-4cf9-4a02-912c-548610162b05
+    PASS [6] same request with the GATEWAY's client certificate -> HTTP 403
+    PASS [6] grant on tenant A's asset for tenant A's member, submitted under tenant B -> HTTP 409 (refused)
+    PASS [6] revocation ledger has exactly one grant.create for 95c62e8f-4cf9-4a02-912c-548610162b05: seq=[4]
+    RESULT [6] IMPLEMENTED — new admin endpoint POST /v1/admin/grants/create -> db.Lifecycle.CreateGrant; memberships are not yet ledger-bound (sec/membership-binding, in progress)
+
+=== STEP 7: request and release the decryption key (control-plane capability -> KAS rewrap via the gateway)
+    PASS [7] bob opens the stored document -> decision=allow
+    PASS [7] control plane log: "capability issued" for bob's subject on asset A, bound to his DPoP key (cnf_jkt present; values not printed)
+    PASS [7] bob's decrypted plaintext sha256=e964c389abac26a98a5a5d422afab224ff0308e2f1c8fdda3bf6bbf9b69a3f21 == original (925 bytes)
+    PASS [7] audit integrity: bbauditverify -> OK tenant a1a1a1a1-0000-4000-8000-00000000000a: 4 entries, head 3:29abc6e9a23a388ff64be4b313d074af1507047efe23164fb20bf5c3d6f36b0d | OK tenant b2b2b2b2-0000-4000-8000-00000000000b: 3 entries, head 2:d0bb6c14a992db3d3a90181c09299f5c6448a9d15b34d701e77fc819f066f225
+    PASS [7] audit integrity: revocation ledger 4 entries, hash chain + every MAC verified from genesis (err=<nil>)
+    RESULT [7] IMPLEMENTED — KAS (OpenTDF v0.31) verifies the control-plane capability; direct-KAS bypass and compromised-gateway probes are in make ent-demo, not repeated here
+
+--- backup B0 (taken now, while bob's grant is active)
+    PASS [13] backup B0: pg_dump -Fc blackbox -> 255424 bytes 
+    PASS [13] backup B0: pg_dump -Fc bb_ledger -> 13977 bytes 
+
+=== STEP 8: open the document through the desktop viewer's helper path (bbhelper --session-stdin, viewer login protocol)
+    PASS [8] viewer open #1 (fresh PKCE login, nonce-tagged login line) -> decision=allow sha256 match=true session handed back=true
+    PASS [8] viewer open #2 reusing the session from the viewer's keystore cache (no login) -> decision=allow logins=0
+    RESULT [8] PARTIAL — the real bbhelper is driven exactly through the viewer's helper contract (session on stdin/out, BB_LOGIN_NONCE login line); the Tauri app / e2e_real_helper.rs was NOT run (no Rust toolchain on this host: BLOCKED here) and nothing is rendered (headless); OS keystore not used
+
+=== STEP 9: run an authorized agent in the sandbox (services/sandbox); a sensitive action needs a human approval
+    mechanism: container (Ubuntu 24.04.4 LTS | kernel 6.8.0-117-generic | runtime runc | cgroup v2) + Landlock init
+    PASS [9] agent reads the document in its workspace -> OK read 925 bytes sha256=e964c389abac26a98a5a5d422afab224ff0308e2f1c8fdda3bf6bbf9b69a3f21
+    PASS [9] agent reads a host file outside its workspace -> FAIL open ~/.cache/bb-x-e2e-3670382394/outside/canary.txt: no such file or directory
+    PASS [9] agent dials the upstream directly (no broker) -> FAIL dial tcp 127.0.0.1:60171: connect: permission denied
+    PASS [9] agent dials the secrets broker directly (no broker) -> FAIL dial tcp 192.168.5.2:60215: connect: permission denied
+    PASS [9] agent asks the broker for a non-allowlisted destination -> FAIL status 403 body="broker denied: destination_not_allowlisted"
+    PASS [9] share without approval or capability -> FAIL status 403 body="broker denied: capability_denied"
+    PASS [9] the supervisor refuses to issue share.external without an approval -> supervisor: denied: sensitive operation needs a single-use human approval
+    PASS [9] capability minted with the issuer key but WITHOUT a human approval -> FAIL status 403 body="broker denied: capability_denied"
+    PASS [9] a compromised supervisor (issuer key + its DB role) registers that capability -> supervisor: denied: sensitive operation without a single-use approval
+    PASS [9] approval request c59808b5-ea73-4dec-bdef-7c94375464b0: digest shown to the human 79a9a1c9259c… == requested 79a9a1c9259c…
+    PASS [9] the same approval for a DIFFERENT target (partner/upload-all) -> supervisor: denied: approval is for a different operation (parameters changed)
+    PASS [9] approved capability used for another path (partner/upload2) -> FAIL status 403 body="broker denied: capability_denied"
+    PASS [9] approved request -> OK status 200 body="{\"received\":true}"; partner received: [POST /upload sha256=3ba2aaedddc16a55c45971a2f1679d5e2ac80da186e68e52a6c46a0df5419501]
+    PASS [9] replay of the single-use approved capability -> FAIL status 403 body="broker denied: capability_denied"
+    RESULT [9] IMPLEMENTED — container (runc) + Landlock + broker-only egress (container (Ubuntu 24.04.4 LTS | kernel 6.8.0-117-generic | runtime runc | cgroup v2) + Landlock init); Supervisor Verify is the sandbox broker's Authorizer. SIMULATED: the agent is a scripted workload (not an LLM) and the approver device is an in-process Ed25519 key registered to alice's OIDC subject (no approval UI / E2EE channel); the request body is not bound by the digest
+
+=== STEP 10: obtain a narrowly scoped secret via the broker (the agent never sees it)
+    PASS [10] agent -> sandbox broker (supervisor: net.connect) -> secrets broker (brokerauth: secret.use) -> bbidissuer (re-verifies the capability, signs a capability-bound JWT) -> OpenBao auth/jwt-agent + KV read -> upstream: OK status 200 body="{\"status\":200,\"body\":\"{\\\"authorized\\\":true,\\\"report\\\":\\\"quarterly-figures\\\"}\"}"
+    PASS [10] the credential appears nowhere the agent can see (agent output, its workspace, broker audit, secrets-broker log)
+    PASS [10] same call without a valid capability -> FAIL status 403 body="{\"error\":\"capability does not authorize this operation\"}"
+    PASS [10] sandbox broker route without its net.connect capability -> FAIL status 403 body="broker denied: capability_denied"
+    PASS [10] tenant-B agent presenting tenant A's capability -> capability does not authorize this operation (result {Rows:[] Status:0 Body:})
+    PASS [10] tenant-A capability at a tenant-B enforcement point -> supervisor: denied: capability is for another tenant
+    PASS [10] audit integrity: bbauditverify -> OK tenant a1a1a1a1-0000-4000-8000-00000000000a: 18 entries, head 17:e849309edaa6da5dde541132d494babaabfa963183165ce6d8fdd42912bcea8d | OK tenant b2b2b2b2-0000-4000-8000-00000000000b: 4 entries, head 3:af2f5f577a12624b3b362f8cfc8cf6d44632abd4c528681965e786973bc81ec6
+    PASS [10] audit integrity: revocation ledger 4 entries, hash chain + every MAC verified from genesis (err=<nil>)
+    RESULT [10] IMPLEMENTED — VAULT F1 wiring from main: brokerauth.Authorizer + bbidissuer (capability-bound JWT). DEV: OpenBao dev server over plain HTTP on loopback; issuer and broker as the same OS user (ALLOW_SAME_UID=dev-only), so the OS boundary between them is not exercised (make brokerauth-two-uid-it covers it)
+
+=== STEP 11: revoke authorization: RevokeGrant through the ledger; supervisor capability revoke and kill switch
+    PASS [11] POST /v1/admin/grants/revoke bob's grant -> HTTP 200 map[result:change]
+    PASS [11] ledger has grant.revoke for 95c62e8f-4cf9-4a02-912c-548610162b05 at seq [5]
+    PASS [11] supervisor: secret.use capability 7ab36176-9e1d-4c5b-a713-1b1154bf9f1b revoked while it still has unused uses
+    RESULT [11] IMPLEMENTED — grant revocation is ledgered (bbkasdecide -> db.Lifecycle.RevokeGrant); capability revoke and kill via sup.revoke_capability / sup.kill (kill in step 12)
+
+=== STEP 12: subsequent access is denied (key release, desktop viewer session, secrets broker, sandbox broker)
+    PASS [12] bob opens the document after revocation -> decision=deny reason=ACCESS_DENIED
+    PASS [12] bob's cached viewer session from step 8 -> decision=deny reason=ACCESS_DENIED (a session is not an authorization)
+    PASS [12] control: alice's own grant is unaffected -> decision=allow
+    PASS [12] agent uses the REVOKED secret.use capability -> FAIL status 403 body="{\"error\":\"capability does not authorize this operation\"}"
+    PASS [12] control: a freshly issued capability still works -> OK status 200 body="{\"status\":200,\"body\":\"{\\\"authorized\\\":true,\\\"repo…
+    PASS [12] after the agent kill switch, the same agent and capability -> FAIL status 403 body="broker denied: capability_denied"
+    RESULT [12] IMPLEMENTED — denied by the control-plane decision before KAS (a capability issued before revocation stays usable at KAS itself <= 60 s, ADR-0011 R5; not re-shown here); by Supervisor Verify at both brokers
+
+--- audit integrity before the restore
+    PASS [A] audit integrity: bbauditverify -> OK tenant a1a1a1a1-0000-4000-8000-00000000000a: 27 entries, head 26:ee194d0d15d0dc0a746ce7bb38eaa2dcd5ec5ddc46462848cf62b410472e47b1 | OK tenant b2b2b2b2-0000-4000-8000-00000000000b: 4 entries, head 3:af2f5f577a12624b3b362f8cfc8cf6d44632abd4c528681965e786973bc81ec6
+    PASS [A] audit integrity: revocation ledger 5 entries, hash chain + every MAC verified from genesis (err=<nil>)
+    PASS [A] supervisor audit event kinds: map[approval.request:1 approve:1 approver.register:1 consume:7 deny:6 enforcer.bind:6 identity:2 issue:5 kill:1 revoke.capability:1]
+    PASS [A] ledger entry kinds: map[device.state:1 grant.create:3 grant.revoke:1]
+    PASS [A] tombstone a scratch asset through the ledger (db.Lifecycle.Tombstone, bb_app) -> change <nil>
+    PASS [A] outbox event kind=asset.tombstoned idem_key=ledger:8452a01e-dbaf-409a-a98b-4359080e07ee:6 matches ledger asset.tombstone seq [6]
+
+=== STEP 13: restore a backup: the revoked access does not return
+    PASS [13] pg_restore blackbox from backup B0 -> ok 
+    PASS [13a] after restoring ONLY the main DB (reconciler paused), bob's grant row is active again (revoked_at IS NULL)
+    PASS [13a] bob opens the document -> decision=deny reason=DEPENDENCY_UNAVAILABLE
+    PASS [13a] reconciler resumed: grant row revoked again from the ledger (true); bob -> decision=deny reason=ACCESS_DENIED
+    PASS [13a] control: after the single-DB restore alice is served again -> decision=allow
+    PASS [13] pg_restore blackbox from backup B0 -> ok 
+    PASS [13] pg_restore bb_ledger from backup B0 -> ok 
+    FAIL [13b] joint restore: ledger has grant.create but NO grant.revoke for bob; DB grant active (both agree: without an anchor this is ALLOW)
+    e2e_test.go:114: STEP 13b FAILED: joint restore: ledger has grant.create but NO grant.revoke for bob; DB grant active (both agree: without an anchor this is ALLOW)
+--- FAIL: TestE2E (590.01s)
+FAIL
+FAIL	github.com/EyalWorkNow/blackbox/services/control/e2e	590.149s
+FAIL

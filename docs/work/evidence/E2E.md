@@ -4,7 +4,13 @@
 - Evidence level: **INTEGRATION_TESTED (local dev stack: Colima/Docker on macOS arm64, Ubuntu 24.04 VM kernel 6.8, Go 1.27.4) · ADVERSARIAL_TESTED for the new adapters (unit mutants U1–U7, e2e mutants E1, E4, E5)**. Not AI_REVIEWED, not HUMAN_REVIEWED, not SEC-approved. Dev-stack demonstration only.
 - Base: main 8665c88 merged (VAULT F1, VERIFY, COORD).
 - Directive: MASTER_DIRECTIVE follow-up §5 as refined by the owner (§4 lifecycle). The run is **not complete**: step 13b is BLOCKED on `rollback/anchor-wiring`, and steps 1, 3, 8 are PARTIAL (below).
-- RUN_PLACEHOLDER
+- **Latest full clean run (run 14, merged tree with VAULT F1):** [`E2E-run.txt`](E2E-run.txt) — 77 `PASS [` lines; steps 1–12 and
+  13a passed (statuses as in the table); then `FAIL [13b]` on the *precondition* of the joint restore: the reconciler, still
+  running, reconciled the restored main DB against the not-yet-restored ledger and re-revoked the row. Fixed afterwards (the
+  joint restore now stops the reconciler, like an operator restore); **that fix has not been through a full run** — the next
+  two attempts died in stack start-up (Keycloak crashed: `Failed to obtain JDBC connection`, host load average 60–230).
+- The previous revision (pre-merge; with a branch-local anchor wiring since removed) passed end to end:
+  `--- PASS: TestE2E (40.14s)`, 69 PASS lines, `ALL STEPS PASSED`, including the joint-restore denial.
 
 ## One command
 ```
@@ -109,6 +115,7 @@ mutation E5: KILLED at step 9 (FAIL [9] the supervisor refuses to issue share.ex
 - Keycloak boots took 25–40 min on the shared host (load average up to ~186); two full runs failed in stack start-up
   (`stack failed to start`, once `keycloak admin call failed: HTTP 401` → provisioning token refresh above; once
   `bbent-admin: identity provider unavailable … Client.Timeout exceeded` while provisioning OpenTDF policy).
+- Run 14: the joint-restore precondition raced the running reconciler → the reconciler is stopped during the joint restore.
 - After the anchor override was dropped, RustFS was no longer started (nothing depended on it): `CreateBucket … connection
   refused` → RustFS is now a plain `docker run` in `run.sh`, and `up.sh`/`down.sh` are unchanged from main.
 - Editing `run.sh` while it ran corrupted the running bash (syntax error at teardown) → `run.sh` is now one function parsed
