@@ -198,7 +198,11 @@ func setupE2E(t *testing.T) *e2e {
 		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
-		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond}}
+		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
+		// The product default bounds one limiter decision at 2 s and then fails
+		// closed (503). On a loaded host a cold pool connection can take longer;
+		// this suite tests decisions, not latency (as pool_concurrency does).
+		Limiter: pool.PGLimiter{DB: e.app, Timeout: 30 * time.Second}}
 	e.srv = httptest.NewServer(Routes(quiet, e.svc.Register))
 	t.Cleanup(e.srv.Close)
 
@@ -1107,15 +1111,38 @@ func TestDataPoolE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		svc := &pool.Service{DB: e.svc.DB, Scoper: e.svc.Scoper, Verifier: v, CursorKey: e.svc.CursorKey, Log: e.svc.Log, StepUp: e.svc.StepUp, Life: e.svc.Life}
+		svc := &pool.Service{DB: e.svc.DB, Scoper: e.svc.Scoper, Verifier: v, CursorKey: e.svc.CursorKey, Log: e.svc.Log, StepUp: e.svc.StepUp, Life: e.svc.Life,
+			Limiter: pool.PGLimiter{DB: e.svc.DB, Timeout: 30 * time.Second}} // default limits, latency bound as above
 		srv := httptest.NewServer(Routes(quiet, svc.Register))
 		defer srv.Close()
 		main := e.srv
 		e.srv = srv
 		defer func() { e.srv = main }()
+		// Buckets refill on the DATABASE clock (one token per Every). Under host
+		// load a burst of Burst requests can outlast Every, a token refills
+		// mid-burst and the over-limit request is rightly allowed. So the test
+		// controls the bucket clock: reset() starts from empty buckets and
+		// freeze() moves every bucket's refill reference an hour ahead, so no
+		// token refills during the burst. Burst sizes, keys (per subject / per
+		// address), the 429 and Retry-After are asserted exactly as before.
+		bucketSQL := func(sql string) {
+			t.Helper()
+			if _, err := e.owner.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reset := func() { bucketSQL(`DELETE FROM pool.rate_buckets`) }
+		freeze := func() {
+			bucketSQL(`UPDATE pool.rate_buckets SET at = greatest(at, clock_timestamp()) + interval '1 hour'`)
+		}
+		reset()
+		defer reset() // as if the buckets had refilled: later subtests start unthrottled
 		bogus := func(i int) string { return fmt.Sprintf("bbi1_%043d", i) }
 		for i := range pool.DefaultRedeemPerSubject.Burst {
 			e.want(t, redeem("investor-one", bogus(i), true), 404, "NOT_FOUND")
+			if i == 0 {
+				freeze() // the first request created the buckets
+			}
 		}
 		r := redeem("investor-one", bogus(99), true)
 		e.want(t, r, 429, "QUOTA_EXCEEDED")
@@ -1123,8 +1150,11 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatal("no Retry-After")
 		}
 		e.want(t, redeem("globex-admin", bogus(1), true), 401, "AUTH_REQUIRED") // another subject on the same address is not blocked
-		for range pool.DefaultAuthFailPerAddr.Burst {
+		for i := range pool.DefaultAuthFailPerAddr.Burst {
 			e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 401, "AUTH_REQUIRED")
+			if i == 0 {
+				freeze()
+			}
 		}
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 429, "QUOTA_EXCEEDED")
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/me", nil), 429, "QUOTA_EXCEEDED")

@@ -24,12 +24,21 @@ import (
 )
 
 // Ports from workstream G's range (56700-56799); container names start with "bb-g".
-const (
-	itPrefix     = "bb-g"
-	brokerPort   = "56710"
-	attackerPort = "56711"
-	launcherEnv  = "BB_LAUNCHER_AMBIENT_TOKEN"
+// BB_SANDBOX_IT_PREFIX / _BROKER_PORT / _ATTACKER_PORT let parallel runs avoid each other.
+var (
+	itPrefix     = envOr("BB_SANDBOX_IT_PREFIX", "bb-g")
+	brokerPort   = envOr("BB_SANDBOX_IT_BROKER_PORT", "56710")
+	attackerPort = envOr("BB_SANDBOX_IT_ATTACKER_PORT", "56711")
 )
+
+const launcherEnv = "BB_LAUNCHER_AMBIENT_TOKEN"
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
 
 type expect int
 

@@ -958,9 +958,17 @@ func TestGrantReviewR1(t *testing.T) {
 	l := setupLifecycle(t)
 	ctx := context.Background()
 	a := l.a
-	if _, err := l.rec.Run(ctx); err != nil {
-		t.Fatal(err)
+	// Decisions fail closed (BB503) once the last reconcile is older than
+	// max_staleness (60 s). The subtests run one after another, so under host
+	// load the suite outlives one reconcile; each subtest starts freshly
+	// reconciled, as a deployment that reconciles continuously would be.
+	fresh := func(t *testing.T) {
+		t.Helper()
+		if _, err := l.rec.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
+	fresh(t)
 	const iss = "https://idp.test"
 	member := func(sub string) string { // a membership of a.id for subject sub
 		var sid, mem string
@@ -1037,6 +1045,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F2 re-pointing a membership or editing a subject does not move a grant", func(t *testing.T) {
+		fresh(t)
 		victim, asset := member("victim-"+randHex(4)), l.bareAsset(t, a)
 		var vsub string
 		l.query(t, a.id, []any{&vsub}, `SELECT subject FROM bb.grantee($1)`, victim)
@@ -1075,6 +1084,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F4 only legacy rows can be adopted, and only while their targets are active", func(t *testing.T) {
+		fresh(t)
 		asset := l.bareAsset(t, a)
 		var forged string
 		l.query(t, a.id, []any{&forged}, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}') RETURNING id::text`, a.id, asset, a.mem)
@@ -1106,6 +1116,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("N1 adoption is idempotent across a lost commit", func(t *testing.T) {
+		fresh(t)
 		asset := l.bareAsset(t, a)
 		g := l.legacyGrant(t, a.id, asset, a.mem)
 		ph := l.owner
@@ -1122,6 +1133,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F4 closing adoption is permanent and ledger-enforced", func(t *testing.T) {
+		fresh(t)
 		// a separate tenant, so closing does not affect the other subtests
 		c := l.seed(t, "tenant-c-"+randHex(3))
 		var seedG string
@@ -1162,6 +1174,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F5 a create whose ledger append errored is abandoned", func(t *testing.T) {
+		fresh(t)
 		down, err := pgxpool.New(ctx, onDB(t, l.ledgerDSN, "no_such_ledger"))
 		if err != nil {
 			t.Fatal(err)
@@ -1178,6 +1191,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F6 SQL/Go digest disagreement is refused before the ledger", func(t *testing.T) {
+		fresh(t)
 		var def string
 		if err := l.owner.Pool.QueryRow(ctx, `SELECT pg_get_functiondef('bb.grant_row_digest(uuid)'::regprocedure)`).Scan(&def); err != nil {
 			t.Fatal(err)
