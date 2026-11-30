@@ -2,9 +2,12 @@ package secretsbroker
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"embed"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -50,16 +53,38 @@ func TenantDBSQL(schema, rootPassword string) (string, error) {
 	return strings.ReplaceAll(s, "__SCHEMA__", schema), nil
 }
 
-// JWTRole is the auth/jwt role definition for policy/bb_role name.
+// JWTRole is the OpenBao JWT role definition for a role name (RoleAgentDB,
+// RoleAgentKV on AgentJWTMount; RoleLeaseAdmin, RoleRotator on OpsJWTMount).
+//
+// Agent roles (VAULT F1): glob bound claims require bb_role = the role, bb_op
+// = the role's one brokered operation, a present db (agent-db) or kv
+// (agent-kv) claim, and a bb_cap of capability-id SHAPE (glob "*-*-*-*-*";
+// OpenBao cannot check hex or that the capability exists). bb_cap/bb_op are
+// mapped into token metadata. These are shape checks only: the independent
+// guarantee is that only the capability-verifying issuer holds the agent
+// mount's key. The scope comes from tenant/agent/db|kv, which that issuer
+// derives from the verified capability resource.
 func JWTRole(name string) map[string]any {
-	return map[string]any{
+	r := map[string]any{
 		"role_type": "jwt", "user_claim": "sub", "bound_audiences": []string{"openbao"},
-		"bound_claims":   map[string]string{"bb_role": name},
+		"bound_claims":   map[string]any{"bb_role": name},
 		"claim_mappings": map[string]string{"tenant": "tenant", "agent": "agent", "db": "db", "kv": "kv"},
 		"token_policies": []string{name}, "token_no_default_policy": true,
 		"token_ttl": "60s", "token_max_ttl": "120s", "token_type": "service",
 		"clock_skew_leeway": 1, "expiration_leeway": 1, "not_before_leeway": 1,
 	}
+	op, scope := OpDBQuery, "db"
+	switch name {
+	case RoleAgentKV:
+		op, scope = OpHTTPCall, "kv"
+	case RoleAgentDB:
+	default:
+		return r
+	}
+	r["bound_claims_type"] = "glob"
+	r["bound_claims"] = map[string]any{"bb_role": name, "bb_op": op, scope: "*", "bb_cap": "*-*-*-*-*"}
+	r["claim_mappings"] = map[string]string{"tenant": "tenant", "agent": "agent", "db": "db", "kv": "kv", "bb_cap": "cap", "bb_op": "op"}
+	return r
 }
 
 // DBRole is the database engine role for one agent's access to one tenant DB.
@@ -96,7 +121,8 @@ type Provision struct {
 	Addr            string // https:// unless AllowInsecureTransport
 	Token           string
 	HTTP            *http.Client // redirects are never followed (wrapped)
-	IssuerKeyPEM    string       // Ed25519 public key of the IdentitySource
+	IssuerKeyPEM    string       // Ed25519 public key of the OPERATOR signer (lease-admin, rotator) on auth/jwt
+	AgentKeyPEM     string       // Ed25519 public key of the capability-verifying agent issuer on auth/jwt-agent; must differ
 	Issuer          string
 	Tenants         []ProvisionTenant
 	Agents          map[string]Agent
@@ -107,7 +133,8 @@ type Provision struct {
 	AllowInsecureTransport bool
 }
 
-// Run provisions and returns the auth/jwt mount accessor. Pre-existing state
+// Run provisions and returns the auth/jwt-agent mount accessor (the agent
+// entities' aliases live there; Config.JWTMountAccessor). Pre-existing state
 // is never trusted: every object Run manages is read back and compared with
 // its expected definition, and unexpected auth mounts, ACL policies, JWT
 // roles and DB roles make Run fail. Run does not repair a mismatch; an
@@ -126,6 +153,13 @@ func (p Provision) Run(ctx context.Context) (string, error) {
 	}
 	if err := validateRegistry(p.Agents, p.HTTPTargets); err != nil {
 		return "", err
+	}
+	// F1: agent and operator JWTs must be verified with different Ed25519 keys
+	// (compared as parsed keys, not PEM text).
+	opsKey, err1 := parseEd25519PEM(p.IssuerKeyPEM)
+	agentKey, err2 := parseEd25519PEM(p.AgentKeyPEM)
+	if err1 != nil || err2 != nil || opsKey.Equal(agentKey) {
+		return "", ErrConfig
 	}
 	pr := &provisioner{p: p, ctx: ctx, hc: noRedirects(p.HTTP)}
 	acc := pr.run()
@@ -263,47 +297,51 @@ func (r *provisioner) run() string {
 		}
 	}
 	for path := range auths.Data {
-		if path != "token/" && path != "jwt/" {
+		if path != "token/" && path != OpsJWTMount+"/" && path != AgentJWTMount+"/" {
 			r.fail("unexpected auth mount %q present", path)
 		}
 	}
-	if j, exists := auths.Data["jwt/"]; !exists {
-		r.do("POST", "sys/auth/jwt", map[string]any{"type": "jwt"}, nil)
-		r.do("GET", "sys/auth", nil, &auths)
-	} else if j.Type != "jwt" {
-		r.fail("auth mount jwt/ exists with unexpected type %q", j.Type)
+	accs := map[string]string{}
+	for mount, key := range map[string]string{OpsJWTMount: p.IssuerKeyPEM, AgentJWTMount: p.AgentKeyPEM} {
+		if j, exists := auths.Data[mount+"/"]; !exists {
+			r.do("POST", "sys/auth/"+mount, map[string]any{"type": "jwt"}, nil)
+			r.do("GET", "sys/auth", nil, &auths)
+		} else if j.Type != "jwt" {
+			r.fail("auth mount %s/ exists with unexpected type %q", mount, j.Type)
+		}
+		accs[mount] = auths.Data[mount+"/"].Accessor
+		if r.err == nil && accs[mount] == "" {
+			r.fail("%s mount accessor not found", mount)
+		}
+		// JWT auth config: written in full, then read back. Exactly one key per
+		// mount; any other key source (jwks_url, OIDC discovery) or a default
+		// role is refused.
+		r.do("POST", "auth/"+mount+"/config", map[string]any{"jwt_validation_pubkeys": []string{key},
+			"jwt_supported_algs": []string{"EdDSA"}, "bound_issuer": p.Issuer, "default_role": "",
+			"jwks_url": "", "oidc_discovery_url": ""}, nil)
+		var jc struct {
+			Data struct {
+				Keys      []string `json:"jwt_validation_pubkeys"`
+				Algs      []string `json:"jwt_supported_algs"`
+				Issuer    string   `json:"bound_issuer"`
+				Default   string   `json:"default_role"`
+				JWKS      string   `json:"jwks_url"`
+				Discovery string   `json:"oidc_discovery_url"`
+			} `json:"data"`
+		}
+		r.do("GET", "auth/"+mount+"/config", nil, &jc)
+		if r.err == nil && (len(jc.Data.Keys) != 1 || strings.TrimSpace(jc.Data.Keys[0]) != strings.TrimSpace(key) ||
+			!reflect.DeepEqual(jc.Data.Algs, []string{"EdDSA"}) || jc.Data.Issuer != p.Issuer ||
+			jc.Data.Default != "" || jc.Data.JWKS != "" || jc.Data.Discovery != "") {
+			r.fail("auth/%s/config differs from its expected definition", mount)
+		}
 	}
-	acc := auths.Data["jwt/"].Accessor
+	acc := accs[AgentJWTMount]
 	if r.err != nil {
 		return ""
 	}
-	if acc == "" {
-		r.fail("jwt mount accessor not found")
-		return ""
-	}
-	// JWT auth config: written in full, then read back. Any other key source
-	// (jwks_url, OIDC discovery) or a default role is refused.
-	r.do("POST", "auth/jwt/config", map[string]any{"jwt_validation_pubkeys": []string{p.IssuerKeyPEM},
-		"jwt_supported_algs": []string{"EdDSA"}, "bound_issuer": p.Issuer, "default_role": "",
-		"jwks_url": "", "oidc_discovery_url": ""}, nil)
-	var jc struct {
-		Data struct {
-			Keys      []string `json:"jwt_validation_pubkeys"`
-			Algs      []string `json:"jwt_supported_algs"`
-			Issuer    string   `json:"bound_issuer"`
-			Default   string   `json:"default_role"`
-			JWKS      string   `json:"jwks_url"`
-			Discovery string   `json:"oidc_discovery_url"`
-		} `json:"data"`
-	}
-	r.do("GET", "auth/jwt/config", nil, &jc)
-	if r.err == nil && (len(jc.Data.Keys) != 1 || strings.TrimSpace(jc.Data.Keys[0]) != strings.TrimSpace(p.IssuerKeyPEM) ||
-		!reflect.DeepEqual(jc.Data.Algs, []string{"EdDSA"}) || jc.Data.Issuer != p.Issuer ||
-		jc.Data.Default != "" || jc.Data.JWKS != "" || jc.Data.Discovery != "") {
-		r.fail("auth/jwt/config differs from its expected definition")
-	}
 	// Policies are complete documents: an upsert replaces all of it.
-	for _, name := range []string{RoleAgentOp, RoleLeaseAdmin, RoleRotator} {
+	for _, name := range []string{RoleAgentDB, RoleAgentKV, RoleLeaseAdmin, RoleRotator} {
 		hcl, e := PolicyHCL(name, acc)
 		if e != nil {
 			r.fail("%v", e)
@@ -313,7 +351,9 @@ func (r *provisioner) run() string {
 			hcl += rotatorKVPaths(p.HTTPTargets)
 		}
 		r.do("POST", "sys/policies/acl/"+name, map[string]string{"policy": hcl}, nil)
-		r.ensureRole("auth/jwt/role/", name, JWTRole(name))
+	}
+	for _, role := range []string{RoleAgentDB, RoleAgentKV, RoleLeaseAdmin, RoleRotator} {
+		r.ensureRole("auth/"+JWTMount(role)+"/role/", role, JWTRole(role))
 	}
 	for _, t := range p.Tenants {
 		// Never overwrite an existing connection (after rotate-root its
@@ -347,8 +387,9 @@ func (r *provisioner) run() string {
 		r.ensureEntity(w, acc)
 	}
 	// Nothing else may grant access through these mounts.
-	r.onlyExpected("ACL policy", r.list("sys/policies/acl"), map[string]bool{"default": true, "root": true, RoleAgentOp: true, RoleLeaseAdmin: true, RoleRotator: true})
-	r.onlyExpected("JWT role", r.list("auth/jwt/role"), map[string]bool{RoleAgentOp: true, RoleLeaseAdmin: true, RoleRotator: true})
+	r.onlyExpected("ACL policy", r.list("sys/policies/acl"), map[string]bool{"default": true, "root": true, RoleAgentDB: true, RoleAgentKV: true, RoleLeaseAdmin: true, RoleRotator: true})
+	r.onlyExpected("JWT role", r.list("auth/"+OpsJWTMount+"/role"), map[string]bool{RoleLeaseAdmin: true, RoleRotator: true})
+	r.onlyExpected("JWT role", r.list("auth/"+AgentJWTMount+"/role"), map[string]bool{RoleAgentDB: true, RoleAgentKV: true})
 	r.onlyExpected("database role", r.list("database/roles"), dbRoles)
 	return acc
 }
@@ -375,7 +416,7 @@ func (r *provisioner) ensureEntity(w Workload, acc string) {
 	case ent.Data.ID == "":
 		r.fail("entity %s: no id", EntityName(w))
 	case len(ent.Data.Policies) > 0 || len(ent.Data.Groups) > 0:
-		r.fail("entity %s carries policies %v / groups %v; agent identities get policies only from the agent-op role", EntityName(w), ent.Data.Policies, ent.Data.Groups)
+		r.fail("entity %s carries policies %v / groups %v; agent identities get policies only from the agent-db and agent-kv roles", EntityName(w), ent.Data.Policies, ent.Data.Groups)
 	case ent.Data.Disabled:
 		r.fail("entity %s is disabled (terminated agent still in the registry)", EntityName(w))
 	case owner.Data.ID == "":
@@ -489,4 +530,20 @@ func validateRegistry(agents map[string]Agent, targets map[string]HTTPTarget) er
 		}
 	}
 	return nil
+}
+
+func parseEd25519PEM(s string) (ed25519.PublicKey, error) {
+	blk, _ := pem.Decode([]byte(s))
+	if blk == nil || blk.Type != "PUBLIC KEY" {
+		return nil, ErrConfig
+	}
+	k, err := x509.ParsePKIXPublicKey(blk.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := k.(ed25519.PublicKey)
+	if !ok {
+		return nil, ErrConfig
+	}
+	return pub, nil
 }
