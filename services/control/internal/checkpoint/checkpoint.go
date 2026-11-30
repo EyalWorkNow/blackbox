@@ -677,3 +677,40 @@ func (s Snapshot) VerifyLedger(ctx context.Context, st ledger.Store, head int64)
 	}
 	return VerifyPrefix(ctx, st, s.Seq, s.hash)
 }
+
+// AnchorStatus is a read-only health view of an Anchor for readiness probes
+// and admin consoles. It performs no WORM or ledger access.
+type AnchorStatus struct {
+	Ready        bool          `json:"ready"` // a verified checkpoint younger than MaxAge, no integrity failure
+	Counter      uint64        `json:"counter,omitempty"`
+	Seq          int64         `json:"seq,omitempty"`
+	CheckpointAt time.Time     `json:"checkpoint_at,omitzero"`
+	Age          time.Duration `json:"age_ns,omitempty"`
+	Error        string        `json:"error,omitempty"` // integrity failure, staleness or "not verified yet"
+}
+
+// Status reports the anchor state as of now. Ready=false means decisions deny.
+func (a *Anchor) Status() AnchorStatus {
+	now := a.now()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	var s AnchorStatus
+	if a.cur != nil {
+		s.Counter, s.Seq = a.cur.Counter, a.seq
+		s.CheckpointAt = time.UnixMicro(a.cur.At).UTC()
+		s.Age = now.Sub(s.CheckpointAt)
+	}
+	switch {
+	case a.bad != nil:
+		s.Error = a.bad.Error()
+	case a.cur == nil && a.lastErr != nil:
+		s.Error = a.lastErr.Error()
+	case a.cur == nil:
+		s.Error = ErrNotFound.Error() + ": no checkpoint verified yet"
+	case s.Age > a.MaxAge:
+		s.Error = fmt.Sprintf("%v: %s old (max %s)", ErrStale, s.Age.Round(time.Millisecond), a.MaxAge)
+	default:
+		s.Ready = true
+	}
+	return s
+}

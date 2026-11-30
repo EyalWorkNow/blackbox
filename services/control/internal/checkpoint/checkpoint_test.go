@@ -553,3 +553,32 @@ type ecdsaSigner struct{ k *ecdsa.PrivateKey }
 func (s ecdsaSigner) Sign(_ context.Context, msg []byte) ([]byte, error) {
 	return ecdsa.SignASN1(rand.Reader, s.k, sha256Sum(msg))
 }
+
+// Status mirrors what decisions see: not ready before a verified checkpoint,
+// ready when fresh, not ready when stale or after an integrity failure.
+func TestAnchorStatus(t *testing.T) {
+	e := newEnv(t)
+	if s := e.a.Status(); s.Ready || s.Error == "" {
+		t.Fatalf("cold: %+v", s)
+	}
+	e.put(t, e.dev, Checkpoint{Counter: 1, Seq: 4})
+	if _, err := e.latest(); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.a.Status(); !s.Ready || s.Counter != 1 || s.Seq != 4 || s.Error != "" {
+		t.Fatalf("fresh: %+v", s)
+	}
+	e.now = e.now.Add(2 * time.Minute)
+	if s := e.a.Status(); s.Ready || !strings.Contains(s.Error, "too old") {
+		t.Fatalf("stale: %+v", s)
+	}
+	e = newEnv(t)
+	seed := make([]byte, 32)
+	seed[0] = 9
+	other, _ := NewDevEd25519(seed)
+	e.put(t, other, Checkpoint{Counter: 1})
+	_, _ = e.latest()
+	if s := e.a.Status(); s.Ready || !strings.Contains(s.Error, "not authentic") {
+		t.Fatalf("forged: %+v", s)
+	}
+}

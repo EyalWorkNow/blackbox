@@ -247,7 +247,7 @@ func TestAnchorWiring(t *testing.T) {
 	})
 
 	t.Run("rollback of the DB, of the ledger, and of both is DENIED", func(t *testing.T) {
-		x := mk(t, "rb/", true, true, "BLACKBOX_ANCHOR_MAX_AGE", "1h")
+		x := mk(t, "rb/", true, true, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 		asset, _, _ := l.newAsset(t, a, 0)
 		g := grantOf(asset)
 		waitAnchored(t, x.an, head())
@@ -308,7 +308,7 @@ func TestAnchorWiring(t *testing.T) {
 		if _, err := x.rec.Run(ctx); !errors.Is(err, ErrAnchor) || !errors.Is(err, checkpoint.ErrRolledBack) {
 			t.Fatalf("anchored reconcile accepted the joint rollback: %v", err)
 		}
-		cold := mk(t, "rb/", false, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h")
+		cold := mk(t, "rb/", false, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 		if ok, err := allowed(cold, asset); ok || !errors.Is(err, checkpoint.ErrRolledBack) {
 			t.Fatalf("fresh process after restore: %v %v", ok, err)
 		}
@@ -339,7 +339,7 @@ func TestAnchorWiring(t *testing.T) {
 	t.Run("invalid or forged checkpoint injected into WORM denies (sticky)", func(t *testing.T) {
 		for _, kind := range []string{"forged", "malformed", "wrong-ledger", "renamed"} {
 			prefix := "inj-" + kind + "/"
-			x := mk(t, prefix, true, false, "BLACKBOX_ANCHOR_MAX_AGE", "60s")
+			x := mk(t, prefix, true, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 			if ok, err := allowed(x, a.asset); !ok {
 				t.Fatalf("%s baseline: %v", kind, err)
 			}
@@ -365,6 +365,9 @@ func TestAnchorWiring(t *testing.T) {
 			}
 			if err := worm.PutOnce(ctx, name, body, time.Now().Add(time.Hour)); err != nil {
 				t.Fatal(err)
+			}
+			if n, _, err := worm.First(ctx, prefix); n != name {
+				t.Fatalf("%s: WORM newest is %s (%v), injected %s", kind, n, err, name)
 			}
 			time.Sleep(150 * time.Millisecond) // > Refresh
 			deadline := time.Now().Add(3 * time.Second)
@@ -501,8 +504,8 @@ func TestAnchorWiring(t *testing.T) {
 	})
 
 	t.Run("clock discrepancies between writer and reader", func(t *testing.T) {
-		// Writer ahead beyond MaxSkew (5 s).
-		x := mk(t, "clk-ahead/", true, false, "BLACKBOX_ANCHOR_MAX_AGE", "20s")
+		// Writer ahead beyond MaxSkew (5 s). MaxAge 1h where staleness is not the subject (host load).
+		x := mk(t, "clk-ahead/", true, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 		if ok, err := allowed(x, a.asset); !ok {
 			t.Fatal(err)
 		}
@@ -511,8 +514,13 @@ func TestAnchorWiring(t *testing.T) {
 		if _, err := x.w.Write(ctx); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(150 * time.Millisecond)
-		ok, err := allowed(x, a.asset)
+		var ok bool
+		var err error
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			if ok, err = allowed(x, a.asset); !ok || time.Now().After(deadline) {
+				break
+			}
+		}
 		if ok || !errors.Is(err, checkpoint.ErrInvalid) {
 			t.Fatalf("future-dated checkpoint: %v %v", ok, err)
 		}
@@ -551,7 +559,7 @@ func TestAnchorWiring(t *testing.T) {
 			t.Logf("writer 30 s behind (MaxAge 20 s): DENY (%v)", err)
 		}
 		// Within tolerance both ways: allowed.
-		z := mk(t, "clk-ok/", false, false, "BLACKBOX_ANCHOR_MAX_AGE", "20s")
+		z := mk(t, "clk-ok/", false, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 		z.w.Now = func() time.Time { return time.Now().Add(2 * time.Second) }
 		z.w.Bootstrap, z.w.BootstrapHead = true, mustHex(t, headHex())
 		if _, err := z.w.Write(ctx); err != nil {
@@ -635,7 +643,7 @@ func TestAnchorWiring(t *testing.T) {
 
 	t.Run("interrupted checkpoint write, then writer restart", func(t *testing.T) {
 		prefix := "intr/"
-		x := mk(t, prefix, true, false)
+		x := mk(t, prefix, true, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 		cur, _ := x.an.Latest(ctx)
 		// (a) the put never reaches WORM.
 		x.w.WORM = failPut{worm}
@@ -666,7 +674,7 @@ func TestAnchorWiring(t *testing.T) {
 			t.Fatalf("a failed or cut put left an object (or the landed one is missing): %d", len(out.Versions))
 		}
 		// Restart: a new writer continues the chain after the landed checkpoint.
-		y := mk(t, prefix, false, false)
+		y := mk(t, prefix, false, false, "BLACKBOX_ANCHOR_MAX_AGE", "1h", "BLACKBOX_ANCHOR_RETAIN", "2h")
 		c, err := y.w.Write(ctx)
 		if err != nil || c.Counter != cur.Counter+2 {
 			t.Fatalf("restarted writer: %+v %v (want counter %d)", c, err, cur.Counter+2)
