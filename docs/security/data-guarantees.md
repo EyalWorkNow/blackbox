@@ -39,12 +39,25 @@ For **every role including the owner** (until it disables the trigger):
 - `grant.create` is accepted only for a row inserted in the same transaction. `grant.adopt` is accepted only for ids that migration 0006 recorded once in `bb.grant_legacy_ids`, while the tenant's adoption window is open, and with active targets. Closing the window is a ledger fact: later adoptions never authorize (`TestGrantReviewR1/F4`, `TestGrantLegacyMigration`).
 - **Limits:**
   - A role that disables triggers can extend the legacy set while a window is open.
-  - The membership→person binding is not ledgered: a membership re-pointed **before** a grant is created binds the grant to the wrong person (revocation-recovery.md §7.3 item 10).
+  - ~~The membership→person binding is not ledgered~~ Fixed by DATA-06 (§3b).
   - Plain `AccessAllowed` trusts the DB-reported identity and is not for key release; use `AccessAllowedAs`.
 - The ledger's decision answers are signed with a state key the main database does not hold (`TestGrantReviewR1/F1`).
 - A grant expired by **either** the database clock or the host clock is denied. The search path is pinned in the decision transaction (`TestGrantClockSkew`).
 - `bb_app` can read the issuer and subject of its own tenant's members through `bb.grantee`. It still has no direct access to `bb.subjects`.
 - Limits: `docs/security/revocation-recovery.md` §7.3.
+
+## 3b. Membership creation is ledgered (DATA-06, fixes DATA-05 F2(a))
+- `bb_app` cannot INSERT into `bb.memberships`. The only path is `bb.stage_membership(issuer, subject, role, display_name)` (a pending row; tenant from the scope, tenant locked `FOR SHARE`) followed by a `membership.create` ledger entry (`Lifecycle.CreateMembership`/`CreateMembershipTx`). Owner-side SQL that inserts a membership (`pool.redeem_invitation`) leaves a pending row that the API ledgers in the same transaction (`LedgerStagedMembershipTx`) for the **authenticated** identity. Every inserted row is pending for every role (trigger); `subject_id`, `role` and `staged_xact` are immutable and `created_seq` is write-once for every role while triggers are on.
+- The entry's detail is `membership.v1` digest over tenant, id, length-framed issuer, subject and role (same 160-bit base32 encoding as grants). `AccessAllowed`/`AccessAllowedAs` require **exactly one** `membership.create`/`membership.adopt` for the membership, matching the identity used for the decision (the verified token identity with `AccessAllowedAs`).
+- **A membership re-pointed, or a subject edited, in the main database — before or after a grant is created — does not authorize a key release**, nor does a membership row forged by a DBA, a role escalated by a DBA, or a tenant-B row reusing tenant A's membership id (`TestMembershipRepointBeforeGrant`, `TestMembershipTampering`).
+- **The acting membership is verified against the ledger** (review R1). `auth.Load` ignores pending rows. Every pool API request then runs `Lifecycle.VerifyActorTx`, an online, state-key-authenticated ledger query: the actor's membership must have exactly one creation bound to the token's (issuer, subject) and its current role, and must not be removed, suspended or offboarded in the ledger. A membership forged, left pending or role-escalated by a DBA therefore cannot act, so it cannot create grants or invitations that would then be ledgered as legitimate (`TestActorMustBeLedgered`, `TestVerifyActor`).
+- Invitation redemption ledgers only a **guest** it staged itself. A membership that already exists must verify against the token's person (`TestVerifyActor`).
+- `bb.stage_grant` refuses a grant for a pending membership, before the ledger. `bb.access_allowed` requires `created_seq` on the membership too (second layer).
+- Pre-0009 memberships: listed once in `bb.membership_legacy_ids`; `Lifecycle.AdoptMembership` (`membership.adopt`) while the tenant's **membership** adoption window is open (separate from the grant window); `CloseMembershipAdoption` closes it as a ledger fact (`TestMembershipAdoption`, `TestMembershipLegacyMigration`).
+- Lost reply on creation (CreateMembership and invitation redemption): `pg_xact_status` of the captured transaction id decides. Committed → success, nothing abandoned; aborted → abandoned; unknown after a bounded wait → not abandoned, `ErrOutcomeUnknown`.
+- The actor check verifies the rollback-anchor snapshot (dev opt-out `BLACKBOX_ROLLBACK_ANCHOR=disabled-dev-only` until F-anchor). Ledger down → every tenant request 503 (availability coupling).
+- Upgrade: pre-0009 memberships have no authority until adopted from a reviewed list (`control adopt`, `control close-adoption`; runbook `docs/ops/upgrade-adoption.md`).
+- **Limits:** same trust roots as §3a (ledger writer credential + DB write; ledger owner/state key; joint rollback). Adoption binds the identity the main DB reports at adoption time. Role is fixed at creation (no ledgered role change exists yet). Details: `revocation-recovery.md` §7.8.
 
 ## 4. Ingestion classification and quarantine (DATA-03 final review)
 - `bb_app` may insert versions only as `pending`, or as `opaque_unscanned` when the workspace is in `opaque` mode. It cannot insert or set `clean`. It can move scan_state only to `quarantined`.

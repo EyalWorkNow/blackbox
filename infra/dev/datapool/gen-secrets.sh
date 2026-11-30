@@ -25,4 +25,5 @@ for k in BB_LEDGER_OWNER_PASSWORD BB_LEDGER_WRITER_PASSWORD BB_LEDGER_READER_PAS
 done
 [ -f secrets/scope.key ] || openssl rand -hex 32 >secrets/scope.key
 [ -f secrets/ledger.key ] || openssl rand -hex 32 >secrets/ledger.key
+[ -f secrets/ledger-state.key ] || openssl rand -hex 32 >secrets/ledger-state.key # ledger answers (DATA-06); not in the main DB
 chmod 600 secrets/*

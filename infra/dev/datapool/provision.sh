@@ -4,6 +4,7 @@
 #   ./provision.sh member <tenant-id> <keycloak-username> <member|admin|auditor>
 # Runs as the non-superuser schema owner under a scope it signs for this one
 # transaction (same token format as db.Scoper), so FORCE RLS still applies.
+# The membership itself is created by `control member-create` (ledgered, DATA-06).
 set -euo pipefail
 cd "$(dirname "$0")"
 cmd=$1 arg=$2 user=$3 role=${4:-owner}
@@ -29,8 +30,22 @@ SELECT :'slug' <> '' AS new_tenant \gset
 INSERT INTO bb.tenants(id, slug, product) VALUES (:'tid', :'slug', 'data_pool');
 INSERT INTO bb.workspaces(tenant_id, name) VALUES (:'tid', 'main');
 \endif
-INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name)
-  VALUES (:'tid', bb.resolve_subject(:'iss', :'sub'), :'role', :'sub');
 SELECT 'tenant ' || :'tid' || '  workspace ' || id FROM bb.workspaces;
 COMMIT;
 SQL
+# The membership is created through the revocation ledger, bound to the person (DATA-06).
+root=$(cd ../../.. && pwd)
+(cd "$root" && go build -trimpath -o bin/control ./services/control/cmd/control)
+pg() { printf 'postgres://%s:%s@127.0.0.1:18210/%s?sslmode=disable' "$1" "$2" "$3"; }
+BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_SCOPE_KEY_FILE="$PWD/secrets/scope.key" \
+  BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" BLACKBOX_TENANT_ID="$tid" \
+  BLACKBOX_MEMBER_ISSUER=http://127.0.0.1:18220/realms/blackbox BLACKBOX_MEMBER_SUBJECT="$sub" BLACKBOX_MEMBER_ROLE="$role" \
+  BLACKBOX_MEMBER_DISPLAY_NAME="$sub" "$root/bin/control" member-create
+# A new tenant has no pre-0006/0009 rows: close both adoption windows now (one-shot ledger facts).
+if [ -n "$slug" ]; then
+  for k in grant membership; do
+    BLACKBOX_PG_OWNER_DSN="$(pg bb_owner "$BB_OWNER_PASSWORD" bb_pool)" BLACKBOX_SCOPE_KEY_FILE="$PWD/secrets/scope.key" \
+      BLACKBOX_LEDGER_DSN="$(pg bb_ledger_writer "$BB_LEDGER_WRITER_PASSWORD" bb_ledger)" \
+      "$root/bin/control" close-adoption -kind "$k" -tenant "$tid"
+  done
+fi
