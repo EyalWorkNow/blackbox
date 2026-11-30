@@ -2,9 +2,12 @@ package secretsbroker
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"embed"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -78,7 +81,6 @@ func JWTRole(name string) map[string]any {
 	default:
 		return r
 	}
-	r["token_policies"] = []string{RoleAgentOp}
 	r["bound_claims_type"] = "glob"
 	r["bound_claims"] = map[string]any{"bb_role": name, "bb_op": op, scope: "*", "bb_cap": "*-*-*-*-*"}
 	r["claim_mappings"] = map[string]string{"tenant": "tenant", "agent": "agent", "db": "db", "kv": "kv", "bb_cap": "cap", "bb_op": "op"}
@@ -152,8 +154,12 @@ func (p Provision) Run(ctx context.Context) (string, error) {
 	if err := validateRegistry(p.Agents, p.HTTPTargets); err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(p.AgentKeyPEM) == "" || strings.TrimSpace(p.AgentKeyPEM) == strings.TrimSpace(p.IssuerKeyPEM) {
-		return "", ErrConfig // F1: agent and operator JWTs must be verified with different keys
+	// F1: agent and operator JWTs must be verified with different Ed25519 keys
+	// (compared as parsed keys, not PEM text).
+	opsKey, err1 := parseEd25519PEM(p.IssuerKeyPEM)
+	agentKey, err2 := parseEd25519PEM(p.AgentKeyPEM)
+	if err1 != nil || err2 != nil || opsKey.Equal(agentKey) {
+		return "", ErrConfig
 	}
 	pr := &provisioner{p: p, ctx: ctx, hc: noRedirects(p.HTTP)}
 	acc := pr.run()
@@ -335,7 +341,7 @@ func (r *provisioner) run() string {
 		return ""
 	}
 	// Policies are complete documents: an upsert replaces all of it.
-	for _, name := range []string{RoleAgentOp, RoleLeaseAdmin, RoleRotator} {
+	for _, name := range []string{RoleAgentDB, RoleAgentKV, RoleLeaseAdmin, RoleRotator} {
 		hcl, e := PolicyHCL(name, acc)
 		if e != nil {
 			r.fail("%v", e)
@@ -381,7 +387,7 @@ func (r *provisioner) run() string {
 		r.ensureEntity(w, acc)
 	}
 	// Nothing else may grant access through these mounts.
-	r.onlyExpected("ACL policy", r.list("sys/policies/acl"), map[string]bool{"default": true, "root": true, RoleAgentOp: true, RoleLeaseAdmin: true, RoleRotator: true})
+	r.onlyExpected("ACL policy", r.list("sys/policies/acl"), map[string]bool{"default": true, "root": true, RoleAgentDB: true, RoleAgentKV: true, RoleLeaseAdmin: true, RoleRotator: true})
 	r.onlyExpected("JWT role", r.list("auth/"+OpsJWTMount+"/role"), map[string]bool{RoleLeaseAdmin: true, RoleRotator: true})
 	r.onlyExpected("JWT role", r.list("auth/"+AgentJWTMount+"/role"), map[string]bool{RoleAgentDB: true, RoleAgentKV: true})
 	r.onlyExpected("database role", r.list("database/roles"), dbRoles)
@@ -410,7 +416,7 @@ func (r *provisioner) ensureEntity(w Workload, acc string) {
 	case ent.Data.ID == "":
 		r.fail("entity %s: no id", EntityName(w))
 	case len(ent.Data.Policies) > 0 || len(ent.Data.Groups) > 0:
-		r.fail("entity %s carries policies %v / groups %v; agent identities get policies only from the agent-op role", EntityName(w), ent.Data.Policies, ent.Data.Groups)
+		r.fail("entity %s carries policies %v / groups %v; agent identities get policies only from the agent-db and agent-kv roles", EntityName(w), ent.Data.Policies, ent.Data.Groups)
 	case ent.Data.Disabled:
 		r.fail("entity %s is disabled (terminated agent still in the registry)", EntityName(w))
 	case owner.Data.ID == "":
@@ -524,4 +530,20 @@ func validateRegistry(agents map[string]Agent, targets map[string]HTTPTarget) er
 		}
 	}
 	return nil
+}
+
+func parseEd25519PEM(s string) (ed25519.PublicKey, error) {
+	blk, _ := pem.Decode([]byte(s))
+	if blk == nil || blk.Type != "PUBLIC KEY" {
+		return nil, ErrConfig
+	}
+	k, err := x509.ParsePKIXPublicKey(blk.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := k.(ed25519.PublicKey)
+	if !ok {
+		return nil, ErrConfig
+	}
+	return pub, nil
 }

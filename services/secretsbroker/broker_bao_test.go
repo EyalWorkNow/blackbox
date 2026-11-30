@@ -540,11 +540,11 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 			{tokDB, "GET", "database/config/tenant-a", nil},
 			{tokDB, "POST", "database/rotate-root/tenant-a", map[string]any{}},
 			{tokDB, "POST", "database/roles/tenant-a.agent-1.reporting", map[string]any{"db_name": "tenant-a", "creation_statements": []string{`CREATE ROLE "{{name}}" SUPERUSER LOGIN PASSWORD '{{password}}';`}}},
-			{tokDB, "POST", "sys/policies/acl/agent-op", map[string]string{"policy": `path "*" { capabilities = ["sudo","read","update","create","delete","list"] }`}},
+			{tokDB, "POST", "sys/policies/acl/agent-db", map[string]string{"policy": `path "*" { capabilities = ["sudo","read","update","create","delete","list"] }`}},
 			{tokDB, "POST", "auth/jwt-agent/role/agent-db", map[string]any{"token_policies": []string{"root"}}},
 			{tokDB, "POST", "auth/jwt-agent/config", map[string]any{"jwt_validation_pubkeys": []string{"x"}}},
 			{tokDB, "POST", "auth/jwt/config", map[string]any{"jwt_validation_pubkeys": []string{"x"}}},
-			{tokDB, "POST", "auth/token/create", map[string]any{"policies": []string{"agent-op"}}},
+			{tokDB, "POST", "auth/token/create", map[string]any{"policies": []string{"agent-kv"}}},
 			{tokDB, "POST", "identity/lookup/entity", map[string]string{"alias_name": "tenant-b/agent-9/db/reporting", "alias_mount_accessor": e.jwtAcc}},
 			{tokDB, "POST", "identity/entity-alias", map[string]any{"name": "tenant-b/agent-9/db/reporting", "mount_accessor": e.jwtAcc}},
 			{tokDB, "POST", "sys/leases/revoke-prefix/database/creds/tenant-a.agent-2.reporting", nil},
@@ -639,6 +639,29 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}
 		e.secrets = append(e.secrets, tok)
 		e.call("POST", tok, "auth/token/revoke-self", nil, nil)
+		// Review round 2 item 5: an agent-db JWT that also carries a kv claim
+		// (bound claims cannot forbid an extra claim) still reaches no KV path,
+		// because the agent-db policy has none; and the reverse for agent-kv.
+		both := sign(e.issuer.agent, claims(func(c map[string]any) { c["kv"] = "billing-token" }))
+		if tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentDB, both); err != nil {
+			t.Errorf("positive control agent-db with an extra kv claim: %v", err)
+		} else {
+			e.secrets = append(e.secrets, tok)
+			if c := e.call("GET", tok, "kv/data/tenant-a/billing-token", nil, nil); c != 403 {
+				t.Errorf("agent-db token with an extra kv claim read KV: %d", c)
+			}
+			e.call("POST", tok, "auth/token/revoke-self", nil, nil)
+		}
+		bothKV := sign(e.issuer.agent, claims(func(c map[string]any) { c["bb_role"], c["bb_op"], c["kv"] = RoleAgentKV, OpHTTPCall, "billing-token" }))
+		if tok, _, err := LoginJWT(context.Background(), e.hc, e.addr, RoleAgentKV, bothKV); err != nil {
+			t.Errorf("positive control agent-kv with an extra db claim: %v", err)
+		} else {
+			e.secrets = append(e.secrets, tok)
+			if c := e.call("GET", tok, "database/creds/tenant-a.agent-1.reporting", nil, nil); c != 403 {
+				t.Errorf("agent-kv token with an extra db claim minted DB credentials: %d", c)
+			}
+			e.call("POST", tok, "auth/token/revoke-self", nil, nil)
+		}
 		for name, tc := range map[string]struct{ role, jwt string }{
 			// VAULT F1, OpenBao side: an agent-op JWT must carry a capability binding.
 			"no capability binding (bb_cap absent)": {RoleAgentDB, sign(e.issuer.agent, claims(func(c map[string]any) { delete(c, "bb_cap") }))},
@@ -873,10 +896,10 @@ func TestOpenBaoSecretsBroker(t *testing.T) {
 		}{
 			{la, "GET", "kv/data/tenant-a/billing-token", nil},
 			{la, "GET", "database/creds/tenant-a.agent-1.reporting", nil},
-			{la, "POST", ent1, map[string]any{"policies": []string{"rotator", "agent-op"}}},
+			{la, "POST", ent1, map[string]any{"policies": []string{"rotator", "agent-db"}}},
 			{la, "POST", ent1, map[string]any{"metadata": map[string]string{"tenant": "tenant-b"}}},
 			{la, "POST", ent1, map[string]any{"disabled": false}},
-			{la, "POST", ent1, map[string]any{"disabled": true, "policies": []string{"agent-op"}}},
+			{la, "POST", ent1, map[string]any{"disabled": true, "policies": []string{"agent-db"}}},
 			{la, "POST", "identity/lookup/entity", map[string]string{"name": "tenant-a.agent-1.db.reporting"}},
 			{la, "POST", "sys/leases/renew", map[string]any{"lease_id": "database/creds/x/y"}},
 			{la, "POST", "sys/policies/acl/lease-admin", map[string]string{"policy": `path "*" { capabilities = ["sudo","read"] }`}},

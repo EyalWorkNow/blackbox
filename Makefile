@@ -1,5 +1,5 @@
 # Single entry point. Every target works from a clean checkout (FOUND-02).
-.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it secrets-broker-it-one
+.PHONY: all build lint test vuln smoke ci clean integration vault-it secrets-broker-it secrets-broker-it-one brokerauth-two-uid-it
 GO ?= go
 EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 BIN := bin/control$(EXE)
@@ -89,6 +89,16 @@ secrets-broker-it-one:
 	BLACKBOX_TEST_PG_OWNER_DSN="postgres://bb_owner:$$pgpw@127.0.0.1:$(SB_PG_PORT)/blackbox?sslmode=disable" BLACKBOX_TEST_PG_NET_ADDR=$(SB_IT)-pg:5432 \
 	$(GO) test -count=1 -race -timeout 600s -tags vault -v -run TestOpenBao $(SB_PKG) $(IT_ARGS); rc=$$?; \
 	docker stop $(SB_IT)-bao $(SB_IT)-pg >/dev/null 2>&1; docker network rm $(SB_IT)-net >/dev/null 2>&1; exit $$rc
+
+# VAULT F1 deployment check: issuer and broker as different OS users. Builds
+# the brokerauth test binary for Linux into bin/ and runs it as root in a
+# throwaway container (the test creates the users and re-executes itself as each).
+brokerauth-two-uid-it:
+	GOOS=linux GOARCH=$$($(GO) env GOARCH) CGO_ENABLED=0 $(GO) test -c -tags twouid -o bin/brokerauth-twouid.test ./services/control/internal/brokerauth
+	@docker create --rm --name $(SB_IT)-twouid --network none --entrypoint /usr/local/bin/brokerauth-twouid.test postgres:18.7-bookworm \
+	  -test.run '^TestTwoUID$$' -test.v $(IT_ARGS) >/dev/null
+	@docker cp bin/brokerauth-twouid.test $(SB_IT)-twouid:/usr/local/bin/brokerauth-twouid.test
+	docker start -a $(SB_IT)-twouid
 
 clean:
 	$(GO) clean

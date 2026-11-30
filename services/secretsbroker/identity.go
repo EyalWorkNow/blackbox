@@ -45,7 +45,7 @@ func (w Workload) Subject() string {
 	return s
 }
 
-// Workload roles. RoleAgentOp is also the name of the templated ACL policy.
+// Workload roles. Agent-op JWTs log in with RoleAgentDB or RoleAgentKV (each also the name of its templated ACL policy).
 const (
 	RoleAgentOp    = "agent-op"
 	RoleLeaseAdmin = "lease-admin"
@@ -241,8 +241,9 @@ type TokenRequest struct {
 // issuer runs as its own process (cmd/bbidissuer) behind a Unix socket. The
 // broker holds no signing key.
 type SocketIdentity struct {
-	Path    string
-	Timeout time.Duration // default 10 s
+	Path      string
+	IssuerUID int           // the issuer process's uid; the server's peer uid must equal it (root and unset are refused)
+	Timeout   time.Duration // default 10 s
 }
 
 // Token asks the issuer process for a JWT.
@@ -251,9 +252,25 @@ func (s SocketIdentity) Token(ctx context.Context, w Workload, g Grant) (string,
 	if to <= 0 {
 		to = 10 * time.Second
 	}
-	hc := &http.Client{Timeout: to, Transport: &http.Transport{Proxy: nil,
+	if s.IssuerUID <= 0 {
+		return "", ErrConfig
+	}
+	hc := &http.Client{Timeout: to, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", s.Path)
+			c, err := (&net.Dialer{}).DialContext(ctx, "unix", s.Path)
+			if err != nil {
+				return nil, err
+			}
+			// Authenticate the server: a process that took over the socket
+			// path must not receive capabilities.
+			if uc, ok := c.(*net.UnixConn); !ok {
+				_ = c.Close()
+				return nil, ErrUnbound
+			} else if uid, err := PeerUID(uc); err != nil || uid != s.IssuerUID {
+				_ = c.Close()
+				return nil, errors.New("secretsbroker: identity socket is not served by the issuer uid")
+			}
+			return c, nil
 		}}}
 	body, err := json.Marshal(TokenRequest{Workload: w, Grant: g})
 	if err != nil {

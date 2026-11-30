@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -275,14 +277,21 @@ func TestProvisionAndRotatorTransport(t *testing.T) {
 	// A caller-supplied client is wrapped: the provisioning token is never
 	// re-sent to a redirect target.
 	// F1: agent and operator JWT keys must differ (checked before any request).
-	if _, err := (Provision{Addr: "https://bao.internal", IssuerKeyPEM: "k", AgentKeyPEM: "k"}).Run(ctx); !errors.Is(err, ErrConfig) {
-		t.Errorf("Provision with one key for agent and operator JWTs: %v", err)
-	}
-	if _, err := (Provision{Addr: "https://bao.internal", IssuerKeyPEM: "k"}).Run(ctx); !errors.Is(err, ErrConfig) {
-		t.Errorf("Provision without an agent key: %v", err)
+	opsPEM, agentPEM := testPubPEM(), testPubPEM()
+	// The same key in a different PEM text (extra whitespace) is still the same key.
+	samePEM := "\n" + strings.ReplaceAll(opsPEM, "\n", "\r\n")
+	for name, keys := range map[string][2]string{
+		"one key for agent and operator JWTs": {opsPEM, opsPEM},
+		"same key, different PEM text":        {opsPEM, samePEM},
+		"no agent key":                        {opsPEM, ""},
+		"agent key not a PEM public key":      {opsPEM, "agent"},
+	} {
+		if _, err := (Provision{Addr: "https://bao.internal", IssuerKeyPEM: keys[0], AgentKeyPEM: keys[1]}).Run(ctx); !errors.Is(err, ErrConfig) {
+			t.Errorf("Provision with %s: %v", name, err)
+		}
 	}
 	if _, err := (Provision{Addr: redir.URL, Token: "provisioning-token-xxxxxxxx", HTTP: &http.Client{}, AllowInsecureTransport: true,
-		IssuerKeyPEM: "ops", AgentKeyPEM: "agent"}).Run(ctx); err == nil {
+		IssuerKeyPEM: opsPEM, AgentKeyPEM: agentPEM}).Run(ctx); err == nil {
 		t.Error("Provision succeeded against a redirecting server")
 	}
 	if err := (Rotator{BaoAddr: redir.URL, Identity: id, HTTPClient: &http.Client{}, AllowInsecureTransport: true}).RotateDBRoot(ctx, "tenant-a"); err == nil {
@@ -301,4 +310,10 @@ func TestRotatorPolicyIsPerSecret(t *testing.T) {
 		!strings.Contains(got, `"kv/data/tenant-b/crm-key"`) || strings.ContainsAny(got, "+*") {
 		t.Fatalf("rotator KV paths not exact per registry secret:\n%s", got)
 	}
+}
+
+func testPubPEM() string {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(pub)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }

@@ -285,7 +285,7 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 	var logs bytes.Buffer
 	var logMu sync.Mutex
 	cfg := sb.Config{
-		BaoAddr: e.addr, AllowInsecureTransport: true, Identity: sb.SocketIdentity{Path: proc.sock}, Authz: authz,
+		BaoAddr: e.addr, AllowInsecureTransport: true, Identity: sb.SocketIdentity{Path: proc.sock, IssuerUID: os.Getuid()}, Authz: authz,
 		Log: writerFunc(func(p []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logs.Write(p) }),
 		Agents: map[string]sb.Agent{
 			"agent-1": {Tenant: "tenant-a", DBs: map[string]bool{"reporting": true}, HTTP: map[string]bool{"billing": true}},
@@ -780,7 +780,7 @@ func TestOpenBaoF1CapabilityBoundIdentity(t *testing.T) {
 		if err := authz.Verify(ctx, g); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := (sb.SocketIdentity{Path: wrong.sock, Timeout: 3 * time.Second}).Token(ctx, wDB("tenant-a", "agent-1"), g); err == nil {
+		if _, err := (sb.SocketIdentity{Path: wrong.sock, IssuerUID: os.Getuid(), Timeout: 3 * time.Second}).Token(ctx, wDB("tenant-a", "agent-1"), g); err == nil {
 			t.Error("issuer process served a peer that is not the configured broker uid")
 		}
 		if out, err := e.runIssuerExpectExit(t, issName, 0o644); err == nil {
@@ -887,7 +887,7 @@ func (e *f1Env) issuerCmd(t *testing.T, iss string, brokerUID int, keyMode os.Fi
 	sock := filepath.Join(dir, "s")
 	cmd := exec.Command(issuerBinary(t))
 	cmd.Env = append(envs, "BLACKBOX_IDISSUER_SOCKET="+sock, "BLACKBOX_IDISSUER_BROKER_UID="+strconv.Itoa(brokerUID),
-		"BLACKBOX_IDISSUER_ISSUER="+iss)
+		"BLACKBOX_IDISSUER_ISSUER="+iss, "BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only")
 	return cmd, sock
 }
 
