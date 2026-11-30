@@ -11,8 +11,8 @@ Tests column is filled only with tests that exist and run. "—" means not yet i
 | E05 revoke while viewer open | new leases denied; closes within bound | POLICY-04, DESKTOP-03 | — | — |
 | E06 KAS down | no new decrypt | POLICY-03, QA-04 | — | — |
 | E07 tampered manifest/ciphertext | integrity failure | CRYPTO-01, OSS-01 | — | — |
-| E08 cross-tenant asset/job/audit/search | no leakage | DATA-02, POOL-03, AUDIT-03, QA-02 | — | — |
-| E09 forwarded invitation | cannot redeem | ROOM-02 | — | — |
+| E08 cross-tenant asset/job/audit/search | no leakage | DATA-02, POOL-03, AUDIT-03, QA-02 | partial (catalog + rooms only): `TestDataPoolE2E` (services/control/cmd/control) two-tenant subtests | [POOL-01](evidence/POOL-01.md) |
+| E09 forwarded invitation | cannot redeem | ROOM-02 | `TestDataPoolE2E` (services/control/cmd/control): `ROOM-02 a forwarded link alone grants no access` | [ROOM-02](evidence/ROOM-02.md) |
 | E10 malware fixture (scanned) | quarantine | INGEST-03 | — | — |
 | E11 opaque upload | explicit unscanned | INGEST-01 | — | — |
 | E12 worker crash at publish | no duplicate version | INGEST-04, STORAGE-03 | — | — |
@@ -21,7 +21,7 @@ Tests column is filled only with tests that exist and run. "—" means not yet i
 | E15 screenshot paths | matches OS matrix | VIEW-04 | — | — |
 | E16 physical photo | attribution evaluated | WATER-01 | — | — |
 | E17 lose sole device | audited recovery | DEVICE-04 | — | — |
-| E18 private guest question | invisible to others | ROOM-04 | — | — |
+| E18 private guest question | invisible to others | ROOM-04 | `TestDataPoolE2E` (services/control/cmd/control): `ROOM-04 guests cannot read other guests' private threads` | [ROOM-04](evidence/ROOM-04.md) |
 | E19 duplicate billing event | applied once | ADMIN-03 | — | — |
 | E20 isolated network install | works offline | INFRA-03 | — | — |
 

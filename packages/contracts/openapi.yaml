@@ -3,7 +3,8 @@ info:
   title: BLACKBOX Control API
   version: 0.1.0
   description: |
-    Skeleton contract (FOUND-04). Only /healthz is implemented. Resource routes from
+    Skeleton contract (FOUND-04) plus the Data Pool / data room slice (workstream D:
+    POOL-01, ROOM-01, ROOM-02, ROOM-04). Resource routes from
     master-plan "Cross-cutting API contract" are added by their owning work packages
     (API-01 completes this document). Tenant is never taken from headers; it is derived
     from verified membership. Inaccessible resources return NOT_FOUND where
@@ -28,7 +29,540 @@ paths:
                   status: { type: string, enum: [ok] }
         default:
           $ref: "#/components/responses/Error"
+  /me:
+    get:
+      operationId: getMe
+      summary: "Active memberships of the caller (tenants it may select)."
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Me" }
+        default:
+          $ref: "#/components/responses/Error"
+  /workspaces:
+    get:
+      operationId: listWorkspaces
+      summary: "Workspaces of the selected tenant (owner/admin/member)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkspaceList" }
+        default:
+          $ref: "#/components/responses/Error"
+  /members:
+    get:
+      operationId: listMembers
+      summary: "Memberships of the selected tenant (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberList" }
+        default:
+          $ref: "#/components/responses/Error"
+  /datasets:
+    post:
+      operationId: createDataset
+      summary: "POOL-01 create a dataset (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DatasetCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Dataset" }
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      operationId: listDatasets
+      summary: "POOL-01 datasets; asset_count counts only assets the caller may see."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DatasetList" }
+        default:
+          $ref: "#/components/responses/Error"
+  /datasets/{id}:
+    get:
+      operationId: getDataset
+      summary: "POOL-01 one dataset with the caller-visible asset_count."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Dataset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /datasets/{id}/folders:
+    post:
+      operationId: createFolder
+      summary: "POOL-01 create a folder (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FolderCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Folder" }
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      operationId: listFolders
+      summary: "POOL-01 folders; asset_count counts only caller-visible assets."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FolderList" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets:
+    post:
+      operationId: createAsset
+      summary: "POOL-01 register asset metadata; the caller becomes owner (owner/admin/member)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AssetCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      operationId: listAssets
+      summary: "POOL-01 caller-visible assets; total uses the same authorization predicate."
+      parameters:
+        - { name: dataset_id, in: query, schema: { type: string, format: uuid } }
+        - { name: folder_id, in: query, schema: { type: string, format: uuid } }
+        - { name: tag, in: query, schema: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssetList" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}:
+    get:
+      operationId: getAsset
+      summary: "POOL-01 asset metadata (asset:metadata). Invisible = NOT_FOUND."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/grants:
+    post:
+      operationId: createGrant
+      summary: "Grant a membership actions on an asset (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GrantCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Grant" }
+        default:
+          $ref: "#/components/responses/Error"
+  /grants/{id}/revoke:
+    post:
+      operationId: revokeGrant
+      summary: "Revoke an asset grant (owner/admin). Rows are never deleted."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Grant" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/tombstone:
+    post:
+      operationId: tombstoneAsset
+      summary: "Soft-delete an asset through the DATA-04 lifecycle (ledgered; owner/admin). Hidden at once from members and every room; restorable until purge. CONFLICT while under retention or in a non-restorable state; DEPENDENCY_UNAVAILABLE when the outcome must be re-read."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /assets/{id}/restore:
+    post:
+      operationId: restoreAsset
+      summary: "Restore a tombstoned asset (ledgered; owner/admin). CONFLICT once purging/purged."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        default:
+          $ref: "#/components/responses/Error"
+  /members/{id}/remove:
+    post:
+      operationId: removeMember
+      summary: "Permanently remove a membership (ledgered; irreversible). Admins remove members, auditors and guests; only an owner removes an admin; owners and oneself are ACCESS_DENIED."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Member" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/guests/{membership}/revoke:
+    post:
+      operationId: revokeGuest
+      summary: "Revoke every active grant a membership holds on the room (ledgered; owner/admin). Effective for the next request. NOT_FOUND when there is none."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - name: membership
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GuestRevocation" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms:
+    post:
+      operationId: createRoom
+      summary: "ROOM-01 create a room from a template with an empty draft version (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoomCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Room" }
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      operationId: listRooms
+      summary: "ROOM-01 rooms: admins all; guests only granted rooms with a published version."
+      parameters:
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoomList" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}:
+    get:
+      operationId: getRoom
+      summary: "ROOM-01 room; draft_version only for admins."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Room" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/documents:
+    get:
+      operationId: listRoomDocuments
+      summary: "ROOM-01 documents of the latest PUBLISHED version (version=draft: admins only)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - { name: version, in: query, schema: { type: string, enum: [published, draft] } }
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoomDocumentList" }
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      operationId: addRoomDocument
+      summary: "ROOM-01 add an asset to the draft version (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoomDocumentAdd" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoomDocument" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/documents/{asset}/remove:
+    post:
+      operationId: removeRoomDocument
+      summary: "ROOM-01 remove an asset from the draft version (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - { name: asset, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoomDocument" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/publish:
+    post:
+      operationId: publishRoom
+      summary: "ROOM-01 publish the draft version; it becomes immutable (owner/admin). No draft = CONFLICT."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoomVersion" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/invitations:
+    post:
+      operationId: createInvitation
+      summary: "ROOM-02 invite an email to a room (room:invite = owner/admin). The token is returned once and stored only as SHA-256."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InvitationCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Invitation" }
+        default:
+          $ref: "#/components/responses/Error"
+  /invitations/{id}/revoke:
+    post:
+      operationId: revokeInvitation
+      summary: "Revoke an unredeemed invitation (owner/admin of the room). It can no longer be redeemed. CONFLICT if already redeemed (revoke the guest instead) or already revoked."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, room_id, revoked_at]
+                properties:
+                  id: { type: string, format: uuid }
+                  room_id: { type: string, format: uuid }
+                  revoked_at: { type: string, format: date-time }
+        default:
+          $ref: "#/components/responses/Error"
+  /invitations/redeem:
+    post:
+      operationId: redeemInvitation
+      summary: "ROOM-02 redeem as the authenticated subject. Requires step-up MFA (amr/acr + fresh auth_time; otherwise AUTH_REQUIRED with an RFC 9470 WWW-Authenticate insufficient_user_authentication challenge, whatever the token), the IdP-verified email equal to the invited one, single use; unknown, expired, used or other-identity tokens are all NOT_FOUND. Rate limited per subject and per client address (QUOTA_EXCEEDED + Retry-After)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InvitationRedeem" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RedeemResult" }
+        default:
+          $ref: "#/components/responses/Error"
+  /rooms/{id}/questions:
+    post:
+      operationId: askQuestion
+      summary: "ROOM-04 ask a private question about the room or one published document."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/QuestionCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Question" }
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      operationId: listQuestions
+      summary: "ROOM-04 guests: own questions with approved answers only; admins: all."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QuestionList" }
+        default:
+          $ref: "#/components/responses/Error"
+  /questions/{id}/answers:
+    post:
+      operationId: answerQuestion
+      summary: "ROOM-04 draft an answer (owner/admin); invisible to the asker until approved."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AnswerCreate" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Answer" }
+        default:
+          $ref: "#/components/responses/Error"
+  /answers/{id}/approve:
+    post:
+      operationId: approveAnswer
+      summary: "ROOM-04 approve an answer once (owner/admin)."
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Tenant"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Answer" }
+        default:
+          $ref: "#/components/responses/Error"
 components:
+  parameters:
+    Tenant:
+      name: X-BB-Tenant
+      in: header
+      required: false
+      description: Selects one of the caller's memberships when it has several. Never authority; a tenant without an active membership is NOT_FOUND.
+      schema: { type: string, format: uuid }
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    CursorParam:
+      name: cursor
+      in: query
+      schema: { $ref: "#/components/schemas/Cursor" }
   responses:
     Error:
       description: Standard error. Message is fixed per code; internal reasons are never returned.
@@ -70,6 +604,327 @@ components:
       type: string
       minLength: 16
       maxLength: 128
+    Uuid: { type: string, format: uuid }
+    NullableUuid: { type: string, format: uuid, nullable: true }
+    Me:
+      type: object
+      additionalProperties: false
+      required: [memberships]
+      properties:
+        memberships:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [tenant_id, tenant_slug, membership_id, role]
+            properties:
+              tenant_id: { type: string, format: uuid }
+              tenant_slug: { type: string }
+              membership_id: { type: string, format: uuid }
+              role: { type: string, enum: [owner, admin, member, auditor, guest] }
+    WorkspaceList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, name]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+    MemberList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Member" }
+    Member:
+      type: object
+      additionalProperties: false
+      required: [membership_id, role, display_name, status]
+      properties:
+        membership_id: { type: string, format: uuid }
+        role: { type: string, enum: [owner, admin, member, auditor, guest] }
+        display_name: { type: string }
+        status: { type: string, enum: [active, suspended, removed] }
+    GuestRevocation:
+      type: object
+      additionalProperties: false
+      required: [room_id, membership_id, revoked_grants]
+      properties:
+        room_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        revoked_grants: { type: array, minItems: 1, items: { type: string, format: uuid } }
+    DatasetCreate:
+      type: object
+      additionalProperties: false
+      required: [workspace_id, name]
+      properties:
+        workspace_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, maxLength: 2000 }
+    Dataset:
+      type: object
+      additionalProperties: false
+      required: [id, workspace_id, name, description, created_at, asset_count]
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        created_at: { type: string, format: date-time }
+        asset_count: { type: integer, minimum: 0, description: Assets in this dataset the CALLER may see. }
+    DatasetList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Dataset" } }
+    FolderCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        parent_id: { type: string, format: uuid, nullable: true }
+    Folder:
+      type: object
+      additionalProperties: false
+      required: [id, dataset_id, parent_id, name, asset_count]
+      properties:
+        id: { type: string, format: uuid }
+        dataset_id: { type: string, format: uuid }
+        parent_id: { type: string, format: uuid, nullable: true }
+        name: { type: string }
+        asset_count: { type: integer, minimum: 0 }
+    FolderList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Folder" } }
+    Classification: { type: string, enum: [public, internal, confidential, restricted] }
+    Provenance:
+      type: object
+      additionalProperties: false
+      required: [source]
+      properties:
+        source: { type: string, enum: [upload, import, connector, manual] }
+        note: { type: string, maxLength: 500 }
+    AssetCreate:
+      type: object
+      additionalProperties: false
+      required: [dataset_id, name, content_type, provenance]
+      properties:
+        dataset_id: { type: string, format: uuid }
+        folder_id: { type: string, format: uuid, nullable: true }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        content_type: { type: string, maxLength: 127 }
+        classification: { $ref: "#/components/schemas/Classification" }
+        tags:
+          type: array
+          maxItems: 32
+          items: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" }
+        provenance: { $ref: "#/components/schemas/Provenance" }
+        retention_until: { type: string, format: date, nullable: true }
+    Asset:
+      type: object
+      additionalProperties: false
+      required: [id, dataset_id, folder_id, name, content_type, classification, lifecycle, owner_membership_id, tags, provenance, retention_until, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        dataset_id: { type: string, format: uuid }
+        folder_id: { type: string, format: uuid, nullable: true }
+        name: { type: string }
+        content_type: { type: string }
+        classification: { $ref: "#/components/schemas/Classification" }
+        lifecycle: { type: string, enum: [active, archived, tombstoned, purging] }
+        owner_membership_id: { type: string, format: uuid }
+        tags: { type: array, items: { type: string } }
+        provenance: { $ref: "#/components/schemas/Provenance" }
+        retention_until: { type: string, format: date, nullable: true }
+        created_at: { type: string, format: date-time }
+    AssetList:
+      type: object
+      additionalProperties: false
+      required: [items, total]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Asset" } }
+        total: { type: integer, minimum: 0, description: Matching assets the CALLER may see (same predicate as items). }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
+    GrantCreate:
+      type: object
+      additionalProperties: false
+      required: [membership_id, actions]
+      properties:
+        membership_id: { type: string, format: uuid }
+        actions:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items: { type: string, enum: [metadata, view, download, share, write] }
+        expires_at: { type: string, format: date-time, nullable: true }
+    Grant:
+      type: object
+      additionalProperties: false
+      required: [id, asset_id, membership_id, actions, expires_at, revoked_at]
+      properties:
+        id: { type: string, format: uuid }
+        asset_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        actions: { type: array, items: { type: string, enum: [metadata, view, download, share, write] } }
+        expires_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+    RoomCreate:
+      type: object
+      additionalProperties: false
+      required: [workspace_id, name, template, nda_required]
+      properties:
+        workspace_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        template: { type: string, enum: [investor_standard, empty], description: "investor_standard = company, financial, legal, ip, product, team folders" }
+        nda_required: { type: boolean }
+    RoomFolder:
+      type: object
+      additionalProperties: false
+      required: [id, key, name, position]
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: string }
+        name: { type: string }
+        position: { type: integer }
+    RoomVersion:
+      type: object
+      additionalProperties: false
+      required: [id, seq, published_at]
+      properties:
+        id: { type: string, format: uuid }
+        seq: { type: integer, minimum: 1 }
+        published_at: { type: string, format: date-time, nullable: true }
+    Room:
+      type: object
+      additionalProperties: false
+      required: [id, workspace_id, name, state, template, nda_required, folders, published_version]
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        name: { type: string }
+        state: { type: string, enum: [draft, published, closed] }
+        template: { type: string, enum: [investor_standard, empty] }
+        nda_required: { type: boolean }
+        folders: { type: array, items: { $ref: "#/components/schemas/RoomFolder" } }
+        published_version: { allOf: [{ $ref: "#/components/schemas/RoomVersion" }], nullable: true }
+        draft_version: { allOf: [{ $ref: "#/components/schemas/RoomVersion" }], nullable: true, description: Admins only. }
+    RoomList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Room" } }
+    RoomDocumentAdd:
+      type: object
+      additionalProperties: false
+      required: [asset_id, folder_id]
+      properties:
+        asset_id: { type: string, format: uuid }
+        folder_id: { type: string, format: uuid }
+    RoomDocument:
+      type: object
+      additionalProperties: false
+      required: [asset_id, folder_id, name, content_type, classification]
+      properties:
+        asset_id: { type: string, format: uuid }
+        folder_id: { type: string, format: uuid }
+        name: { type: string }
+        content_type: { type: string }
+        classification: { $ref: "#/components/schemas/Classification" }
+    RoomDocumentList:
+      type: object
+      additionalProperties: false
+      required: [version, items]
+      properties:
+        version: { $ref: "#/components/schemas/RoomVersion" }
+        items: { type: array, items: { $ref: "#/components/schemas/RoomDocument" } }
+    InvitationCreate:
+      type: object
+      additionalProperties: false
+      required: [email, expires_in_hours]
+      properties:
+        email: { type: string, maxLength: 320 }
+        expires_in_hours: { type: integer, minimum: 1, maximum: 720 }
+    Invitation:
+      type: object
+      additionalProperties: false
+      required: [id, room_id, email, expires_at, token]
+      properties:
+        id: { type: string, format: uuid }
+        room_id: { type: string, format: uuid }
+        email: { type: string }
+        expires_at: { type: string, format: date-time }
+        token: { type: string, pattern: "^bbi1_[A-Za-z0-9_-]{43}$", description: Returned once. Only its SHA-256 is stored. Possession alone grants nothing. }
+    InvitationRedeem:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: { type: string, maxLength: 64 }
+        accept_nda: { type: boolean, default: false }
+    RedeemResult:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [redeemed, nda_required], description: "nda_required: identity matched, room requires NDA acceptance; the invitation is NOT consumed." }
+        tenant_id: { type: string, format: uuid }
+        room_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+    QuestionCreate:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body: { type: string, minLength: 1, maxLength: 4000 }
+        asset_id: { type: string, format: uuid, nullable: true }
+    AnswerCreate:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body: { type: string, minLength: 1, maxLength: 8000 }
+    Answer:
+      type: object
+      additionalProperties: false
+      required: [id, question_id, body, approved, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        question_id: { type: string, format: uuid }
+        body: { type: string }
+        approved: { type: boolean }
+        created_at: { type: string, format: date-time }
+    Question:
+      type: object
+      additionalProperties: false
+      required: [id, room_id, asset_id, body, mine, created_at, answers]
+      properties:
+        id: { type: string, format: uuid }
+        room_id: { type: string, format: uuid }
+        asset_id: { type: string, format: uuid, nullable: true }
+        body: { type: string }
+        mine: { type: boolean }
+        created_at: { type: string, format: date-time }
+        answers: { type: array, items: { $ref: "#/components/schemas/Answer" } }
+    QuestionList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Question" } }
   securitySchemes:
     oidc:
       type: openIdConnect
