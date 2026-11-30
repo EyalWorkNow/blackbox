@@ -48,6 +48,9 @@ and the catalog tripwire test in the same PR.
   Pre-0009 memberships: `AdoptMembership` then `CloseMembershipAdoption` (owner pool).
 - Agent/privileged operations: Supervisor `Verifier.Verify(capability, op, resource)` with online consume; sensitive ops need a
   human approval bound to the operation digest; one approval → one capability.
+- API actions taken as a membership (every `pool.Service` tenant route): `auth.Load` requires a ledger-created row and
+  `Lifecycle.VerifyActorTx(tenant, token issuer, token subject, membership)` must pass (online ledger check of the actor's
+  membership.create/adopt incl. role; A1/DATA-06 R1). A new tenant-scoped endpoint outside `pool.Service.tenant` must call it too.
 - Client-side (web/desktop) checks are usability only; the backend is the boundary.
 
 ## 5. Ledger kinds and event schemas
@@ -60,7 +63,8 @@ and the catalog tripwire test in the same PR.
 
 ## 6. Configuration variables (by component)
 - control: `BLACKBOX_*` (ENV, PG_DSN, PG_OWNER_DSN, LEDGER_*, SCOPE_KEY_FILE, OIDC_*, DATAPOOL, AUDIT_DSN, RECONCILE_EVERY,
-  ROLLBACK_ANCHOR, TRUSTED_PROXY_CIDRS, REDEEM_STEPUP_*, LISTEN_ADDR, APP_ROLE).
+  ROLLBACK_ANCHOR, TRUSTED_PROXY_CIDRS, REDEEM_STEPUP_*, LISTEN_ADDR, APP_ROLE, LEDGER_STATE_KEY_FILE [A1: required with
+  DATAPOOL=enabled and for `control ledger-init`]). Operator commands: migrate, ledger-init, member-create, adopt, close-adoption, reconcile.
 - bbkasdecide: `BBKD_*` (TLS/CA, APP/OWNER/SUPER DSN, LEDGER_{DSN,ID,KEY,STATE_KEY}, SCOPE_KEY, IDP_{ISSUER,AUDIENCE,JWKS,CLIENTS},
   CAP_ISSUER, KAS_AUDIENCE, GATEWAY_URL, PUBLIC_LISTEN, RECONCILE_EVERY, ROLLBACK_ANCHOR).
 - gateway: `BBKASGW_*`. desktop/helper: `BB_*` (AUTH_ENDPOINT, TOKEN_ENDPOINT, CLIENT_ID, KAS_URL, PLATFORM_URL, CA_FILE,

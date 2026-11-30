@@ -211,7 +211,20 @@ Status: **ADVERSARIAL_TESTED** (local PostgreSQL 18.7) · AI-authored, not human
 - **Digest** `membership.v1|tenant|id|len:issuer|len:subject|len:role`, SHA-256 truncated to 160 bits, base32 lower case: 32 characters of the existing closed detail alphabet. Ledger schema and formats unchanged. SQL `bb.membership_digest` = Go `membershipDigest` (asserted at every creation and in `TestMembershipLifecycle`).
 - **Decision.** `accessAllowed` reads the membership's role and (for `AccessAllowed`) the DB-reported person; `AccessAllowedAs` substitutes the token identity. `ledgerPermits` additionally requires **exactly one** `membership.create`/`membership.adopt` for the membership, with that digest, not adopted after the tenant's membership adoption window closed. `bb.stage_grant` refuses a grant for a pending membership; `bb.access_allowed` requires the membership's `created_seq`.
 - **Legacy** memberships (existing when 0009 runs): recorded once in `bb.membership_legacy_ids` (unwritable for every role while triggers are on). `AdoptMembership` (idempotent, same helper as `AdoptGrant`) while the **membership** adoption window is open; `CloseMembershipAdoption` (owner pool, `tenant.membership_adoption_close`) closes it as a ledger fact. The window is separate from the grant window of 0006, so a tenant that already closed grant adoption can still adopt its memberships once.
-- **Abandon**: an unknown outcome on creation (append error or lost commit) appends `membership.status removed` for the id. Removal is permanent in the decision, so a DBA who rebuilds the row is denied.
+- **Acting membership (review R1, HIGH).** The decision alone was not enough. The API took a membership's authority (its role) from the main DB, so a DBA-forged, pending or escalated owner could create grants and invitations that were then ledgered as legitimate, and so reach a key release for a second account.
+  - Now `auth.Load` requires `created_seq`.
+  - `pool.Service.tenant` calls `Lifecycle.VerifyActorTx(tenant, token issuer, token subject, membership)` for **every** tenant request, inside the request transaction. It reads the role there, then queries the ledger (`TargetState`, authenticated with the state key) and applies `memberPermits`, the same membership rules as `ledgerPermits`.
+  - control therefore needs `BLACKBOX_LEDGER_STATE_KEY_FILE`, and `control ledger-init` installs the state key.
+  - Cost: one ledger round trip per API request. The anchor (joint rollback) check is **not** applied to the actor check.
+- **Redemption (R1 items 4, 5)**: `LedgerStagedMembershipTx(…, role)` refuses a staged row whose role is not the expected one (guest). For an existing membership it runs `VerifyActorTx` with the token identity. A pre-0009 pending row gives `ErrWrongState` (API 409) until adopted.
+- **Abandon**: an unknown outcome on creation (append error or lost commit) appends `membership.status removed` for the id, but only after `resolveLostMembership` has asked the main DB (review R1 item 3):
+  - row absent → it never committed → abandon (nobody is locked out);
+  - row committed with `created_seq` = the create entry's seq → success, no abandon;
+  - anything else → **not** abandoned, `ErrOutcomeUnknown` (the orphan entry binds only the requested person).
+
+  Removal is permanent in the decision, so a DBA who rebuilds an abandoned row is denied. The `CreateMembershipTx` variants still abandon on an unknown outcome: the caller's transaction is rolling back, so the row cannot exist.
+- **Upgrade tooling**: `control adopt -kind membership|grant -tenant <id> -list <reviewed file>` and `control close-adoption -kind …`; runbook `docs/ops/upgrade-adoption.md`. New tenants close both windows at provisioning (`provision.sh`, `bbkasdecide bootstrap`).
+- **Encoding**: 0009 refuses a non-UTF8 database. Digests hash UTF-8 bytes in both SQL and Go. Known-answer vector `btwf47hluid3vjc4n2lb6mytj436k7u2`, checked in Go and SQL.
 
 #### API for other workstreams (desktop device enrollment, web app, IAM)
 - Create a membership: `Lifecycle.CreateMembership(ctx, tenant, MembershipSpec{Issuer, Subject, Role, DisplayName})`, or `CreateMembershipTx(ctx, tx, tenant, spec)` inside a transaction scoped to `tenant` (then nothing fallible but COMMIT; if it does not commit, `AbandonMembership(ctx, tenant, id)`). Issuer and subject are the IdP identity, never a client-supplied display value. Errors before the ledger: duplicate person in the tenant, inactive tenant, invalid role.
@@ -239,7 +252,8 @@ Status: **ADVERSARIAL_TESTED** (local PostgreSQL 18.7) · AI-authored, not human
 #### What remains
 1. The ledger writer credential + DB write access can still append a matching `membership.create` (same trust root as §7.3 item 1).
 2. `AdoptMembership` binds the person the main DB names at adoption time: tamper **before** adoption is adopted with it. Adopt a reviewed list, then close. While a window is open, a trigger-disabling role can extend the legacy set (as §7.3 item 7).
-3. Role is fixed at creation; there is no ledgered role change. A DBA role edit denies (availability, not access).
+3. Role is fixed at creation; there is no ledgered role change. A DBA role edit denies, both the decision and every API action of that member (availability, not access).
+3a. A person whose legacy row was not adopted, or whose membership was removed, cannot get a new membership in the same tenant: `UNIQUE (tenant, subject)` keeps the old row's slot. No supported re-create path exists (human decision).
 4. Restore: a membership created after the backup is lost (its row is gone; the entry is a replay conflict) and must be re-created, like grants (§7.6).
 5. `display_name` is not bound (cosmetic). Admin UIs should still show the IdP identity.
 6. Device binding (POLICY-02) unchanged.

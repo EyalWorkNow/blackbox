@@ -109,3 +109,38 @@ personal-data pre-commit check: clean (run before each commit, blocking).
 - No ledgered role change exists; a role edit denies (fail closed).
 - A membership created after a backup is lost on restore (fail closed), like grants.
 - `display_name` is not bound.
+
+## Independent review round 1 (PR #33 at efffb07) → fixes
+The core F2(a) fix was confirmed. Each fix below has a test that fails without it.
+
+| Finding | Fix | Test | Mutation (applied in a separate worktree, run, reverted) |
+|---|---|---|---|
+| 1 HIGH: a forged, pending or DBA-escalated membership still had full API authority, and what it created was ledgered as legitimate | `auth.Load` requires `created_seq`. Every pool tenant request runs `Lifecycle.VerifyActorTx` (online `TargetState` with the state key; `memberPermits` over the token identity and the current role). control needs `BLACKBOX_LEDGER_STATE_KEY_FILE`; `ledger-init` installs the state key | `TestActorMustBeLedgered` (committed **failing** first, 8759d20), `TestVerifyActor` | R1a actor check removed → forged owner and escalated member get `201`, FAIL. R1b `created_seq` filter in `auth.Load` removed → **survives** (VerifyActorTx also refuses pending rows: redundant layer). R1c `memberPermits` dropped from `ledgerPermits` → regression test + 6 unit cases FAIL |
+| 2 MED: upgrade meant a total outage with no tooling | `control adopt -kind membership\|grant -tenant -list` and `control close-adoption`; new tenants close both windows at provisioning (`provision.sh`, `bbkasdecide bootstrap`); legacy guest re-redeem → `409 CONFLICT`; runbook `docs/ops/upgrade-adoption.md` | `TestLegacyAdoptionTooling` | — |
+| 3 MED: abandoning after a lost reply locked a committed member out | `resolveLostMembership`: committed row → success; absent row → abandon; unclear → not abandoned | `TestVerifyActor/lost_commit…` | R3 always abandon → FAIL |
+| 4 LOW: redemption did not check the staged role | `LedgerStagedMembershipTx(…, "guest")` | `TestVerifyActor/staged_guest…` | R4 → FAIL |
+| 5 LOW: an existing membership was not checked against the token | `VerifyActorTx` for existing memberships in redemption | same | R5 → FAIL |
+| 6 tests | regression test asserts `err == nil` and has a positive control; known-answer vector `btwf47hluid3vjc4n2lb6mytj436k7u2` (Go, SQL, and an independent Python computation) | `TestMembershipRepointBeforeGrant`, `TestMembershipDigest`, `TestMembershipLifecycle` | — |
+| 7 info | 0009 refuses a non-UTF8 database | — | — |
+
+Regression test before the fix (8759d20, raw):
+```
+pool_actor_integration_test.go:70: got 201 {"id":"03fa8b31-…","asset_id":"03af264b-…","membership_id":"23eed862-…","actions":["view"],…}   (forged owner grants)
+pool_actor_integration_test.go:76: got 200 {"items":[…]}                                                                    (pending owner reads)
+pool_actor_integration_test.go:85: got 201 {"id":"69b5d2fc-…",…}                                                              (escalated member grants)
+--- FAIL: TestActorMustBeLedgered (9.88s)
+```
+After (e1c67d6):
+```
+--- PASS: TestActorMustBeLedgered (8.73s)
+control adopt: adopted membership aaf13e56-… (change)
+control close-adoption: membership adoption closed for tenant c348b0d4-… (change)
+--- PASS: TestLegacyAdoptionTooling (5.21s)
+--- PASS: TestVerifyActor (11.18s)
+--- PASS: TestMembershipRepointBeforeGrant · TestMembershipTampering · TestMembershipLifecycle (create vs offboard: created first, removed by offboarding:2 refused:2) · TestMembershipAdoption · TestMembershipLegacyMigration
+ok  …/cmd/control 73.214s (incl. TestDataPoolE2E) · ok …/internal/db 55.232s
+```
+
+**For D (web app):** the API shape is unchanged. Behaviour changes:
+- a membership that is not ledgered gets `403 ACCESS_DENIED` on every tenant route;
+- the control server needs `BLACKBOX_LEDGER_STATE_KEY_FILE`, and the ledger needs the state key (`control ledger-init` now requires it).
