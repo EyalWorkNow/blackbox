@@ -94,6 +94,10 @@ var appPrivileges = map[string]string{
 	"outbox":         "SELECT, INSERT",
 }
 
+// extraAppGrants lets product schemas (e.g. privileges_datapool.go) add their
+// own revoke-then-grant statements to GrantApp. Each receives the quoted role.
+var extraAppGrants []func(quotedRole string) []string
+
 // GrantApp grants the runtime role exactly appPrivileges (earlier grants on bb
 // are revoked first). Re-run after every migration. The role must be NOSUPERUSER
 // NOBYPASSRLS and not a member of the owner.
@@ -104,12 +108,15 @@ func GrantApp(ctx context.Context, owner *pgx.Conn, role string) error {
 		"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA bb FROM " + r,
 		"DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM " + strings.ReplaceAll(r, "'", "''") + "', current_database()); END $$",
 		"GRANT USAGE ON SCHEMA bb TO " + r,
-		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid), " +
+		"GRANT EXECUTE ON FUNCTION bb.current_tenant(), bb.resolve_subject(text, text), bb.lookup_subject(text, text), bb.update_policy(uuid, integer, jsonb), bb.publish_version(uuid), " +
 			"bb.apply_entry(bigint, text, uuid, text, timestamptz, bytea, text), bb.purge_target(uuid), bb.access_allowed(uuid, uuid, text), " +
 			"bb.stage_grant(uuid, uuid, uuid, text[], timestamptz, uuid), bb.grantee(uuid) TO " + r,
 	}
 	for tbl, priv := range appPrivileges {
 		stmts = append(stmts, fmt.Sprintf("GRANT %s ON bb.%s TO %s", priv, pgx.Identifier{tbl}.Sanitize(), r))
+	}
+	for _, g := range extraAppGrants {
+		stmts = append(stmts, g(r)...)
 	}
 	return pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
 		for _, s := range stmts {

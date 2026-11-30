@@ -222,49 +222,8 @@ func TestRevocationAuthority(t *testing.T) {
 		}
 		t.Logf("%d decisions started after revocation returned: 0 released a key", post.Load())
 	})
-
-	// The stated threat-model boundary: if the main DB AND the ledger are rolled
-	// back together to the same point, nothing inside them can tell. This test
-	// asserts today's behaviour so the limitation stays visible; an external
-	// WORM/KMS checkpoint (revocation-recovery.md §5) is the planned fix and will flip it.
-	t.Run("KNOWN LIMITATION: combined rollback of main DB and ledger", func(t *testing.T) {
-		asset, _, _ := l.newAsset(t, a, 0)
-		var g string
-		l.query(t, a.id, []any{&g}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, asset)
-		snap := func(src, dst string) {
-			mustExec(t, l.super, fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='%s' AND pid<>pg_backend_pid()`, src))
-			mustExec(t, l.super, fmt.Sprintf(`CREATE DATABASE %s TEMPLATE %s`, dst, src))
-			l.resetPools()
-		}
-		swap := func(live, bk string) {
-			mustExec(t, l.super, fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('%s','%s') AND pid<>pg_backend_pid()`, live, bk))
-			mustExec(t, l.super, fmt.Sprintf(`ALTER DATABASE %s RENAME TO %s_rolled`, live, live))
-			mustExec(t, l.super, fmt.Sprintf(`ALTER DATABASE %s RENAME TO %s`, bk, live))
-			l.resetPools()
-		}
-		t.Cleanup(func() {
-			for _, d := range []string{l.dbName + "_cb", l.ledgerDB + "_cb", l.dbName + "_rolled", l.ledgerDB + "_rolled"} {
-				_, _ = l.super.Exec(ctx, "DROP DATABASE IF EXISTS "+d+" WITH (FORCE)")
-			}
-		})
-		snap(l.dbName, l.dbName+"_cb")
-		snap(l.ledgerDB, l.ledgerDB+"_cb")
-		if _, err := l.app.RevokeGrant(ctx, a.id, g); err != nil {
-			t.Fatal(err)
-		}
-		if decide(asset, a.mem) {
-			t.Fatal("revocation not effective")
-		}
-		swap(l.dbName, l.dbName+"_cb")
-		swap(l.ledgerDB, l.ledgerDB+"_cb")
-		if _, err := l.rec.Run(ctx); err != nil {
-			t.Fatalf("consistent joint rollback is not detectable, reconcile should pass: %v", err)
-		}
-		if !decide(asset, a.mem) {
-			t.Fatal("limitation no longer reproduces — update revocation-recovery.md and this test")
-		}
-		t.Log("KNOWN LIMITATION reproduced: joint rollback of DB+ledger resurrects the revoked grant (needs an external anchor)")
-	})
+	// Joint rollback of the main DB AND the ledger: TestRollbackAnchor
+	// (rollback_integration_test.go), detected with an external checkpoint.
 }
 
 // AI review r2 of the revocation authority: one test per finding.

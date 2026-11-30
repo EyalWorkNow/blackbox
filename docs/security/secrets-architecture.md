@@ -144,7 +144,7 @@ Flows:
 
 ## 11. Open items
 - O1 User/device approval signature and ledger freshness fields in the capability (POLICY/E2EE).
-- O2 Tier-2 dynamic DB credential prototype (OpenBao database engine + PostgreSQL 18.7 container) and fd passing.
+- O2 Dynamic DB credentials: **done as a tier-1 brokered `db.query`** in `services/secretsbroker` (see `vault.md`); tier-2 hand-out to a tool process via fd passing still open.
 - O3 Config-declared audit device and a test that audit entries are HMAC'd (D3).
 - O4 Ledger kinds in §8 implemented by DATA; broker reconcile-at-startup.
 - O5 Network broker credential injection + destination allowlist.
@@ -155,4 +155,4 @@ Flows:
 - Code: `prototypes/vault/broker.go` (broker), `broker_test.go` (unit, runs in `make test`), `broker_vault_test.go` (build tag `vault`).
 - Run: `make vault-it` (Docker/Colima; container `bb-vault-it`, `127.0.0.1:18300`, image `openbao/openbao:2.7.3@sha256:ba4b133e…`, root token from `openssl rand` per run).
 - Result 2026-11-29: `--- PASS: TestOpenBaoBrokeredSecrets (1.82s)`, 11/11 subtests. Mutation spot-check: removing the tenant, policy-version or agent-channel check fails the unit test; removing the use counter fails the integration test.
-- Not covered: dynamic DB creds, audit-device content, HA, namespace seal, JWT auth, performance.
+- Not covered here: audit-device content, HA, namespace seal, performance. JWT workload identity and dynamic DB creds moved to `services/secretsbroker` (`vault.md`).

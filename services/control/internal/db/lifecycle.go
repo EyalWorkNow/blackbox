@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -55,9 +56,15 @@ func mapLifecycleErr(err error) error {
 type Lifecycle struct {
 	Sc     Scoper
 	Pool   *pgxpool.Pool
-	Ledger ledger.Store // writer credentials; Key not needed
+	Ledger ledger.Store       // writer credentials; Key not needed (AccessAllowed needs it)
+	Anchor *checkpoint.Anchor // checked on every decision; required unless DisableAnchor
+	Notify func()             // called after every successful ledger append (checkpoint.Writer.Notify)
+	// DisableAnchor runs decisions WITHOUT joint DB+ledger rollback detection
+	// (DATA-04 behaviour). Tests and dev tools only.
+	DisableAnchor bool
 
-	afterAppend func() error // test hook: simulate a failure between ledger append and commit
+	afterAppend   func() error // test hook: simulate a failure between ledger append and commit
+	afterHeadRead func()       // test hook: runs between reading the ledger head and the anchor check
 }
 
 // Op applies one tracked change in its own tenant transaction.
@@ -102,6 +109,9 @@ func (l Lifecycle) opTx(ctx context.Context, tx pgx.Tx, tenant, kind, target, de
 		// error (lost reply). For a creation that is an orphan create entry, so
 		// treat it as appended: the caller abandons the id (review F5).
 		return "", kind == ledger.GrantCreate, fmt.Errorf("ledger append: %w", err)
+	}
+	if l.Notify != nil {
+		l.Notify()
 	}
 	if l.afterAppend != nil {
 		if err := l.afterAppend(); err != nil {
@@ -395,8 +405,9 @@ func grantDigest(tenant string, g grantRow) string {
 // (2) is what makes a rolled-back or edited main database harmless: a restore
 // or a DBA can resurrect or forge rows, but not the ledger's entries. Expiry is
 // judged by the later of the database and host clocks. Ledger unreachable or answer not authentic
-// → ErrAuthzPending (deny). Not covered: a rollback of the main database AND
-// the ledger together (docs/security/revocation-recovery.md).
+// → ErrAuthzPending (deny). A rollback of the main database AND the ledger
+// together is caught only with the Anchor, and only back to before its newest
+// checkpoint (docs/security/rollback-resistance.md).
 //
 // NOT FOR KEY RELEASE: AccessAllowed binds the grantee identity the main
 // database reports for the membership. A key-release path that holds the
@@ -460,13 +471,32 @@ func (l Lifecycle) accessAllowed(ctx context.Context, tenant, asset, membership,
 	if err != nil || !dbOK {
 		return false, mapLifecycleErr(err)
 	}
+	// The anchor snapshot is taken BEFORE the ledger head is read: a checkpoint
+	// written in between can then never be newer than that head.
+	var snap checkpoint.Snapshot
+	if !l.DisableAnchor {
+		if l.Anchor == nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, errNoAnchor)
+		}
+		if snap, err = l.Anchor.Snapshot(ctx); err != nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
+	}
 	targets := []string{tenant, asset, membership}
 	for _, c := range cands {
 		targets = append(targets, c.ID)
 	}
-	_, facts, err := l.Ledger.TargetState(ctx, targets)
+	head, facts, err := l.Ledger.TargetState(ctx, targets)
 	if err != nil {
 		return false, fmt.Errorf("%w: revocation authority: %v", ErrAuthzPending, err)
+	}
+	if l.afterHeadRead != nil {
+		l.afterHeadRead()
+	}
+	if !l.DisableAnchor {
+		if err := snap.Verify(head, targets, facts); err != nil {
+			return false, fmt.Errorf("%w: %w: %w", ErrAuthzPending, ErrAnchor, err)
+		}
 	}
 	// Expired by EITHER clock denies: the later of the host and DB clocks. A
 	// DBA cannot keep a grant alive by setting the DB clock back, nor a skewed

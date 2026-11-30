@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func env(m map[string]string) func(string) (string, bool) {
 	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
@@ -43,5 +46,59 @@ func TestLoad(t *testing.T) {
 	}
 	if _, err := Load(env(map[string]string{"BLACKBOX_ENV": "dev"})); err == nil {
 		t.Fatal("missing addr must fail")
+	}
+}
+
+func TestLoadDataPool(t *testing.T) {
+	base := func(extra map[string]string) map[string]string {
+		m := map[string]string{"BLACKBOX_ENV": "dev", "BLACKBOX_LISTEN_ADDR": "127.0.0.1:1", "BLACKBOX_DATAPOOL": "enabled",
+			"BLACKBOX_PG_DSN": "postgres://x@127.0.0.1/db", "BLACKBOX_SCOPE_KEY_FILE": "/k",
+			"BLACKBOX_OIDC_ISSUER": "http://127.0.0.1:1/realms/blackbox", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
+			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal, bb-desktop", "BLACKBOX_LEDGER_DSN": "postgres://w@127.0.0.1/ledger",
+			"BLACKBOX_REDEEM_STEPUP_AMR": "otp, hwk", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m"}
+		for k, v := range extra {
+			if v == "-" {
+				delete(m, k)
+			} else {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	c, err := Load(env(base(nil)))
+	if err != nil || c.DataPool == nil || len(c.DataPool.AllowedAZP) != 2 || len(c.DataPool.StepUpAMR) != 2 || c.DataPool.StepUpMaxAge != 15*time.Minute {
+		t.Fatalf("valid config rejected: %v %+v", err, c.DataPool)
+	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.0.0.0/8, fd00::/8"}))); err != nil || len(c.DataPool.TrustedProxies) != 2 {
+		t.Fatalf("trusted proxies: %v", err)
+	}
+	if len(c.DataPool.TrustedProxies) != 0 {
+		t.Fatal("trusted proxies without configuration")
+	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_DATAPOOL": "-"}))); err != nil || c.DataPool != nil {
+		t.Fatalf("disabled by default: %v", err)
+	}
+	for name, extra := range map[string]map[string]string{
+		"bogus switch":        {"BLACKBOX_DATAPOOL": "yes"},
+		"missing dsn":         {"BLACKBOX_PG_DSN": "-"},
+		"missing key":         {"BLACKBOX_SCOPE_KEY_FILE": "-"},
+		"missing issuer":      {"BLACKBOX_OIDC_ISSUER": "-"},
+		"missing audience":    {"BLACKBOX_OIDC_AUDIENCE": "-"},
+		"empty azp":           {"BLACKBOX_OIDC_ALLOWED_AZP": " , "},
+		"relative issuer":     {"BLACKBOX_OIDC_ISSUER": "/realms/x"},
+		"http issuer in prod": {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
+		"missing ledger":      {"BLACKBOX_LEDGER_DSN": "-"},
+		"no step-up method":   {"BLACKBOX_REDEEM_STEPUP_AMR": " , "},
+		"missing step-up age": {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "-"},
+		"zero step-up age":    {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "0s"},
+		"huge step-up age":    {"BLACKBOX_REDEEM_STEPUP_MAX_AGE": "720h"},
+		"no tls ledger prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
+		"bad proxy cidr":      {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.0.0.0/8, nonsense"},
+		"non-canonical cidr":  {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.1.2.3/8"},
+		"no tls dsn in prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b"},
+	} {
+		if _, err := Load(env(base(extra))); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
