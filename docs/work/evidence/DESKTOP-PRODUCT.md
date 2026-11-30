@@ -260,3 +260,20 @@ its `go test` was compiling; the suite was re-run from clean sources afterwards 
 | N4 LOW | keystore unavailable → shadow key | `UnavailableKeyStore` when the OS keystore cannot be opened; open/enroll answer `DEVICE_KEY_UNAVAILABLE` (contract + copy) before any helper run or login | `unavailable_keystore_refuses_…` (MN4 → KILLED) |
 | N5 LOW | no pagination | `GET /v1/admin/devices/{tenant}?after=<device>&limit=1..200` (default 100), ordered by device id, `next_after` cursor; `bbent-admin device-list` asks for 200 | integration "listing pages by device id"; bbkasdecide paging/limit validation |
 | note | upgrade | 0010 header: devices approved before 0010 have no digest and answer DEVICE_UNAPPROVED until re-approved | — |
+
+Round-3 verification (no Keycloak stacks — orchestrator rule at host load ~230; full stacks will be run by the
+orchestrator on integrated main):
+- `make lint` rc 0 · `make test` rc 0 · `make ent-build` rc 0 · vitest 43 passed · cargo fmt/clippy `-D warnings` clean ·
+  cargo lib 44, device_product 7, capabilities 7, ipc_acl 7, login_session 7, denied_open 6 passed (session_forensics not re-run).
+- Integration (bb-c-it, PG/S3/Bao only): `--- PASS: TestDeviceBinding (48.48s)` with all 8 subtests (incl. "administrator
+  check (ledger-verified role, DATA-06 VerifyActor)", "listing pages by device id"); TestRevocationAuthority,
+  TestGrantLifecycle, TestGrantReviewR1, TestDeletionLifecycle, TestMembership* (#33's suite, with 0010 on top) PASS.
+  `TestRestoreReconciliation` FAILED twice at load 55–68 with `lifecycle_integration_test.go:588: … authorization state
+  not reconciled` (staleness > 10 s between its reconcile and the decision; same signature #33 documents as load-induced);
+  it passed at round 2 before the #33 merge. Not changed by me (another workstream's test); needs a run at normal load.
+- Found and fixed while merging #33: 0009 also renames `apply_kind` to `apply_kind_0006`; 0010 now wraps the 0009
+  function as `apply_kind_0009` (the first run failed with `function apply_kind_0006 … already exists`).
+- Last real-stack runs: desktop E2E PASS (run 6, at e860a95, before the review rounds); ent-demo PASS with binding
+  disabled (7bc6de4). The device-binding-REQUIRED ent-demo (step D) and the E2E with dave as approver were NOT completed:
+  runs 7–10 were stopped by IdP timeouts at high load or by me (code changing / orchestrator abort). Status of the stack
+  flows for rounds 2–3: IMPLEMENTED, not INTEGRATION_TESTED on the real stack.
