@@ -274,9 +274,12 @@ def call(method, path, body=None, form=None, tok=None):
     req = urllib.request.Request(kc + path, data=data, method=method)
     req.add_header("Content-Type", "application/x-www-form-urlencoded" if form else "application/json")
     if tok: req.add_header("Authorization", "Bearer " + tok)
-    with urllib.request.urlopen(req, context=ctx, timeout=20) as r:
-        b = r.read()
-        return json.loads(b) if b else None
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=20) as r:
+            b = r.read()
+            return json.loads(b) if b else None
+    except urllib.error.HTTPError as e:
+        sys.exit(f"identity provider: {method} {path.split('?')[0]} -> HTTP {e.code} {e.read()[:300].decode(errors='replace')}")
 try:
     tok = call("POST", "/realms/master/protocol/openid-connect/token",
                form={"grant_type": "password", "client_id": "admin-cli", "username": "bb-dev-admin", "password": os.environ["KC_PW"]})["access_token"]
@@ -288,7 +291,7 @@ if users:
     uid, what = users[0]["id"], "existing user: password reset"
 else:
     call("POST", "/admin/realms/blackbox/users", tok=tok, body={"username": email, "email": email, "emailVerified": True, "enabled": True,
-          "firstName": email.split("@")[0], "lastName": "(demo invitee)"})  # Keycloak 26 user profile: else VERIFY_PROFILE at sign-in
+          "firstName": "Demo", "lastName": "Invitee"})  # Keycloak 26 user profile: else VERIFY_PROFILE at sign-in
     uid, what = call("GET", "/admin/realms/blackbox/users?exact=true&email=" + urllib.parse.quote(email), tok=tok)[0]["id"], "created"
 call("PUT", f"/admin/realms/blackbox/users/{uid}", tok=tok, body={"emailVerified": True, "enabled": True, "requiredActions": ["CONFIGURE_TOTP"]})
 call("PUT", f"/admin/realms/blackbox/users/{uid}/reset-password", tok=tok, body={"type": "password", "value": pw, "temporary": True})
