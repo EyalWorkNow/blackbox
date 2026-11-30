@@ -128,7 +128,7 @@ printf 'FROM %s\nCOPY --chown=65532:65532 state /state\nCOPY tls /bb/tls\nCOPY -
 img "$BB_ENT_NAME-gateway:dev" "$D"
 # control + reconciler
 D=$(ctx control); put "$D" ca control; cp "$STATE/bin/bbkasdecide" "$D/"; cp "$STATE/worm.cred" "$D/worm.cred"
-printf 'FROM %s\nCOPY tls /bb/tls\nCOPY --chown=65532:65532 --chmod=0400 worm.cred /bb/anchor/worm.cred\nCOPY --chmod=0555 bbkasdecide /bb/bbkasdecide\nENTRYPOINT ["/bb/bbkasdecide"]\n' "$DISTROLESS" >"$D/Dockerfile"
+printf 'FROM %s\nCOPY tls /bb/tls\nCOPY --chown=65532:65532 --chmod=0400 worm.cred /bb/worm.cred\nCOPY --chmod=0555 bbkasdecide /bb/bbkasdecide\nENTRYPOINT ["/bb/bbkasdecide"]\n' "$DISTROLESS" >"$D/Dockerfile"
 img "$BB_ENT_NAME-control:dev" "$D"
 
 export BB_ENT_STATE="$STATE"

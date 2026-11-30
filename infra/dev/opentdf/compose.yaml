@@ -93,7 +93,7 @@ services:
       BBKD_ANCHOR_WORM_ENDPOINT: http://worm:9000
       BBKD_ANCHOR_WORM_BUCKET: bb-anchor
       BBKD_ANCHOR_WORM_PREFIX: ledger/${BB_LEDGER_ID:-unset}/
-      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/anchor/worm.cred # 0400, baked into the local-only image by up.sh
+      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/worm.cred # 0400, baked into the local-only image by up.sh (COPY --chmod would also chmod a new parent dir)
       BBKD_ANCHOR_PUBLIC_KEY: ${BB_ANCHOR_PUBLIC_KEY:?}
       BBKD_ANCHOR_MAX_AGE: 60s
       BBKD_ANCHOR_REFRESH: 1s
@@ -133,7 +133,7 @@ services:
       BBKD_ANCHOR_WORM_ENDPOINT: http://worm:9000
       BBKD_ANCHOR_WORM_BUCKET: bb-anchor
       BBKD_ANCHOR_WORM_PREFIX: ledger/${BB_LEDGER_ID:-unset}/
-      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/anchor/worm.cred
+      BBKD_ANCHOR_WORM_CREDENTIALS_FILE: /bb/worm.cred
       BBKD_ANCHOR_PUBLIC_KEY: ${BB_ANCHOR_PUBLIC_KEY:?}
       BBKD_ANCHOR_MAX_AGE: 60s
       BBKD_ANCHOR_REFRESH: 1s
