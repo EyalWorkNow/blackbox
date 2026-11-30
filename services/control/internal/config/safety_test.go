@@ -65,7 +65,8 @@ func TestProxiesAndOpsBreadth(t *testing.T) {
 		m := map[string]string{"BLACKBOX_ENV": e, "BLACKBOX_LISTEN_ADDR": "10.0.0.5:8443", "BLACKBOX_DATAPOOL": "enabled",
 			"BLACKBOX_PG_DSN": "postgres://a@db.example/x?sslmode=verify-full", "BLACKBOX_LEDGER_DSN": "postgres://l@db.example/l?sslmode=verify-full",
 			"BLACKBOX_SCOPE_KEY_FILE": "/k", "BLACKBOX_LEDGER_STATE_KEY_FILE": "/s", "BLACKBOX_OIDC_ISSUER": "https://idp.example/r", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
-			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal", "BLACKBOX_REDEEM_STEPUP_AMR": "otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m"}
+			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal", "BLACKBOX_REDEEM_STEPUP_AMR": "otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m",
+			"BLACKBOX_DPOP": "required", "BLACKBOX_PUBLIC_URL": "https://pool.example"} // DPoP mandatory outside dev (DATAPOOL-UI)
 		if e == "dev" {
 			m["BLACKBOX_LISTEN_ADDR"] = "127.0.0.1:8443"
 		}

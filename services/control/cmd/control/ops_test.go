@@ -126,6 +126,8 @@ func TestConfigCheck(t *testing.T) {
 			"BLACKBOX_ANCHOR_WORM_ENDPOINT": "https://s3.example", "BLACKBOX_ANCHOR_WORM_BUCKET": "bb-anchor",
 			"BLACKBOX_ANCHOR_WORM_PREFIX": "ledger/" + lid + "/", "BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE": cred,
 			"BLACKBOX_ANCHOR_PUBLIC_KEY": base64.StdEncoding.EncodeToString(der)}
+		// outside dev the pool API requires DPoP-bound tokens (DATAPOOL-UI, ADV-6)
+		anchor["BLACKBOX_DPOP"], anchor["BLACKBOX_PUBLIC_URL"] = "required", "https://pool.example"
 		if env == "dev" {
 			ssl = "sslmode=disable"
 			anchor = map[string]string{"BLACKBOX_ROLLBACK_ANCHOR": "disabled-dev-only"}
@@ -153,6 +155,7 @@ func TestConfigCheck(t *testing.T) {
 	}{
 		{"dev pool ok", pool("dev"), ""},
 		{"prod pool ok", pool("prod"), ""},
+		{"prod without DPoP refused", with(pool("prod"), "BLACKBOX_DPOP", ""), "BLACKBOX_DPOP"},
 		{"dev anchor opt-out ok", with(pool("dev"), "BLACKBOX_ROLLBACK_ANCHOR", "disabled-dev-only"), ""},
 		{"prod anchor opt-out refused", with(pool("prod"), "BLACKBOX_ROLLBACK_ANCHOR", "disabled-dev-only"), "BLACKBOX_ROLLBACK_ANCHOR"},
 		{"unknown anchor value refused", with(pool("dev"), "BLACKBOX_ROLLBACK_ANCHOR", "off"), "BLACKBOX_ROLLBACK_ANCHOR"},

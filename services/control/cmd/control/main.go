@@ -73,6 +73,14 @@ func main() {
 		}
 		defer closeFn()
 		extra = append(extra, svc.Register)
+		if d := cfg.DataPool; d.WebDir != "" {
+			web, err := newWebApp(d.WebDir, d.OIDCIssuer, d.WebClientID)
+			if err != nil {
+				log.Error("web app unavailable", "err", err)
+				os.Exit(2)
+			}
+			extra = append(extra, web.Register)
+		}
 		ops.Checks = poolChecks(svc, cfg.Env, lifecycleAnchor(svc.Life))
 	}
 	if cfg.OpsListenAddr != "" {

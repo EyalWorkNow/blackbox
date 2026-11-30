@@ -56,7 +56,7 @@ func TestLoadDataPool(t *testing.T) {
 			"BLACKBOX_OIDC_ISSUER": "http://127.0.0.1:1/realms/blackbox", "BLACKBOX_OIDC_AUDIENCE": "bb-control",
 			"BLACKBOX_OIDC_ALLOWED_AZP": "bb-portal, bb-desktop", "BLACKBOX_LEDGER_DSN": "postgres://w@127.0.0.1/ledger",
 			"BLACKBOX_LEDGER_STATE_KEY_FILE": "/sk",
-			"BLACKBOX_REDEEM_STEPUP_AMR":     "otp, hwk", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m"}
+			"BLACKBOX_REDEEM_STEPUP_AMR":     "otp, hwk", "BLACKBOX_REDEEM_STEPUP_MAX_AGE": "15m", "BLACKBOX_DPOP": "disabled-dev-only"}
 		for k, v := range extra {
 			if v == "-" {
 				delete(m, k)
@@ -75,6 +75,18 @@ func TestLoadDataPool(t *testing.T) {
 	}
 	if len(c.DataPool.TrustedProxies) != 0 {
 		t.Fatal("trusted proxies without configuration")
+	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_WEB_DIR": "/w", "BLACKBOX_WEB_OIDC_CLIENT_ID": "bb-portal"}))); err != nil || c.DataPool.WebDir != "/w" {
+		t.Fatalf("web app: %v", err)
+	}
+	if c, err := Load(env(base(map[string]string{"BLACKBOX_DPOP": "required", "BLACKBOX_PUBLIC_URL": "http://127.0.0.1:8080"}))); err != nil || !c.DataPool.DPoPRequired {
+		t.Fatalf("dpop: %v", err)
+	}
+	prod := map[string]string{"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b",
+		"BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full", "BLACKBOX_LEDGER_DSN": "postgres://w/l?sslmode=verify-full",
+		"BLACKBOX_DPOP": "required", "BLACKBOX_PUBLIC_URL": "https://pool.example"}
+	if c, err := Load(env(base(prod))); err != nil || c.DataPool.ActionStepUpMaxAge != 10*time.Minute {
+		t.Fatalf("prod with dpop rejected: %v", err)
 	}
 	if c, err := Load(env(base(map[string]string{"BLACKBOX_DATAPOOL": "-"}))); err != nil || c.DataPool != nil {
 		t.Fatalf("disabled by default: %v", err)
@@ -97,7 +109,18 @@ func TestLoadDataPool(t *testing.T) {
 		"no tls ledger prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full"},
 		"bad proxy cidr":      {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.0.0.0/8, nonsense"},
 		"non-canonical cidr":  {"BLACKBOX_TRUSTED_PROXY_CIDRS": "10.1.2.3/8"},
-		"no tls dsn in prod":  {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b"},
+		"web dir only":        {"BLACKBOX_WEB_DIR": "/w"},
+		"dpop bogus":          {"BLACKBOX_DPOP": "maybe"},
+		"zero action step-up": {"BLACKBOX_STEPUP_MAX_AGE": "0s"},
+		"long action step-up in prod": {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b",
+			"BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full", "BLACKBOX_LEDGER_DSN": "postgres://w/l?sslmode=verify-full",
+			"BLACKBOX_DPOP": "required", "BLACKBOX_PUBLIC_URL": "https://pool.example", "BLACKBOX_STEPUP_MAX_AGE": "31m"},
+		"dpop without url":   {"BLACKBOX_DPOP": "required"},
+		"dpop url with path": {"BLACKBOX_DPOP": "required", "BLACKBOX_PUBLIC_URL": "http://127.0.0.1:1/x"},
+		"no dpop in prod":    {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b", "BLACKBOX_PG_DSN": "postgres://x/db?sslmode=verify-full", "BLACKBOX_LEDGER_DSN": "postgres://w/l?sslmode=verify-full"},
+		"web client only":    {"BLACKBOX_WEB_OIDC_CLIENT_ID": "bb-portal"},
+		"web client not azp": {"BLACKBOX_WEB_DIR": "/w", "BLACKBOX_WEB_OIDC_CLIENT_ID": "bb-other"},
+		"no tls dsn in prod": {"BLACKBOX_ENV": "prod", "BLACKBOX_LISTEN_ADDR": ":1", "BLACKBOX_OIDC_ISSUER": "https://idp.example/realms/b"},
 	} {
 		if _, err := Load(env(base(extra))); err == nil {
 			t.Errorf("%s: accepted", name)

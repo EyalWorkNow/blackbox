@@ -18,6 +18,7 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/config"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -103,9 +104,49 @@ func dataPool(ctx context.Context, cfg config.Config, log *slog.Logger) (*pool.S
 		lp.Close()
 		return nil, nil, err
 	}
-	return &pool.Service{DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: log, StepUp: su, TrustedProxies: d.TrustedProxies,
+	var sup *pool.SupervisorAccess
+	closeSup := func() {
+		if sup != nil && sup.Kill != nil {
+			sup.Kill.Close()
+		}
+		if sup != nil && sup.Audit != nil {
+			sup.Audit.Close()
+		}
+	}
+	if d.SupKillDSN != "" || d.SupAuditDSN != "" {
+		sup = &pool.SupervisorAccess{}
+		for _, x := range []struct {
+			dsn, kind string
+			dst       **pgxpool.Pool
+		}{{d.SupKillDSN, "kill", &sup.Kill}, {d.SupAuditDSN, "audit", &sup.Audit}} {
+			if x.dsn == "" {
+				continue
+			}
+			sp, err := pgxpool.New(ctx, x.dsn)
+			if err == nil {
+				*x.dst = sp
+				// Refuse a role with more power than its one tenant-bound function.
+				err = pool.CheckSupervisorRole(cctx, sp, x.kind)
+			}
+			if err != nil {
+				closeSup()
+				p.Close()
+				lp.Close()
+				return nil, nil, fmt.Errorf("supervisor %s role: %w", x.kind, err)
+			}
+		}
+	}
+	var dp *pool.DPoP
+	if d.DPoPRequired {
+		dp = &pool.DPoP{PublicURL: d.PublicURL, Replay: kascap.NewReplay(), MaxAge: 60 * time.Second, Skew: 5 * time.Second}
+	}
+	return &pool.Service{Sup: sup, DPoP: dp, DB: p, Scoper: sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"), Log: log, StepUp: su, ActionStepUp: auth.StepUp{AMR: d.StepUpAMR, ACR: d.StepUpACR, MaxAge: d.ActionStepUpMaxAge}, TrustedProxies: d.TrustedProxies,
 			Life: db.Lifecycle{Sc: sc, Pool: p, Ledger: ledger.Store{Pool: lp, StateKey: sk}, Anchor: an, DisableAnchor: off}},
-		func() { p.Close(); lp.Close() }, nil
+		func() {
+			p.Close()
+			lp.Close()
+			closeSup()
+		}, nil
 }
 
 // migrate: `control migrate` applies migrations as the owner, refreshes the

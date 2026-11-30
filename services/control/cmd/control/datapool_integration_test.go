@@ -42,6 +42,7 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
 )
 
 var testUsers = map[string]string{
@@ -55,7 +56,10 @@ var testUsers = map[string]string{
 
 // mfaUsers are enrolled in TOTP in Keycloak (kc-setup.sh) and get amr
 // ["pwd","otp"] from the local issuer; everyone else authenticates with pwd only.
-var mfaUsers = []string{"investor-one", "investor-two"}
+// acme-admin needs it for the step-up actions (member add, hold, purge, device,
+// kill); other users get an MFA token through the "<user>+mfa" alias of e.token
+// (globex-admin must stay password-only for the redemption step-up tests).
+var mfaUsers = []string{"investor-one", "investor-two", "acme-admin"}
 
 type e2e struct {
 	idp       testIdP
@@ -78,6 +82,9 @@ type e2e struct {
 	ledger   ledger.Store // writer pool + verification key
 	rec      db.Reconciler
 
+	// Supervisor login roles by kind and their pools (tenant kill, tenant audit, admin, auditor).
+	supRoles map[supervisor.Role]string
+	supPools []*pgxpool.Pool
 	// operator-command environment (control adopt / close-adoption)
 	opEnv map[string]string
 }
@@ -165,6 +172,29 @@ func setupE2E(t *testing.T) *e2e {
 	if err := db.GrantApp(ctx, oc, appRole); err != nil {
 		t.Fatal(err)
 	}
+	// Supervisor roles: the console's tenant-bound kill/audit roles (migration
+	// 0202), and the global admin/auditor roles, which control must refuse.
+	sup := map[supervisor.Role]string{}
+	supPass := mustRand(16)
+	for _, k := range []supervisor.Role{supervisor.RoleTenantKill, supervisor.RoleTenantAudit, supervisor.RoleAdmin, supervisor.RoleAuditor} {
+		r := "bb_sup" + strings.ReplaceAll(string(k), "_", "") + "_" + mustRand(3)
+		if _, err := super.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", r, supPass)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = e.super.Exec(context.Background(), "DROP ROLE IF EXISTS "+r) })
+		if err := supervisor.Grant(ctx, oc, k, r); err != nil {
+			t.Fatal(err)
+		}
+		sup[k] = r
+		sp, err := pgxpool.New(ctx, pgURL(t, dsn, dbName, r, supPass))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sp.Close)
+		e.supPools = append(e.supPools, sp)
+	}
+	e.supRoles = sup
+	supKillPool, supAuditPool := e.supPools[0], e.supPools[1]
 	if err := errors.Join(db.SetScopeKey(ctx, oc, key), db.SetLedgerKey(ctx, oc, lkey)); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +236,8 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"),
+		Sup: &pool.SupervisorAccess{Kill: supKillPool, Audit: supAuditPool}, Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp, StateKey: skey}, DisableAnchor: true},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
@@ -269,6 +300,8 @@ func (e *e2e) outboxEvents(t *testing.T, tenant string) []map[string]any {
 	return out
 }
 
+// token returns a cached access token, minted again when it is within a
+// minute of expiry (tokens live 5 minutes; a slow machine runs the suite longer).
 func (e *e2e) token(t *testing.T, user string) string {
 	// Cached, but re-minted after 2 minutes: the IdP's tokens live 5 minutes
 	// and on a loaded host the suite outlives them (an expired cached token
@@ -276,7 +309,12 @@ func (e *e2e) token(t *testing.T, user string) string {
 	if tok, ok := e.tokens[user]; ok && time.Since(e.minted[user]) < 2*time.Minute {
 		return tok
 	}
-	tok := e.idp.Token(t, user)
+	var tok string
+	if base, ok := strings.CutSuffix(user, "+mfa"); ok && e.local != nil {
+		tok = e.local.mint(t, e.local.key, base, map[string]any{"amr": []string{"pwd", "otp"}})
+	} else {
+		tok = e.idp.Token(t, user)
+	}
 	e.tokens[user], e.minted[user] = tok, time.Now()
 	return tok
 }
@@ -923,7 +961,7 @@ func TestDataPoolE2E(t *testing.T) {
 	groom := e.do(t, "globex-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": globexWS, "name": "Globex seed room", "template": "empty", "nda_required": false})
 	e.want(t, groom, 201, "")
 	e.want(t, e.do(t, "globex-admin", "POST", "/v1/rooms/"+groom.str("id")+"/publish", nil), 200, "")
-	tok3 := invite(t, "globex-admin", groom.str("id"), "investor-one@example.test")
+	tok3 := invite(t, "globex-admin+mfa", groom.str("id"), "investor-one@example.test") // invitation.create needs a recent MFA
 	if r := redeem("investor-one", tok3, false); r.str("status") != "redeemed" || r.str("tenant_id") != globex {
 		t.Fatalf("globex redeem %s", r.raw)
 	}
@@ -1193,6 +1231,11 @@ func TestDataPoolE2E(t *testing.T) {
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/invitations/"+inv.str("id")+"/revoke", nil), 200, "")
 	})
 
+	var nowait string
+	t.Run("web app management routes (members, hold, retention, purge, guest expiry, listings, audit export)", func(t *testing.T) {
+		nowait = exerciseManagementRoutes(t, e, acme, globex, dsID, roomID)
+	})
+
 	t.Run("audit: every mutation emitted a contract-valid audit.event in its tenant", func(t *testing.T) {
 		c := jsonschema.NewCompiler()
 		sch, err := c.Compile("../../../../packages/contracts/audit-event.schema.json")
@@ -1200,7 +1243,7 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 		actions := map[string]int{}
-		for _, tid := range []string{acme, globex} {
+		for _, tid := range []string{acme, globex, nowait} { // nowait: the due purge of the web-app routes
 			err := e.sc.InTenant(ctx, e.app, tid, func(tx pgx.Tx) error {
 				rows, err := tx.Query(ctx, `SELECT payload::text FROM bb.outbox WHERE kind = 'audit.event'`)
 				if err != nil {

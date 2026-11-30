@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,10 +49,29 @@ type DataPool struct {
 	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
 	StepUpAMR, StepUpACR []string
 	StepUpMaxAge         time.Duration
+	// ActionStepUpMaxAge (BLACKBOX_STEPUP_MAX_AGE, default 10m, at most 30m
+	// outside dev): the same methods, for destructive or privilege-granting
+	// pool actions (member add/remove, grants, invitations, guest revoke/expiry,
+	// legal hold, retention, purge, device state, kill).
+	ActionStepUpMaxAge time.Duration
 	// Reverse proxies whose X-Forwarded-For is trusted for the client address
 	// of rate limits (BLACKBOX_TRUSTED_PROXY_CIDRS, comma-separated CIDRs).
 	// Empty: the TCP peer is the client.
 	TrustedProxies []netip.Prefix
+	// Web application (apps/datapool-web) served on the API origin: the built
+	// directory (BLACKBOX_WEB_DIR) and the public OIDC client it signs in with
+	// (BLACKBOX_WEB_OIDC_CLIENT_ID, must be one of AllowedAZP). Both or neither.
+	WebDir, WebClientID string
+	// Optional: TENANT-BOUND Supervisor roles (migration 0202) for the console's
+	// kill switch (BLACKBOX_SUP_KILL_DSN, sup.tenant_kill only) and audit-chain
+	// view (BLACKBOX_SUP_AUDIT_DSN, sup.tenant_audit only). Never the Supervisor's
+	// global admin/auditor roles: control refuses them at startup.
+	SupKillDSN, SupAuditDSN string
+	// DPoP (RFC 9449) sender-constrained tokens: BLACKBOX_DPOP=required with
+	// BLACKBOX_PUBLIC_URL (the origin clients call, for htu). Only dev may set
+	// BLACKBOX_DPOP=disabled-dev-only (bearer tokens accepted).
+	DPoPRequired bool
+	PublicURL    string
 }
 
 func list(v string) (out []string) {
@@ -136,6 +156,33 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 				d.TrustedProxies = append(d.TrustedProxies, p)
 			}
 		}
+		d.WebDir, _ = lookup("BLACKBOX_WEB_DIR")
+		d.WebClientID, _ = lookup("BLACKBOX_WEB_OIDC_CLIENT_ID")
+		d.WebDir, d.WebClientID = strings.TrimSpace(d.WebDir), strings.TrimSpace(d.WebClientID)
+		d.ActionStepUpMaxAge = 10 * time.Minute
+		if v, ok := lookup("BLACKBOX_STEPUP_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+			age, err := time.ParseDuration(strings.TrimSpace(v))
+			ceiling := 30 * time.Minute
+			if c.Env == EnvDev {
+				ceiling = 24 * time.Hour
+			}
+			if err != nil || age <= 0 || age > ceiling {
+				errs = append(errs, errors.New("BLACKBOX_STEPUP_MAX_AGE must be a duration in (0, 30m] (dev: 24h)"))
+			}
+			d.ActionStepUpMaxAge = age
+		}
+		d.SupKillDSN, _ = lookup("BLACKBOX_SUP_KILL_DSN")
+		d.SupAuditDSN, _ = lookup("BLACKBOX_SUP_AUDIT_DSN")
+		d.SupKillDSN, d.SupAuditDSN = strings.TrimSpace(d.SupKillDSN), strings.TrimSpace(d.SupAuditDSN)
+		dpop, _ := lookup("BLACKBOX_DPOP") // unset = disabled (dev only: refused outside dev below)
+		switch v := strings.TrimSpace(dpop); v {
+		case "required":
+			d.DPoPRequired = true
+			d.PublicURL = req("BLACKBOX_PUBLIC_URL")
+		case "disabled-dev-only", "":
+		default:
+			errs = append(errs, errors.New("BLACKBOX_DPOP must be required|disabled-dev-only"))
+		}
 		errs = append(errs, checkDataPool(c.Env, d))
 		c.DataPool = d
 	default:
@@ -199,6 +246,25 @@ func checkDataPool(env Env, d *DataPool) error {
 	}
 	if d.LedgerDSN != "" && env != EnvDev && pgtls.VerifyFull(d.LedgerDSN) != nil {
 		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
+	}
+	for k, v := range map[string]string{"BLACKBOX_SUP_KILL_DSN": d.SupKillDSN, "BLACKBOX_SUP_AUDIT_DSN": d.SupAuditDSN} {
+		if v != "" && env != EnvDev && !strings.Contains(v, "sslmode=verify-full") {
+			errs = append(errs, errors.New(k+" must use sslmode=verify-full outside dev"))
+		}
+	}
+	if !d.DPoPRequired && env != EnvDev {
+		errs = append(errs, errors.New("BLACKBOX_DPOP=required outside dev (sender-constrained tokens)"))
+	}
+	if d.PublicURL != "" {
+		u, err := url.Parse(d.PublicURL)
+		if err != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || (u.Scheme != "https" && !(env == EnvDev && u.Scheme == "http")) {
+			errs = append(errs, errors.New("BLACKBOX_PUBLIC_URL must be an origin (https outside dev), no path"))
+		}
+	}
+	if (d.WebDir == "") != (d.WebClientID == "") {
+		errs = append(errs, errors.New("BLACKBOX_WEB_DIR and BLACKBOX_WEB_OIDC_CLIENT_ID go together"))
+	} else if d.WebClientID != "" && !slices.Contains(d.AllowedAZP, d.WebClientID) {
+		errs = append(errs, errors.New("BLACKBOX_WEB_OIDC_CLIENT_ID must be one of BLACKBOX_OIDC_ALLOWED_AZP"))
 	}
 	return errors.Join(errs...)
 }

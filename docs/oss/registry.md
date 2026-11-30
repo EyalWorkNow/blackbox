@@ -17,6 +17,19 @@ Criteria: functional fit · security architecture · commercial licence (incl. p
 | actions/checkout | v7.0.1 @3d3c42e | MIT | github.com/actions/checkout | CI | none | SHA-pinned | |
 | actions/setup-go | v7.0.0 @b7ad1da | MIT | github.com/actions/setup-go | CI | none | SHA-pinned, >14 days old | |
 | Colima | brew current | MIT | github.com/abiosoft/colima | local container VM | none | dev only | avoids Docker Desktop licence |
+| React + react-dom | 19.3.1 | MIT | github.com/facebook/react | `apps/datapool-web` UI (only runtime deps of the web app) | none | bundled, served same-origin under `script-src 'self'`; no CDN | de-facto standard, no extra router/state libs |
+| Vite | 8.3.8 | MIT | github.com/vitejs/vite | web build (dev tool) | none | build-time only; no source maps shipped | |
+| @vitejs/plugin-react | 6.3.0 | MIT | github.com/vitejs/vite-plugin-react | JSX transform (dev tool) | none | build-time only | |
+| TypeScript | 7.0.2 | Apache-2.0 | github.com/microsoft/typescript | type checking (dev tool) | none | build-time only | |
+| @types/react, @types/react-dom, @types/node | 19.3.0, 19.3.0, 24.19.2 | MIT | github.com/DefinitelyTyped | types (dev) | none | dev only | |
+| Vitest | 5.1.0 | MIT | github.com/vitest-dev/vitest | component tests | none | test-only | |
+| jsdom | 31.0.1 | MIT | github.com/jsdom/jsdom | DOM for component tests | none | test-only; declares node ≥ 24.15 (ran on 24.5) | |
+| @testing-library/react, /dom, /user-event | 16.3.3, 10.4.2, 14.6.10 | MIT | github.com/testing-library | component tests | none | test-only | |
+| axe-core, @axe-core/playwright | 4.14.0, 4.14.0 | MPL-2.0 | github.com/dequelabs/axe-core | accessibility checks in tests | none | test-only, unmodified (MPL file-level copyleft not triggered) | |
+| @playwright/test | 1.65.1 | Apache-2.0 | github.com/microsoft/playwright | end-to-end journeys (Chromium downloaded by `npx playwright install chromium`) | none | test-only | |
+| otpauth | 9.6.0 | MIT | github.com/hectorm/otpauth | TOTP codes for the dev Keycloak users in e2e tests | none | test-only (no hand-rolled TOTP) | |
+
+npm pins (`apps/datapool-web`): exact versions in `package.json`; `.npmrc` sets `save-exact`, `ignore-scripts` (no install scripts run) and `before=2026-11-16`, so every direct AND transitive package in `package-lock.json` was published at least 14 days before 2026-11-30.
 
 ## Candidates (unqualified — OSS work package)
 

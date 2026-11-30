@@ -4,6 +4,8 @@
 # The reconciler runs WITH the rollback anchor (RustFS Object Lock WORM + DEV Ed25519 signer):
 # LOCAL verification only, see docs/ops/rollback-anchor.md.
 #   ./up.sh            # stack + migrations + users, then runs control in the foreground
+#   BLACKBOX_WEB_DIR=<apps/datapool-web/dist> ./up.sh   # also serves the web app on the API origin
+#   BB_POOL_DPOP=required   DPoP-bound tokens (Keycloak bb-portal + control); BB_POOL_KC_WAIT=<s> Keycloak boot wait
 # Roles: bb_super (container superuser, provisioning only), bb_owner (non-superuser
 # schema owner, migrations + reconciler), bb_app (NOSUPERUSER NOBYPASSRLS runtime
 # role), bb_ledger_owner / _writer / _reader (revocation ledger, database bb_ledger).
@@ -19,7 +21,7 @@ kc_ok=
 for _ in $(seq "${BB_POOL_KC_WAIT:-600}"); do curl -fsS -o /dev/null http://127.0.0.1:${P}20/realms/master 2>/dev/null && kc_ok=1 && break; sleep 1; done
 [ -n "$kc_ok" ] || { echo "keycloak not ready after ${BB_POOL_KC_WAIT:-600}s" >&2; exit 1; }
 for _ in $(seq 60); do docker exec "$N-pg" pg_isready -q && break; sleep 1; done
-./kc-setup.sh "$N-kc"
+BB_POOL_DPOP=${BB_POOL_DPOP:-disabled-dev-only} ./kc-setup.sh "$N-kc" "http://127.0.0.1:${P}30"
 set -a; . secrets/pg.env; . secrets/app.env; . secrets/anchor.env; set +a
 docker exec -i "$N-pg" psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
   -v owner_pw="$BB_OWNER_PASSWORD" -v app_pw="$BB_APP_PASSWORD" -v lo_pw="$BB_LEDGER_OWNER_PASSWORD" \
@@ -67,7 +69,9 @@ run_env=("${anchor_read[@]}" BLACKBOX_LISTEN_ADDR=127.0.0.1:${P}30 BLACKBOX_OPS_
   BLACKBOX_SCOPE_KEY_FILE="$here/secrets/scope.key" BLACKBOX_LEDGER_STATE_KEY_FILE="$here/secrets/ledger-state.key"
   BLACKBOX_OIDC_ISSUER=http://127.0.0.1:${P}20/realms/blackbox BLACKBOX_OIDC_AUDIENCE=bb-control
   BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop
-  BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m)
+  BLACKBOX_REDEEM_STEPUP_AMR=otp,hwk BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m
+  BLACKBOX_DPOP="${BB_POOL_DPOP:-disabled-dev-only}" BLACKBOX_PUBLIC_URL="http://127.0.0.1:${P}30")
+[ -n "${BLACKBOX_WEB_DIR:-}" ] && run_env+=(BLACKBOX_WEB_DIR="$BLACKBOX_WEB_DIR" BLACKBOX_WEB_OIDC_CLIENT_ID=bb-portal)
 env "${run_env[@]}" "$root/bin/control" config check
 # Warm the realm's discovery endpoint (first hit is slow on a loaded host). control exits 2 when a
 # dependency is unreachable at start (config already checked above): restart it a few times (dev only).

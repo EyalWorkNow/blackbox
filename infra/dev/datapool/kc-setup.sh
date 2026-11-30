@@ -4,10 +4,11 @@
 # users whose passwords come from secrets/users.env, enrols investor-one and
 # investor-two in TOTP (secrets/users.env *_OTP_SECRET) and adds the AMR mapper
 # so access tokens carry amr (pwd, otp). Idempotent.
-# Usage: kc-setup.sh [container]   (default bb-pool-kc)
+# Usage: kc-setup.sh [container [web-origin]]   (default ${BB_POOL_NAME:-bb-pool}-kc; the web origin
+# is added to the bb-portal client's redirect URIs and web origins)
 set -euo pipefail
 cd "$(dirname "$0")"
-c=${1:-bb-pool-kc}
+c=${1:-"${BB_POOL_NAME:-bb-pool}-kc"} web=${2:-}
 set -a; . secrets/kc.env; . secrets/users.env; set +a
 # DEV ONLY: master-realm admin tokens live 60 s; on a loaded host kcadm's JVM start alone can exceed
 # that (HTTP 401 mid-setup). Raise the dev master-realm token lifespan once via the REST API (curl is
@@ -57,6 +58,8 @@ print(json.dumps({"ifResourceExists":"OVERWRITE","users":[{"id":a[0],"username":
 }
 otp_user investor-one investor-one@example.test Investor One "$INVESTOR_ONE_PASSWORD" "$INVESTOR_ONE_OTP_SECRET"
 otp_user investor-two investor-two@example.test Investor Two "$INVESTOR_TWO_PASSWORD" "$INVESTOR_TWO_OTP_SECRET"
+otp_user acme-admin acme-admin@example.test Acme Admin "$ACME_ADMIN_PASSWORD" "$ACME_ADMIN_OTP_SECRET"
+otp_user globex-admin globex-admin@example.test Globex Admin "$GLOBEX_ADMIN_PASSWORD" "$GLOBEX_ADMIN_OTP_SECRET"
 # amr claim (RFC 8176 values: pwd, otp) in access tokens of the browser clients.
 for client in bb-portal bb-desktop; do
   cid=$(kc get clients -r blackbox -q "clientId=$client" --fields id --format csv --noquotes | head -1)
@@ -81,4 +84,12 @@ while IFS=, read -r eid provider cfg; do
     printf '%s' "$body" | kc create "authentication/executions/$eid/config" -r blackbox -f - >/dev/null
   fi
 done
+if [ -n "$web" ]; then
+  cid=$(kc get clients -r blackbox -q clientId=bb-portal --fields id --format csv --noquotes | head -1)
+  kc update "clients/$cid" -r blackbox -s "redirectUris=[\"http://127.0.0.1:18350/*\",\"$web/*\"]" \
+    -s "webOrigins=[\"http://127.0.0.1:18350\",\"$web\"]" -s "attributes.\"post.logout.redirect.uris\"=http://127.0.0.1:18350/*##$web/*"
+  # BB_POOL_DPOP=required: bb-portal access tokens are DPoP-bound (cnf.jkt, RFC 9449).
+  dpop=false; [ "${BB_POOL_DPOP:-}" = required ] && dpop=true
+  kc update "clients/$cid" -r blackbox -s "attributes.\"dpop.bound.access.tokens\"=$dpop"
+fi
 echo "keycloak realm 'blackbox' ready"
