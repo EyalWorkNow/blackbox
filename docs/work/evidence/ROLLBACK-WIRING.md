@@ -153,11 +153,41 @@ Each mutant applied with an exact-once text replacement, `git diff --numstat` ch
 ## 5b. Bug found by wiring (fixed)
 The first enterprise-demo run with the anchor wired denied the very first key release (`STEP 5 … reason=DEPENDENCY_UNAVAILABLE`; control log: `checkpoint: newest verified checkpoint is too old: 2m2.148s old (max 1m0s)`) although the writer had stored a checkpoint every 10 s. Cause: `bbkasdecide serve` made no decision for > MaxAge after start-up; the next decision found a stale cache, started a refresh but, being "warm", did not wait for it. Fix (4ae90d2): a cached checkpoint older than MaxAge counts as not ready, so the caller waits for the refresh (bounded by its ctx) and still denies if no fresh checkpoint exists. Regression test `TestAnchorFirstDecisionAfterIdle`: without the fix `first decision after idle: … newest verified checkpoint is too old: 5m0s old (max 1m0s)` (FAIL), with it PASS. The library tests did not catch it because their decisions were never idle for MaxAge.
 
+## 5c. Independent review of d2d98a1 (orchestrator) and fixes
+No fail-open path was found. Findings and what changed:
+
+| # | Finding | Fix | Test (mutation) |
+|---|---|---|---|
+| M1 | Data Pool `control serve` Lifecycle had no anchor | reader anchor wired into `dataPool()` (`Lifecycle.Anchor`, `checkpoint.HashChain`); becomes effective on every pool request when `VerifyActorTx` (A1, #33) checks it. Until then a joint restore **plus a forged `bb.authz_state`** is NOT detected on the Data Pool read path (documented in rollback-resistance.md item 10, ADR-0010) | wiring only; enforcement is #33's |
+| M2 | no production bounds | outside dev/test: `RETAIN` ≥ max(720h, `RETAIN_MIN`), `MAX_AGE` ≤ 15m, `MAX_SKEW` ≤ 2m, `COLD_START_TIMEOUT` ≤ 30m; everywhere `INTERVAL` < `MAX_AGE`/2 | MW9–MW12 KILLED |
+| M3 | bootstrap could start a second chain | prefix must be `<base>/<LEDGER_ID>/`; bootstrap refuses objects under the base prefix and checkpoints of the ledger anywhere else in the bucket; TOFU residual documented | MW13 KILLED; IM4 KILLED (message changes: the second check still refuses, defence in depth); IM5 KILLED |
+| L1 | credentials file checks | opened once with `O_NOFOLLOW`; fstat: regular file, owner = process euid, no group/other bits | MW14–MW16 KILLED (MW15 via a valid mutant `_ = s.Uid; return ok`) |
+| L2 | Bao token in env | `…_ANCHOR_BAO_TOKEN_FILE` with the same checks | MW17 KILLED; OpenBao subtest uses the file |
+| L3 | decision unbounded; age measured before wait | `bbkasdecide` decisions bounded by 10 s; `Snapshot` re-reads the clock after waiting | MU-L3 KILLED (`TestAnchorAgeAfterWait`); the 10 s bound itself is not mutation-tested |
+| L4 | writer calls unbounded | `Writer.WriteTimeout` (30 s default) per Write in `Run`; reader MaxAge vs writer interval cannot be cross-checked across processes: documented rule MAX_AGE ≥ 2 × INTERVAL + WATCH | IM6 KILLED (`writer stalled on a hung WORM`) |
+| L5 | Status() unused | `bbkasdecide` `GET /v1/readyz` (mTLS): `ok`/`stale`/`denied`/`disabled`, 200 only for ok/disabled, no hashes; `AnchorStatus` interface | MU-R KILLED (`TestReadyz`) |
+| M12 | ent mutant incomplete | wiring extracted into `decisionLifecycle` / `anchoredReconciler`; unit test `TestAnchorWiredIntoDecisionsAndReconcile` | MU-M11, MU-M12 KILLED (unit). ent M12 still not run end-to-end (Keycloak) |
+
+Final `make integration` after the review fixes (commit a257880), raw:
+```
+--- PASS: TestAnchorWiredIntoDecisionsAndReconcile · TestReadyz
+ok  github.com/EyalWorkNow/blackbox/services/control/cmd/bbkasdecide       0.050s
+--- PASS: TestDisabledOnlyInDevOrTest · TestValidConfig · TestMisconfigRefused (0.28s) · TestSecretFileOwner
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire   0.433s
+--- PASS: TestAnchor · TestAnchorStatus · TestAnchorFirstDecisionAfterIdle · TestAnchorAgeAfterWait · TestS3ObjectLockWORM · TestBaoTransitSigner
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint   7.735s
+--- PASS: TestAnchorWiring (157.72s)    13/13 subtests (new: operator bootstrap TOFU; hung-WORM write bound)
+--- PASS: TestRollbackAnchor (95.02s)   8/8
+ok  github.com/EyalWorkNow/blackbox/services/control/internal/db           252.871s
+make exit=0
+```
+`make lint` clean, `make test` (race) ok. The enterprise demo was NOT re-run after the review fixes (last clean pass: e25c8b5); the dev compose values satisfy the new rules (prefix `ledger/<id>/`, INTERVAL 10 s < MAX_AGE/2 = 30 s).
+
 ## 6. Open findings and limitations
 - **LOCAL only.** RustFS and the DEV signer are run by the same person who could roll back the databases; the dev stacks prove code behaviour, not operator separation (rollback-resistance.md §5–6).
 - **Dev stacks share one WORM credential** (RustFS root) between writer and readers, and the DEV seed sits in an env var. Production needs separate Put/Get/List vs Get/List identities and a non-exportable KMS key.
 - **AWS/GCP**: no default credential chain is wired (static keys only); `aws-kms`/`gcp-kms` signers refuse start-up; GCS WORM not wired. Needs a human/INFRA decision and a real-account test (runbook §4).
-- **Data Pool API reads** decide in SQL without the Go anchor check; a joint rollback reaches them only through the anchored reconciler refusing (decisions close at `max_staleness`, 60 s default). Wiring the anchor into the pool read path is open.
+- **Data Pool API reads**: the anchor is wired into `control serve` but only checked once #33 (`VerifyActorTx`) lands; until then a joint restore plus a forged `bb.authz_state` is not detected there.
 - **Writer clock ahead then corrected**: a writer whose clock jumped ahead writes a future-dated checkpoint; readers deny (ErrInvalid) and the corrected writer refuses to extend it until real time is within 5 s of it, so decisions stay closed for about (lead − 5 s). Fail-closed, shown in `TestAnchorWiring/clock…`.
 - **Cold reader + older valid checkpoint** within MaxAge is accepted (documented residual §3.2), reproduced by the test.
 - **Window** (rollback-resistance.md §3.1) unchanged: in the dev stack interval 10 s, watch 1 s, refresh 1 s.
