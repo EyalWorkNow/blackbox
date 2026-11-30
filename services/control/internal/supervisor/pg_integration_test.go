@@ -203,8 +203,9 @@ func (e *pgEnv) auditKinds(t *testing.T) []string {
 // issueShortLived issues a capability whose TTL is short on purpose. Issue
 // truncates the expiry to whole seconds and the database refuses an expiry
 // that is already past when it registers the capability, so under host load a
-// short-lived capability can die before it is registered. That is a setup
-// failure: it is retried (bounded); the expiry assertions themselves are not.
+// short-lived capability can die before it is registered (seen with 1 s, and
+// once with 3 s, at load average ~80). That is a setup failure: it is retried
+// (bounded); the expiry assertions themselves are not.
 func (e *pgEnv) issueShortLived(t *testing.T, sp Spec) (string, *Capability) {
 	t.Helper()
 	for attempt := 1; ; attempt++ {
@@ -447,7 +448,7 @@ func TestPGKillSwitch(t *testing.T) {
 func TestPGExpiryUsesDatabaseClock(t *testing.T) {
 	e := pgSetup(t)
 	sp := readSpec()
-	sp.TTL = 3 * time.Second
+	sp.TTL = 5 * time.Second
 	tok, c := e.issueShortLived(t, sp)
 	e.waitDBClockPast(t, c.ExpiresAt)
 	v := e.verifier(tenantA)
@@ -871,7 +872,7 @@ func TestPGRevokeAllOrderedByLockNotTxStart(t *testing.T) {
 
 	// Consume inside a transaction that started before expiry is still refused after it.
 	sp := readSpec()
-	sp.TTL = 3 * time.Second
+	sp.TTL = 5 * time.Second
 	var (
 		tok2 string
 		c2   *Capability
