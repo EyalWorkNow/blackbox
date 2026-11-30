@@ -768,6 +768,23 @@ pub fn is_local_url(u: &tauri::Url) -> bool {
     }
 }
 
+/// The helper in use: a complete `BB_*` environment (development, CI) wins, then vetted
+/// saved settings; with neither the app is unconfigured and never runs the helper (every
+/// open fails closed and the settings screen comes first).
+pub fn select_helper_config(
+    sidecar: Option<PathBuf>,
+    env_complete: bool,
+    saved: Option<&settings::Settings>,
+    audit: Option<&Path>,
+) -> Option<HelperConfig> {
+    let p = sidecar?;
+    match (env_complete, saved) {
+        (true, _) => Some(helper_config_from_env(p)),
+        (false, Some(s)) => Some(helper_config(p, Some(s), audit)),
+        (false, None) => None,
+    }
+}
+
 /// Helper configuration for the real app. The helper reads its IdP/KAS settings from the
 /// environment it inherits (BB_AUTH_ENDPOINT, BB_CLIENT_ID, ...); the viewer uses the same
 /// two values to scope the login-URL policy and the keystore entry.
@@ -886,13 +903,12 @@ pub fn run() {
         _ => None,
     };
     let audit = config_dir.as_ref().map(|d| d.join("client-audit.jsonl"));
-    let helper_cfg = helper::sidecar_path()
-        .filter(|p| helper::check_helper_path(p).is_ok())
-        .and_then(|p| match (&env_settings, &saved) {
-            (Some(_), _) => Some(helper_config_from_env(p)),
-            (None, Some(s)) => Some(helper_config(p, Some(s), audit.as_deref())),
-            (None, None) => None,
-        });
+    let helper_cfg = select_helper_config(
+        helper::sidecar_path().filter(|p| helper::check_helper_path(p).is_ok()),
+        env_settings.is_some(),
+        saved.as_ref(),
+        audit.as_deref(),
+    );
     let ctx = Ctx::with_native(
         helper_cfg,
         Native {

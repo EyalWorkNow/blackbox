@@ -314,3 +314,16 @@ fn data_pool_catalog_upload_and_remote_open() {
     std::fs::remove_dir_all(&d).unwrap();
     std::fs::remove_dir_all(&d2).unwrap();
 }
+
+/// The real app runs the helper only when it is configured: a complete BB_* environment
+/// (development/CI, e.g. the DESKTOP-03 forensic run) or vetted saved settings. An
+/// unconfigured app never invokes it.
+#[test]
+fn helper_runs_only_when_configured() {
+    let p = std::path::PathBuf::from("/opt/bb/bbhelper");
+    assert!(blackbox_viewer_lib::select_helper_config(Some(p.clone()), true, None, None).is_some());
+    assert!(
+        blackbox_viewer_lib::select_helper_config(Some(p.clone()), false, None, None).is_none()
+    );
+    assert!(blackbox_viewer_lib::select_helper_config(None, true, None, None).is_none());
+}
