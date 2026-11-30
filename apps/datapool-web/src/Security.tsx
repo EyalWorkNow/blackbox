@@ -171,7 +171,10 @@ function AgentAudit() {
     <Section title="Agent audit chain">
       {a.loading && <Loading what="Verifying the audit chain" />}
       <ErrorBox error={a.error} onRetry={a.reload} />
-      {a.data && (
+      {a.data && !a.data.configured && (
+        <NotAvailable what="Agent audit chain" why="This deployment has no Supervisor audit role configured (operator setting BLACKBOX_SUP_AUDIT_DSN)." />
+      )}
+      {a.data && a.data.configured && (
         <>
           <p>
             {a.data.verified ? <Badge tone="ok">chain verified</Badge> : <Badge tone="bad">verification FAILED</Badge>} {a.data.entries} entries

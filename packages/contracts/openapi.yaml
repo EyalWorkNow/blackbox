@@ -841,8 +841,9 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [entries, verified, head, error, recent]
+                required: [configured, entries, verified, head, error, recent]
                 properties:
+                  configured: { type: boolean, description: "false: this deployment has no Supervisor audit role (BLACKBOX_SUP_AUDIT_DSN); nothing else in the answer is meaningful." }
                   entries: { type: integer, minimum: 0 }
                   verified: { type: boolean }
                   head:

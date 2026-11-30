@@ -47,7 +47,7 @@ function routes(role: string, lifecycle = "active"): (url: string, method: strin
       if (url === "/v1/security/overview") return { tenant: { id: T, slug: "acme", state: "active", tombstone_retention_seconds: 0 }, authz_ready: true, counts: {}, supervisor: { kill_switch: true, audit_chain: true }, checked_at: "2026-11-30T00:00:00Z", rollback_anchor: "not_wired" };
       if (url === "/v1/devices") return { items: [{ id: "dv", membership_id: M2, key_thumbprint: "abcdefghijklmnopqrstu", state: "pending" }] };
       if (url === "/v1/policies") return { items: [] };
-      if (url === "/v1/security/agent-audit") return { entries: 0, verified: true, head: null, error: null, recent: [] };
+      if (url === "/v1/security/agent-audit") return { configured: true, entries: 0, verified: true, head: null, error: null, recent: [] };
       return {};
     }
     return undefined;

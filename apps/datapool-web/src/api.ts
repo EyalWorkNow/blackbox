@@ -150,7 +150,7 @@ export type SecurityOverview = {
   checked_at: string;
   rollback_anchor: string;
 };
-export type AgentAudit = { entries: number; verified: boolean; head: { seq: number; hash: string } | null; error: string | null; recent: { seq: number; kind: string; subject: string; at: string }[] };
+export type AgentAudit = { configured: boolean; entries: number; verified: boolean; head: { seq: number; hash: string } | null; error: string | null; recent: { seq: number; kind: string; subject: string; at: string }[] };
 
 export type AssetVersion = { seq: number; size_bytes: number; sha256: string; state: "awaiting_upload" | "available" | "rejected"; uploaded_at: string | null };
 

@@ -300,7 +300,9 @@ func (s *Service) agentAudit(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 		return err
 	}
 	if s.Sup == nil || s.Sup.Audit == nil {
-		return fail(apierr.DependencyUnavailable)
+		// not a failure: this deployment has no Supervisor audit role configured
+		writeJSON(w, http.StatusOK, map[string]any{"configured": false, "entries": 0, "verified": false, "head": nil, "error": nil, "recent": []any{}})
+		return nil
 	}
 	var entries int64
 	var headSeq, badSeq *int64
@@ -310,7 +312,7 @@ func (s *Service) agentAudit(ctx context.Context, tx pgx.Tx, a actor, w http.Res
 		Scan(&entries, &headSeq, &headHash, &ok, &badSeq); err != nil {
 		return err
 	}
-	out := map[string]any{"entries": entries, "verified": ok, "head": nil, "error": nil}
+	out := map[string]any{"configured": true, "entries": entries, "verified": ok, "head": nil, "error": nil}
 	if !ok {
 		out["error"] = fmt.Sprintf("chain verification failed at seq %d", *badSeq)
 	} else if headSeq != nil {
