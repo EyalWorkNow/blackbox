@@ -348,6 +348,11 @@ type effects struct {
 	// onFail runs (best effort) when the request transaction did not commit:
 	// it undoes side effects outside the database (a stored upload object).
 	onFail []func()
+	// post runs AFTER COMMIT, before the buffered response is flushed, with no
+	// transaction or connection held: an external call whose answer is the
+	// response (the device relay). It writes the response to w or returns an
+	// error; it records its own audit event (new transaction).
+	post func(ctx context.Context, w http.ResponseWriter) error
 }
 
 type trackedOp struct{ kind, target, detail string }
@@ -579,6 +584,12 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			s.auditDenial(ctx, rt, tid, who, r, err)
 			s.writeErr(w, r, err)
 			return
+		}
+		if fx.post != nil {
+			if err := fx.post(ctx, resp); err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
 		}
 		resp.flush(w) // only after COMMIT: a failed commit never leaks a success body
 		if fx.after != nil {

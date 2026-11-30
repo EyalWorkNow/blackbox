@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base32"
@@ -28,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -69,7 +71,22 @@ func rnd(n int) string {
 	return hex.EncodeToString(b)[:n]
 }
 
+// devLoopback refuses anything but a dev/test run against a database on this machine.
+func devLoopback(env, addr string) error {
+	if env != "dev" && env != "test" {
+		return errors.New("BLACKBOX_ENV must be dev or test (this is a demo-only tool)")
+	}
+	h, _, err := net.SplitHostPort(addr)
+	if ip := net.ParseIP(h); err != nil || ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("DEMO_DB_ADDR %q must be a loopback IP:port (this is a demo-only tool)", addr)
+	}
+	return nil
+}
+
 func run(ctx context.Context) error {
+	if err := devLoopback(env("BLACKBOX_ENV"), env("DEMO_DB_ADDR")); err != nil {
+		return err
+	}
 	for _, k := range []string{"DEMO_IDP_ISSUER", "DEMO_CA_FILE", "DEMO_DB_CA_FILE", "DEMO_KC_ADMIN_URL", "DEMO_KC_ADMIN_USER", "DEMO_KC_ADMIN_PASSWORD",
 		"DEMO_DB_ADDR", "DEMO_OWNER_DB_PASSWORD", "DEMO_LEDGER_WRITER_PASSWORD", "DEMO_SCOPE_KEY_FILE", "DEMO_CREDENTIALS",
 		"BB_APP_DB_PASSWORD", "BB_ENT_DB_PASSWORD", "BB_LEDGER_STATE_KEY"} {
@@ -199,7 +216,7 @@ func run(ctx context.Context) error {
 
 	// ---- the real API handlers, in process
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	ver := &seedVerifier{iss: iss, people: byUser}
+	ver := &seedVerifier{iss: iss, people: byUser, secret: rnd(32)}
 	svc := &pool.Service{DB: app, Scoper: sc, Verifier: ver, CursorKey: []byte(rnd(32)), AccountKey: []byte(rnd(32)), Log: log,
 		StepUp:       auth.StepUp{AMR: []string{"otp"}, MaxAge: 15 * time.Minute},
 		ActionStepUp: auth.StepUp{AMR: []string{"otp"}, MaxAge: 15 * time.Minute},
@@ -208,7 +225,7 @@ func run(ctx context.Context) error {
 	svc.Register(mux)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	a := apiClient{base: srv.URL}
+	a := apiClient{base: srv.URL, secret: ver.secret}
 
 	for _, c := range companies {
 		tid, ws := tenants[c.slug], workspaces[c.slug]
@@ -359,22 +376,30 @@ func uuid() string {
 }
 
 // seedVerifier stands in for the IdP token inside this process only: the
-// "token" names a seeded person, who authenticated with MFA just now.
+// "token" names a seeded person and carries this run's random secret
+// (seed:<user>:<secret>, compared in constant time), so nothing outside the
+// process can use the in-process server.
 type seedVerifier struct {
 	iss    string
 	people map[string]*person
+	secret string
 }
 
 func (v *seedVerifier) Verify(_ context.Context, raw string) (auth.Principal, error) {
-	p, ok := v.people[strings.TrimPrefix(raw, "seed:")]
-	if !ok || !strings.HasPrefix(raw, "seed:") {
+	rest, ok := strings.CutPrefix(raw, "seed:")
+	i := strings.LastIndexByte(rest, ':')
+	if !ok || i < 0 || subtle.ConstantTimeCompare([]byte(rest[i+1:]), []byte(v.secret)) != 1 {
+		return auth.Principal{}, errors.New("not a seed token of this run")
+	}
+	p, ok := v.people[rest[:i]]
+	if !ok {
 		return auth.Principal{}, errors.New("unknown seed person")
 	}
 	return auth.Principal{Issuer: v.iss, Subject: p.sub, Email: p.user + "@example.test", EmailVerified: true,
 		AMR: []string{"pwd", "otp"}, AuthTime: time.Now(), AZP: "bb-portal"}, nil
 }
 
-type apiClient struct{ base string }
+type apiClient struct{ base, secret string }
 
 type caller struct {
 	a            apiClient
@@ -388,7 +413,7 @@ func (c caller) do(ctx context.Context, method, path string, body any, tenant bo
 		rd = bytes.NewReader(b)
 	}
 	req, _ := http.NewRequestWithContext(ctx, method, c.a.base+path, rd)
-	req.Header.Set("Authorization", "Bearer seed:"+c.user)
+	req.Header.Set("Authorization", "Bearer seed:"+c.user+":"+c.a.secret)
 	req.Header.Set("Content-Type", "application/json")
 	if tenant && c.tenant != "" {
 		req.Header.Set(pool.TenantHeader, c.tenant)

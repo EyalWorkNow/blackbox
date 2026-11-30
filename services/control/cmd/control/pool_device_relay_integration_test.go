@@ -147,6 +147,20 @@ func TestPoolDeviceStateRelay(t *testing.T) {
 			t.Errorf("device authority %d -> %d %s", st, got, b)
 		}
 	}
+	// the outcome is audited after the call (allow, and deny with the code)
+	var allow, deny int
+	for _, ev := range e.outboxEvents(t, acme) {
+		if ev["action"] == "device.state_change" {
+			if ev["decision"] == "allow" {
+				allow++
+			} else if ev["reason_code"] == "ACCESS_DENIED" {
+				deny++
+			}
+		}
+	}
+	if allow != 1 || deny < 1 {
+		t.Fatalf("relay audit events: allow %d, deny %d", allow, deny)
+	}
 	mu.Lock()
 	status = http.StatusOK
 	mu.Unlock()

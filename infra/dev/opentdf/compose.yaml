@@ -104,6 +104,9 @@ services:
       BBKD_IDP_JWKS: https://keycloak:${BB_ENT_KC_PORT:-18180}/auth/realms/blackbox/protocol/openid-connect/certs
       BBKD_IDP_AUDIENCE: bb-gateway
       BBKD_IDP_CLIENTS: bb-dev-cli,bb-dev-short,bb-desktop # azp allow-list for capabilities (end-user clients)
+      # device administration ONLY (never capabilities): the web console, whose state changes control relays
+      BBKD_ADMIN_IDP_CLIENTS: bb-portal
+      BBKD_ADMIN_IDP_AUDIENCE: bb-control
       BBKD_GATEWAY_URL: https://localhost:${BB_ENT_GW_PORT:-18100}
       BBKD_CAP_ISSUER: https://control:${BB_ENT_CAP_PORT:-18104}
       BBKD_KAS_AUDIENCE: bb-kas

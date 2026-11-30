@@ -64,20 +64,46 @@ func (s *Service) setDeviceState(ctx context.Context, tx pgx.Tx, a actor, w http
 	if err := requireStepUp(a); err != nil {
 		return err
 	}
-	if err := audit(ctx, tx, a, "device.state_change", "device", device); err != nil {
-		return err
+	// The call to the device authority happens AFTER this transaction committed
+	// (no connection or lock held during it). bbkasdecide's own ledger entry
+	// (device.state) is the authoritative record of the change; the audit event
+	// written afterwards (allow or deny, new transaction) is the console's record.
+	tenant := a.TenantID
+	a.fx.post = func(ctx context.Context, w http.ResponseWriter) error {
+		result, err := s.relayDeviceState(ctx, a, tok, tenant, device, state, in.GatewayProof)
+		reason := ""
+		if err != nil {
+			reason = string(errCode(err))
+		}
+		if aerr := s.Scoper.InTenant(context.WithoutCancel(ctx), s.DB, tenant, func(tx pgx.Tx) error {
+			return auditEvent(ctx, tx, a, "device.state_change", "device", device, reason)
+		}); aerr != nil {
+			s.Log.Error("device relay: audit event not written (bbkasdecide's ledger holds the change)", "correlation_id", a.Corr, "err", aerr)
+			if err == nil {
+				return aerr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"device_id": device, "state": state, "result": result})
+		return nil
 	}
-	body, _ := json.Marshal(map[string]string{"access_token": tok, "dpop": in.GatewayProof})
+	return nil
+}
+
+func (s *Service) relayDeviceState(ctx context.Context, a actor, tok, tenant, device, state, proof string) (string, error) {
+	body, _ := json.Marshal(map[string]string{"access_token": tok, "dpop": proof})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		strings.TrimSuffix(s.DeviceAdmin.URL, "/")+"/v1/admin/devices/"+a.TenantID+"/"+device+"/state/"+state, bytes.NewReader(body))
+		strings.TrimSuffix(s.DeviceAdmin.URL, "/")+"/v1/admin/devices/"+tenant+"/"+device+"/state/"+state, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.DeviceAdmin.Client.Do(req)
 	if err != nil {
 		s.Log.Error("device authority unreachable", "correlation_id", a.Corr, "err", err)
-		return fail(apierr.DependencyUnavailable)
+		return "", fail(apierr.DependencyUnavailable)
 	}
 	defer res.Body.Close()
 	var out struct {
@@ -86,17 +112,16 @@ func (s *Service) setDeviceState(ctx context.Context, tx pgx.Tx, a actor, w http
 	_ = json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&out)
 	switch res.StatusCode {
 	case http.StatusOK:
+		return out.Result, nil
 	case http.StatusBadRequest:
-		return errInvalid
+		return "", errInvalid
 	case http.StatusUnauthorized:
-		return fail(apierr.AuthRequired) // proof or token refused by the device authority
+		return "", fail(apierr.AuthRequired) // proof or token refused by the device authority
 	case http.StatusForbidden:
-		return errDenied // e.g. approving one's own device
+		return "", errDenied // e.g. approving one's own device
 	case http.StatusNotFound:
-		return errNotFound
+		return "", errNotFound
 	default:
-		return fail(apierr.DependencyUnavailable)
+		return "", fail(apierr.DependencyUnavailable)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"device_id": device, "state": state, "result": out.Result})
-	return nil
 }

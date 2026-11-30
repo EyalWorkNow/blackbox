@@ -14,6 +14,7 @@ set -a
 # shellcheck disable=SC1090
 . "$DEMO_ENT_ENV" # BB_APP_DB_PASSWORD, BB_ENT_DB_PASSWORD, BB_LEDGER_STATE_KEY
 set +a
+export BLACKBOX_ENV=dev # demoseed refuses anything else, and a non-loopback database
 bin=$(dirname "$DEMO_ENV_FILE")/bin/demoseed
 (cd "$ROOT" && go build -trimpath -o "$bin" ./services/control/cmd/demoseed)
 "$bin"

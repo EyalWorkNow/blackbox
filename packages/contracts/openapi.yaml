@@ -784,7 +784,7 @@ paths:
   /devices/{id}/state/{state}:
     post:
       operationId: setDeviceState
-      summary: "Approve, suspend or revoke a device THROUGH the device authority (bbkasdecide, mTLS admin client): control forwards the caller's DPoP-bound access token and gateway_proof, a DPoP proof the caller signed with the same key for POST {admin_htu}/{device}/state/{state}; bbkasdecide verifies both and that the person is a ledger-verified administrator (no self-approval). owner/admin, recent MFA, DPoP session only. 503 when no relay is configured."
+      summary: "Approve, suspend or revoke a device THROUGH the device authority (bbkasdecide, mTLS admin client): control forwards the caller's DPoP-bound access token and gateway_proof, a DPoP proof the caller signed with the same key for POST {admin_htu}/{device}/state/{state}; bbkasdecide verifies both (the console's client only on its device-admin allow-list, never for key release) and that the person is a ledger-verified administrator (no self-approval). owner/admin, recent MFA, DPoP session only; the call happens after control's authorization transaction committed, and the outcome is audited afterwards (allow or deny). bbkasdecide's ledger entry (device.state) is the authoritative record. 503 when no relay is configured."
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: state, in: path, required: true, schema: { type: string, enum: [approved, suspended, revoked] } }

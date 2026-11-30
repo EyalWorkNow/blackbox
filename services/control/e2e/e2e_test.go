@@ -940,6 +940,10 @@ func TestE2E(t *testing.T) {
 		"BLACKBOX_OIDC_ISSUER="+idpIssuer, "BLACKBOX_OIDC_AUDIENCE=bb-control", "BLACKBOX_OIDC_ALLOWED_AZP=bb-portal",
 		"BLACKBOX_OIDC_CA_FILE="+e.must("BB_CA_FILE"), "BLACKBOX_DPOP=required", "BLACKBOX_PUBLIC_URL="+ctlAPI,
 		"BLACKBOX_REDEEM_STEPUP_AMR=otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m",
+		// device state relay to the REAL bbkasdecide (admin mTLS bb-ent-admin; BBKD_ADMIN_IDP_CLIENTS=bb-portal)
+		"BLACKBOX_DEVICE_ADMIN_URL="+e.must("BB_CONTROL_URL"), "BLACKBOX_DEVICE_ADMIN_HTU_BASE="+e.must("BB_KAS_URL"),
+		"BLACKBOX_DEVICE_ADMIN_CA_FILE="+e.must("BB_CA_FILE"), "BLACKBOX_DEVICE_ADMIN_CERT_FILE="+e.must("BB_ADMIN_CERT"),
+		"BLACKBOX_DEVICE_ADMIN_KEY_FILE="+e.must("BB_ADMIN_KEY"),
 		// the same rollback anchor as bbkasdecide (reader): decisions fail closed on a joint rollback
 		"BLACKBOX_ROLLBACK_ANCHOR=worm", "BLACKBOX_LEDGER_ID="+e.must("BB_LEDGER_ID"),
 		"BLACKBOX_ANCHOR_WORM_ENDPOINT="+e.must("BB_ANCHOR_WORM_URL"), "BLACKBOX_ANCHOR_WORM_BUCKET=bb-anchor",
@@ -1075,6 +1079,20 @@ func TestE2E(t *testing.T) {
 	erinKey := newDeviceKey()
 	erinTok, _, err := e.portalLogin(erin, erinOTP, erinKey)
 	e.noErr("4", err, "erin portal login")
+	// Device administration from the web console: control relays to bbkasdecide (admin mTLS); erin's
+	// bb-portal token is accepted there ONLY for device administration (BBKD_ADMIN_IDP_CLIENTS).
+	code, dl := e.apiReq(http.MethodGet, ctlAPI, erinTok, erinKey, tenantA, "/v1/devices", nil)
+	htu, _ := dl["admin_htu"].(string)
+	e.check("4", code == 200 && htu == e.must("BB_KAS_URL")+"/bb/v1/admin/devices/"+tenantA, "erin GET /v1/devices -> HTTP %d admin_htu=%s", code, htu)
+	for _, st := range []string{"suspended", "approved"} {
+		gp, perr := dpopProof(erinKey, http.MethodPost, htu+"/"+devices["bob"]+"/state/"+st, erinTok)
+		e.noErr("4", perr, "gateway proof")
+		code, rr := e.api(ctlAPI, erinTok, erinKey, tenantA, "/v1/devices/"+devices["bob"]+"/state/"+st, map[string]any{"gateway_proof": gp})
+		e.check("4", code == 200 && rr["result"] == "change", "erin (web console) sets bob's device %s through the relay to the real bbkasdecide -> HTTP %d %v", st, code, rr)
+	}
+	if ds, _ := (ledger.Store{Pool: lw}).Find(ctx, tenantA, ledger.DeviceState, devices["bob"]); len(ds) != 3 {
+		e.check("4", false, "ledger device.state entries for bob's device after the relay: %d, want 3", len(ds))
+	}
 	code, wsl := e.apiReq(http.MethodGet, ctlAPI, erinTok, erinKey, tenantA, "/v1/workspaces", nil)
 	items, _ := wsl["items"].([]any)
 	var wsID string
