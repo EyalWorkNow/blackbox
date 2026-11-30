@@ -705,12 +705,21 @@ SELECT max(seq) FROM entries;`))
 	d.check("R", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "DEPENDENCY_UNAVAILABLE", "alice (revoked after the backup) after the joint restore -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
 	d.check("R", rr.status == 503 && !rr.permit, "hand-built capability request via gateway after the joint restore -> %s", rr)
-	ctlLog := dockerLogs(t, d.must("BB_ENT_NAME")+"-control")
-	d.check("R", strings.Contains(ctlLog, "rollback detected"), "control decision log names the rollback anchor (checkpoint: ... rollback detected)")
 	recLog := dockerLogs(t, recon)
 	d.check("R", strings.Contains(recLog, "reconcile failed") && strings.Contains(recLog, "rollback detected"), "reconciler refuses to reconcile the restored databases (rollback detected)")
 	d.check("R", strings.Contains(recLog, "checkpoint write failed") && strings.Contains(recLog, "ledger is behind or diverges"), "checkpoint writer refuses to sign the rolled-back ledger")
 	say("    without the anchor this restore would ALLOW alice again (DATA-04 known limitation; see TestAnchorWiring control case)")
+	// The restoring operator also controls the main DB: stop the reconciler and mark the
+	// restored database as freshly reconciled (triggers bypassed as superuser). DATA-04 then
+	// answers "ready"; only the decision-time anchor check in bbkasdecide serve stands.
+	docker(t, "stop", "-t", "2", recon)
+	superSQL(t, stackDB, `\c blackbox
+SET session_replication_role = replica;
+UPDATE bb.authz_state SET reconciled_at = now(), max_staleness = interval '1 hour', fingerprint = bb.db_fingerprint() WHERE id = 1;`)
+	r = d.open(box, alice)
+	d.check("R", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "DEPENDENCY_UNAVAILABLE", "same, with bb.authz_state forged as freshly reconciled (reconciler stopped) -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	ctlLog := dockerLogs(t, d.must("BB_ENT_NAME")+"-control")
+	d.check("R", strings.Contains(ctlLog, "rollback detected"), "control decision log names the rollback anchor (checkpoint: ... rollback detected): the decision-time check denies on its own")
 
 	say("\nALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U, R). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
 }
