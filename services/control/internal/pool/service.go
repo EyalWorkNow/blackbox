@@ -53,10 +53,24 @@ type Service struct {
 	DB        *pgxpool.Pool // runtime role (bb_app) pool from db.NewPool
 	Scoper    db.Scoper
 	Verifier  TokenVerifier
-	CursorKey []byte       // >= 32 bytes; signs tenant-bound pagination cursors
-	Life      db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
-	StepUp    auth.StepUp  // required for invitation redemption (must be Valid)
-	Log       *slog.Logger
+	CursorKey []byte // >= 32 bytes; signs tenant-bound pagination cursors
+	// AccountKey (>= 32 bytes) MACs the account codes of GET /v1/me that
+	// POST /v1/members accepts; without it neither is offered.
+	AccountKey []byte
+	// Sup: the agent Supervisor's admin/auditor database roles for the kill
+	// switch and the audit chain (nil: those routes are DEPENDENCY_UNAVAILABLE).
+	Sup *SupervisorAccess
+	// DPoP: when set, every request needs a DPoP-bound token and a valid proof
+	// (RFC 9449); nil accepts bearer tokens (the API's earlier behaviour).
+	DPoP *DPoP
+	// DevicePage: devices per GET /v1/devices page (0 = db.MaxDevicePage).
+	DevicePage int
+	Life       db.Lifecycle // bb_app pool + ledger writer: the only path for tracked changes
+	StepUp     auth.StepUp  // required for invitation redemption (must be Valid)
+	// ActionStepUp: required (via requireStepUp) for destructive or
+	// privilege-granting actions; a shorter max age than StepUp. Zero = StepUp.
+	ActionStepUp auth.StepUp
+	Log          *slog.Logger
 
 	// TrustedProxies: peers whose X-Forwarded-For is used for the client address.
 	TrustedProxies []netip.Prefix
@@ -108,6 +122,7 @@ func (s *Service) routes() []route {
 	return []route{
 		{"GET /v1/workspaces", s.listWorkspaces, "", "", ""},
 		{"GET /v1/members", s.listMembers, "", "", ""},
+		{"POST /v1/members", s.addMember, "membership.add", "tenant", ""},
 		{"POST /v1/members/{id}/remove", s.removeMember, "membership.remove", "membership", "id"},
 		{"POST /v1/datasets", s.createDataset, "dataset.create", "tenant", ""},
 		{"GET /v1/datasets", s.listDatasets, "", "", ""},
@@ -119,6 +134,10 @@ func (s *Service) routes() []route {
 		{"GET /v1/assets/{id}", s.getAsset, "", "", ""},
 		{"POST /v1/assets/{id}/tombstone", s.tombstoneAsset, "asset.tombstone", "asset", "id"},
 		{"POST /v1/assets/{id}/restore", s.restoreAsset, "asset.restore", "asset", "id"},
+		{"POST /v1/assets/{id}/legal-hold", s.holdAsset, "asset.hold", "asset", "id"},
+		{"POST /v1/assets/{id}/retention", s.extendRetention, "asset.retention", "asset", "id"},
+		{"POST /v1/assets/{id}/purge", s.purgeAsset, "asset.purge", "asset", "id"},
+		{"GET /v1/assets/{id}/grants", s.listAssetGrants, "", "", ""},
 		{"POST /v1/assets/{id}/grants", s.createGrant, "grant.create", "asset", "id"},
 		{"POST /v1/grants/{id}/revoke", s.revokeGrant, "grant.revoke", "grant", "id"},
 		{"POST /v1/rooms", s.createRoom, "room.create", "tenant", ""},
@@ -131,11 +150,49 @@ func (s *Service) routes() []route {
 		{"POST /v1/rooms/{id}/invitations", s.createInvitation, "invitation.create", "room", "id"},
 		{"POST /v1/invitations/{id}/revoke", s.revokeInvitation, "invitation.revoke", "invitation", "id"},
 		{"POST /v1/rooms/{id}/guests/{membership}/revoke", s.revokeGuest, "room.guest_revoke", "membership", "membership"},
+		{"POST /v1/rooms/{id}/guests/{membership}/expiry", s.expireGuest, "room.guest_expiry", "membership", "membership"},
+		{"GET /v1/rooms/{id}/guests", s.listRoomGuests, "", "", ""},
+		{"GET /v1/rooms/{id}/invitations", s.listInvitations, "", "", ""},
+		{"GET /v1/audit/events", s.listAudit, "", "", ""},
+		{"GET /v1/security/overview", s.securityOverview, "", "", ""},
+		{"GET /v1/devices", s.listDevices, "", "", ""},
+		{"GET /v1/policies", s.listPolicies, "", "", ""},
+		{"POST /v1/security/kill", s.killSwitch, "agent.kill", "tenant", ""},
+		{"GET /v1/security/agent-audit", s.agentAudit, "", "", ""},
 		{"POST /v1/rooms/{id}/questions", s.askQuestion, "question.create", "room", "id"},
 		{"GET /v1/rooms/{id}/questions", s.listQuestions, "", "", ""},
 		{"POST /v1/questions/{id}/answers", s.answerQuestion, "answer.create", "tenant", ""},
 		{"POST /v1/answers/{id}/approve", s.approveAnswer, "answer.approve", "tenant", ""},
 	}
+}
+
+// Step-up for sensitive actions: handlers call requireStepUp AFTER their own
+// authorization and resource checks (so a caller without the role still gets
+// ACCESS_DENIED/NOT_FOUND, audited), right before the change.
+var errStepUp = errors.New("step-up required")
+
+func requireStepUp(a actor) error {
+	if !a.stepUp {
+		return errStepUp
+	}
+	return nil
+}
+
+// challenge is the RFC 9470 step-up challenge, in the DPoP scheme when the
+// API requires DPoP (RFC 9449 §7.1).
+func (s *Service) challenge(st auth.StepUp) string {
+	c := st.Challenge()
+	if s.DPoP != nil {
+		c = "DPoP" + strings.TrimPrefix(c, "Bearer")
+	}
+	return c
+}
+
+func (s *Service) actionStepUp() auth.StepUp {
+	if s.ActionStepUp.Valid() == nil {
+		return s.ActionStepUp
+	}
+	return s.StepUp
 }
 
 // MutatingActions lists the audit action of every mutating route, including
@@ -259,6 +316,7 @@ type actor struct {
 	auth.Membership
 	SubjectID string
 	Corr      string
+	stepUp    bool // recent strong authentication (ActionStepUp) for this request
 	fx        *effects
 }
 
@@ -270,6 +328,7 @@ type effects struct {
 	ops     []trackedOp
 	then    tenantHandler
 	created []string // grants created with Lifecycle.CreateGrantTx: abandoned if the transaction fails
+	members []string // memberships created with Lifecycle.CreateMembershipTx: abandoned likewise
 }
 
 type trackedOp struct{ kind, target, detail string }
@@ -296,7 +355,25 @@ func (a actor) auditType() string {
 // of 401.
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, string, bool) {
 	s.limiter() // installs the default limits before they are read below
-	p, err := s.Verifier.Verify(r.Context(), auth.BearerToken(r))
+	raw, scheme := auth.AccessToken(r)
+	if s.DPoP == nil && scheme != "Bearer" {
+		raw = ""
+	}
+	p, err := s.Verifier.Verify(r.Context(), raw)
+	if err == nil && s.DPoP == nil && p.JKT != "" {
+		err = errDPoP // a key-bound token is never accepted as a plain bearer token
+	}
+	if err == nil && s.DPoP != nil {
+		if err = s.DPoP.check(r, raw, scheme, p); errors.Is(err, errDPoPQuota) {
+			// a valid token whose key or subject exceeded the proof quota: 429, and
+			// the per-address failed-authentication bucket is not touched
+			w.Header().Set("Retry-After", "10")
+			apierr.Write(w, apierr.QuotaExceeded, corrID(w))
+			return p, "", false
+		} else if err != nil {
+			w.Header().Set("WWW-Authenticate", dpopChallenge)
+		}
+	}
 	if err != nil {
 		if s.limited(w, r, "authfail|"+s.clientAddr(r), s.AuthFailPerAddr, true) {
 			return p, "", false
@@ -323,10 +400,11 @@ type tenantHandler func(ctx context.Context, tx pgx.Tx, a actor, w http.Response
 func (s *Service) tenant(rt route) http.HandlerFunc {
 	fn := rt.fn
 	return func(w http.ResponseWriter, r *http.Request) {
-		_, sub, ok := s.authenticate(w, r)
+		p, sub, ok := s.authenticate(w, r)
 		if !ok {
 			return
 		}
+		strong := s.actionStepUp().Satisfied(p, time.Now())
 		ctx := r.Context()
 		cands, err := s.resolver().CandidateTenants(ctx, sub)
 		if err != nil {
@@ -400,8 +478,17 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
+			// DATA-06 review R1: the acting membership must be backed by the
+			// revocation ledger, bound to the token's identity and its role;
+			// the main database alone (a DBA) can forge, leave pending or
+			// escalate a row. Checked online for every tenant request.
+			if err := s.Life.VerifyActorTx(ctx, tx, tid, p.Issuer, p.Subject, m.MembershipID); errors.Is(err, db.ErrActorNotLedgered) {
+				return errDenied
+			} else if err != nil {
+				return err
+			}
 			resp = &buffered{h: http.Header{}}
-			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx}
+			who = &actor{Membership: m, SubjectID: sub, Corr: corrID(w), fx: fx, stepUp: strong}
 			if err := fn(ctx, tx, *who, resp, r); err != nil {
 				return err
 			}
@@ -424,12 +511,22 @@ func (s *Service) tenant(rt route) http.HandlerFunc {
 		})
 		if err != nil {
 			s.abandon(ctx, tid, fx.created, corrID(w))
-			appended = appended || len(fx.created) > 0
+			for _, m := range fx.members {
+				if aerr := s.Life.AbandonMembership(context.WithoutCancel(ctx), tid, m); aerr != nil {
+					s.Log.Error("abandoning membership failed: its create entry stays in the ledger", "correlation_id", corrID(w), "membership", m, "err", aerr)
+				}
+			}
+			appended = appended || len(fx.created) > 0 || len(fx.members) > 0
 		}
 		if err != nil && appended && !errors.Is(err, db.ErrOutcomeUnknown) {
 			err = fmt.Errorf("%w: %v", db.ErrOutcomeUnknown, err)
 		}
 		if err != nil {
+			if errors.Is(err, errStepUp) {
+				w.Header().Set("WWW-Authenticate", s.challenge(s.actionStepUp()))
+				apierr.Write(w, apierr.AuthRequired, corrID(w))
+				return
+			}
 			s.auditDenial(ctx, rt, tid, who, r, err)
 			s.writeErr(w, r, err)
 			return
@@ -494,7 +591,7 @@ func (b *buffered) flush(w http.ResponseWriter) {
 }
 
 func (s *Service) getMe(w http.ResponseWriter, r *http.Request) {
-	_, sub, ok := s.authenticate(w, r)
+	p, sub, ok := s.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -503,7 +600,11 @@ func (s *Service) getMe(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"memberships": ms})
+	out := map[string]any{"memberships": ms}
+	if c := s.accountCode(p.Issuer, p.Subject, time.Now()); c != "" {
+		out["account_code"] = c
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ---- audit ------------------------------------------------------------------

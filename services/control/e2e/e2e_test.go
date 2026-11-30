@@ -11,24 +11,30 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -76,7 +82,10 @@ type e2e struct {
 	steps   []stepResult // machine-readable summary (BB_E2E_SUMMARY)
 	failed  *stepResult
 	blocked []string
-	lastPub []byte // public DPoP JWK (JSON) of the last pkce login: the "device" key
+	lastPub []byte // public DPoP JWK (JSON) of the last pkce login
+	// keys: each user's persistent DPoP key = their device key (BBKD_DEVICE_BINDING=required on
+	// the stack). bbhelper open/enroll receive it on stdin ({"dpop_jwk": ...}, --session-stdin).
+	keys map[string]jwk.Key
 }
 
 // home is replaced by "~" in every printed line: the raw log is committed as evidence.
@@ -125,14 +134,6 @@ func (e *e2e) result(id, status, note string) {
 	line := fmt.Sprintf("RESULT [%s] %s — %s", id, status, note)
 	say("    %s", line)
 	e.results = append(e.results, line)
-	e.steps = append(e.steps, stepResult{Step: id, Status: status, Note: note})
-}
-
-// observe records an outcome that is neither a pass nor a test failure (e.g. a step blocked
-// on another track): printed, kept in the summary, and the run is reported as not complete.
-func (e *e2e) observe(id, status, note string) {
-	say("    %s [%s] %s", status, id, note)
-	e.blocked = append(e.blocked, id)
 	e.steps = append(e.steps, stepResult{Step: id, Status: status, Note: note})
 }
 
@@ -205,13 +206,19 @@ func (e *e2e) httpsClient(cert, key string) *http.Client {
 }
 
 // api calls the control API (services/control/cmd/control, Data Pool routes) as a user:
-// "Authorization: Bearer <token>" and the tenant selected with X-BB-Tenant.
-func (e *e2e) api(base, token, tenant, path string, in any) (int, map[string]any) {
+// "Authorization: DPoP <token>" plus a DPoP proof (RFC 9449) for exactly this method and URL
+// made with the key the token is bound to, and the tenant selected with X-BB-Tenant.
+func (e *e2e) api(base, token string, key jwk.Key, tenant, path string, in any) (int, map[string]any) {
 	b, _ := json.Marshal(in)
 	req, _ := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Authorization", "DPoP "+token)
+		proof, err := dpopProof(key, http.MethodPost, base+path, token)
+		if err != nil {
+			return -1, map[string]any{"error": err.Error()}
+		}
+		req.Header.Set("DPoP", proof)
 	}
 	if tenant != "" {
 		req.Header.Set("X-BB-Tenant", tenant)
@@ -224,6 +231,153 @@ func (e *e2e) api(base, token, tenant, path string, in any) (int, map[string]any
 	out := map[string]any{}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return resp.StatusCode, out
+}
+
+// dpopProof is an RFC 9449 proof (typ dpop+jwt, public JWK header, jti, iat, htm, htu, ath).
+func dpopProof(key jwk.Key, method, target, accessToken string) (string, error) {
+	pub, err := jwk.PublicKeyOf(key)
+	if err != nil {
+		return "", err
+	}
+	hdr := jws.NewHeaders()
+	_ = hdr.Set(jws.TypeKey, "dpop+jwt")
+	_ = hdr.Set(jws.JWKKey, pub)
+	b := jwt.NewBuilder().JwtID(randHex(16)).IssuedAt(time.Now()).Claim("htm", method).Claim("htu", target)
+	if accessToken != "" {
+		h := sha256.Sum256([]byte(accessToken))
+		b = b.Claim("ath", base64.RawURLEncoding.EncodeToString(h[:]))
+	}
+	tok, err := b.Build()
+	if err != nil {
+		return "", err
+	}
+	out, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256, key, jws.WithProtectedHeaders(hdr)))
+	return string(out), err
+}
+
+// adminAs runs bbent-admin (the tenant administrator's CLI) as u: its own PKCE login through
+// the browser stand-in, its own DPoP key, over the admin mTLS path.
+func (e *e2e) adminAs(u user, args ...string) (string, error) {
+	cmd := exec.Command(e.bin["bbent-admin"], args...)
+	cmd.Env = append(os.Environ(), "BB_AUDIT_LOG="+filepath.Join(e.dir, "admin-audit.jsonl"))
+	var so bytes.Buffer
+	cmd.Stdout = &so
+	pr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var se strings.Builder
+	sc := bufio.NewScanner(pr)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		if au, ok := strings.CutPrefix(sc.Text(), "BB_LOGIN_URL "); ok {
+			go func() {
+				if err := e.browser(u, au); err != nil {
+					say("    (browser: %v)", err)
+				}
+			}()
+			continue
+		}
+		se.WriteString(sc.Text() + "\n")
+	}
+	if err := cmd.Wait(); err != nil {
+		return so.String(), fmt.Errorf("%v: %s", err, strings.TrimSpace(se.String()))
+	}
+	return strings.TrimSpace(so.String()), nil
+}
+
+var (
+	kcLoginForm = regexp.MustCompile(`<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"`)
+	kcOTPForm   = regexp.MustCompile(`<form[^>]*id="kc-otp-login-form"[^>]*action="([^"]+)"`)
+)
+
+// totp is RFC 6238 (HMAC-SHA1, 6 digits, 30 s); Keycloak keys the HMAC with the UTF-8 bytes
+// of the stored secret value (same as services/control/cmd/control/idp_integration_test.go).
+func totp(secret string, at time.Time) string {
+	var c [8]byte
+	binary.BigEndian.PutUint64(c[:], uint64(at.Unix()/30))
+	m := hmac.New(sha1.New, []byte(secret))
+	m.Write(c[:])
+	d := m.Sum(nil)
+	o := d[len(d)-1] & 0x0f
+	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(d[o:o+4])&0x7fffffff)%1000000)
+}
+
+// portalLogin logs u in as the bb-portal client (the Data Pool web app's client): Auth Code +
+// PKCE S256 at the real Keycloak form, the second factor (TOTP) when Keycloak asks for it, and a
+// DPoP-bound token for key. It returns the access token and its claims.
+func (e *e2e) portalLogin(u user, otpSecret string, key jwk.Key) (string, map[string]any, error) {
+	const redirect = "http://127.0.0.1/callback"
+	jar, _ := cookiejar.New(nil)
+	hc := &http.Client{Jar: jar, Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: e.ca, MinVersion: tls.VersionTLS12}},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	verifier := base64.RawURLEncoding.EncodeToString([]byte(randHex(32)))
+	ch := sha256.Sum256([]byte(verifier))
+	q := url.Values{"client_id": {"bb-portal"}, "response_type": {"code"}, "scope": {"openid"}, "redirect_uri": {redirect},
+		"state": {randHex(16)}, "code_challenge": {base64.RawURLEncoding.EncodeToString(ch[:])}, "code_challenge_method": {"S256"}}
+	resp, err := hc.Get(e.must("BB_AUTH_ENDPOINT") + "?" + q.Encode())
+	if err != nil {
+		return "", nil, err
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	m := kcLoginForm.FindSubmatch(page)
+	if m == nil {
+		return "", nil, fmt.Errorf("no login form (HTTP %d)", resp.StatusCode)
+	}
+	if resp, err = hc.PostForm(html.UnescapeString(string(m[1])), url.Values{"username": {u.name}, "password": {u.pass}, "credentialId": {""}}); err != nil {
+		return "", nil, err
+	}
+	page, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for try := 0; ; try++ {
+		om := kcOTPForm.FindSubmatch(page)
+		if om == nil {
+			break
+		}
+		if otpSecret == "" || try == 2 {
+			return "", nil, errors.New("keycloak asks for an OTP that was not accepted")
+		}
+		if try > 0 { // the code of this 30 s window was already used: wait for the next one
+			time.Sleep(time.Until(time.Unix(time.Now().Unix()/30*30+31, 0)))
+		}
+		if resp, err = hc.PostForm(html.UnescapeString(string(om[1])), url.Values{"otp": {totp(otpSecret, time.Now())}, "login": {"Sign In"}}); err != nil {
+			return "", nil, err
+		}
+		page, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || loc.Query().Get("code") == "" {
+		return "", nil, fmt.Errorf("login of %s returned no code (HTTP %d)", u.name, resp.StatusCode)
+	}
+	proof, err := dpopProof(key, http.MethodPost, e.must("BB_TOKEN_ENDPOINT"), "")
+	if err != nil {
+		return "", nil, err
+	}
+	req, _ := http.NewRequest(http.MethodPost, e.must("BB_TOKEN_ENDPOINT"), strings.NewReader(url.Values{"grant_type": {"authorization_code"},
+		"code": {loc.Query().Get("code")}, "redirect_uri": {redirect}, "client_id": {"bb-portal"}, "code_verifier": {verifier}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("DPoP", proof)
+	if resp, err = hc.Do(req); err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close()
+	var tr struct {
+		AccessToken string `json:"access_token"`
+		Error       string `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&tr)
+	if resp.StatusCode != 200 || tr.AccessToken == "" {
+		return "", nil, fmt.Errorf("token exchange: HTTP %d %s", resp.StatusCode, tr.Error)
+	}
+	raw, _ := base64.RawURLEncoding.DecodeString(strings.Split(tr.AccessToken, ".")[1])
+	cl := map[string]any{}
+	_ = json.Unmarshal(raw, &cl)
+	return tr.AccessToken, cl, nil
 }
 
 // ---------------------------------------------------------------- identity
@@ -260,7 +414,15 @@ type openRes struct {
 // helper runs bbhelper (PKCE login through the browser stand-in) and returns stdout and
 // the authorization URL it asked the browser to open.
 func (e *e2e) helper(u user, args ...string) (string, string, error) {
+	var stdin []byte
+	if k := e.keys[u.name]; k != nil && len(args) > 0 && (args[0] == "open" || args[0] == "enroll") {
+		stdin = deviceSession(k)
+		args = append(args, "--session-stdin")
+	}
 	cmd := exec.Command(e.bin["bbhelper"], args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	cmd.Env = append(os.Environ(), "BB_AUDIT_LOG="+filepath.Join(e.dir, "client-audit.jsonl"))
 	var so bytes.Buffer
 	cmd.Stdout = &so
@@ -315,6 +477,21 @@ func (e *e2e) openUntil(u user, file string, tries int, want func(openRes) bool)
 	return r
 }
 
+// deviceSession is the viewer's session shape carrying only the device's DPoP key.
+func deviceSession(k jwk.Key) []byte {
+	raw, _ := json.Marshal(k)
+	b, _ := json.Marshal(map[string]json.RawMessage{"dpop_jwk": raw})
+	return b
+}
+
+// newDeviceKey is a fresh ES256 DPoP key (the device key a viewer keeps in the OS keystore).
+func newDeviceKey() jwk.Key {
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	k, _ := jwk.FromRaw(priv)
+	_ = k.Set(jwk.AlgorithmKey, jwa.ES256)
+	return k
+}
+
 type viewerRes struct {
 	openRes
 	Session json.RawMessage `json:"session"`
@@ -328,6 +505,9 @@ func (e *e2e) viewerOpen(u user, file string, session []byte) (openRes, []byte, 
 	nonce := randHex(16) // 32 hex: the viewer nonce format bbhelper accepts (else it falls back to the legacy line)
 	cmd := exec.Command(e.bin["bbhelper"], "open", "--file", file, "--session-stdin")
 	cmd.Env = append(os.Environ(), "BB_LOGIN_NONCE="+nonce, "BB_AUDIT_LOG="+filepath.Join(e.dir, "viewer-audit.jsonl"))
+	if session == nil { // first open on this device: the device key, no token yet
+		session = deviceSession(e.keys[u.name])
+	}
 	cmd.Stdin = bytes.NewReader(session)
 	var so bytes.Buffer
 	cmd.Stdout = &so
@@ -534,6 +714,9 @@ func TestE2E(t *testing.T) {
 	alice := user{"alice", e.must("BB_ALICE_PASSWORD")}
 	bob := user{"bob", e.must("BB_BOB_PASSWORD")}
 	carol := user{"carol", e.must("BB_CAROL_PASSWORD")}
+	dave := user{"dave", e.must("BB_DAVE_PASSWORD")} // tenant administrator (bootstrap): approves devices
+	erin := user{"erin", e.must("BB_ERIN_PASSWORD")} // tenant A administrator acting through the control API (TOTP)
+	erinOTP := e.must("BB_ERIN_OTP_SECRET")
 	entName := e.must("BB_ENT_NAME")
 	scopeKey, _ := hex.DecodeString(e.must("BB_SCOPE_KEY"))
 	receiptKey, _ := hex.DecodeString(e.must("BB_LEDGER_KEY"))
@@ -553,23 +736,21 @@ func TestE2E(t *testing.T) {
 
 	s3c := s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(e.must("BB_E2E_S3_ENDPOINT")), UsePathStyle: true,
 		Credentials: credentials.NewStaticCredentialsProvider(e.must("BB_E2E_S3_USER"), e.must("BB_E2E_S3_PASS"), "")})
-	// The rollback anchor is wired only when the stack provides it (BB_E2E_ANCHOR_BUCKET and
-	// BB_E2E_ANCHOR_PUB, hex Ed25519). Its wiring in the decision service is owned by the
-	// rollback/anchor-wiring track and is not on main yet: without it, step 13b is reported
-	// BLOCKED-ON-DEPENDENCY with what was observed, never as passed.
-	anchorBucket, docBucket := os.Getenv("BB_E2E_ANCHOR_BUCKET"), entName+"-docs"
-	anchored := anchorBucket != "" && os.Getenv("BB_E2E_ANCHOR_PUB") != ""
-	if anchored {
-		_, err = s3c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &anchorBucket, ObjectLockEnabledForBucket: aws.Bool(true)})
-		if err != nil && !strings.Contains(err.Error(), "BucketAlreadyOwnedByYou") {
-			e.noErr("setup", err, "create anchor bucket")
-		}
-	}
+	// The stack's rollback anchor (#30): signed checkpoints on its WORM store (RustFS Object Lock),
+	// read here only to check what the decision service and reconciler enforce.
+	docBucket := entName + "-docs"
+	wormC := s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(e.must("BB_ANCHOR_WORM_URL")), UsePathStyle: true,
+		Credentials: credentials.NewStaticCredentialsProvider(e.must("BB_ANCHOR_WORM_ID"), e.must("BB_ANCHOR_WORM_PW"), "")})
+	anchorDER, _ := base64.StdEncoding.DecodeString(e.must("BB_ANCHOR_PUBLIC_KEY"))
+	anchorPub, err := x509.ParsePKIXPublicKey(anchorDER)
+	e.noErr("setup", err, "anchor public key")
+	const anchorBucket = "bb-anchor"
+	anchorPrefix := "ledger/" + e.must("BB_LEDGER_ID") + "/"
 	_, err = s3c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &docBucket})
 	if err != nil && !strings.Contains(err.Error(), "BucketAlreadyOwnedByYou") {
 		e.noErr("setup", err, "create document bucket")
 	}
-	say("    document bucket %s on RustFS; rollback anchor wired: %v", docBucket, anchored)
+	say("    document bucket %s on RustFS; rollback anchor: WORM %s/%s", docBucket, anchorBucket, anchorPrefix)
 
 	super := e.pool(e.dsn("postgres", e.must("BB_ENT_DB_PASSWORD"), "postgres"))
 	owner := e.pool(e.dsn("bb_owner", e.must("BB_OWNER_DB_PASSWORD"), "blackbox"))
@@ -676,7 +857,7 @@ func TestE2E(t *testing.T) {
 	sock := filepath.Join(idDir, "s")
 	idCmd := exec.Command(e.bin["bbidissuer"])
 	idCmd.Env = append(os.Environ(), "BLACKBOX_IDISSUER_SOCKET="+sock, "BLACKBOX_IDISSUER_BROKER_UID="+strconv.Itoa(os.Getuid()),
-		"BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only", "BLACKBOX_IDISSUER_AGENT_KEY_FILE="+writeKey("agent.pem", agentKey),
+		"BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only", "BLACKBOX_ENV=dev", "BLACKBOX_IDISSUER_AGENT_KEY_FILE="+writeKey("agent.pem", agentKey),
 		"BLACKBOX_IDISSUER_OPS_KEY_FILE="+writeKey("ops.pem", opsKey), "BLACKBOX_IDISSUER_PG_DSN="+dsns["id"],
 		"BLACKBOX_IDISSUER_TENANTS_FILE="+filepath.Join(idDir, "tenants.json"), "BLACKBOX_IDISSUER_POLICY_VERSION=1",
 		"BLACKBOX_IDISSUER_ISSUER="+issName)
@@ -723,15 +904,21 @@ func TestE2E(t *testing.T) {
 	say("    OpenBao provisioned (agent mount accessor %s); bbidissuer on a Unix socket; secrets broker channel for %s on %s", acc, agentID, sbLn.Addr())
 
 	// Control API (services/control/cmd/control) with the Data Pool routes, against the SAME
-	// main database, ledger and IdP: tenant admins create and revoke grants through it.
-	// Tenant A's first admin (alice) is designated by the owner role, as a bootstrap does.
-	var aliceMemID string
+	// main database, ledger, rollback anchor and IdP, DPoP required. Tenant administrators
+	// create and revoke grants through it. erin is tenant A's administrator for the API: her
+	// membership is created through the ledger (CreateMembershipTx, membership.create bound to
+	// her IdP identity), as a bootstrap does; she has TOTP, so her tokens satisfy the step-up.
+	var erinMem string
 	e.noErr("setup", sc.InTenant(ctx, owner, tenantA, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `UPDATE bb.memberships SET role = 'admin' WHERE tenant_id = $1 AND subject_id = bb.lookup_subject($2, $3) RETURNING id::text`,
-			tenantA, idpIssuer, e.must("BB_ALICE_SUB")).Scan(&aliceMemID)
-	}), "designate tenant A admin")
-	keyFile := filepath.Join(e.dir, "scope.key")
+		var err error
+		erinMem, err = db.Lifecycle{Sc: sc, Pool: owner, Ledger: ledger.Store{Pool: lw}}.CreateMembershipTx(ctx, tx, tenantA,
+			db.MembershipSpec{Issuer: idpIssuer, Subject: e.must("BB_ERIN_SUB"), Role: "admin"})
+		return err
+	}), "erin's admin membership")
+	keyFile, stateKeyFile := filepath.Join(e.dir, "scope.key"), filepath.Join(e.dir, "ledger-state.key")
 	e.noErr("setup", os.WriteFile(keyFile, []byte(e.must("BB_SCOPE_KEY")), 0o600), "scope key file")
+	e.noErr("setup", os.WriteFile(stateKeyFile, []byte(e.must("BB_LEDGER_STATE_KEY")), 0o600), "ledger state key file")
+	wormCred := filepath.Join(e.must("BB_ENT_STATE"), "worm.cred")
 	e.bin["control"] = filepath.Join(e.dir, "control")
 	e.goBuild(e.root, e.bin["control"], nil, "./services/control/cmd/control")
 	ctlAPI := "http://127.0.0.1:" + e.must("BB_E2E_CTL_API_PORT")
@@ -739,11 +926,18 @@ func TestE2E(t *testing.T) {
 	ctlCmd.Env = append(os.Environ(), "BLACKBOX_ENV=dev", "BLACKBOX_LISTEN_ADDR=127.0.0.1:"+e.must("BB_E2E_CTL_API_PORT"), "BLACKBOX_DATAPOOL=enabled",
 		"BLACKBOX_PG_DSN="+e.dsn("bb_app", e.must("BB_APP_DB_PASSWORD"), "blackbox"),
 		"BLACKBOX_LEDGER_DSN="+e.dsn("bb_lgw", e.must("BB_LEDGER_WRITER_PASSWORD"), "bb_ledger"),
-		"BLACKBOX_SCOPE_KEY_FILE="+keyFile, "BLACKBOX_OIDC_ISSUER="+idpIssuer, "BLACKBOX_OIDC_AUDIENCE=bb-control",
-		"BLACKBOX_OIDC_ALLOWED_AZP=bb-portal", "BLACKBOX_OIDC_CA_FILE="+e.must("BB_CA_FILE"),
-		"BLACKBOX_REDEEM_STEPUP_AMR=otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m")
+		"BLACKBOX_SCOPE_KEY_FILE="+keyFile, "BLACKBOX_LEDGER_STATE_KEY_FILE="+stateKeyFile,
+		"BLACKBOX_OIDC_ISSUER="+idpIssuer, "BLACKBOX_OIDC_AUDIENCE=bb-control", "BLACKBOX_OIDC_ALLOWED_AZP=bb-portal",
+		"BLACKBOX_OIDC_CA_FILE="+e.must("BB_CA_FILE"), "BLACKBOX_DPOP=required", "BLACKBOX_PUBLIC_URL="+ctlAPI,
+		"BLACKBOX_REDEEM_STEPUP_AMR=otp", "BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m",
+		// the same rollback anchor as bbkasdecide (reader): decisions fail closed on a joint rollback
+		"BLACKBOX_ROLLBACK_ANCHOR=worm", "BLACKBOX_LEDGER_ID="+e.must("BB_LEDGER_ID"),
+		"BLACKBOX_ANCHOR_WORM_ENDPOINT="+e.must("BB_ANCHOR_WORM_URL"), "BLACKBOX_ANCHOR_WORM_BUCKET=bb-anchor",
+		"BLACKBOX_ANCHOR_WORM_PREFIX=ledger/"+e.must("BB_LEDGER_ID")+"/", "BLACKBOX_ANCHOR_WORM_CREDENTIALS_FILE="+wormCred,
+		"BLACKBOX_ANCHOR_PUBLIC_KEY="+e.must("BB_ANCHOR_PUBLIC_KEY"), "BLACKBOX_ANCHOR_MAX_AGE=60s", "BLACKBOX_ANCHOR_REFRESH=1s")
 	var ctlLog bytes.Buffer
-	ctlCmd.Stdout, ctlCmd.Stderr = &ctlLog, &ctlLog
+	var ctlLogMu sync.Mutex
+	ctlCmd.Stdout, ctlCmd.Stderr = lockedWriter{&ctlLogMu, &ctlLog}, lockedWriter{&ctlLogMu, &ctlLog}
 	e.noErr("setup", ctlCmd.Start(), "start control API")
 	t.Cleanup(func() { _ = ctlCmd.Process.Signal(os.Interrupt); _ = ctlCmd.Wait() })
 	ready := false
@@ -757,9 +951,16 @@ func TestE2E(t *testing.T) {
 		}
 	}
 	if !ready {
-		e.check("setup", false, "control API did not become ready: %s", trunc(ctlLog.String(), 400))
+		ctlLogMu.Lock()
+		l := ctlLog.String()
+		ctlLogMu.Unlock()
+		e.check("setup", false, "control API did not become ready: %s", trunc(l, 600))
 	}
-	say("    control API (Data Pool routes) on %s; tenant A admin membership %s", ctlAPI, aliceMemID)
+	say("    control API (Data Pool routes, DPoP required, rollback anchor) on %s; erin's admin membership %s (ledgered)", ctlAPI, erinMem)
+	// Device keys (the viewer's OS-keystore key on each user's device).
+	e.keys = map[string]jwk.Key{"alice": newDeviceKey(), "bob": newDeviceKey(), "carol": newDeviceKey()}
+	e.bin["bbent-admin"] = filepath.Join(e.dir, "bbent-admin")
+	e.goBuild(hm, e.bin["bbent-admin"], nil, "./cmd/bbent-admin")
 
 	// auditCheck verifies audit integrity at a point of the lifecycle: the supervisor's
 	// per-tenant hash chains (cmd/bbauditverify, auditor role, no key) and the revocation
@@ -801,18 +1002,21 @@ func TestE2E(t *testing.T) {
 		}), "RLS query")
 	}
 	e.check("1", seen == [3]int{1, 0, 0}, "row-level security: asset A visible from tenant A/B/C scope = %v", seen)
-	var aliceRole string
-	e.noErr("1", sc.InTenant(ctx, app, tenantA, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT role FROM bb.memberships WHERE id = $1`, aliceMemID).Scan(&aliceRole)
-	}), "admin role")
-	e.check("1", aliceRole == "admin", "tenant A's admin: alice (membership %s, role %s), designated by the owner role at bootstrap", aliceMemID, aliceRole)
-	e.result("1", "PARTIAL", "tenant creation and the first admin are set at the DB layer (same path as the dev bootstrap): there is no tenant-creation API; tenant C has no IdP users or OpenTDF attribute values, so the document flow uses tenants A/B")
+	for _, m := range []struct{ name, sub string }{{"dave", e.must("BB_DAVE_SUB")}, {"erin", e.must("BB_ERIN_SUB")}} {
+		var mem, role string
+		e.noErr("1", sc.InTenant(ctx, app, tenantA, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT id::text, role FROM bb.memberships WHERE tenant_id = $1 AND subject_id = bb.lookup_subject($2, $3)`,
+				tenantA, idpIssuer, m.sub).Scan(&mem, &role)
+		}), m.name+" membership")
+		mc, _ := ledger.Store{Pool: lw}.Find(ctx, tenantA, ledger.MembershipCreate, mem)
+		e.check("1", role == "admin" && len(mc) == 1, "tenant A administrator %s: membership %s role=%s, ledger membership.create at seq %v (bound to the person)", m.name, mem, role, seqs(mc))
+	}
+	e.result("1", "PARTIAL", "tenant rows and the first administrators come from the bootstrap path (memberships through the ledger, CreateMembershipTx); there is no tenant-creation API; tenant C has no IdP users or OpenTDF attribute values, so the document flow uses tenants A/B")
 
 	// ------------------------------------------------------------ STEP 2
 	e.step("2", "authenticate the user: Keycloak OIDC, authorization code + PKCE S256, DPoP-bound token")
 	tok, cl, jkt, err := e.pkce(alice, "bb-dev-cli", true)
 	e.noErr("2", err, "alice PKCE login")
-	alicePub := e.lastPub
 	cnf, _ := cl["cnf"].(map[string]any)
 	e.check("2", cl["iss"] == idpIssuer && cl["sub"] == e.must("BB_ALICE_SUB") && cl["azp"] == "bb-dev-cli" && tok != "",
 		"alice logged in at the real Keycloak form: iss=%v azp=%v sub=alice token_type=%v", cl["iss"], cl["azp"], cl["token_type"])
@@ -824,25 +1028,33 @@ func TestE2E(t *testing.T) {
 	e.result("2", "IMPLEMENTED", "real Keycloak 26.4 (dpop feature), real login form driven by bbent-browser (a scripted browser, not a human); no MFA")
 
 	// ------------------------------------------------------------ STEP 3
-	e.step("3", "register an authorized device (alice's DPoP key from step 2)")
-	var aliceMem, devID string
-	e.noErr("3", sc.InTenant(ctx, owner, tenantA, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT id::text FROM bb.memberships WHERE tenant_id=$1 AND subject_id = bb.lookup_subject($2, $3)`,
-			tenantA, idpIssuer, e.must("BB_ALICE_SUB")).Scan(&aliceMem); err != nil {
-			return err
+	e.step("3", "register an authorized device: bbhelper enroll (device DPoP key), a tenant administrator approves (BBKD_DEVICE_BINDING=required)")
+	devices := map[string]string{}
+	for _, d := range []struct {
+		u      user
+		tenant string
+	}{{alice, tenantA}, {bob, tenantA}, {carol, tenantB}} {
+		out, _, err := e.helper(d.u, "enroll", "--tenant", d.tenant)
+		var er struct {
+			Result   string `json:"result"`
+			DeviceID string `json:"device_id"`
+			State    string `json:"state"`
 		}
-		return tx.QueryRow(ctx, `INSERT INTO bb.devices(tenant_id, membership_id, public_key, key_assurance) VALUES ($1, $2, $3, 'software') RETURNING id::text`,
-			tenantA, aliceMem, alicePub).Scan(&devID)
-	}), "insert device")
-	dres, err := db.Lifecycle{Sc: sc, Pool: app, Ledger: ledger.Store{Pool: lw}}.SetDeviceState(ctx, tenantA, devID, "approved")
-	e.check("3", err == nil && dres == "change", "device %s (software key, jkt %s…) registered pending, approved through the ledger (db.Lifecycle.SetDeviceState) -> %s %v", devID, jkt[:6], dres, err)
-	de, _ := ledger.Store{Pool: lw}.Find(ctx, tenantA, ledger.DeviceState, devID)
-	var devState string
-	e.noErr("3", sc.InTenant(ctx, app, tenantA, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT state FROM bb.devices WHERE id=$1`, devID).Scan(&devState)
-	}), "device state")
-	e.check("3", len(de) == 1 && de[0].Detail == "approved" && devState == "approved", "ledger device.state=%v at seq %v; bb.devices.state=%s", detail(de), seqs(de), devState)
-	e.result("3", "PARTIAL", "device row + ledgered approval are real, but key release does NOT check the device yet (each bbhelper login makes a fresh DPoP key); depends on device enrollment in desktop (desk/product-completion, in progress)")
+		_ = json.Unmarshal([]byte(out), &er)
+		e.check("3", err == nil && er.Result == "enrolled" && er.State == "pending" && er.DeviceID != "", "bbhelper enroll %s -> %s", d.u.name, strings.TrimSpace(out))
+		devices[d.u.name] = er.DeviceID
+	}
+	out, err := e.adminAs(bob, "device-state", "--tenant", tenantA, "--device", devices["alice"], "--state", "approved")
+	e.check("3", err != nil && !strings.Contains(out, `"result"`), "bob (member, not an administrator) approves alice's device -> refused (%v)", trunc(fmt.Sprint(err), 160))
+	for _, d := range []struct{ name, tenant string }{{"alice", tenantA}, {"bob", tenantA}, {"carol", tenantB}} {
+		out, err := e.adminAs(dave, "device-state", "--tenant", d.tenant, "--device", devices[d.name], "--state", "approved")
+		e.check("3", err == nil && strings.Contains(out, `"result":"change"`), "dave (tenant administrator, own login + DPoP, admin mTLS path) approves %s's device -> %s", d.name, out)
+	}
+	for _, d := range []string{"alice", "bob"} {
+		ds, _ := ledger.Store{Pool: lw}.Find(ctx, tenantA, ledger.DeviceState, devices[d])
+		e.check("3", len(ds) == 1, "ledger device.state for %s's device at seq %v (approval digest bound to tenant, device, membership, owner, key)", d, seqs(ds))
+	}
+	e.result("3", "IMPLEMENTED", "enrollment by the real bbhelper; approval by a tenant administrator through bbent-admin (admin mTLS + the administrator's own token and DPoP proof); key release requires the approved key (negative checks in step 5)")
 
 	// ------------------------------------------------------------ STEP 4
 	e.step("4", "upload and encrypt a synthetic document (bbhelper + OpenTDF SDK; stored in RustFS)")
@@ -896,6 +1108,17 @@ func TestE2E(t *testing.T) {
 		"TDF manifest: policy names tenant A and asset A; key access object points to the gateway %s", kas)
 	r := e.openUntil(alice, stored, 40, func(r openRes) bool { return r.Decision == "allow" })
 	e.check("5", r.Decision == "allow", "control: the owner alice opens the stored copy -> decision=%s reason=%s (retried while the control plane becomes ready)", r.Decision, r.ReasonCode)
+	// Device binding at key release: another, never-enrolled key of alice, and an enrolled but
+	// unapproved one, get no key even though alice is granted.
+	approvedKey := e.keys["alice"]
+	e.keys["alice"] = newDeviceKey()
+	r = e.open(alice, stored)
+	e.check("3", r.Decision == "deny" && r.ContentB64 == "", "alice (granted) on ANOTHER, never-enrolled device key -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	out, _, err = e.helper(alice, "enroll", "--tenant", tenantA)
+	e.check("3", err == nil && strings.Contains(out, "pending"), "that key enrolled (pending) -> %s", strings.TrimSpace(out))
+	r = e.open(alice, stored)
+	e.check("3", r.Decision == "deny" && r.ContentB64 == "", "enrolled but NOT approved -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	e.keys["alice"] = approvedKey
 	e.result("5", "IMPLEMENTED", "container profile bbx-tdf3-v1 as produced by bbhelper; checked from the object fetched back from RustFS")
 
 	// ------------------------------------------------------------ STEP 6
@@ -906,30 +1129,36 @@ func TestE2E(t *testing.T) {
 	e.check("6", r.Decision == "deny" && r.ReasonCode == "ACCESS_DENIED", "carol (tenant B) opens tenant A's document -> decision=%s reason=%s", r.Decision, r.ReasonCode)
 	r = e.open(alice, boxB)
 	e.check("6", r.Decision == "deny" && r.ReasonCode == "ACCESS_DENIED", "alice (tenant A) opens tenant B's document -> decision=%s reason=%s", r.Decision, r.ReasonCode)
-	// The grant is created by a PERSON: alice, tenant A's admin, through the control API's
-	// Data Pool route (CreateGrantTx + audit event in one transaction), with her own token.
-	aliceTok, _, _, err := e.pkceLogin(alice, "bb-portal", true, false)
-	e.noErr("6", err, "alice portal login")
-	bobTok, _, _, err := e.pkceLogin(bob, "bb-portal", true, false)
+	// The grant is created by a PERSON: erin, tenant A's administrator, through the control API's
+	// Data Pool route (actor re-verified against the ledger, step-up, CreateGrantTx + audit event in
+	// one transaction), with her own DPoP-bound token and a proof per request.
+	erinKey, bobPortalKey, carolPortalKey := newDeviceKey(), newDeviceKey(), newDeviceKey()
+	erinTok, ecl, err := e.portalLogin(erin, erinOTP, erinKey)
+	e.noErr("6", err, "erin portal login")
+	ecnf, _ := ecl["cnf"].(map[string]any)
+	e.check("6", ecnf != nil && ecnf["jkt"] != nil && fmt.Sprint(ecl["amr"]) != "", "erin logged in at bb-portal with password + TOTP: token DPoP-bound (cnf.jkt present), amr=%v", ecl["amr"])
+	bobTok, _, err := e.portalLogin(bob, "", bobPortalKey)
 	e.noErr("6", err, "bob portal login")
-	carolTok, _, _, err := e.pkceLogin(carol, "bb-portal", true, false)
+	carolTok, _, err := e.portalLogin(carol, "", carolPortalKey)
 	e.noErr("6", err, "carol portal login")
 	grantPath := "/v1/assets/" + assetA + "/grants"
 	grantBody := map[string]any{"membership_id": e.must("BB_BOB_MEMBERSHIP_A"), "actions": []string{"view"}}
-	code, _ := e.api(ctlAPI, "", tenantA, grantPath, grantBody)
+	code, _ := e.api(ctlAPI, "", nil, tenantA, grantPath, grantBody)
 	e.check("6", code == 401, "POST %s without a token -> HTTP %d", grantPath, code)
-	code, _ = e.api(ctlAPI, bobTok, tenantA, grantPath, grantBody)
+	code, _ = e.api(ctlAPI, erinTok, newDeviceKey(), tenantA, grantPath, grantBody)
+	e.check("6", code == 401, "erin's token with a DPoP proof from ANOTHER key -> HTTP %d", code)
+	code, _ = e.api(ctlAPI, bobTok, bobPortalKey, tenantA, grantPath, grantBody)
 	e.check("6", code == 403, "bob (tenant-A member, not admin) grants himself access -> HTTP %d", code)
-	code, _ = e.api(ctlAPI, carolTok, tenantA, grantPath, grantBody)
+	code, _ = e.api(ctlAPI, carolTok, carolPortalKey, tenantA, grantPath, grantBody)
 	e.check("6", code == 404 || code == 403, "carol (tenant B) selects tenant A -> HTTP %d", code)
-	code, _ = e.api(ctlAPI, carolTok, tenantB, grantPath, grantBody)
+	code, _ = e.api(ctlAPI, carolTok, carolPortalKey, tenantB, grantPath, grantBody)
 	e.check("6", code == 404 || code == 403, "carol, in her own tenant B, grants on tenant A's asset -> HTTP %d", code)
-	code, gr := e.api(ctlAPI, aliceTok, tenantA, grantPath, grantBody)
+	code, gr := e.api(ctlAPI, erinTok, erinKey, tenantA, grantPath, grantBody)
 	bobGrant, _ := gr["id"].(string)
-	e.check("6", code == 201 && bobGrant != "", "alice (tenant-A admin, Bearer token from bb-portal) POST %s -> HTTP %d grant=%s", grantPath, code, bobGrant)
+	e.check("6", code == 201 && bobGrant != "", "erin (tenant-A admin, DPoP + TOTP step-up) POST %s -> HTTP %d grant=%s", grantPath, code, bobGrant)
 	entries, err := ledger.Store{Pool: lw}.Find(ctx, tenantA, ledger.GrantCreate, bobGrant)
 	e.check("6", err == nil && len(entries) == 1, "revocation ledger has exactly one grant.create for %s: seq=%v", bobGrant, seqs(entries))
-	e.result("6", "IMPLEMENTED", "control API POST /v1/assets/{id}/grants by tenant A's admin -> CreateGrantTx (ledger grant.create). The control API verifies Bearer tokens only (no DPoP); actor re-verification (#33 VerifyActorTx) and membership ledger-binding (sec/membership-binding) are not on main yet")
+	e.result("6", "IMPLEMENTED", "control API POST /v1/assets/{id}/grants by tenant A's administrator: DPoP-bound token + per-request proof, TOTP step-up, actor verified against the ledgered membership (VerifyActorTx), CreateGrantTx (ledger grant.create). erin's admin membership is created through the ledger at setup (no admin-invitation API used)")
 
 	// ------------------------------------------------------------ STEP 7
 	e.step("7", "request and release the decryption key (control-plane capability -> KAS rewrap via the gateway)")
@@ -1105,12 +1334,12 @@ func TestE2E(t *testing.T) {
 
 	// ------------------------------------------------------------ STEP 11
 	e.step("11", "revoke authorization: RevokeGrant through the ledger; supervisor capability revoke and kill switch")
-	code, _ = e.api(ctlAPI, bobTok, tenantA, "/v1/grants/"+bobGrant+"/revoke", map[string]any{})
-	e.check("11", code == 403, "bob (not admin) tries the revoke route -> HTTP %d", code)
-	aliceTok, _, _, err = e.pkceLogin(alice, "bb-portal", true, false) // fresh token: the first may have expired
-	e.noErr("11", err, "alice portal login")
-	code, rv := e.api(ctlAPI, aliceTok, tenantA, "/v1/grants/"+bobGrant+"/revoke", map[string]any{})
-	e.check("11", code == 200, "alice (tenant-A admin) POST /v1/grants/%s/revoke -> HTTP %d revoked_at=%v", bobGrant, code, rv["revoked_at"])
+	code, _ = e.api(ctlAPI, bobTok, bobPortalKey, tenantA, "/v1/grants/"+bobGrant+"/revoke", map[string]any{})
+	e.check("11", code == 403 || code == 401, "bob (not admin) tries the revoke route -> HTTP %d", code)
+	erinTok, _, err = e.portalLogin(erin, erinOTP, erinKey) // fresh login: the step-up window is minutes
+	e.noErr("11", err, "erin portal login")
+	code, rv := e.api(ctlAPI, erinTok, erinKey, tenantA, "/v1/grants/"+bobGrant+"/revoke", map[string]any{})
+	e.check("11", code == 200, "erin (tenant-A admin, DPoP + TOTP) POST /v1/grants/%s/revoke -> HTTP %d revoked_at=%v", bobGrant, code, rv["revoked_at"])
 	rvEntries, err := ledger.Store{Pool: lw}.Find(ctx, tenantA, ledger.GrantRevoke, bobGrant)
 	e.check("11", err == nil && len(rvEntries) == 1, "ledger has grant.revoke for %s at seq %v", bobGrant, seqs(rvEntries))
 	revokeSeq := rvEntries[0].Seq
@@ -1178,17 +1407,15 @@ func TestE2E(t *testing.T) {
 	// ------------------------------------------------------------ STEP 13
 	e.step("13", "restore a backup: the revoked access does not return")
 	var cp checkpoint.Checkpoint
-	if anchored {
-		an := &checkpoint.Anchor{WORM: checkpoint.S3{Client: s3c, Bucket: anchorBucket}, Pub: ed25519.PublicKey(mustHex(e.must("BB_E2E_ANCHOR_PUB"))),
-			LedgerID: e.must("BB_LEDGER_ID"), Prefix: "checkpoints/", Ledger: checkpoint.HashChain{Pool: lw}, MaxAge: time.Minute, MaxSkew: 5 * time.Second, Refresh: time.Second}
-		for i := 0; i < 15; i++ {
-			if cp, err = an.Latest(ctx); err == nil && cp.Seq >= revokeSeq {
-				break
-			}
-			time.Sleep(time.Second)
+	an := &checkpoint.Anchor{WORM: checkpoint.S3{Client: wormC, Bucket: anchorBucket}, Pub: anchorPub, LedgerID: e.must("BB_LEDGER_ID"), Prefix: anchorPrefix,
+		Ledger: checkpoint.HashChain{Pool: lw}, MaxAge: time.Minute, MaxSkew: 5 * time.Second, Refresh: time.Second}
+	for i := 0; i < 30; i++ {
+		if cp, err = an.Latest(ctx); err == nil && cp.Seq >= revokeSeq {
+			break
 		}
-		e.check("13", err == nil && cp.Seq >= revokeSeq, "newest signed WORM checkpoint (counter %d) covers ledger seq %d >= bob's revocation seq %d (err=%v)", cp.Counter, cp.Seq, revokeSeq, err)
+		time.Sleep(time.Second)
 	}
+	e.check("13", err == nil && cp.Seq >= revokeSeq, "newest signed WORM checkpoint (counter %d) covers ledger seq %d >= bob's revocation seq %d (err=%v)", cp.Counter, cp.Seq, revokeSeq, err)
 	restore := func(dbName, ownerRole, dumpFile string) {
 		_, err := super.Exec(ctx, "DROP DATABASE "+dbName+" WITH (FORCE)")
 		e.noErr("13", err, "drop "+dbName)
@@ -1244,40 +1471,29 @@ func TestE2E(t *testing.T) {
 	e.check("13b", err1 == nil && err2 == nil && len(rb) == 0 && len(rc) == 1 && active,
 		"joint restore: ledger grant.revoke entries=%d grant.create entries=%d (errs %v %v); DB grant active=%v (both agree: without an anchor this is ALLOW)", len(rb), len(rc), err1, err2, active)
 	docker("start", entName+"-reconciler")
-	if anchored {
-		for i := 0; i < 3; i++ {
-			r = e.open(bob, stored)
-			e.check("13b", r.Decision == "deny" && r.ContentB64 == "", "bob opens the document after the joint rollback (attempt %d) -> decision=%s reason=%s", i+1, r.Decision, r.ReasonCode)
-			time.Sleep(3 * time.Second)
-		}
-		clogs, _ := exec.Command("docker", "logs", "--since", "30s", entName+"-reconciler").CombinedOutput()
-		rl := grepLine(string(clogs), "rollback detected")
-		e.check("13b", rl != "", "reconciler/checkpoint writer refuse: %s", trunc(rl, 240))
-		lst, err := s3c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: &anchorBucket, Prefix: aws.String("checkpoints/")})
-		e.noErr("13b", err, "list checkpoints")
-		var lastKey, lastVer string
-		for _, v := range lst.Versions {
-			if lastKey == "" || aws.ToString(v.Key) < lastKey { // names count down: the newest sorts first
-				lastKey, lastVer = aws.ToString(v.Key), aws.ToString(v.VersionId)
-			}
-		}
-		_, err = s3c.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &anchorBucket, Key: &lastKey, VersionId: &lastVer})
-		e.check("13b", err != nil && strings.Contains(err.Error(), "AccessDenied"), "attacker deletes the newest checkpoint %s to hide the rollback -> %s", lastKey, trunc(fmt.Sprint(err), 160))
-	} else {
-		// Observation only: without the anchor this IS the documented DATA-04 limitation.
-		r = e.openUntil(bob, stored, 10, func(r openRes) bool { return r.Decision == "allow" })
-		e.observe("13b", "BLOCKED-ON-DEPENDENCY", fmt.Sprintf("joint DB+ledger restore WITHOUT the rollback anchor (rollback/anchor-wiring not on main): bob -> decision=%s reason=%s — the revoked access %s",
-			r.Decision, r.ReasonCode, map[bool]string{true: "RETURNED (known limitation, not a pass)", false: "did not return"}[r.Decision == "allow"]))
+	for i := 0; i < 3; i++ {
+		r = e.open(bob, stored)
+		e.check("13b", r.Decision == "deny" && r.ContentB64 == "", "bob opens the document after the joint rollback (attempt %d) -> decision=%s reason=%s", i+1, r.Decision, r.ReasonCode)
+		time.Sleep(3 * time.Second)
 	}
+	clogs, _ := exec.Command("docker", "logs", "--since", "60s", entName+"-reconciler").CombinedOutput()
+	rl := grepLine(string(clogs), "rollback")
+	e.check("13b", rl != "", "reconciler refuses the rolled-back ledger: %s", trunc(rl, 240))
+	lst, err := wormC.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(anchorBucket), Prefix: aws.String(anchorPrefix)})
+	e.noErr("13b", err, "list checkpoints")
+	var lastKey, lastVer string
+	for _, v := range lst.Versions {
+		if lastKey == "" || aws.ToString(v.Key) < lastKey { // names count down: the newest sorts first
+			lastKey, lastVer = aws.ToString(v.Key), aws.ToString(v.VersionId)
+		}
+	}
+	_, err = wormC.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(anchorBucket), Key: &lastKey, VersionId: &lastVer})
+	e.check("13b", err != nil && strings.Contains(err.Error(), "AccessDenied"), "attacker deletes the newest checkpoint %s to hide the rollback -> %s", lastKey, trunc(fmt.Sprint(err), 160))
 	vcmd := exec.Command(e.bin["bbauditverify"], "-tenant", tenantA, "-anchor", headStr)
 	vcmd.Env = append(os.Environ(), "BLACKBOX_AUDIT_DSN="+dsns["aud"])
 	vo, verr := vcmd.CombinedOutput()
 	e.check("13c", verr != nil && strings.Contains(string(vo), "FAIL"), "audit integrity after the restore: supervisor chain checked against the head exported before it -> %s", strings.TrimSpace(string(vo)))
-	if anchored {
-		e.result("13", "IMPLEMENTED", "real pg_dump/pg_restore; single-DB and joint restore both denied; rollback anchor from the stack (local WORM + dev signer: simulation of a separate domain)")
-	} else {
-		e.result("13", "PARTIAL", "real pg_dump/pg_restore; 13a single-DB restore does not resurrect (ledger re-applies the revocation) and 13c detects the audit rollback; 13b joint restore is BLOCKED-ON-DEPENDENCY rollback/anchor-wiring")
-	}
+	e.result("13", "IMPLEMENTED", "real pg_dump/pg_restore; single-DB restore (13a) and joint DB+ledger restore (13b) both denied, the latter by the stack's rollback anchor (fail closed); the newest checkpoint cannot be deleted (Object Lock); audit rollback detected (13c). Local WORM + dev signer held by the same operator: a simulation of a separate domain")
 
 	say("\n=== SUMMARY")
 	for _, l := range e.results {
@@ -1299,14 +1515,6 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
-}
-
-func detail(es []ledger.Entry) []string {
-	var out []string
-	for _, x := range es {
-		out = append(out, x.Detail)
-	}
-	return out
 }
 
 // zipEntry returns one entry of a zip archive held in memory (nil if absent).
@@ -1359,8 +1567,6 @@ func trunc(s string, n int) string {
 	}
 	return s
 }
-
-func mustHex(s string) []byte { b, _ := hex.DecodeString(s); return b }
 
 func uuid() string {
 	b := make([]byte, 16)

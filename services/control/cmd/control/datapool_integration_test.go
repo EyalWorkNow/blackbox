@@ -42,6 +42,7 @@ import (
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/ledger"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/pool"
+	"github.com/EyalWorkNow/blackbox/services/control/internal/supervisor"
 )
 
 var testUsers = map[string]string{
@@ -55,7 +56,10 @@ var testUsers = map[string]string{
 
 // mfaUsers are enrolled in TOTP in Keycloak (kc-setup.sh) and get amr
 // ["pwd","otp"] from the local issuer; everyone else authenticates with pwd only.
-var mfaUsers = []string{"investor-one", "investor-two"}
+// acme-admin needs it for the step-up actions (member add, hold, purge, device,
+// kill); other users get an MFA token through the "<user>+mfa" alias of e.token
+// (globex-admin must stay password-only for the redemption step-up tests).
+var mfaUsers = []string{"investor-one", "investor-two", "acme-admin"}
 
 type e2e struct {
 	idp       testIdP
@@ -69,6 +73,7 @@ type e2e struct {
 	errSchema *openapi3.Schema
 	appRole   string
 	tokens    map[string]string
+	minted    map[string]time.Time
 
 	// DATA-04: separate ledger database, writer store and the reconciler.
 	super    *pgx.Conn
@@ -76,6 +81,12 @@ type e2e struct {
 	ledgerDB string
 	ledger   ledger.Store // writer pool + verification key
 	rec      db.Reconciler
+
+	// Supervisor login roles by kind and their pools (tenant kill, tenant audit, admin, auditor).
+	supRoles map[supervisor.Role]string
+	supPools []*pgxpool.Pool
+	// operator-command environment (control adopt / close-adoption)
+	opEnv map[string]string
 }
 
 // testStepUp is the redemption requirement used by the suite (production
@@ -104,7 +115,7 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &e2e{tokens: map[string]string{}, super: super}
+	e := &e2e{tokens: map[string]string{}, minted: map[string]time.Time{}, super: super}
 	ownerRole, appRole, dbName := "bb_mig_"+mustRand(4), "bb_app_"+mustRand(4), "bb_e2e_"+mustRand(6)
 	lgOwner, lgWriter := "bb_lgown_"+mustRand(4), "bb_lgw_"+mustRand(4)
 	ownerPass, appPass, lgOwnerPass, lgWriterPass := mustRand(16), mustRand(16), mustRand(16), mustRand(16)
@@ -136,7 +147,9 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lkey), ledger.GrantWriter(ctx, lc, lgWriter)); err != nil {
+	skey := make([]byte, 32)
+	_, _ = rand.Read(skey)
+	if err := errors.Join(ledger.Init(ctx, lc), ledger.SetKey(ctx, lc, lkey), ledger.SetStateKey(ctx, lc, skey), ledger.GrantWriter(ctx, lc, lgWriter)); err != nil {
 		t.Fatal(err)
 	}
 	lc.Close(ctx)
@@ -145,7 +158,7 @@ func setupE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	t.Cleanup(lp.Close)
-	e.ledger = ledger.Store{Pool: lp, Key: lkey}
+	e.ledger = ledger.Store{Pool: lp, Key: lkey, StateKey: skey}
 	oc, err := pgx.Connect(ctx, pgURL(t, dsn, dbName, ownerRole, ownerPass))
 	if err != nil {
 		t.Fatal(err)
@@ -159,10 +172,39 @@ func setupE2E(t *testing.T) *e2e {
 	if err := db.GrantApp(ctx, oc, appRole); err != nil {
 		t.Fatal(err)
 	}
+	// Supervisor roles: the console's tenant-bound kill/audit roles (migration
+	// 0202), and the global admin/auditor roles, which control must refuse.
+	sup := map[supervisor.Role]string{}
+	supPass := mustRand(16)
+	for _, k := range []supervisor.Role{supervisor.RoleTenantKill, supervisor.RoleTenantAudit, supervisor.RoleAdmin, supervisor.RoleAuditor} {
+		r := "bb_sup" + strings.ReplaceAll(string(k), "_", "") + "_" + mustRand(3)
+		if _, err := super.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE", r, supPass)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = e.super.Exec(context.Background(), "DROP ROLE IF EXISTS "+r) })
+		if err := supervisor.Grant(ctx, oc, k, r); err != nil {
+			t.Fatal(err)
+		}
+		sup[k] = r
+		sp, err := pgxpool.New(ctx, pgURL(t, dsn, dbName, r, supPass))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sp.Close)
+		e.supPools = append(e.supPools, sp)
+	}
+	e.supRoles = sup
+	supKillPool, supAuditPool := e.supPools[0], e.supPools[1]
 	if err := errors.Join(db.SetScopeKey(ctx, oc, key), db.SetLedgerKey(ctx, oc, lkey)); err != nil {
 		t.Fatal(err)
 	}
 	e.sc = db.Scoper{Key: key, TTL: 30 * time.Second}
+	kf := t.TempDir() + "/scope.key"
+	if err := os.WriteFile(kf, []byte(hex.EncodeToString(key)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.opEnv = map[string]string{"BLACKBOX_PG_OWNER_DSN": pgURL(t, dsn, dbName, ownerRole, ownerPass), "BLACKBOX_SCOPE_KEY_FILE": kf,
+		"BLACKBOX_LEDGER_DSN": pgURL(t, dsn, e.ledgerDB, lgWriter, lgWriterPass)}
 	if e.owner, err = pgxpool.New(ctx, pgURL(t, dsn, dbName, ownerRole, ownerPass)); err != nil {
 		t.Fatal(err)
 	}
@@ -194,11 +236,16 @@ func setupE2E(t *testing.T) *e2e {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
-		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp}},
+	e.svc = &pool.Service{DB: e.app, Scoper: e.sc, Verifier: v, CursorKey: subKey(key, "cursor"), AccountKey: subKey(key, "account-code"),
+		Sup: &pool.SupervisorAccess{Kill: supKillPool, Audit: supAuditPool}, Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		StepUp: testStepUp, Life: db.Lifecycle{Sc: e.sc, Pool: e.app, Ledger: ledger.Store{Pool: lp, StateKey: skey}, DisableAnchor: true},
 		// the scenario server is not the rate-limit test (that one runs on its own server with the defaults)
 		RedeemPerSubject: pool.Limit{Burst: 1000, Every: time.Millisecond}, RedeemPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
-		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond}}
+		AuthFailPerAddr: pool.Limit{Burst: 1000, Every: time.Millisecond},
+		// The product default bounds one limiter decision at 2 s and then fails
+		// closed (503). On a loaded host a cold pool connection can take longer;
+		// this suite tests decisions, not latency (as pool_concurrency does).
+		Limiter: pool.PGLimiter{DB: e.app, Timeout: 30 * time.Second}}
 	e.srv = httptest.NewServer(Routes(quiet, e.svc.Register))
 	t.Cleanup(e.srv.Close)
 
@@ -253,12 +300,22 @@ func (e *e2e) outboxEvents(t *testing.T, tenant string) []map[string]any {
 	return out
 }
 
+// token returns a cached access token, minted again when it is within a
+// minute of expiry (tokens live 5 minutes; a slow machine runs the suite longer).
 func (e *e2e) token(t *testing.T, user string) string {
-	if tok, ok := e.tokens[user]; ok {
+	// Cached, but re-minted after 2 minutes: the IdP's tokens live 5 minutes
+	// and on a loaded host the suite outlives them (an expired cached token
+	// then fails a request with 401 that has nothing to do with expiry).
+	if tok, ok := e.tokens[user]; ok && time.Since(e.minted[user]) < 2*time.Minute {
 		return tok
 	}
-	tok := e.idp.Token(t, user)
-	e.tokens[user] = tok
+	var tok string
+	if base, ok := strings.CutSuffix(user, "+mfa"); ok && e.local != nil {
+		tok = e.local.mint(t, e.local.key, base, map[string]any{"amr": []string{"pwd", "otp"}})
+	} else {
+		tok = e.idp.Token(t, user)
+	}
+	e.tokens[user], e.minted[user] = tok, time.Now()
 	return tok
 }
 
@@ -365,12 +422,21 @@ func (e *e2e) subject(t *testing.T, user string) string {
 	return id
 }
 
+// spec is the membership of user with role, bound to the user's (iss, sub).
+func (e *e2e) spec(t *testing.T, user, role string) db.MembershipSpec {
+	c := claims(t, e.token(t, user))
+	iss, _ := c["iss"].(string)
+	sub, _ := c["sub"].(string)
+	return db.MembershipSpec{Issuer: iss, Subject: sub, Role: role, DisplayName: user}
+}
+
 // provision creates a tenant with one workspace and an owner membership: the
-// IAM provisioning path (out of scope here), done as the schema owner.
+// IAM provisioning path (out of scope here), done as the schema owner. The
+// membership is created through the ledger (DATA-06).
 func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 	ctx := context.Background()
 	tenant = randUUID()
-	sub := e.subject(t, admin)
+	sp := e.spec(t, admin, "owner")
 	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO bb.tenants(id, slug, product) VALUES ($1, $2, 'data_pool')`, tenant, slug); err != nil {
 			return err
@@ -378,7 +444,7 @@ func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 		if err := tx.QueryRow(ctx, `INSERT INTO bb.workspaces(tenant_id, name) VALUES ($1, 'main') RETURNING id::text`, tenant).Scan(&ws); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name) VALUES ($1, $2, 'owner', $3)`, tenant, sub, admin)
+		_, err := e.svc.Life.CreateMembershipTx(ctx, tx, tenant, sp)
 		return err
 	})
 	if err != nil {
@@ -388,12 +454,7 @@ func (e *e2e) provision(t *testing.T, slug, admin string) (tenant, ws string) {
 }
 
 func (e *e2e) addMember(t *testing.T, tenant, user, role string) string {
-	ctx := context.Background()
-	var id string
-	err := e.sc.InTenant(ctx, e.owner, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `INSERT INTO bb.memberships(tenant_id, subject_id, role, display_name) VALUES ($1, $2, $3, $4) RETURNING id::text`,
-			tenant, e.subject(t, user), role, user).Scan(&id)
-	})
+	id, err := e.svc.Life.CreateMembership(context.Background(), tenant, e.spec(t, user, role))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,7 +961,7 @@ func TestDataPoolE2E(t *testing.T) {
 	groom := e.do(t, "globex-admin", "POST", "/v1/rooms", map[string]any{"workspace_id": globexWS, "name": "Globex seed room", "template": "empty", "nda_required": false})
 	e.want(t, groom, 201, "")
 	e.want(t, e.do(t, "globex-admin", "POST", "/v1/rooms/"+groom.str("id")+"/publish", nil), 200, "")
-	tok3 := invite(t, "globex-admin", groom.str("id"), "investor-one@example.test")
+	tok3 := invite(t, "globex-admin+mfa", groom.str("id"), "investor-one@example.test") // invitation.create needs a recent MFA
 	if r := redeem("investor-one", tok3, false); r.str("status") != "redeemed" || r.str("tenant_id") != globex {
 		t.Fatalf("globex redeem %s", r.raw)
 	}
@@ -1036,7 +1097,8 @@ func TestDataPoolE2E(t *testing.T) {
 		if ms := e.do(t, "investor-two", "GET", "/v1/me", nil).body["memberships"].([]any); len(ms) != 0 {
 			t.Fatalf("removed guest still has memberships %v", ms)
 		}
-		if k := e.ledgerKinds(t, inv2Mem); !slices.Equal(k, []string{"membership.status:removed"}) {
+		// DATA-06: the guest membership's creation (bound to the person) is ledgered too
+		if k := e.ledgerKinds(t, inv2Mem); len(k) != 2 || !strings.HasPrefix(k[0], "membership.create:") || k[1] != "membership.status:removed" {
 			t.Fatalf("membership ledger %v", k)
 		}
 		tok = invite(t, "acme-admin", roomID, "investor-two@example.test")
@@ -1107,15 +1169,38 @@ func TestDataPoolE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		svc := &pool.Service{DB: e.svc.DB, Scoper: e.svc.Scoper, Verifier: v, CursorKey: e.svc.CursorKey, Log: e.svc.Log, StepUp: e.svc.StepUp, Life: e.svc.Life}
+		svc := &pool.Service{DB: e.svc.DB, Scoper: e.svc.Scoper, Verifier: v, CursorKey: e.svc.CursorKey, Log: e.svc.Log, StepUp: e.svc.StepUp, Life: e.svc.Life,
+			Limiter: pool.PGLimiter{DB: e.svc.DB, Timeout: 30 * time.Second}} // default limits, latency bound as above
 		srv := httptest.NewServer(Routes(quiet, svc.Register))
 		defer srv.Close()
 		main := e.srv
 		e.srv = srv
 		defer func() { e.srv = main }()
+		// Buckets refill on the DATABASE clock (one token per Every). Under host
+		// load a burst of Burst requests can outlast Every, a token refills
+		// mid-burst and the over-limit request is rightly allowed. So the test
+		// controls the bucket clock: reset() starts from empty buckets and
+		// freeze() moves every bucket's refill reference an hour ahead, so no
+		// token refills during the burst. Burst sizes, keys (per subject / per
+		// address), the 429 and Retry-After are asserted exactly as before.
+		bucketSQL := func(sql string) {
+			t.Helper()
+			if _, err := e.owner.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reset := func() { bucketSQL(`DELETE FROM pool.rate_buckets`) }
+		freeze := func() {
+			bucketSQL(`UPDATE pool.rate_buckets SET at = greatest(at, clock_timestamp()) + interval '1 hour'`)
+		}
+		reset()
+		defer reset() // as if the buckets had refilled: later subtests start unthrottled
 		bogus := func(i int) string { return fmt.Sprintf("bbi1_%043d", i) }
 		for i := range pool.DefaultRedeemPerSubject.Burst {
 			e.want(t, redeem("investor-one", bogus(i), true), 404, "NOT_FOUND")
+			if i == 0 {
+				freeze() // the first request created the buckets
+			}
 		}
 		r := redeem("investor-one", bogus(99), true)
 		e.want(t, r, 429, "QUOTA_EXCEEDED")
@@ -1123,8 +1208,11 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatal("no Retry-After")
 		}
 		e.want(t, redeem("globex-admin", bogus(1), true), 401, "AUTH_REQUIRED") // another subject on the same address is not blocked
-		for range pool.DefaultAuthFailPerAddr.Burst {
+		for i := range pool.DefaultAuthFailPerAddr.Burst {
 			e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 401, "AUTH_REQUIRED")
+			if i == 0 {
+				freeze()
+			}
 		}
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/rooms", nil), 429, "QUOTA_EXCEEDED")
 		e.want(t, e.do(t, "raw:garbage", "GET", "/v1/me", nil), 429, "QUOTA_EXCEEDED")
@@ -1143,6 +1231,11 @@ func TestDataPoolE2E(t *testing.T) {
 		e.want(t, e.do(t, "acme-admin", "POST", "/v1/invitations/"+inv.str("id")+"/revoke", nil), 200, "")
 	})
 
+	var nowait string
+	t.Run("web app management routes (members, hold, retention, purge, guest expiry, listings, audit export)", func(t *testing.T) {
+		nowait = exerciseManagementRoutes(t, e, acme, globex, dsID, roomID)
+	})
+
 	t.Run("audit: every mutation emitted a contract-valid audit.event in its tenant", func(t *testing.T) {
 		c := jsonschema.NewCompiler()
 		sch, err := c.Compile("../../../../packages/contracts/audit-event.schema.json")
@@ -1150,7 +1243,7 @@ func TestDataPoolE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 		actions := map[string]int{}
-		for _, tid := range []string{acme, globex} {
+		for _, tid := range []string{acme, globex, nowait} { // nowait: the due purge of the web-app routes
 			err := e.sc.InTenant(ctx, e.app, tid, func(tx pgx.Tx) error {
 				rows, err := tx.Query(ctx, `SELECT payload::text FROM bb.outbox WHERE kind = 'audit.event'`)
 				if err != nil {

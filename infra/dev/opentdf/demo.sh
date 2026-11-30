@@ -5,6 +5,10 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/../../.." && pwd)
+# Device binding is REQUIRED on the demo stack (compose default): the demo enrolls each user's
+# persistent DPoP key, a tenant administrator (dave) approves it, and step D proves that an
+# unenrolled or unapproved key gets no capability.
+export BB_ENT_DEVICE_BINDING=required
 BB_ENT_PURGE=1 bash "$HERE/down.sh" >/dev/null 2>&1
 if ! bash "$HERE/up.sh"; then
   echo "ent-demo: stack failed to start" >&2

@@ -10,6 +10,7 @@
     "allow-get-state",
     "allow-take-document",
     "allow-pick-file",
-    "allow-sign-out"
+    "allow-sign-out",
+    "allow-enroll-device"
   ]
 }

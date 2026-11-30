@@ -116,7 +116,7 @@ Status: **ADVERSARIAL_TESTED** (local PostgreSQL 18.7) · AI-authored, not human
 | shorten / revoke | deny; ledger history `grant.create,grant.revoke` |
 | membership suspended → active → removed | deny → allow → deny; no new grant for a removed member |
 | asset tombstone → restore → tombstone → purge | deny → allow → deny → permanent deny |
-| device revoked | **KNOWN GAP**: `AccessAllowed` has no device input (POLICY-02). The test asserts the current behaviour so a change is noticed |
+| device revoked | **KNOWN GAP in `AccessAllowed`**: it has no device input (POLICY-02); the test asserts that so a change is noticed. Since DESKTOP-PRODUCT the KEY-RELEASE path checks devices separately: `bbkasdecide` (`BBKD_DEVICE_BINDING=required`) mints a capability, and the gateway re-check allows, only for an approved device whose row AND last ledgered `device.state` (the approval digest of migration 0010, bound to tenant/device/membership/person/key) agree (`db.Lifecycle.DeviceState`, `TestDeviceBinding`) |
 | outcome unknown on create (commit lost after append) | `ErrOutcomeUnknown`, id **abandoned** (`grant.revoke` appended); a DBA re-creating the exact row is denied |
 | `CreateGrantTx` and the caller's tx rolls back | with `AbandonGrant`: denied. **Without it: a DBA who rebuilds the exact row gets access** (asserted KNOWN_LIMITATION) |
 
@@ -136,14 +136,11 @@ Consequence, by design: a forged candidate whose id collides with another tenant
 3. **Compromised ledger owner or state key**: can forge anything (§3). The receipt key alone, which the main DB holds, cannot forge decision answers (review F1).
 4. **Orphan create entries.** If an abandon append fails (ledger down right after the create append), or a `CreateGrantTx` caller forgets `AbandonGrant`, the ledger holds a create entry for a row that never committed. Only someone who can write the main DB **and** reproduce the exact material (id + all fields) could use it. The error message says when abandoning failed.
 5. **Digest strength**: 160-bit truncated SHA-256: second preimage ~2^160, collision ~2^80. A collision attack needs an authorized creation of the colliding twin plus DB write access.
-6. **Device binding** is not part of the decision yet (POLICY-02). The digest binds the person (issuer, subject), not the device.
+6. **Device binding** is not part of `AccessAllowed` (POLICY-02); the grant digest binds the person (issuer, subject), not the device. Key release adds a separate device check in `bbkasdecide` (DESKTOP-PRODUCT, migration 0010); it is ledger-verified but not anchor-checked, and devices are software keys (no attestation).
 7. **Adoption window.** `AdoptGrant` trusts a legacy row as it is at adoption time: a row tampered with *before* migration 0006 is adopted along with it. While a tenant's window is open, a role that can **disable triggers** (the schema owner, which owns the table, or a superuser) can add ids to `bb.grant_legacy_ids`, and an `AdoptGrant` call on such an id would ledger it. Once `CloseAdoption` is recorded, the ledger denies every later adoption, even if the main DB is edited to reopen the window (tested). Operating rule: adopt a reviewed list at upgrade, then close. New tenants have no legacy rows: close at provisioning. Legacy rows stay denied until adopted.
 8. **Rooms and policies** (review F7): `bb.stage_grant` checks asset state but not **room** state, and `AccessAllowed` decides **asset grants only**. Room grants are created and ledgered, but nothing decides on them yet (POOL/ROOM). The digest binds the **policy id**, not the policy document: a DBA who edits the policy content is not detected here (POLICY-02).
 9. **Schema objects:** the ledger check binds what the main DB *reports*. A DBA who replaces views or functions (`bb.grantee`) changes reports, not ledger facts. `AccessAllowedAs` removes the identity part of that.
-10. **Membership→person binding before grant creation** (review F2(a), documented, not fixed). The digest takes the grantee identity from the main DB **at creation**. A DBA who re-points `memberships.subject_id` (or edits `bb.subjects`) *before* an admin creates a grant for that membership gets the grant bound in the ledger to the attacker's identity. The membership's identity is not ledgered.
-    - Not fixed here: a `membership.create` ledger kind would require ledgering every membership insert (`bb_app` inserts memberships directly in many paths: IAM, fixtures, bootstrap, POOL) and adopting existing memberships. That is IAM-03 scope.
-    - Design for IAM-03: `membership.create` with detail = digest(tenant, membership, len:issuer, len:subject); `ledgerPermits` requires it, matching the identity used for the decision.
-    - Until then, an admin UI must show the grantee's identity from the IdP, not only the membership's display name.
+10. **Membership→person binding before grant creation** (review F2(a)). **Fixed by DATA-06 (§7.8).** Before DATA-06 the digest took the grantee identity from the main DB at creation, so a DBA who re-pointed `memberships.subject_id` (or edited `bb.subjects`) *before* an admin created a grant got the grant bound in the ledger to the attacker's identity. The membership's own creation is now ledgered and checked by every decision. Remaining for memberships: §7.8.
 
 ### 7.4 Clocks (`TestGrantClockSkew`, `TestLedgerPermitsClock`)
 - **Guarantee (revised after review F3):** a grant is denied when it is expired by **either** clock. The ledger-side check uses max(DB `pg_catalog.now()`, host clock).
@@ -197,7 +194,69 @@ Proposed new text: *"A main-DB superuser or DBA bypasses RLS and triggers. Since
 - *compromise of the ledger owner or the state key;*
 - *orphan create entries;*
 - *legacy rows adopted after tampering, or added by a trigger-disabling role while a tenant's adoption window is open;*
-- *a membership re-pointed before a grant is created (membership identity not ledgered; IAM-03);*
+- *legacy memberships adopted after tampering (membership identity is ledgered since DATA-06; a membership re-pointed before a grant is created no longer authorizes);*
 - *replaced schema objects when `AccessAllowed` is used without the token identity;*
 - *policy content and device binding (POLICY-02);*
 - *confidentiality of rows the DBA can read."*
+
+### 7.8 DATA-06: membership creation is ledgered (fixes F2(a))
+Status: **ADVERSARIAL_TESTED** (local PostgreSQL 18.7) · AI-authored, not human-reviewed. Code: `migrations/0009_membership_ledger.sql`, `db/lifecycle.go` (`CreateMembership`, `CreateMembershipTx`, `LedgerStagedMembershipTx`, `AbandonMembership`, `AdoptMembership`, `CloseMembershipAdoption`, `membershipDigest`, `ledgerPermits`). Tests: `membership_integration_test.go`, `ledger_permits_test.go`. Evidence: `docs/work/evidence/DATA-06.md`.
+
+#### Mechanism
+- `bb_app` has **no INSERT on `bb.memberships`** (`UPDATE (display_name, version)` only). Creation, in one transaction:
+  1. `bb.stage_membership(issuer, subject, role, display_name)` (SECURITY DEFINER): tenant from the scope, tenant row `FOR SHARE` (serializes against offboarding), tenant must be active; resolves the subject and inserts a **pending** row. Returns the id and the SQL digest.
+  2. Go reads the row back (`role`, and the person through `bb.grantee`), refuses it if it does not name the requested (issuer, subject), recomputes the digest and refuses a mismatch with SQL — all before the ledger. Then `opTx('membership.create', id, digest)`. `bb.apply_kind` accepts it only for a row staged **in this transaction**, active, in an active tenant, not created yet, and with a matching digest; live apply sets `created_seq`.
+- Owner SQL that inserts memberships (`pool.redeem_invitation` guest memberships) gets a pending row too. The API calls `LedgerStagedMembershipTx(tenant, membership, issuer, subject)` in the same transaction with the **verified token** identity, before `CreateGrantTx`. If the transaction then fails, the API appends `AbandonMembership`.
+- Trigger (all roles): every inserted row is pending, `staged_xact` recorded. Revocation guard: `subject_id`, `role`, `tenant_id`, `id`, `staged_xact` immutable; `created_seq` write-once; removal permanent.
+- **Digest** `membership.v1|tenant|id|len:issuer|len:subject|len:role`, SHA-256 truncated to 160 bits, base32 lower case: 32 characters of the existing closed detail alphabet. Ledger schema and formats unchanged. SQL `bb.membership_digest` = Go `membershipDigest` (asserted at every creation and in `TestMembershipLifecycle`).
+- **Decision.** `accessAllowed` reads the membership's role and (for `AccessAllowed`) the DB-reported person; `AccessAllowedAs` substitutes the token identity. `ledgerPermits` additionally requires **exactly one** `membership.create`/`membership.adopt` for the membership, with that digest, not adopted after the tenant's membership adoption window closed. `bb.stage_grant` refuses a grant for a pending membership; `bb.access_allowed` requires the membership's `created_seq`.
+- **Legacy** memberships (existing when 0009 runs): recorded once in `bb.membership_legacy_ids` (unwritable for every role while triggers are on). `AdoptMembership` (idempotent, same helper as `AdoptGrant`) while the **membership** adoption window is open; `CloseMembershipAdoption` (owner pool, `tenant.membership_adoption_close`) closes it as a ledger fact. The window is separate from the grant window of 0006, so a tenant that already closed grant adoption can still adopt its memberships once.
+- **Acting membership (review R1, HIGH).** The decision alone was not enough. The API took a membership's authority (its role) from the main DB, so a DBA-forged, pending or escalated owner could create grants and invitations that were then ledgered as legitimate, and so reach a key release for a second account.
+  - Now `auth.Load` requires `created_seq`.
+  - `pool.Service.tenant` calls `Lifecycle.VerifyActorTx(tenant, token issuer, token subject, membership)` for **every** tenant request, inside the request transaction. It reads the role there, then queries the ledger (`TargetState`, authenticated with the state key) and applies `memberPermits`, the same membership rules as `ledgerPermits`.
+  - control therefore needs `BLACKBOX_LEDGER_STATE_KEY_FILE`, and `control ledger-init` installs the state key.
+  - The rollback-anchor snapshot is verified as in `accessAllowed` (review R2). Since #30, `control serve` builds the reader Anchor with `anchorwire` (`readerAnchor`) and passes it to the Lifecycle. The anchor is disabled only where #30's loader allows it (`BLACKBOX_ENV=dev|test` opt-out); outside that, a missing anchor denies every tenant request.
+  - **Availability coupling**: one ledger round trip per API request. If the ledger is unreachable or its answer is not authentic, every tenant request fails closed (503 DEPENDENCY_UNAVAILABLE), not only key releases.
+  - `memberPermits` and `ledgerPermits` allowlist the ledger kinds they know. A **new** kind that can target a tenant, membership, asset or grant denies every decision and every API action until it is added there (fail closed). Registry §5 records this rule.
+- **Redemption (R1 items 4, 5)**: `LedgerStagedMembershipTx(…, role)` refuses a staged row whose role is not the expected one (guest). For an existing membership it runs `VerifyActorTx` with the token identity. A pre-0009 pending row gives `ErrWrongState` (API 409) until adopted.
+- **Lost replies are settled, never abandoned blindly** (review R1/R2 finding 3). Every path that appends a creation (`CreateMembership`, invitation redemption with its guest membership and room grant) captures `pg_current_xact_id()` first. On a failure after an append, `Lifecycle.SettleLost` asks `pg_xact_status(xid)`, which is definitive:
+  - `committed`: success; nothing is abandoned (the redemption returns 200);
+  - `aborted`: the rows cannot exist, so each id is abandoned in the ledger (`membership.status removed`, `grant.revoke`), and a DBA who rebuilds a row is denied;
+  - `in progress`: waits up to 15 s for a backend still finishing a COMMIT after its client connection dropped;
+  - still unknown (too old, DB unreachable): **nothing** is abandoned and `ErrOutcomeUnknown` is returned (the orphan entry binds only the requested person).
+
+  `CreateMembershipTx` and `CreateGrantTx` called inside a caller's transaction still abandon on an error before the caller's COMMIT (that transaction is rolling back). The pool tenant wrapper still abandons grants on any request error: no lock-out there, the grant can be re-created. Not changed.
+- **Upgrade tooling**: `control adopt -kind membership|grant -tenant <id> -list <reviewed file>` and `control close-adoption -kind …`; runbook `docs/ops/upgrade-adoption.md`. New tenants close both windows at provisioning (`provision.sh`, `bbkasdecide bootstrap`).
+- **Encoding**: 0009 refuses a non-UTF8 database. Digests hash UTF-8 bytes in both SQL and Go. Known-answer vector `btwf47hluid3vjc4n2lb6mytj436k7u2`, checked in Go and SQL.
+
+#### API for other workstreams (desktop device enrollment, web app, IAM)
+- Create a membership: `Lifecycle.CreateMembership(ctx, tenant, MembershipSpec{Issuer, Subject, Role, DisplayName})`, or `CreateMembershipTx(ctx, tx, tenant, spec)` inside a transaction scoped to `tenant` (then nothing fallible but COMMIT; if it does not commit, `AbandonMembership(ctx, tenant, id)`). Issuer and subject are the IdP identity, never a client-supplied display value. Errors before the ledger: duplicate person in the tenant, inactive tenant, invalid role.
+- SQL functions that must insert a membership (owner side): leave the row pending and call `LedgerStagedMembershipTx(ctx, tx, tenant, membership, issuer, subject)` in the same transaction with the verified token identity.
+- Do not INSERT into `bb.memberships` directly: as `bb_app` it is 42501; as the owner the row stays pending and no grant can be created for it.
+
+#### Tests (`TestMembershipRepointBeforeGrant`, `TestMembershipTampering`, `TestMembershipLifecycle`, `TestMembershipAdoption`, `TestMembershipLegacyMigration`, `TestLedgerPermits`, `TestMembershipDigest`)
+| Attack / property | Result |
+|---|---|
+| membership re-pointed **before** grant creation (F2(a)) | DB alone ALLOW → `AccessAllowedAs(attacker)` DENY (was ALLOW on main 42c0448) |
+| subject edited before grant creation | DENY |
+| membership row forged by the DBA with `created_seq` set, then granted by an admin | DENY (no `membership.create`) |
+| role escalated by the DBA after creation | DENY (fail closed) |
+| tenant-B row reusing tenant A's membership id | DENY (foreign fact) |
+| app INSERT; owner INSERT; owner/app re-point, role change, `created_seq`/`staged_xact` rewrite | 42501 / pending; 42501 |
+| grant for a pending membership; adoption of a non-legacy row; create for a row staged elsewhere; cross-tenant create/adopt/grant | refused before the ledger, 0 entries |
+| duplicate person, invalid role, empty subject, row naming another person | refused before the ledger |
+| receipt replayed | `skipped` |
+| lost commit after append; caller rollback + `AbandonMembership` | abandoned; DBA rebuild DENY |
+| 8 concurrent creations of one person | 1 membership, 1 entry |
+| creation vs offboarding (4 races) | refused, or created and then removed by offboarding |
+| `REPEATABLE READ` / `SERIALIZABLE` caller | works |
+| adoption: legacy OK, removed refused, app close refused, adopt after close refused before the ledger, superuser reopens window + adopts | last: DB ALLOW → decision DENY |
+
+#### What remains
+1. The ledger writer credential + DB write access can still append a matching `membership.create` (same trust root as §7.3 item 1).
+2. `AdoptMembership` binds the person the main DB names at adoption time: tamper **before** adoption is adopted with it. Adopt a reviewed list, then close. While a window is open, a trigger-disabling role can extend the legacy set (as §7.3 item 7).
+3. Role is fixed at creation; there is no ledgered role change. A DBA role edit denies, both the decision and every API action of that member (availability, not access).
+3a. A person whose legacy row was not adopted, or whose membership was removed, cannot get a new membership in the same tenant: `UNIQUE (tenant, subject)` keeps the old row's slot. No supported re-create path exists (human decision).
+4. Restore: a membership created after the backup is lost (its row is gone; the entry is a replay conflict) and must be re-created, like grants (§7.6).
+5. `display_name` is not bound (cosmetic). Admin UIs should still show the IdP identity.
+6. Device binding (POLICY-02) unchanged.

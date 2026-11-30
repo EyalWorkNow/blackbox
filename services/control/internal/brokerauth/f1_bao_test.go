@@ -887,7 +887,7 @@ func (e *f1Env) issuerCmd(t *testing.T, iss string, brokerUID int, keyMode os.Fi
 	sock := filepath.Join(dir, "s")
 	cmd := exec.Command(issuerBinary(t))
 	cmd.Env = append(envs, "BLACKBOX_IDISSUER_SOCKET="+sock, "BLACKBOX_IDISSUER_BROKER_UID="+strconv.Itoa(brokerUID),
-		"BLACKBOX_IDISSUER_ISSUER="+iss, "BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only")
+		"BLACKBOX_IDISSUER_ISSUER="+iss, "BLACKBOX_IDISSUER_ALLOW_SAME_UID=dev-only", "BLACKBOX_ENV=test")
 	return cmd, sock
 }
 

@@ -113,12 +113,7 @@ func (l *lc) dbNow(t *testing.T) (now time.Time) {
 
 func (l *lc) newMember(t *testing.T, tenant string) (mem string) {
 	t.Helper()
-	var subj string
-	if err := l.app.Pool.QueryRow(context.Background(), `SELECT bb.resolve_subject('https://idp.test', $1)::text`, "u-"+randHex(6)).Scan(&subj); err != nil {
-		t.Fatal(err)
-	}
-	l.query(t, tenant, []any{&mem}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, tenant, subj)
-	return
+	return l.mkMember(t, tenant, "u-"+randHex(6))
 }
 
 func (l *lc) bareAsset(t *testing.T, tn tenantRows) (asset string) {
@@ -958,18 +953,19 @@ func TestGrantReviewR1(t *testing.T) {
 	l := setupLifecycle(t)
 	ctx := context.Background()
 	a := l.a
-	if _, err := l.rec.Run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	const iss = "https://idp.test"
-	member := func(sub string) string { // a membership of a.id for subject sub
-		var sid, mem string
-		if err := l.app.Pool.QueryRow(ctx, `SELECT bb.resolve_subject($1, $2)::text`, iss, sub).Scan(&sid); err != nil {
+	// Decisions fail closed (BB503) once the last reconcile is older than
+	// max_staleness (60 s). The subtests run one after another, so under host
+	// load the suite outlives one reconcile; each subtest starts freshly
+	// reconciled, as a deployment that reconciles continuously would be.
+	fresh := func(t *testing.T) {
+		t.Helper()
+		if _, err := l.rec.Run(ctx); err != nil {
 			t.Fatal(err)
 		}
-		l.query(t, a.id, []any{&mem}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, a.id, sid)
-		return mem
 	}
+	fresh(t)
+	const iss = "https://idp.test"
+	member := func(sub string) string { return l.mkMember(t, a.id, sub) } // a membership of a.id for subject sub
 	as := func(sub, asset, mem string) bool {
 		t.Helper()
 		ok, err := l.app.AccessAllowedAs(ctx, a.id, iss, sub, asset, mem, "view")
@@ -993,6 +989,9 @@ func TestGrantReviewR1(t *testing.T) {
 		id := randUUID(t, l)
 		l.dba(t, a.id, fmt.Sprintf(`INSERT INTO bb.grants(tenant_id,id,asset_id,membership_id,actions,created_seq) VALUES('%s','%s','%s','%s','{view}',1)`, a.id, id, asset, a.mem))
 		digest := grantDigest(a.id, l.grantRowOf(t, a.id, id))
+		var role, mi, ms string // the forged ledger must also record the membership's creation (DATA-06)
+		l.query(t, a.id, []any{&role, &mi, &ms}, memberCols, a.mem)
+		mdigest := membershipDigest(a.id, a.mem, mi, ms, role)
 		// ... and, from a network position on the control→ledger link, answers
 		// with a ledger it controls, which "records" the creation and signs with kr.
 		evil := l.ledgerDB + "_evil"
@@ -1011,6 +1010,7 @@ func TestGrantReviewR1(t *testing.T) {
 			// The attacker owns this database: the ROLLBACK chain_insert trigger does not bind them.
 			`ALTER TABLE entries DISABLE TRIGGER chain_insert`,
 			fmt.Sprintf(`INSERT INTO entries VALUES (1, '%s', 'grant.create', '%s', '%s', now(), decode(repeat('00',32),'hex'), decode(repeat('01',32),'hex'), decode(repeat('02',32),'hex'))`, a.id, id, digest),
+			fmt.Sprintf(`INSERT INTO entries VALUES (2, '%s', 'membership.create', '%s', '%s', now(), decode(repeat('01',32),'hex'), decode(repeat('03',32),'hex'), decode(repeat('04',32),'hex'))`, a.id, a.mem, mdigest),
 		} {
 			if _, err := ec.Exec(ctx, s); err != nil {
 				t.Fatal(err)
@@ -1037,6 +1037,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F2 re-pointing a membership or editing a subject does not move a grant", func(t *testing.T) {
+		fresh(t)
 		victim, asset := member("victim-"+randHex(4)), l.bareAsset(t, a)
 		var vsub string
 		l.query(t, a.id, []any{&vsub}, `SELECT subject FROM bb.grantee($1)`, victim)
@@ -1075,6 +1076,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F4 only legacy rows can be adopted, and only while their targets are active", func(t *testing.T) {
+		fresh(t)
 		asset := l.bareAsset(t, a)
 		var forged string
 		l.query(t, a.id, []any{&forged}, `INSERT INTO bb.grants(tenant_id,asset_id,membership_id,actions) VALUES($1,$2,$3,'{view}') RETURNING id::text`, a.id, asset, a.mem)
@@ -1106,6 +1108,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("N1 adoption is idempotent across a lost commit", func(t *testing.T) {
+		fresh(t)
 		asset := l.bareAsset(t, a)
 		g := l.legacyGrant(t, a.id, asset, a.mem)
 		ph := l.owner
@@ -1122,8 +1125,13 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F4 closing adoption is permanent and ledger-enforced", func(t *testing.T) {
+		fresh(t)
 		// a separate tenant, so closing does not affect the other subtests
 		c := l.seed(t, "tenant-c-"+randHex(3))
+		l.markMemberLegacy(t, c.mem) // its seeded owner membership predates 0009 (DATA-06)
+		if _, err := l.owner.AdoptMembership(ctx, c.id, c.mem); err != nil {
+			t.Fatal(err)
+		}
 		var seedG string
 		l.query(t, c.id, []any{&seedG}, `SELECT id::text FROM bb.grants WHERE asset_id=$1`, c.asset)
 		l.markLegacy(t, seedG)
@@ -1141,6 +1149,7 @@ func TestGrantReviewR1(t *testing.T) {
 		if _, err := l.owner.AdoptGrant(ctx, c.id, late); !errors.Is(err, ErrWrongState) || len(l.facts(t, late)) != before {
 			t.Fatalf("adoption after close must be refused before the ledger: %v", err)
 		}
+		l.fresh(t) // keep the authorization state within max_staleness on a slow host
 		if ok, err := l.app.AccessAllowed(ctx, c.id, c.asset, c.mem, "view"); err != nil || !ok {
 			t.Fatalf("control: a grant adopted before closing still works (%v %v)", ok, err)
 		}
@@ -1162,6 +1171,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F5 a create whose ledger append errored is abandoned", func(t *testing.T) {
+		fresh(t)
 		down, err := pgxpool.New(ctx, onDB(t, l.ledgerDSN, "no_such_ledger"))
 		if err != nil {
 			t.Fatal(err)
@@ -1178,6 +1188,7 @@ func TestGrantReviewR1(t *testing.T) {
 	})
 
 	t.Run("F6 SQL/Go digest disagreement is refused before the ledger", func(t *testing.T) {
+		fresh(t)
 		var def string
 		if err := l.owner.Pool.QueryRow(ctx, `SELECT pg_get_functiondef('bb.grant_row_digest(uuid)'::regprocedure)`).Scan(&def); err != nil {
 			t.Fatal(err)

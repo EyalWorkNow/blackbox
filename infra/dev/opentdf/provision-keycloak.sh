@@ -6,7 +6,7 @@
 #
 # Realm `blackbox`:
 #   bb-control   confidential resource server (API audience), no flows
-#   bb-portal    public, Auth Code + PKCE, audience bb-control (control API), loopback redirect for make e2e
+#   bb-portal    public, Auth Code + PKCE, DPoP-bound, audience bb-control (control API) + amr claim; loopback redirect (make e2e)
 #   bb-desktop   public, Auth Code + PKCE, loopback redirect
 #   bb-dev-cli   public, Auth Code + PKCE S256 (required), loopback redirect, DPoP-bound, audience bb-gateway
 #   bb-dev-short same as bb-dev-cli, 10 s access tokens       (DEV ONLY: expiry tests)
@@ -31,8 +31,8 @@ tok() {
 TOKEN=$(tok); TOKEN_AT=$SECONDS
 api() { # method path [json]
   local m=$1 p=$2 d=${3:-}
-  # master admin-cli tokens live 60 s; on a loaded host provisioning can outlast one.
-  if [ $((SECONDS - TOKEN_AT)) -gt 30 ]; then TOKEN=$(tok); TOKEN_AT=$SECONDS; fi
+  # admin-cli tokens live 60 s; on a loaded host provisioning takes longer (seen: HTTP 401)
+  if (( SECONDS - TOKEN_AT > 30 )); then TOKEN=$(tok); TOKEN_AT=$SECONDS; fi
   if [ -n "$d" ]; then
     curl -sS -o /dev/null -w '%{http_code}' -X "$m" "$KC_URL/admin$p" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$d"
   else
@@ -42,6 +42,7 @@ api() { # method path [json]
 ok() { case "$1" in 2*|409) ;; *) echo "keycloak admin call failed: HTTP $1 ($2)" >&2; exit 1;; esac; }
 
 ctl_aud_mapper='{"name":"bb-control-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.client.audience":"bb-control","access.token.claim":"true","id.token.claim":"false"}}'
+amr_mapper='{"name":"amr","protocol":"openid-connect","protocolMapper":"oidc-amr-mapper","config":{"access.token.claim":"true","id.token.claim":"true","introspection.token.claim":"true"}}'
 aud_mapper='{"name":"bb-gateway-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.custom.audience":"bb-gateway","access.token.claim":"true","id.token.claim":"false"}}'
 
 realm() {
@@ -62,9 +63,7 @@ ok "$(api POST /realms/blackbox/roles '{"name":"opentdf-admin"}')" role
 ok "$(api POST /realms/blackbox/roles '{"name":"opentdf-standard"}')" role
 ok "$(api POST /realms/blackbox/roles '{"name":"bb-grant-admin"}')" role
 client blackbox '{"clientId":"bb-control","enabled":true,"publicClient":false,"bearerOnly":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"secret":"'"$BB_CONTROL_SECRET"'"}'
-# bb-portal calls the control API (audience bb-control, plain Bearer tokens: the control API does not verify DPoP).
-# The loopback redirect lets a CLI/test act as the portal (make e2e).
-client blackbox '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://localhost:18300/*","http://127.0.0.1/callback"],"attributes":{"pkce.code.challenge.method":"S256"},"protocolMappers":['"$ctl_aud_mapper"']}'
+client blackbox '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://localhost:18300/*","http://127.0.0.1/callback"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$ctl_aud_mapper"','"$amr_mapper"']}'
 client blackbox '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
 CLI='"enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/callback"]'
 client blackbox '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
@@ -79,6 +78,25 @@ ok "$(api POST "/realms/blackbox/users/$said/role-mappings/realm" "[$role]")" ro
 user blackbox alice "$BB_ALICE_PASSWORD"
 user blackbox bob "$BB_BOB_PASSWORD"
 user blackbox carol "$BB_CAROL_PASSWORD"
+user blackbox dave "$BB_DAVE_PASSWORD"
+user blackbox erin "$BB_ERIN_PASSWORD"
+# erin (make e2e: a tenant administrator who acts through the control API) is enrolled in TOTP, so
+# her tokens satisfy the API's step-up (amr otp). The admin API cannot add an OTP credential to an
+# existing user: re-import her (same id, so the token subject is unchanged) with both credentials.
+erin=$(api GET "/realms/blackbox/users?username=erin&exact=true" | jq -er '.[0].id')
+if ! api GET "/realms/blackbox/users/$erin/credentials" | jq -e 'any(.[]; .type == "otp")' >/dev/null; then
+  j=$(jq -nc --arg id "$erin" --arg p "$BB_ERIN_PASSWORD" --arg s "$BB_ERIN_OTP_SECRET" '{ifResourceExists:"OVERWRITE",users:[{id:$id,username:"erin",
+    email:"erin@example.invalid",emailVerified:true,enabled:true,firstName:"erin",lastName:"dev",credentials:[{type:"password",value:$p,temporary:false},
+    {type:"otp",userLabel:"dev-totp",secretData:({value:$s}|tojson),credentialData:({subType:"totp",digits:6,counter:0,period:30,algorithm:"HmacSHA1"}|tojson)}]}]}')
+  ok "$(api POST /realms/blackbox/partialImport "$j")" "erin otp"
+fi
+# amr references for the browser flow (password form -> pwd, OTP form -> otp), valid 15 min.
+api GET /realms/blackbox/authentication/flows/browser/executions | jq -r '.[] | select(.providerId=="auth-username-password-form" or .providerId=="auth-otp-form") | "\(.id) \(.providerId) \(.authenticationConfig // "")"' |
+while read -r eid provider cfg; do
+  [ -n "$cfg" ] && continue
+  ref=pwd; [ "$provider" = auth-otp-form ] && ref=otp
+  ok "$(api POST "/realms/blackbox/authentication/executions/$eid/config" '{"alias":"amr-'"$ref"'","config":{"default.reference.value":"'"$ref"'","default.reference.maxAge":"900"}}')" "amr $ref"
+done
 
 realm bb-other
 client bb-other '{"clientId":"bb-dev-cli",'"$CLI"',"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_mapper"']}'
@@ -88,5 +106,7 @@ sub() { api GET "/realms/$1/users?username=$2&exact=true" | jq -er '.[0].id'; }
   echo "BB_ALICE_SUB=$(sub blackbox alice)"
   echo "BB_BOB_SUB=$(sub blackbox bob)"
   echo "BB_CAROL_SUB=$(sub blackbox carol)"
+  echo "BB_DAVE_SUB=$(sub blackbox dave)"
+  echo "BB_ERIN_SUB=$(sub blackbox erin)"
 } >"$SUBS_FILE"
 echo "keycloak realms provisioned"

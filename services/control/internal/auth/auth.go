@@ -27,6 +27,7 @@ type Principal struct {
 	ACR           string
 	AMR           []string
 	AuthTime      time.Time // zero when the token has no auth_time
+	JKT           string    // cnf.jkt: thumbprint of the DPoP key the token is bound to ("" = not bound)
 }
 
 // StepUp is a step-up authentication requirement (RFC 9470): the token must
@@ -129,6 +130,9 @@ type claims struct {
 	ACR           string   `json:"acr"`
 	AMR           []string `json:"amr"`
 	AuthTime      int64    `json:"auth_time"`
+	Cnf           struct {
+		JKT string `json:"jkt"`
+	} `json:"cnf"`
 }
 
 // Verify validates a raw JWT access token.
@@ -145,7 +149,9 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 		return Principal{}, ErrUnauthenticated
 	}
 	// Keycloak marks access tokens typ=Bearer; ID/refresh tokens must not pass.
-	if !strings.EqualFold(c.Typ, "Bearer") || !slices.Contains(v.allowedAZP, c.AZP) {
+	// A DPoP-bound Keycloak access token is typ=DPoP and must carry cnf.jkt.
+	isAT := strings.EqualFold(c.Typ, "Bearer") || (strings.EqualFold(c.Typ, "DPoP") && c.Cnf.JKT != "")
+	if !isAT || !slices.Contains(v.allowedAZP, c.AZP) {
 		return Principal{}, ErrUnauthenticated
 	}
 	if tok.Subject == "" || len(tok.Subject) > 512 || len(tok.Issuer) > 512 {
@@ -154,11 +160,26 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Principal, error) {
 	if len(c.AMR) > 16 || len(c.ACR) > 64 {
 		return Principal{}, ErrUnauthenticated
 	}
-	p := Principal{Issuer: tok.Issuer, Subject: tok.Subject, Email: c.Email, EmailVerified: c.EmailVerified, ACR: c.ACR, AMR: c.AMR}
+	if len(c.Cnf.JKT) > 128 {
+		return Principal{}, ErrUnauthenticated
+	}
+	p := Principal{Issuer: tok.Issuer, Subject: tok.Subject, Email: c.Email, EmailVerified: c.EmailVerified, ACR: c.ACR, AMR: c.AMR, JKT: c.Cnf.JKT}
 	if c.AuthTime > 0 {
 		p.AuthTime = time.Unix(c.AuthTime, 0)
 	}
 	return p, nil
+}
+
+// AccessToken returns the token and its scheme ("Bearer" or "DPoP", RFC 9449
+// §7.1) from the Authorization header only.
+func AccessToken(r *http.Request) (tok, scheme string) {
+	h := r.Header.Get("Authorization")
+	for _, p := range []string{"Bearer ", "DPoP "} {
+		if len(h) > len(p) && strings.EqualFold(h[:len(p)], p) {
+			return strings.TrimSpace(h[len(p):]), strings.TrimSpace(p)
+		}
+	}
+	return "", ""
 }
 
 // BearerToken extracts the token from "Authorization: Bearer <jwt>" only

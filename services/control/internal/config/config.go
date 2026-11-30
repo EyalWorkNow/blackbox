@@ -8,9 +8,12 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/EyalWorkNow/blackbox/services/internal/pgtls"
 )
 
 type Env string
@@ -24,7 +27,10 @@ const (
 type Config struct {
 	Env        Env
 	ListenAddr string
-	DataPool   *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
+	// OpsListenAddr (BLACKBOX_OPS_LISTEN_ADDR, optional): a second listener
+	// that serves only GET /metrics, so metrics are never on the public port.
+	OpsListenAddr string
+	DataPool      *DataPool // nil unless BLACKBOX_DATAPOOL=enabled
 }
 
 // DataPool configures the Data Pool / data room API (workstream D). When
@@ -40,14 +46,36 @@ type DataPool struct {
 	// these CAs are trusted for the IdP; empty: the system roots.
 	OIDCCAFile string
 	LedgerDSN  string // revocation ledger (DATA-04), ledger WRITER role
+	// Ledger STATE key file (hex, >= 32 bytes): authenticates the ledger's
+	// online answers when the API verifies the acting membership (DATA-06).
+	LedgerStateKeyFile string
 	// Step-up for invitation redemption (RFC 9470): an amr value in StepUpAMR
 	// or an acr value in StepUpACR, from an authentication at most StepUpMaxAge old.
 	StepUpAMR, StepUpACR []string
 	StepUpMaxAge         time.Duration
+	// ActionStepUpMaxAge (BLACKBOX_STEPUP_MAX_AGE, default 10m, at most 30m
+	// outside dev): the same methods, for destructive or privilege-granting
+	// pool actions (member add/remove, grants, invitations, guest revoke/expiry,
+	// legal hold, retention, purge, device state, kill).
+	ActionStepUpMaxAge time.Duration
 	// Reverse proxies whose X-Forwarded-For is trusted for the client address
 	// of rate limits (BLACKBOX_TRUSTED_PROXY_CIDRS, comma-separated CIDRs).
 	// Empty: the TCP peer is the client.
 	TrustedProxies []netip.Prefix
+	// Web application (apps/datapool-web) served on the API origin: the built
+	// directory (BLACKBOX_WEB_DIR) and the public OIDC client it signs in with
+	// (BLACKBOX_WEB_OIDC_CLIENT_ID, must be one of AllowedAZP). Both or neither.
+	WebDir, WebClientID string
+	// Optional: TENANT-BOUND Supervisor roles (migration 0202) for the console's
+	// kill switch (BLACKBOX_SUP_KILL_DSN, sup.tenant_kill only) and audit-chain
+	// view (BLACKBOX_SUP_AUDIT_DSN, sup.tenant_audit only). Never the Supervisor's
+	// global admin/auditor roles: control refuses them at startup.
+	SupKillDSN, SupAuditDSN string
+	// DPoP (RFC 9449) sender-constrained tokens: BLACKBOX_DPOP=required with
+	// BLACKBOX_PUBLIC_URL (the origin clients call, for htu). Only dev may set
+	// BLACKBOX_DPOP=disabled-dev-only (bearer tokens accepted).
+	DPoPRequired bool
+	PublicURL    string
 }
 
 func list(v string) (out []string) {
@@ -79,16 +107,29 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if c.ListenAddr != "" {
 		errs = append(errs, checkAddr(c.Env, c.ListenAddr))
 	}
+	if v, _ := lookup("BLACKBOX_OPS_LISTEN_ADDR"); strings.TrimSpace(v) != "" {
+		c.OpsListenAddr = strings.TrimSpace(v)
+		if err := checkAddr(c.Env, c.OpsListenAddr); err != nil {
+			errs = append(errs, fmt.Errorf("BLACKBOX_OPS_LISTEN_ADDR: %w", err))
+		} else if c.OpsListenAddr == c.ListenAddr {
+			errs = append(errs, errors.New("BLACKBOX_OPS_LISTEN_ADDR must differ from BLACKBOX_LISTEN_ADDR"))
+		} else if allAddrs(c.OpsListenAddr) {
+			if v, _ := lookup("BLACKBOX_OPS_LISTEN_ALLOW_ANY"); strings.TrimSpace(v) != "yes" {
+				errs = append(errs, errors.New("BLACKBOX_OPS_LISTEN_ADDR binds every interface (unauthenticated /readyz and /metrics): bind a monitoring-network IP, or set BLACKBOX_OPS_LISTEN_ALLOW_ANY=yes"))
+			}
+		}
+	}
 	switch v, _ := lookup("BLACKBOX_DATAPOOL"); strings.TrimSpace(v) {
 	case "", "disabled":
 	case "enabled":
 		d := &DataPool{
-			PGDSN:        req("BLACKBOX_PG_DSN"),
-			ScopeKeyFile: req("BLACKBOX_SCOPE_KEY_FILE"),
-			OIDCIssuer:   req("BLACKBOX_OIDC_ISSUER"),
-			OIDCAudience: req("BLACKBOX_OIDC_AUDIENCE"),
-			LedgerDSN:    req("BLACKBOX_LEDGER_DSN"),
-			AllowedAZP:   list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
+			PGDSN:              req("BLACKBOX_PG_DSN"),
+			ScopeKeyFile:       req("BLACKBOX_SCOPE_KEY_FILE"),
+			OIDCIssuer:         req("BLACKBOX_OIDC_ISSUER"),
+			OIDCAudience:       req("BLACKBOX_OIDC_AUDIENCE"),
+			LedgerDSN:          req("BLACKBOX_LEDGER_DSN"),
+			LedgerStateKeyFile: req("BLACKBOX_LEDGER_STATE_KEY_FILE"),
+			AllowedAZP:         list(req("BLACKBOX_OIDC_ALLOWED_AZP")),
 		}
 		if v, _ := lookup("BLACKBOX_OIDC_CA_FILE"); strings.TrimSpace(v) != "" {
 			d.OIDCCAFile = strings.TrimSpace(v)
@@ -107,14 +148,47 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			d.StepUpMaxAge = age
 		}
 		if v, _ := lookup("BLACKBOX_TRUSTED_PROXY_CIDRS"); strings.TrimSpace(v) != "" {
-			for _, c := range list(v) {
-				p, err := netip.ParsePrefix(c)
+			for _, cidr := range list(v) {
+				p, err := netip.ParsePrefix(cidr)
 				if err != nil || p != p.Masked() {
-					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is not a canonical CIDR", c))
+					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is not a canonical CIDR", cidr))
+					continue
+				}
+				// Outside dev, trusting a huge range lets any client set its own
+				// address for rate limiting: refuse IPv4 shorter than /8, IPv6 than /32.
+				if c.Env != EnvDev && ((p.Addr().Is4() && p.Bits() < 8) || (!p.Addr().Is4() && p.Bits() < 32)) {
+					errs = append(errs, fmt.Errorf("BLACKBOX_TRUSTED_PROXY_CIDRS: %q is too broad outside dev", cidr))
 					continue
 				}
 				d.TrustedProxies = append(d.TrustedProxies, p)
 			}
+		}
+		d.WebDir, _ = lookup("BLACKBOX_WEB_DIR")
+		d.WebClientID, _ = lookup("BLACKBOX_WEB_OIDC_CLIENT_ID")
+		d.WebDir, d.WebClientID = strings.TrimSpace(d.WebDir), strings.TrimSpace(d.WebClientID)
+		d.ActionStepUpMaxAge = 10 * time.Minute
+		if v, ok := lookup("BLACKBOX_STEPUP_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+			age, err := time.ParseDuration(strings.TrimSpace(v))
+			ceiling := 30 * time.Minute
+			if c.Env == EnvDev {
+				ceiling = 24 * time.Hour
+			}
+			if err != nil || age <= 0 || age > ceiling {
+				errs = append(errs, errors.New("BLACKBOX_STEPUP_MAX_AGE must be a duration in (0, 30m] (dev: 24h)"))
+			}
+			d.ActionStepUpMaxAge = age
+		}
+		d.SupKillDSN, _ = lookup("BLACKBOX_SUP_KILL_DSN")
+		d.SupAuditDSN, _ = lookup("BLACKBOX_SUP_AUDIT_DSN")
+		d.SupKillDSN, d.SupAuditDSN = strings.TrimSpace(d.SupKillDSN), strings.TrimSpace(d.SupAuditDSN)
+		dpop, _ := lookup("BLACKBOX_DPOP") // unset = disabled (dev only: refused outside dev below)
+		switch v := strings.TrimSpace(dpop); v {
+		case "required":
+			d.DPoPRequired = true
+			d.PublicURL = req("BLACKBOX_PUBLIC_URL")
+		case "disabled-dev-only", "":
+		default:
+			errs = append(errs, errors.New("BLACKBOX_DPOP must be required|disabled-dev-only"))
 		}
 		errs = append(errs, checkDataPool(c.Env, d))
 		c.DataPool = d
@@ -122,6 +196,16 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, errors.New("BLACKBOX_DATAPOOL must be enabled|disabled"))
 	}
 	return c, errors.Join(errs...)
+}
+
+// allAddrs: the address binds every interface (empty host, 0.0.0.0, ::).
+func allAddrs(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return host == "" || (ip != nil && ip.IsUnspecified())
 }
 
 func checkAddr(env Env, addr string) error {
@@ -164,11 +248,30 @@ func checkDataPool(env Env, d *DataPool) error {
 	if len(d.AllowedAZP) == 0 && d.OIDCAudience != "" {
 		errs = append(errs, errors.New("BLACKBOX_OIDC_ALLOWED_AZP must list at least one client"))
 	}
-	if d.PGDSN != "" && env != EnvDev && !strings.Contains(d.PGDSN, "sslmode=verify-full") {
+	if d.PGDSN != "" && env != EnvDev && pgtls.VerifyFull(d.PGDSN) != nil {
 		errs = append(errs, errors.New("BLACKBOX_PG_DSN must use sslmode=verify-full outside dev"))
 	}
-	if d.LedgerDSN != "" && env != EnvDev && !strings.Contains(d.LedgerDSN, "sslmode=verify-full") {
+	if d.LedgerDSN != "" && env != EnvDev && pgtls.VerifyFull(d.LedgerDSN) != nil {
 		errs = append(errs, errors.New("BLACKBOX_LEDGER_DSN must use sslmode=verify-full outside dev"))
+	}
+	for k, v := range map[string]string{"BLACKBOX_SUP_KILL_DSN": d.SupKillDSN, "BLACKBOX_SUP_AUDIT_DSN": d.SupAuditDSN} {
+		if v != "" && env != EnvDev && !strings.Contains(v, "sslmode=verify-full") {
+			errs = append(errs, errors.New(k+" must use sslmode=verify-full outside dev"))
+		}
+	}
+	if !d.DPoPRequired && env != EnvDev {
+		errs = append(errs, errors.New("BLACKBOX_DPOP=required outside dev (sender-constrained tokens)"))
+	}
+	if d.PublicURL != "" {
+		u, err := url.Parse(d.PublicURL)
+		if err != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || (u.Scheme != "https" && !(env == EnvDev && u.Scheme == "http")) {
+			errs = append(errs, errors.New("BLACKBOX_PUBLIC_URL must be an origin (https outside dev), no path"))
+		}
+	}
+	if (d.WebDir == "") != (d.WebClientID == "") {
+		errs = append(errs, errors.New("BLACKBOX_WEB_DIR and BLACKBOX_WEB_OIDC_CLIENT_ID go together"))
+	} else if d.WebClientID != "" && !slices.Contains(d.AllowedAZP, d.WebClientID) {
+		errs = append(errs, errors.New("BLACKBOX_WEB_OIDC_CLIENT_ID must be one of BLACKBOX_OIDC_ALLOWED_AZP"))
 	}
 	return errors.Join(errs...)
 }

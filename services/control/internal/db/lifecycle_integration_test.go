@@ -91,6 +91,15 @@ func setupLifecycle(t *testing.T) *lc {
 	t.Cleanup(l.appPool.Close)
 	l.app = Lifecycle{Sc: f.sc, Pool: l.appPool, Ledger: l.ledger, DisableAnchor: true}
 	l.owner = Lifecycle{Sc: f.sc, Pool: f.owner, Ledger: l.ledger, DisableAnchor: true}
+	// The seed inserted one owner membership per tenant as the owner, after the
+	// migrations: a pending, non-legacy row. Mark it legacy as if it predated 0009
+	// and adopt it, i.e. ledger its binding to its person (DATA-06).
+	for _, tn := range []tenantRows{f.a, f.b} {
+		l.markMemberLegacy(t, tn.mem)
+		if _, err := l.owner.AdoptMembership(ctx, tn.id, tn.mem); err != nil {
+			t.Fatalf("adopt seeded membership: %v", err)
+		}
+	}
 	// The seed inserted one grant per tenant as the owner, after the migrations:
 	// a pending, non-legacy row. Mark it legacy as if it predated 0006
 	// (superuser, triggers off) and adopt it, i.e. ledger its creation (DATA-05).
@@ -328,6 +337,21 @@ func TestDeletionLifecycle(t *testing.T) {
 			if _, err := l.app.Tombstone(ctx, a.id, asset); err != nil {
 				t.Fatal(err)
 			}
+			// Setup: the purge must be due when the race starts. purge_after is the
+			// tombstone's ledger time (retention 0 s) and the purge compares it with
+			// its own transaction time; under host load the database clock was seen
+			// behind purge_after (BB425 "purge not due", 1 of 30 runs). Wait on the
+			// DATABASE clock, with a margin, instead of assuming it moved forward.
+			for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+				var due bool
+				l.query(t, a.id, []any{&due}, `SELECT clock_timestamp() >= purge_after + interval '100 milliseconds' FROM bb.assets WHERE id = $1`, asset)
+				if due {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("setup: purge never became due")
+				}
+			}
 			var wg sync.WaitGroup
 			var holdErr, purgeErr error
 			wg.Add(2)
@@ -563,12 +587,9 @@ func TestRestoreReconciliation(t *testing.T) {
 	if _, err := l.rec.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var grant, dev, subj, mem2 string
+	var grant, dev string
 	l.query(t, a.id, []any{&grant, &dev}, `SELECT (SELECT id::text FROM bb.grants WHERE asset_id=$1), (SELECT id::text FROM bb.devices LIMIT 1)`, a.asset)
-	if err := l.app.Pool.QueryRow(ctx, `SELECT bb.resolve_subject('https://idp.test','second-user')::text`).Scan(&subj); err != nil {
-		t.Fatal(err)
-	}
-	l.query(t, a.id, []any{&mem2}, `INSERT INTO bb.memberships(tenant_id,subject_id,role) VALUES($1,$2,'member') RETURNING id::text`, a.id, subj)
+	mem2 := l.mkMember(t, a.id, "second-user")
 	other, _, _ := l.newAsset(t, a, 1) // never revoked: positive control
 	if _, err := l.app.CreateGrant(ctx, a.id, GrantSpec{Asset: other, Membership: mem2, Actions: []string{"view"}}); err != nil {
 		t.Fatal(err)

@@ -33,6 +33,17 @@ zeroize = "=1.9.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+# A second launch (open-with on another .blackbox file) is forwarded to the running viewer.
+# Rust-only plugin: no JS API, no capability/permission is added.
+tauri-plugin-single-instance = "=2.5.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# NSWindow.sharingType = NSWindowSharingNone (screen-capture exclusion) + read-back.
+# Same versions tao already links.
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSResponder", "NSWindow"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",

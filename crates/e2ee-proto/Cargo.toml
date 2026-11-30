@@ -22,6 +22,6 @@ snow = { version = "=0.10.0", default-features = false, features = [
     "use-getrandom",
 ] }
 # Software stand-in for the hardware-backed device identity key (Secure Enclave / StrongBox / TPM are P-256 only).
-p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
 getrandom = { version = "=0.3.4", features = ["std"] }
 base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }

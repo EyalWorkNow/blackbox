@@ -49,6 +49,12 @@ const (
 	JWKSPath      = "/v1/kas/jwks"
 	// CapabilityPath is the gateway path the user's DPoP proof must name: CapabilityPath/{tenant}/{asset}.
 	CapabilityPath = "/bb/v1/kas-capability"
+	// DeviceEnrollPath is the gateway path an enrollment proof must name: DeviceEnrollPath/{tenant}.
+	DeviceEnrollPath = "/bb/v1/device-enroll"
+	// AdminDevicesPath names the device administration endpoints in an administrator's DPoP
+	// proof (htu = GatewayURL + AdminDevicesPath[/state]). The requests themselves go to the
+	// control plane over the admin mTLS identity; the gateway does not serve this path.
+	AdminDevicesPath = "/bb/v1/admin/devices"
 	// AdminTokenPath is the gateway path the admin's DPoP proof must name.
 	AdminTokenPath = "/bb/v1/admin-token"
 	// AdminClient and AdminRole identify the policy-admin service account.
@@ -139,15 +145,20 @@ func New(cfg Config) (*Authority, error) {
 // VerifyUser verifies the user's IdP access token (azp in the end-user client allow-list)
 // and the user's DPoP proof for POST {GatewayURL}{path}. Every failure is ErrAuth.
 func (a *Authority) VerifyUser(ctx context.Context, token, proof, path string) (*User, error) {
-	return a.verifyUser(ctx, token, proof, path, a.cfg.Clients)
+	return a.verifyUser(ctx, token, proof, http.MethodPost, path, a.cfg.Clients)
+}
+
+// VerifyUserMethod is VerifyUser for a proof over method + {GatewayURL}{path}.
+func (a *Authority) VerifyUserMethod(ctx context.Context, token, proof, method, path string) (*User, error) {
+	return a.verifyUser(ctx, token, proof, method, path, a.cfg.Clients)
 }
 
 // VerifyAdmin is VerifyUser for the policy-admin service account (azp bb-ent-admin only).
 func (a *Authority) VerifyAdmin(ctx context.Context, token, proof string) (*User, error) {
-	return a.verifyUser(ctx, token, proof, AdminTokenPath, []string{AdminClient})
+	return a.verifyUser(ctx, token, proof, http.MethodPost, AdminTokenPath, []string{AdminClient})
 }
 
-func (a *Authority) verifyUser(ctx context.Context, token, proof, path string, clients []string) (*User, error) {
+func (a *Authority) verifyUser(ctx context.Context, token, proof, method, path string, clients []string) (*User, error) {
 	u, err := a.verifyToken(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
@@ -155,7 +166,7 @@ func (a *Authority) verifyUser(ctx context.Context, token, proof, path string, c
 	if !slices.Contains(clients, u.ClientID) {
 		return nil, fmt.Errorf("%w: client %q not allowed here", ErrAuth, u.ClientID)
 	}
-	jti, exp, err := a.verifyProof(proof, http.MethodPost, a.cfg.GatewayURL+path, token, u.JKT)
+	jti, exp, err := a.verifyProof(proof, method, a.cfg.GatewayURL+path, token, u.JKT)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuth, err)
 	}
@@ -246,6 +257,14 @@ func (a *Authority) verifyProof(proof, method, target, accessToken, wantJKT stri
 }
 
 func (a *Authority) checkProof(proof, method, target, accessToken, wantJKT string) (string, time.Time, error) {
+	return CheckProof(proof, method, target, accessToken, wantJKT, a.now(), a.cfg.ProofMaxAge, a.cfg.Skew)
+}
+
+// CheckProof verifies an RFC 9449 DPoP proof for (method, target) bound to
+// accessToken (ath) and to the key thumbprint wantJKT (the token's cnf.jkt).
+// It returns the proof's jti and the time until which it must be remembered
+// for replay detection. It does NOT check replay (callers use Replay).
+func CheckProof(proof, method, target, accessToken, wantJKT string, now time.Time, maxAge, skew time.Duration) (string, time.Time, error) {
 	if proof == "" {
 		return "", time.Time{}, errors.New("missing DPoP proof")
 	}
@@ -282,8 +301,8 @@ func (a *Authority) checkProof(proof, method, target, accessToken, wantJKT strin
 	if err1 != nil || err2 != nil || got != want {
 		return "", time.Time{}, errors.New("DPoP proof htu mismatch (proof is for another request or asset)")
 	}
-	iat, now := tok.IssuedAt(), a.now()
-	if iat.IsZero() || now.Sub(iat) > a.cfg.ProofMaxAge || iat.Sub(now) > a.cfg.Skew {
+	iat := tok.IssuedAt()
+	if iat.IsZero() || now.Sub(iat) > maxAge || iat.Sub(now) > skew {
 		return "", time.Time{}, errors.New("DPoP proof iat outside window (expired or future)")
 	}
 	if v, _ := tok.Get("ath"); v != ath(accessToken) {
@@ -296,7 +315,7 @@ func (a *Authority) checkProof(proof, method, target, accessToken, wantJKT strin
 	if tok.JwtID() == "" {
 		return "", time.Time{}, errors.New("DPoP proof jti missing")
 	}
-	return tok.JwtID(), iat.Add(a.cfg.ProofMaxAge + a.cfg.Skew), nil
+	return tok.JwtID(), iat.Add(maxAge + skew), nil
 }
 
 // MintKAS returns a capability for u on (tenant, asset), bound to u's DPoP key, and its jti.
@@ -319,8 +338,9 @@ func (a *Authority) MintKAS(u *User, tenant, asset, clearance string) (string, s
 // Classifications are the control-plane classification levels (bb.assets.classification).
 var Classifications = []string{"public", "internal", "confidential", "restricted"}
 
-// Capability is a verified capability (for the execution-time re-check).
-type Capability struct{ Subject, Tenant, Asset string }
+// Capability is a verified capability (for the execution-time re-check). JKT is the
+// thumbprint of the DPoP key it is bound to (cnf.jkt), i.e. the device key.
+type Capability struct{ Subject, Tenant, Asset, JKT string }
 
 // VerifyCapability verifies a capability this authority minted (signature, iss, aud,
 // exp/nbf) and returns its subject, tenant and asset.
@@ -336,6 +356,11 @@ func (a *Authority) VerifyCapability(raw string) (*Capability, error) {
 	as, _ := tok.Get("bb_asset")
 	c.Tenant, _ = t.(string)
 	c.Asset, _ = as.(string)
+	if cnf, ok := tok.Get("cnf"); ok {
+		if m, ok := cnf.(map[string]any); ok {
+			c.JKT, _ = m["jkt"].(string)
+		}
+	}
 	if c.Subject == "" || c.Tenant == "" || c.Asset == "" {
 		return nil, fmt.Errorf("%w: capability without subject/tenant/asset", ErrAuth)
 	}
