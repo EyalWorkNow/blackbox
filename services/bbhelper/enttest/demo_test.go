@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -368,6 +369,50 @@ func docker(t *testing.T, args ...string) {
 	}
 }
 
+// superSQL runs statements one by one as the dev container's superuser (local socket).
+func superSQL(t *testing.T, container, sql string) string {
+	t.Helper()
+	cmd := exec.Command("docker", "exec", "-i", container, "psql", "-U", "postgres", "-d", "postgres", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-f", "-")
+	cmd.Stdin = strings.NewReader(sql)
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("psql in %s: %v %s", container, err, b)
+	}
+	return string(b)
+}
+
+func dockerLogs(t *testing.T, container string) string {
+	t.Helper()
+	b, err := exec.Command("docker", "logs", container).CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker logs %s: %v", container, err)
+	}
+	return string(b)
+}
+
+// checkpointAt returns the highest ledger seq the reconciler's writer logged as checkpointed.
+func checkpointAt(t *testing.T, container string) int {
+	best := -1
+	for _, line := range strings.Split(dockerLogs(t, container), "\n") {
+		var m struct {
+			Msg string `json:"msg"`
+			Seq int    `json:"seq"`
+		}
+		if json.Unmarshal([]byte(line), &m) == nil && (m.Msg == "checkpoint written") && m.Seq > best {
+			best = m.Seq
+		}
+	}
+	return best
+}
+
+func atoi(s string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
 func TestEnterpriseDemo(t *testing.T) {
 	d := &demo{t: t, dir: t.TempDir()}
 	gw, direct, control := d.must("BB_PLATFORM_URL"), d.must("BB_DIRECT_KAS_URL"), d.must("BB_CONTROL_URL")
@@ -567,6 +612,27 @@ func TestEnterpriseDemo(t *testing.T) {
 	}
 	d.check("U", ok, "after the reconciler is back, key release resumes -> %s", rr)
 
+	// Backup of BOTH control-plane databases BEFORE the revocation (step R restores it).
+	stackDB := d.must("BB_ENT_NAME") + "-db"
+	superSQL(t, stackDB, `ALTER DATABASE blackbox ALLOW_CONNECTIONS false;
+ALTER DATABASE bb_ledger ALLOW_CONNECTIONS false;
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname IN ('blackbox','bb_ledger') AND pid <> pg_backend_pid();
+CREATE DATABASE blackbox_bk TEMPLATE blackbox;
+CREATE DATABASE bb_ledger_bk TEMPLATE bb_ledger;
+ALTER DATABASE blackbox ALLOW_CONNECTIONS true;
+ALTER DATABASE bb_ledger ALLOW_CONNECTIONS true;`)
+	say("    backup of both databases (main + ledger) taken before the revocation")
+	waitReconciled := func() {
+		for range 30 {
+			if c := gwCapability(t, gw, tokenFor(alice, aliceKey), aliceKey, tenantA, assetA); c.token != "" {
+				return
+			}
+			time.Sleep(time.Second)
+		}
+		t.Fatal("decisions did not resume after the backup")
+	}
+	waitReconciled()
+
 	pre := gwCapability(t, gw, tokenFor(alice, aliceKey), aliceKey, tenantA, assetA)
 	d.step("7", "revoke alice's grant on asset A: control plane db.Lifecycle.RevokeGrant (revocation ledger)")
 	d.check("7", strings.Contains(d.admin("revoke", "--tenant", tenantA, "--grant", grantAliceA), `"result":"change"`), "bbent-admin revoke (mTLS bb-ent-admin) -> ledgered change")
@@ -606,5 +672,54 @@ func TestEnterpriseDemo(t *testing.T) {
 	rr = rawRewrap(t, direct, c10.token, carolKey, boxB)
 	d.check("10d", rr.permit, "DOCUMENTED PROPERTY CHANGE (ADR-0011): carol's own valid capability, her own key, straight to KAS -> %s (KAS enforces the capability; the gateway is a pre-filter)", rr)
 
-	say("\nALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
+	d.step("R", "joint DB+ledger rollback: both databases restored to the backup taken BEFORE the revocation -> DENY at the KAS decision (rollback anchor, LOCAL RustFS WORM + DEV signer)")
+	revSeq := strings.TrimSpace(superSQL(t, stackDB, `\c bb_ledger
+SELECT max(seq) FROM entries;`))
+	recon := d.must("BB_ENT_NAME") + "-reconciler"
+	anchored := false
+	for range 30 {
+		if checkpointAt(t, recon) >= atoi(revSeq) {
+			anchored = true
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	d.check("R", anchored, "revocation (ledger seq %s) is covered by a signed checkpoint in WORM (reconciler log 'checkpoint written')", revSeq)
+	superSQL(t, stackDB, `ALTER DATABASE blackbox ALLOW_CONNECTIONS false;
+ALTER DATABASE bb_ledger ALLOW_CONNECTIONS false;
+ALTER DATABASE blackbox_bk ALLOW_CONNECTIONS false;
+ALTER DATABASE bb_ledger_bk ALLOW_CONNECTIONS false;
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname IN ('blackbox','bb_ledger','blackbox_bk','bb_ledger_bk') AND pid <> pg_backend_pid();
+ALTER DATABASE blackbox RENAME TO blackbox_rolled;
+ALTER DATABASE bb_ledger RENAME TO bb_ledger_rolled;
+ALTER DATABASE blackbox_bk RENAME TO blackbox;
+ALTER DATABASE bb_ledger_bk RENAME TO bb_ledger;
+ALTER DATABASE blackbox ALLOW_CONNECTIONS true;
+ALTER DATABASE bb_ledger ALLOW_CONNECTIONS true;`)
+	head := strings.TrimSpace(superSQL(t, stackDB, `\c bb_ledger
+SELECT max(seq) FROM entries;`))
+	say("    both databases restored: ledger head now %s (< anchored %s); the restore is internally consistent", head, revSeq)
+	d.check("R", atoi(head) < atoi(revSeq), "setup: the restored ledger predates the revocation")
+	time.Sleep(6 * time.Second) // > reconcile interval (2 s) + anchor refresh (1 s)
+	r = d.open(box, alice)
+	d.check("R", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "DEPENDENCY_UNAVAILABLE", "alice (revoked after the backup) after the joint restore -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	rr = gwRewrap(t, gw, tokenFor(alice, aliceKey), aliceKey, box)
+	d.check("R", rr.status == 503 && !rr.permit, "hand-built capability request via gateway after the joint restore -> %s", rr)
+	recLog := dockerLogs(t, recon)
+	d.check("R", strings.Contains(recLog, "reconcile failed") && strings.Contains(recLog, "rollback detected"), "reconciler refuses to reconcile the restored databases (rollback detected)")
+	d.check("R", strings.Contains(recLog, "checkpoint write failed") && strings.Contains(recLog, "ledger is behind or diverges"), "checkpoint writer refuses to sign the rolled-back ledger")
+	say("    without the anchor this restore would ALLOW alice again (DATA-04 known limitation; see TestAnchorWiring control case)")
+	// The restoring operator also controls the main DB: stop the reconciler and mark the
+	// restored database as freshly reconciled (triggers bypassed as superuser). DATA-04 then
+	// answers "ready"; only the decision-time anchor check in bbkasdecide serve stands.
+	docker(t, "stop", "-t", "2", recon)
+	superSQL(t, stackDB, `\c blackbox
+SET session_replication_role = replica;
+UPDATE bb.authz_state SET reconciled_at = now(), max_staleness = interval '1 hour', fingerprint = bb.db_fingerprint() WHERE id = 1;`)
+	r = d.open(box, alice)
+	d.check("R", r.Decision == "deny" && r.ContentB64 == "" && r.ReasonCode == "DEPENDENCY_UNAVAILABLE", "same, with bb.authz_state forged as freshly reconciled (reconciler stopped) -> decision=%s reason=%s", r.Decision, r.ReasonCode)
+	ctlLog := dockerLogs(t, d.must("BB_ENT_NAME")+"-control")
+	d.check("R", strings.Contains(ctlLog, "rollback detected"), "control decision log names the rollback anchor (checkpoint: ... rollback detected): the decision-time check denies on its own")
+
+	say("\nALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U, R). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).")
 }

@@ -67,7 +67,7 @@
   - The window after the newest checkpoint.
   - A recent-but-not-newest checkpoint accepted by a cold reader (≤ `MaxAge`).
   - Compromise of the WORM account, the KMS key or the control plane.
-  - Dev tools running with `DisableAnchor`; `bbkasdecide` requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only` until it is wired.
+  - Dev tools running with `DisableAnchor`. Since ROLLBACK-WIRING the services build the anchor from the environment; `disabled-dev-only` is accepted only with `ENV=dev|test`. Data Pool API reads are anchored only indirectly (via the reconciler) until `VerifyActorTx` checks the anchor (PR #33); a joint restore plus a forged `bb.authz_state` is not detected there until then.
 - **Reversible.** `DisableAnchor` brings back the DATA-04 behaviour. The WORM objects are inert.
 - **Revisit** on any of: self-hosted deployments where one admin controls everything (consider an external witness or transparency log), multi-region ledgers, or a cloud provider choice.
 
