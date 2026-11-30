@@ -28,6 +28,13 @@ printf 'MODE:allow\n' > "$container"
 head -c 4096 /dev/urandom >> "$container"
 before="$(sha256sum "$container" | cut -d' ' -f1)"
 export BBFAKE_RECEIPT="$work/receipt.txt"
+# The viewer runs the helper only when configured (complete BB_* environment or vetted
+# saved settings); unconfigured, it opens the settings screen and never invokes it. Give
+# it a complete development environment (the test double ignores the values).
+printf 'not a CA\n' > "$work/ca.pem"
+export BB_PLATFORM_URL=https://platform.invalid BB_KAS_URL=https://platform.invalid \
+  BB_AUTH_ENDPOINT=https://idp.invalid/auth BB_TOKEN_ENDPOINT=https://idp.invalid/token \
+  BB_CLIENT_ID=bb-desktop BB_CA_FILE="$(cygpath -w "$work/ca.pem")"
 
 echo "== launching viewer for one allowed session"
 # stderr carries fixed-vocabulary event lines only (lib.rs `event`).
@@ -54,11 +61,11 @@ if kill -0 "$pid" 2>/dev/null; then
 fi
 sleep 3 # WebView2 child processes release their files
 
+echo "== viewer events (stderr)"
+cat "$work/viewer.log"
 echo "== helper receipt"
 cat "$BBFAKE_RECEIPT"
 grep -q "invoked MODE:allow" "$BBFAKE_RECEIPT"
-echo "== viewer events (stderr)"
-cat "$work/viewer.log"
 # The real WebView loaded the bundled page, passed the isolation frame and the
 # native ACL, and fetched the plaintext over IPC exactly once.
 grep -q "bbviewer: open allow" "$work/viewer.log"

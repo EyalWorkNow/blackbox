@@ -79,6 +79,8 @@ pub struct HelperConfig {
     pub login: Option<LoginPolicy>,
     /// The enrolled device key (OS keystore). `None`: the helper makes a new key per login.
     pub device: Option<Arc<dyn DeviceKeyStore>>,
+    /// Extra environment for the helper (the app's connection settings). Empty: inherited.
+    pub env: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for HelperConfig {
@@ -104,6 +106,7 @@ impl HelperConfig {
             session_epoch: Arc::new(AtomicU64::new(0)),
             login: None,
             device: None,
+            env: Vec::new(),
         }
     }
 }
@@ -304,6 +307,7 @@ pub fn run_helper_args(cfg: &HelperConfig, args: &[OsString]) -> Result<Vec<u8>,
     check_helper_path(&cfg.path)?;
     let mut cmd = Command::new(&cfg.path);
     cmd.args(args);
+    cmd.envs(cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let stdin_used = cfg.session.is_some() || cfg.device.is_some();
     if stdin_used {
         cmd.arg("--session-stdin");
@@ -482,11 +486,33 @@ fn try_open_login(line: &[u8], policy: &LoginPolicy, nonce: &str) -> bool {
 /// `AUTH_REQUIRED`) is deleted; a session handed back after a fresh login is stored. A
 /// store failure is reported with one fixed, non-sensitive line.
 pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
+    open_args(cfg, &["open".into(), "--file".into(), file.into()])
+}
+
+/// Opens the latest version of a Data Pool asset: the helper downloads the container into
+/// its memory (DPoP-bound request), validates it like a local file and decrypts it.
+pub fn open_remote_with_helper(cfg: &HelperConfig, tenant: &str, asset: &str) -> Outcome {
+    if !valid_uuid(tenant) || !valid_uuid(asset) {
+        return deny(DEPENDENCY_UNAVAILABLE);
+    }
+    open_args(
+        cfg,
+        &[
+            "open".into(),
+            "--tenant".into(),
+            tenant.into(),
+            "--asset".into(),
+            asset.into(),
+        ],
+    )
+}
+
+fn open_args(cfg: &HelperConfig, args: &[OsString]) -> Outcome {
     if let Some(code) = device_key_problem(cfg) {
         return deny(code);
     }
     let epoch = cfg.session_epoch.load(Ordering::SeqCst);
-    let stdout = match run_helper(cfg, file) {
+    let stdout = match run_helper_args(cfg, args) {
         Ok(s) => Zeroizing::new(s),
         Err(_) => return deny(DEPENDENCY_UNAVAILABLE),
     };
@@ -498,6 +524,227 @@ pub fn open_with_helper(cfg: &HelperConfig, file: &Path) -> Outcome {
         return deny(SESSION_EXPIRED);
     }
     p.outcome
+}
+
+/// Lowercase canonical UUID.
+pub fn valid_uuid(t: &str) -> bool {
+    t.len() == 36
+        && t.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+}
+
+/// One asset of the Data Pool catalog (names are display labels only).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CatalogAsset {
+    pub id: String,
+    pub name: String,
+    pub classification: String,
+    /// The server's `can_open` when it sends one (false greys out Open).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_open: Option<bool>,
+}
+
+/// A tenant where the user may upload (owner/admin), with its active assets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CatalogTenant {
+    pub tenant_id: String,
+    pub tenant_slug: String,
+    pub role: String,
+    pub assets: Vec<CatalogAsset>,
+    /// This company's documents could not be listed (contract code; "" when listed).
+    pub notice: String,
+}
+
+const CLASSES: [&str; 4] = ["public", "internal", "confidential", "restricted"];
+
+fn display_label(s: &str) -> bool {
+    (1..=200).contains(&s.chars().count())
+        && s.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '.' | '_' | '(' | ')' | '+' | ',' | '\'' | '&' | '-'
+                )
+        })
+}
+
+/// Runs a Data Pool helper command (`catalog`, `upload`), handling the session like an open,
+/// and returns the result object, or a denial code.
+fn data_pool(
+    cfg: &HelperConfig,
+    args: &[OsString],
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if let Some(code) = device_key_problem(cfg) {
+        return Err(code.into());
+    }
+    let epoch = cfg.session_epoch.load(Ordering::SeqCst);
+    let Ok(stdout) = run_helper_args(cfg, args).map(Zeroizing::new) else {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    };
+    if stdout.len() > 4 * 1024 * 1024 {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    }
+    let Ok(serde_json::Value::Object(mut obj)) =
+        serde_json::from_slice::<serde_json::Value>(&stdout)
+    else {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    };
+    let session = obj.remove("session").and_then(|s| sanitize_session(&s));
+    let rejected = obj.remove("session_rejected") == Some(serde_json::Value::Bool(true));
+    let reason = obj
+        .get("reason_code")
+        .and_then(|c| c.as_str())
+        .map(str::to_string);
+    let deny_code = match obj.get("result").and_then(|r| r.as_str()) {
+        Some("deny") => Some(
+            reason
+                .filter(|c| sane_reason_code(c))
+                .unwrap_or_else(|| DEPENDENCY_UNAVAILABLE.into()),
+        ),
+        Some("ok" | "uploaded") => None,
+        _ => Some(DEPENDENCY_UNAVAILABLE.into()),
+    };
+    let auth_required = deny_code.as_deref() == Some(AUTH_REQUIRED);
+    keep_session(cfg, epoch, session, rejected, auth_required);
+    match deny_code {
+        Some(c) if c == AUTH_REQUIRED && rejected => Err(SESSION_EXPIRED.into()),
+        Some(c) => Err(c),
+        None => Ok(obj),
+    }
+}
+
+/// A vetted private CA certificate (`bbhelper ca-check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaInfo {
+    pub sha256: String,
+    pub subject: String,
+}
+
+/// Runs `bbhelper ca-check --file <path>` (no network, no configuration needed).
+pub fn ca_check(helper: &Path, ca: &Path) -> Result<CaInfo, String> {
+    let mut cfg = HelperConfig::new(helper.to_path_buf());
+    cfg.timeout = Duration::from_secs(10);
+    let out = run_helper_args(&cfg, &["ca-check".into(), "--file".into(), ca.into()])
+        .map_err(|_| "ca_file".to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(&out).map_err(|_| "ca_file".to_string())?;
+    let sha = v.get("sha256").and_then(|x| x.as_str()).unwrap_or("");
+    let subject = v.get("subject").and_then(|x| x.as_str()).unwrap_or("");
+    if v.get("ok") == Some(&serde_json::Value::Bool(true))
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && !subject.is_empty()
+        && subject.len() <= 512
+        && !subject.chars().any(char::is_control)
+    {
+        Ok(CaInfo {
+            sha256: sha.to_string(),
+            subject: subject.to_string(),
+        })
+    } else {
+        Err(v
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .filter(|r| r.len() < 200 && !r.chars().any(char::is_control))
+            .unwrap_or("not an acceptable CA certificate")
+            .to_string())
+    }
+}
+
+/// Tenants of the user and the active assets each lets it see, strictly re-validated.
+/// Documents per company in the catalog (the helper pages up to 50 x 100).
+pub const MAX_CATALOG_ASSETS: usize = 5000;
+
+pub fn catalog_with_helper(cfg: &HelperConfig) -> Result<Vec<CatalogTenant>, String> {
+    Ok(parse_catalog(&data_pool(cfg, &["catalog".into()])?))
+}
+
+fn parse_catalog(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<CatalogTenant> {
+    let mut out = Vec::new();
+    for t in obj
+        .get("tenants")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .take(50)
+    {
+        let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        if !valid_uuid(s("tenant_id"))
+            || !matches!(
+                s("role"),
+                "owner" | "admin" | "member" | "auditor" | "guest"
+            )
+        {
+            continue;
+        }
+        let mut assets = Vec::new();
+        let listed = t.get("assets").and_then(|v| v.as_array());
+        // The helper lists at most MAX_CATALOG_ASSETS per company (then CATALOG_TRUNCATED).
+        let cut = listed.is_some_and(|l| l.len() > MAX_CATALOG_ASSETS);
+        for a in listed.into_iter().flatten().take(MAX_CATALOG_ASSETS) {
+            let g = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            if valid_uuid(g("id")) && CLASSES.contains(&g("classification")) {
+                assets.push(CatalogAsset {
+                    id: g("id").into(),
+                    name: if display_label(g("name")) {
+                        g("name").into()
+                    } else {
+                        "(unnamed)".into()
+                    },
+                    classification: g("classification").into(),
+                    can_open: a.get("can_open").and_then(|v| v.as_bool()),
+                });
+            }
+        }
+        out.push(CatalogTenant {
+            tenant_id: s("tenant_id").into(),
+            tenant_slug: if display_label(s("tenant_slug")) {
+                s("tenant_slug").into()
+            } else {
+                String::new()
+            },
+            role: s("role").into(),
+            assets,
+            notice: Some(s("notice"))
+                .filter(|n| sane_reason_code(n))
+                .or(cut.then_some("CATALOG_TRUNCATED"))
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    out
+}
+
+/// Encrypts `file` (PDF) in the helper and uploads the ciphertext as a new version.
+pub fn upload_with_helper(
+    cfg: &HelperConfig,
+    tenant: &str,
+    asset: &str,
+    file: &Path,
+) -> Result<i64, String> {
+    if !valid_uuid(tenant) || !valid_uuid(asset) {
+        return Err(DEPENDENCY_UNAVAILABLE.into());
+    }
+    let obj = data_pool(
+        cfg,
+        &[
+            "upload".into(),
+            "--tenant".into(),
+            tenant.into(),
+            "--asset".into(),
+            asset.into(),
+            "--file".into(),
+            file.into(),
+        ],
+    )?;
+    match (
+        obj.get("result").and_then(|v| v.as_str()),
+        obj.get("version_seq").and_then(|v| v.as_i64()),
+    ) {
+        (Some("uploaded"), Some(v)) if v > 0 => Ok(v),
+        _ => Err(DEPENDENCY_UNAVAILABLE.into()),
+    }
 }
 
 /// Session/device-key bookkeeping after a helper run. A session the server rejected (or an
@@ -631,6 +878,26 @@ pub fn sidecar_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_keeps_up_to_the_helper_cap_and_flags_more() {
+        let asset = |i: usize| serde_json::json!({"id": format!("a0a0a0a0-0000-4000-8000-{i:012}"), "name": "d", "classification": "internal"});
+        let obj = |n: usize| {
+            let v = serde_json::json!({"tenants": [{"tenant_id": "a1a1a1a1-0000-4000-8000-00000000000a", "role": "member",
+                "assets": (0..n).map(asset).collect::<Vec<_>>()}]});
+            v.as_object().unwrap().clone()
+        };
+        let t = parse_catalog(&obj(MAX_CATALOG_ASSETS));
+        assert_eq!(
+            t[0].assets.len(),
+            MAX_CATALOG_ASSETS,
+            "documents past the first page must stay openable"
+        );
+        assert!(t[0].notice.is_empty());
+        let t = parse_catalog(&obj(MAX_CATALOG_ASSETS + 1));
+        assert_eq!(t[0].assets.len(), MAX_CATALOG_ASSETS);
+        assert_eq!(t[0].notice, "CATALOG_TRUNCATED");
+    }
 
     fn b64(b: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(b)

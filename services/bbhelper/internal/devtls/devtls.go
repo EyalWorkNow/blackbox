@@ -49,15 +49,20 @@ func ClientConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
 // InstallDefault makes http.DefaultTransport trust only the dev CA. The OpenTDF SDK,
 // the JWKS cache and the reverse proxy all use the default transport.
 func InstallDefault(caFile string) error {
-	c, err := ClientConfig(caFile, "", "")
+	p, err := Pool(caFile)
 	if err != nil {
 		return err
 	}
+	return InstallPool(p)
+}
+
+// InstallPool makes http.DefaultTransport trust only the roots in p.
+func InstallPool(p *x509.CertPool) error {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return errors.New("unexpected default transport")
 	}
-	t.TLSClientConfig = c
+	t.TLSClientConfig = &tls.Config{RootCAs: p, MinVersion: tls.VersionTLS12}
 	return nil
 }
 
