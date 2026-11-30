@@ -287,7 +287,8 @@ users = call("GET", "/admin/realms/blackbox/users?exact=true&email=" + urllib.pa
 if users:
     uid, what = users[0]["id"], "existing user: password reset"
 else:
-    call("POST", "/admin/realms/blackbox/users", tok=tok, body={"username": email, "email": email, "emailVerified": True, "enabled": True})
+    call("POST", "/admin/realms/blackbox/users", tok=tok, body={"username": email, "email": email, "emailVerified": True, "enabled": True,
+          "firstName": email.split("@")[0], "lastName": "(demo invitee)"})  # Keycloak 26 user profile: else VERIFY_PROFILE at sign-in
     uid, what = call("GET", "/admin/realms/blackbox/users?exact=true&email=" + urllib.parse.quote(email), tok=tok)[0]["id"], "created"
 call("PUT", f"/admin/realms/blackbox/users/{uid}", tok=tok, body={"emailVerified": True, "enabled": True, "requiredActions": ["CONFIGURE_TOTP"]})
 call("PUT", f"/admin/realms/blackbox/users/{uid}/reset-password", tok=tok, body={"type": "password", "value": pw, "temporary": True})
