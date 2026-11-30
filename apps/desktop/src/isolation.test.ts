@@ -14,6 +14,7 @@ describe("isolation hook (DESKTOP-01)", () => {
     for (const m of [
       msg("get_state", {}),
       msg("pick_file", {}),
+      msg("sign_out", {}),
       msg("take_document", { token: TOKEN }),
       msg("plugin:event|listen", { event: "bb://state", target: { kind: "Any" }, handler: 3 }),
       msg("plugin:event|unlisten", { event: "bb://state", eventId: 1 }),
@@ -33,6 +34,7 @@ describe("isolation hook (DESKTOP-01)", () => {
       msg("get_state", { x: 1 }),
       msg("get_state", null),
       msg("pick_file", []),
+      msg("sign_out", { all: true }),
       msg("take_document", {}),
       msg("take_document", { token: TOKEN, path: "C:\\x" }),
       msg("take_document", { token: TOKEN.toUpperCase() }),

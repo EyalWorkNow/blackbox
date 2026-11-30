@@ -7,7 +7,11 @@ import { render, renderAllowed, renderDenied, type ViewState } from "./views";
 installHardening();
 
 const root = document.getElementById("app") as HTMLElement;
-const actions = { pickFile: () => void invoke("pick_file") };
+const actions = {
+  pickFile: () => void invoke("pick_file"),
+  // Deletes the cached login session from the OS keystore (native side).
+  signOut: () => void invoke("sign_out"),
+};
 let shownKey = "";
 
 async function refresh(): Promise<void> {

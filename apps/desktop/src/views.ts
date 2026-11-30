@@ -13,6 +13,7 @@ export type ViewState =
 
 export interface ViewActions {
   pickFile: () => void;
+  signOut: () => void;
 }
 
 /** Renders the PDF into `target`; returns a cleanup function. */
@@ -56,6 +57,14 @@ function captureBadge(c: CaptureStatus): HTMLElement {
   return b;
 }
 
+function signOutButton(actions: ViewActions): HTMLButtonElement {
+  const b = el("button", "bb-button bb-secondary", "Sign out");
+  b.type = "button";
+  b.dataset.testid = "sign-out";
+  b.addEventListener("click", () => actions.signOut());
+  return b;
+}
+
 function openButton(actions: ViewActions, label: string): HTMLButtonElement {
   const b = el("button", "bb-button", label);
   b.type = "button";
@@ -70,6 +79,7 @@ export function renderIdle(root: HTMLElement, state: { capture: CaptureStatus },
     el("h1", undefined, "BLACKBOX Viewer"),
     el("p", undefined, "Open a .blackbox file, or drop one onto this window."),
     openButton(actions, "Open file…"),
+    signOutButton(actions),
     captureBadge(state.capture),
   );
   root.appendChild(wrap);
@@ -105,7 +115,7 @@ export function renderDenied(
   msg.setAttribute("role", "alert");
   const code = el("p", "bb-code", `Reason code: ${state.reason_code}`);
   wrap.setAttribute("aria-labelledby", h.id);
-  wrap.append(art, h, msg, code, el("p", "bb-note", "The file was not changed."), openButton(actions, "Open another file…"));
+  wrap.append(art, h, msg, code, el("p", "bb-note", "The file was not changed."), openButton(actions, "Open another file…"), signOutButton(actions));
   root.appendChild(wrap);
   h.focus();
 }

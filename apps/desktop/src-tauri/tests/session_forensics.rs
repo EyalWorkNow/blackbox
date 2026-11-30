@@ -60,6 +60,7 @@ fn native_session_leaves_no_plaintext_and_scanner_detects_planted_copy() {
         path: example("fake_bbhelper"),
         timeout: Duration::from_secs(5),
         max_stdout: 1 << 20,
+        ..HelperConfig::new(PathBuf::new())
     };
     let state = AppState::default();
     let g = state.begin_open().unwrap();

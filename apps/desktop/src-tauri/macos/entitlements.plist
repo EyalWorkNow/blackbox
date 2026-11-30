@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Hardened-runtime entitlements for the viewer and its bbhelper sidecar.
+     Deliberately EMPTY: no JIT, no unsigned executable memory, no library-validation
+     opt-out, no debugger attach (get-task-allow is false for release signing).
+     WKWebView JIT runs in Apple's WebContent process and needs nothing here. -->
+<plist version="1.0">
+<dict/>
+</plist>

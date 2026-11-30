@@ -33,6 +33,7 @@ fn cfg() -> HelperConfig {
         path: fake_helper(),
         timeout: Duration::from_secs(3),
         max_stdout: 1024 * 1024,
+        ..HelperConfig::new(PathBuf::new())
     }
 }
 

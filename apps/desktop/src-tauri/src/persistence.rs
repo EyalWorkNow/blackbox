@@ -99,6 +99,29 @@ pub fn harden_process() -> bool {
     false
 }
 
+/// Unix: RLIMIT_CORE = 0 (soft and hard) so a crash never writes a core file holding
+/// plaintext; Linux additionally clears the dumpable flag (also blocks same-user ptrace
+/// under the default Yama policy). Windows: no-op (see [`harden_process`] for WER).
+/// Returns whether the limit is now 0.
+#[cfg(unix)]
+pub fn disable_core_dumps() -> bool {
+    let lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: plain syscalls with valid pointers.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        libc::setrlimit(libc::RLIMIT_CORE, &lim) == 0
+    }
+}
+
+#[cfg(not(unix))]
+pub fn disable_core_dumps() -> bool {
+    false
+}
+
 /// WebView2 settings that Tauri does not expose: no default context menu, no
 /// browser accelerator keys (Ctrl+P print, Ctrl+S save, F12, Ctrl+F …) in
 /// release, no status bar, no host objects, no password/autofill storage.
@@ -153,6 +176,33 @@ mod tests {
         assert!(!wipe_session_dir(Some(&d), WIPE_TIMEOUT));
         assert!(d.exists());
         fs::remove_dir(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dumps_are_disabled() {
+        // Raise the soft limit first so the test proves the call changed it.
+        // SAFETY: plain syscalls with valid pointers.
+        unsafe {
+            let mut l = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::getrlimit(libc::RLIMIT_CORE, &mut l);
+            l.rlim_cur = l.rlim_max;
+            libc::setrlimit(libc::RLIMIT_CORE, &l);
+        }
+        assert!(disable_core_dumps());
+        // SAFETY: as above.
+        let l = unsafe {
+            let mut l = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            libc::getrlimit(libc::RLIMIT_CORE, &mut l);
+            l
+        };
+        assert_eq!((l.rlim_cur, l.rlim_max), (0, 0));
     }
 
     #[test]
