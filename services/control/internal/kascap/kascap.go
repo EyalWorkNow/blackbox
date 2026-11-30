@@ -75,9 +75,9 @@ type KeySet func(ctx context.Context) (jwk.Set, error)
 
 // Config configures an Authority.
 type Config struct {
-	IdPIssuer   string        // iss of user tokens
-	IdPAudience string        // aud user tokens must carry (bb-gateway)
-	Clients     []string      // azp allow-list for capability requests (end-user clients only)
+	IdPIssuer   string   // iss of user tokens
+	IdPAudience string   // aud user tokens must carry (bb-gateway)
+	Clients     []string // azp allow-list for capability requests (end-user clients only)
 	// Device administration ONLY (VerifyDeviceAdmin): an additional, SEPARATE
 	// client allow-list and audience, e.g. the web console (azp bb-portal, aud
 	// bb-control) whose state changes control relays. Never consulted for
@@ -85,13 +85,13 @@ type Config struct {
 	// the end-user list above only.
 	AdminClients  []string
 	AdminAudience string
-	IdPKeys     KeySet        // IdP JWKS
-	GatewayURL  string        // client-visible gateway base URL: the htu origin of user proofs
-	Issuer      string        // iss of capabilities = the issuer KAS is configured to trust
-	Audience    string        // aud of capabilities (bb-kas)
-	TTL         time.Duration // capability lifetime
-	ProofMaxAge time.Duration // DPoP proof iat window
-	Skew        time.Duration
+	IdPKeys       KeySet        // IdP JWKS
+	GatewayURL    string        // client-visible gateway base URL: the htu origin of user proofs
+	Issuer        string        // iss of capabilities = the issuer KAS is configured to trust
+	Audience      string        // aud of capabilities (bb-kas)
+	TTL           time.Duration // capability lifetime
+	ProofMaxAge   time.Duration // DPoP proof iat window
+	Skew          time.Duration
 }
 
 // User is a verified end user (token + proof).
