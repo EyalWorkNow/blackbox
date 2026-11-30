@@ -24,7 +24,7 @@ import (
 )
 
 var (
-	poolTables       = []string{"answers", "asset_meta", "datasets", "folders", "invitation_revocations", "invitation_tokens", "nda_acceptances", "questions", "rate_buckets", "room_folders", "room_items", "room_meta", "room_versions", "subject_tenants"}
+	poolTables       = []string{"answers", "asset_meta", "datasets", "folders", "invitation_revocations", "invitation_tokens", "nda_acceptances", "questions", "rate_buckets", "room_folders", "room_items", "room_meta", "room_versions", "subject_tenants", "uploads"}
 	poolGlobalTables = []string{"invitation_tokens", "rate_buckets", "subject_tenants"}
 	// Every SECURITY DEFINER function of schema pool. The runtime may execute
 	// exactly db.PoolFunctions; the trigger functions run only as triggers.

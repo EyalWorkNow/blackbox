@@ -17,6 +17,7 @@ var poolPrivileges = map[string]string{
 	"room_items":             "SELECT, INSERT (tenant_id, room_id, room_version_id, asset_id, room_folder_id), UPDATE (removed_at, room_folder_id)",
 	"nda_acceptances":        "SELECT", // written only by pool.redeem_invitation
 	"invitation_revocations": "SELECT, INSERT",
+	"uploads":                "SELECT, INSERT",
 	"questions":              "SELECT, INSERT (tenant_id, room_id, asset_id, asked_by, body)",
 	"answers":                "SELECT, INSERT (tenant_id, question_id, author_id, body), UPDATE (approved_by, approved_at)",
 }
