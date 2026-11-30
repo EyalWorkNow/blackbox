@@ -39,7 +39,7 @@ Environment (`P` = `BBKD_` for bbkasdecide, `BLACKBOX_` for control):
 
 | Variable | Default | Rule |
 |---|---|---|
-| `P`ENV | production | `dev`, `test`, `staging`, `prod`/`production`; **unset = production** (fail-safe; the same `BBKD_ENV` / `BLACKBOX_ENV` gates other dev escape hatches). Anything else refuses start-up |
+| `P`ENV | prod | Only exactly `dev` or `test` is development. **Anything else (unset, `prod`, `staging`, typos) is production** (shared rule for every dev escape hatch; canonical value `prod`) |
 | `P`ROLLBACK_ANCHOR | – (required) | `worm`. `disabled-dev-only` is accepted **only** with ENV `dev`/`test`, and logs an ERROR at start-up |
 | `P`LEDGER_ID | – | required; the checkpoint's ledger identity |
 | `P`ANCHOR_WORM_ENDPOINT | AWS S3 | must be `https` outside dev/test |

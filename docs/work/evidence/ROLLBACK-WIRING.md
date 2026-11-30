@@ -15,7 +15,7 @@ The library (`internal/checkpoint`, PR ROLLBACK) was complete, but nothing built
 ## 2. What changed
 - `internal/anchorwire`: `Load(lookup, prefix, Reader|Writer)` reads `<P>ENV`, `<P>ROLLBACK_ANCHOR`, `<P>LEDGER_ID`, `<P>ANCHOR_*` (P = `BBKD_` / `BLACKBOX_`, no new prefix). Every missing/malformed/forbidden setting is an error, so the process refuses to start. `CheckWORM`/`WaitWORM` refuse a bucket without Object Lock or an unreachable WORM at start-up. `RunWriter` = interval + ledger-head watch (`max(seq)` poll) so appends from any process are checkpointed. `Bootstrap` requires the inspected head (hex or `empty`) and an empty prefix.
 - WORM credentials come only from `<P>ANCHOR_WORM_CREDENTIALS_FILE`, a file of mode 0600 or stricter (start-up refuses group/other-readable files); never from environment values (gitleaks-safe, orchestrator request). The dev stacks bake it into the local-only control image as 0400 (opentdf) or keep it in `secrets/` (datapool).
-- Environment rules: ENV unset = production (shared fail-safe contract); `disabled-dev-only` only with ENV `dev`/`test` (ERROR log + stderr warning); `dev-ed25519` signer only in dev/test; `http` WORM/OpenBao endpoints only in dev/test; `aws-kms`/`gcp-kms` refuse (not wired); `REFRESH ≤ MAX_AGE/4`, `RETAIN > MAX_AGE`, `INTERVAL < MAX_AGE`.
+- Environment rules: only exactly `dev`/`test` is development; anything else (unset, `prod`, typos) is production (shared rule); `disabled-dev-only` only with ENV `dev`/`test` (ERROR log + stderr warning); `dev-ed25519` signer only in dev/test; `http` WORM/OpenBao endpoints only in dev/test; `aws-kms`/`gcp-kms` refuse (not wired); `REFRESH ≤ MAX_AGE/4`, `RETAIN > MAX_AGE`, `INTERVAL < MAX_AGE`.
 - `bbkasdecide serve`: anchor on every decision (`checkpoint.HashChain`: the process keeps holding only the ledger STATE key). `bbkasdecide reconcile`, `control reconcile`: anchor on every reconcile + the writer. New subcommands `bbkasdecide anchor-bootstrap`, `control anchor-bootstrap`.
 - `checkpoint.Writer.OnWrite` (log hook); `checkpoint.Anchor.Status()` read-only health view for `/readyz` and the admin console (requested by the orchestrator).
 - Decision logs now carry the error text for pending decisions (so "rollback detected" is visible).
@@ -81,22 +81,39 @@ DB-only and ledger-only restores were already denied by DATA-04 (fingerprint, le
 
 `make integration IT=bb-f1-it … IT_ARGS='-run "TestAnchorWiring|TestRollbackAnchor|…"'` on commit 4649f4a (host load average ~70): all unit/WORM/Bao tests PASS, but `TestAnchorWiring/clock_discrepancies` (a 7 s writer lead was within MaxSkew once the refresh ran seconds later; lead raised to 30 s in d67fe9b) and the pre-existing `TestRollbackAnchor/M1_concurrent` ("not enough concurrent activity to mean anything", a load guard) FAILED. Both pass in the run above. Re-run `make integration` on a quiet host before merge.
 
-**Final `make integration` on commit 70ffbaf (credentials file), raw:**
+**Final `make integration` on commit d2be10a, raw:** (an earlier run on 70ffbaf also passed; the run on 4ae90d2 failed `substitution` once: a warm caller used the cache while its refresh ran on a now-fast host; the test now polls, d2be10a)
 ```
 --- PASS: TestDisabledOnlyInDevOrTest · TestValidConfig · TestMisconfigRefused · TestAnchor · TestAnchorStatus
---- PASS: TestS3ObjectLockWORM (2.94s)
---- PASS: TestBaoTransitSigner (0.60s)
---- PASS: TestAnchorWiring (134.34s)     12/12 subtests PASS
---- PASS: TestRollbackAnchor (105.12s)   8/8 subtests PASS
-ok  github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire   0.085s
-ok  github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint   3.916s
-ok  github.com/EyalWorkNow/blackbox/services/control/internal/db           239.523s
+--- PASS: TestAnchorFirstDecisionAfterIdle (0.00s)
+--- PASS: TestS3ObjectLockWORM (1.31s)
+--- PASS: TestBaoTransitSigner (0.22s)
+--- PASS: TestAnchorWiring (147.94s)     12/12 subtests PASS
+--- PASS: TestRollbackAnchor (84.85s)    8/8 subtests PASS
 make exit=0
 ```
 
 `make lint`: clean. `make test` (race): all ok.
 
-ENT_DEMO_PLACEHOLDER
+**Enterprise demo** (`BB_ENT_NAME=bb-f1 BB_ENT_PORT_BASE=574 BB_ENT_WAIT_ITER=1500 make ent-demo`, clean state, commit e25c8b5; d2be10a only changes the unset-ENV default, which the dev stack (explicit `BBKD_ENV=dev`) does not use), raw step R:
+```
+[ent-up] rollback anchor: DEV bootstrap (RustFS Object Lock bucket, first checkpoint over the current ledger head)
+{"level":"INFO","msg":"first checkpoint written","counter":1,"seq":2,"head":"ab3701…","prefix":"ledger/7afa2c7f-…/"}
+=== STEP R: joint DB+ledger rollback: both databases restored to the backup taken BEFORE the revocation -> DENY at the KAS decision (rollback anchor, LOCAL RustFS WORM + DEV signer)
+    PASS [R] revocation (ledger seq 4) is covered by a signed checkpoint in WORM (reconciler log 'checkpoint written')
+    both databases restored: ledger head now 2 (< anchored 4); the restore is internally consistent
+    PASS [R] setup: the restored ledger predates the revocation
+    PASS [R] alice (revoked after the backup) after the joint restore -> decision=deny reason=DEPENDENCY_UNAVAILABLE
+    PASS [R] hand-built capability request via gateway after the joint restore -> HTTP 503 permit=false dek_share_bytes=0  body=capability refused: {"reason":"AUTHZ_PENDING"}
+    PASS [R] reconciler refuses to reconcile the restored databases (rollback detected)
+    PASS [R] checkpoint writer refuses to sign the rolled-back ledger
+    PASS [R] same, with bb.authz_state forged as freshly reconciled (reconciler stopped) -> decision=deny reason=DEPENDENCY_UNAVAILABLE
+    PASS [R] control decision log names the rollback anchor (checkpoint: ... rollback detected): the decision-time check denies on its own
+ALL STEPS PASSED (0, T, P, 1-10, E1-E6, I1-I6, G0-G8, U, R). Evidence level claimed: INTEGRATION_TESTED (dev stack, not production).
+ent exit=0
+```
+Two layers deny the joint restore in the running stack: the anchored reconciler refuses (so DATA-04 closes decisions), and, when the operator also forges `bb.authz_state` as fresh, the decision-time anchor in `bbkasdecide serve` denies on its own (`ledger is behind or diverges from the newest signed checkpoint`).
+
+Earlier demo attempts failed for reasons recorded honestly: Keycloak boot timeouts and an expired Keycloak admin token under host load (fixed: token refresh in `provision-keycloak.sh`), a script edited while it ran (my error), an untraversable `/bb/anchor` directory from `COPY --chmod` (fixed: `/bb/worm.cred`), and the idle-stale bug (§5b).
 
 ## 5. Mutations
 Each mutant applied with an exact-once text replacement, `git diff --numstat` checked non-empty, suite run, file restored (`git diff` clean afterwards).
@@ -106,7 +123,7 @@ Each mutant applied with an exact-once text replacement, `git diff --numstat` ch
 | MW1 | disabled-dev-only accepted in any ENV (anchorwire.go) | TestDisabledOnlyInDevOrTest | KILLED |
 | MW2 | dev Ed25519 signer accepted outside dev/test | TestMisconfigRefused/prod_dev_signer, staging_dev_signer | KILLED |
 | MW3 | http WORM endpoint accepted outside dev/test | TestMisconfigRefused/prod_http_worm | KILLED |
-| MW4 | ENV whitelist removed | TestDisabledOnlyInDevOrTest, TestValidConfig, TestMisconfigRefused | KILLED |
+| MW4 | any non-empty ENV counts as dev (`isDev`) | TestDisabledOnlyInDevOrTest, TestMisconfigRefused/typo_env_is_production | KILLED |
 | MW5 | pinned public key optional | TestMisconfigRefused/no_pinned_key | KILLED |
 | MW6 | RETAIN ≤ MAX_AGE accepted | TestMisconfigRefused/retain_below_max_age | KILLED |
 | MW7 | aws-kms/gcp-kms accepted | TestMisconfigRefused/aws_kms_not_wired, gcp_kms_not_wired | KILLED |
@@ -114,8 +131,8 @@ Each mutant applied with an exact-once text replacement, `git diff --numstat` ch
 | IM1 | head watch never calls `Notify` | TestAnchorWiring/head_watch: `append not checkpointed within 10 s (writer interval 1h)` | KILLED |
 | IM2 | `CheckWORM` ignores `ObjectLockEnabled` | TestAnchorWiring/start-up | **SURVIVED**: masked, RustFS answers 404 `ObjectLockConfigurationNotFoundError` for an unlocked bucket, which is already refused; the field check is a second layer for stores that answer `Disabled` |
 | IM3 | bootstrap accepts a non-empty prefix | TestAnchorWiring/missing: `second bootstrap on a prefix with a chain: <nil>` | KILLED |
-| M11 | `bbkasdecide serve` disables the anchor (ent) | demo step R | ENT_M11 |
-| M12 | `bbkasdecide reconcile` disables the anchor (ent) | demo step R | ENT_M12 |
+| M11 | `bbkasdecide serve` disables the anchor (ent, `MUTANTS=M11 make ent-mutation`) | demo step R | KILLED: `FAIL [R] same, with bb.authz_state forged as freshly reconciled (reconciler stopped) -> decision=allow` — without the decision-time anchor the forged-ready restore RELEASES the key |
+| M12 | `bbkasdecide reconcile` disables the anchor (ent) | demo step R (`reconciler refuses …`) | **NOT RUN to completion**: three attempts never reached the demo (mutant first did not compile — fixed in 28fc1fa; then Keycloak timed out twice on the overloaded shared host). Expected kill point: `reconciler refuses to reconcile the restored databases`. Open. |
 
 
 ## 5b. Bug found by wiring (fixed)

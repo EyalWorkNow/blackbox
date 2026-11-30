@@ -109,7 +109,7 @@ func TestValidConfig(t *testing.T) {
 		"X_ANCHOR_SIGNER_KEY_REF", "bb-checkpoint", "X_ANCHOR_BAO_ADDR", "https://bao.example", "X_ANCHOR_BAO_TOKEN", "t")
 	c, err := load(prod, Writer)
 	if err != nil || c.Env != "prod" {
-		t.Fatalf("prod config refused: %v", err)
+		t.Fatalf("prod config refused: %v %q", err, c.Env)
 	}
 }
 
@@ -123,7 +123,8 @@ func TestMisconfigRefused(t *testing.T) {
 		role Role
 		want string
 	}{
-		"unknown env":             {with(base(t, "dev"), "X_ENV", "devel"), Reader, "ENV must be"},
+		"typo env is production":  {with(base(t, "dev"), "X_ENV", "devel"), Writer, "refused outside dev/test"},
+		"Dev env is production":   {with(base(t, "dev"), "X_ENV", "Dev"), Writer, "refused outside dev/test"},
 		"unset env is production": {with(base(t, "dev"), "X_ENV", "<unset>"), Writer, "refused outside dev/test"},
 		"unknown mode":            {with(base(t, "dev"), "X_ROLLBACK_ANCHOR", "on"), Reader, "ROLLBACK_ANCHOR must be"},
 		"no bucket":               {with(base(t, "dev"), "X_ANCHOR_WORM_BUCKET", ""), Reader, "BUCKET is required"},

@@ -49,7 +49,7 @@ const (
 
 // Config is the validated anchor configuration of one process.
 type Config struct {
-	Env      string // dev | test | staging | prod
+	Env      string // dev | test | prod (anything other than exactly dev/test)
 	Disabled bool   // only ever true in dev/test
 
 	Endpoint, Region, Bucket, Prefix string
@@ -77,13 +77,11 @@ func isDev(env string) bool { return env == "dev" || env == "test" }
 // caller must log it loudly.
 func Load(lookup func(string) (string, bool), p string, role Role) (Config, error) {
 	get := func(k string) string { v, _ := lookup(p + k); return strings.TrimSpace(v) }
-	c := Config{Env: get("ENV")}
-	switch c.Env {
-	case "", "production": // unset means production (fail-safe, shared BBKD_ENV/BLACKBOX_ENV contract)
-		c.Env = "prod"
-	case "dev", "test", "staging", "prod":
-	default:
-		return Config{}, fmt.Errorf("%sENV must be one of dev|test|staging|prod|production (unset = production)", p)
+	// Shared rule for dev-only escape hatches: only exactly "dev" or "test" is
+	// development; anything else (unset, prod, staging, typos) is production.
+	c := Config{Env: "prod"}
+	if e := get("ENV"); isDev(e) {
+		c.Env = e
 	}
 	switch mode := get("ROLLBACK_ANCHOR"); {
 	case mode == Disabled && isDev(c.Env):
