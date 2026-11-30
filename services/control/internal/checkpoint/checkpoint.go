@@ -197,6 +197,7 @@ type Writer struct {
 	Bootstrap     bool
 	BootstrapHead []byte
 	Now           func() time.Time
+	OnWrite       func(Checkpoint) // called by Run after each stored checkpoint (logging)
 
 	once sync.Once
 	kick chan struct{}
@@ -302,8 +303,10 @@ func (w *Writer) Run(ctx context.Context, every time.Duration, onErr func(error)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		if _, err := w.Write(ctx); err != nil && onErr != nil {
+		if c, err := w.Write(ctx); err != nil && onErr != nil {
 			onErr(err)
+		} else if err == nil && w.OnWrite != nil {
+			w.OnWrite(c)
 		}
 		select {
 		case <-ctx.Done():

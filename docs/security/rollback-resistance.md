@@ -3,8 +3,8 @@
 Status: **INTEGRATION_TESTED (local simulation only) · ADVERSARIAL_TESTED** (mutations, including both review rounds; see evidence) · AI_REVIEWED by one independent reviewer. Round 1: H1, M1, M2, L1–L6 fixed. Round 2: N1 scoped, N2–N5 and the L1 caveat fixed. AI-authored, **not human-reviewed**. Merged with DATA-05 (#21: `grant.create`, split receipt/state keys).
 
 - Code: `services/control/internal/checkpoint/`; hooks in `db/lifecycle.go` (`Lifecycle.Anchor`, `Notify`, `DisableAnchor`) and `db/reconcile.go` (`Reconciler.Anchor`, `DisableAnchor`); ledger INSERT trigger in `ledger/ledger.go`.
-- Tests: `TestAnchor` (unit), `TestS3ObjectLockWORM`, `TestBaoTransitSigner`, `TestRollbackAnchor` (integration).
-- Decision: ADR-0010. Operations: `docs/ops/rollback-anchor.md`. Evidence: `docs/work/evidence/ROLLBACK.md`.
+- Tests: `TestAnchor` (unit), `TestS3ObjectLockWORM`, `TestBaoTransitSigner`, `TestRollbackAnchor` (integration); wiring: `TestDisabledOnlyInDevOrTest`, `TestMisconfigRefused` (unit), `TestAnchorWiring` (integration), enterprise demo step R.
+- Decision: ADR-0010. Operations: `docs/ops/rollback-anchor.md`. Evidence: `docs/work/evidence/ROLLBACK.md`, `docs/work/evidence/ROLLBACK-WIRING.md`.
 
 ## 1. Problem
 The DATA-04 revocation ledger is an online authority, so a restore of the main database alone cannot resurrect access (`revocation-recovery.md`). If the main database **and** the ledger are both restored to an older backup, the result is consistent. Nothing inside either database can tell, so a revoked grant comes back.
@@ -67,7 +67,13 @@ The DATA-04 revocation ledger is an online authority, so a restore of the main d
   - If the ledger answers `ledger_target_state` but refuses the verification read with a permission error (42501), that is treated as an integrity failure (sticky deny), not as an outage.
   - Any other read failure of the chain extension, with the state answer still working, is treated as an outage. The cached chain is then used until `MaxAge`, which extends the window to `MaxAge`.
 
-**Required, not optional (review M2).** `Lifecycle` and `Reconciler` refuse to decide or reconcile without an `Anchor` unless `DisableAnchor` is set explicitly. That flag is for tests and dev tools only. `cmd/bbkasdecide` requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only`: its anchor wiring is not implemented, so it runs without joint-rollback detection and says so.
+**Required, not optional (review M2).** `Lifecycle` and `Reconciler` refuse to decide or reconcile without an `Anchor` unless `DisableAnchor` is set explicitly. That flag is for tests and dev tools only.
+
+**Wired into the running services (ROLLBACK-WIRING, `internal/anchorwire`).**
+- `bbkasdecide serve` checks the anchor on every key-release decision; `bbkasdecide reconcile` and `control reconcile` check it on every reconcile and run the checkpoint **writer** (interval + a ledger-head watch, so appends from any process are checkpointed).
+- Configuration comes from the environment (`docs/ops/rollback-anchor.md` §1a). Any missing, malformed or environment-forbidden setting **refuses start-up**: no WORM bucket/prefix/credentials, no pinned key, a bucket without Object Lock, an `http` WORM or OpenBao endpoint outside dev/test, the DEV Ed25519 signer outside dev/test, the not-wired AWS/GCP KMS signers, inconsistent durations.
+- `ROLLBACK_ANCHOR=disabled-dev-only` is accepted **only** when `ENV` is explicitly `dev` or `test`, and logs an ERROR at start-up. With `ENV` unset, `staging` or `prod` it refuses to start.
+- Both dev stacks (`infra/dev/opentdf`, `infra/dev/datapool`) now run **with** the anchor (RustFS Object Lock + DEV Ed25519). The enterprise demo step R restores both databases to a backup taken before a revocation and shows the key release denied at the KAS decision.
 
 **Defence in depth in the ledger** (`entries_chain_insert` trigger). Every INSERT, by any role, must have `seq = max+1`, `prev_hash = hash(max)`, and `hash` equal to the recomputed hash. A plain row paste is refused. The table owner or a superuser can disable the trigger. The anchor does not rely on it: the H1 test disables it and the anchor still denies.
 
@@ -98,7 +104,8 @@ All of these are shown in `TestRollbackAnchor`.
    - Without the MAC key, a forged `ledger_target_state` answer fails its MAC.
 5. **Anchor infrastructure.** An attacker who controls the WORM account (can delete locked objects or the whole account) or can use the signing key, **and** can roll back the databases.
 6. **Control-plane compromise.** The writer's credential can use the KMS key, and the control plane makes the decisions. Protection is against **DB and backup operators**, not against the control plane.
-7. **Dev tools** that set `DisableAnchor`.
+7. **Dev tools** that set `DisableAnchor`, and processes started with `disabled-dev-only` (dev/test only).
+10. **Data Pool API reads.** The Data Pool `control` API appends to the ledger but its read paths decide in SQL (`bb.access_allowed`, DATA-04 staleness) without the Go anchor check. A joint rollback is caught there only indirectly: the anchored reconciler refuses and decisions close at `max_staleness`. Open finding (ROLLBACK-WIRING).
 8. **Every anchor at once.** A rollback of DB, ledger, WORM and KMS together. Never claimed.
 9. **Already released.** Keys or plaintext already released stay released.
 

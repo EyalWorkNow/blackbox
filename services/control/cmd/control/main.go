@@ -39,8 +39,10 @@ func main() {
 			if errors.Is(err, context.Canceled) {
 				err = nil
 			}
+		case "anchor-bootstrap":
+			err = anchorBootstrap(ctx, os.LookupEnv, log)
 		default:
-			err = errors.New("unknown command (migrate | ledger-init | reconcile)")
+			err = errors.New("unknown command (migrate | ledger-init | reconcile | anchor-bootstrap)")
 		}
 		if err != nil {
 			log.Error(os.Args[1]+" failed", "err", err)

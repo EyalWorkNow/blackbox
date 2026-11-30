@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make ent-mutation: mutation checks. Each mutant breaks one security check in the source,
+# make ent-mutation: mutation checks (M1-M12). Each mutant breaks one security check in the source,
 # runs the full demo from a clean state, and is KILLED only if the demo fails at the step
 # that guards that check. Sources are always restored. MUTANTS=M1,M3 runs a subset.
 # Not listed: the gateway's policy-asset == capability-asset check (gateway.go) is masked by two
@@ -22,6 +22,8 @@ M6^CAP^		jwt.WithKeySet(set, jws.WithInferAlgorithmFromKey(true)),^		jwt.WithKey
 M7^CAP^	if err := a.replay.Use(u.Subject, u.JKT, u.proofJTI, u.proofExp, a.now()); err != nil {^	if err := error(nil); err != nil {^G2^control never records DPoP jtis (no replay protection)
 M8^CAP^	if err1 != nil || err2 != nil || got != want {^	if err1 != nil || err2 != nil || got != want && false {^G4^control does not bind the proof to the requested asset (htu)
 M9^CAP^		return "", time.Time{}, errors.New("DPoP proof iat outside window (expired or future)")^		_ = 0^G6^control accepts expired DPoP proofs
+M11^CTL^Ledger: ledger.Store{Pool: lp, StateKey: lsk}, Anchor: an, DisableAnchor: noAnchor}^Ledger: ledger.Store{Pool: lp, StateKey: lsk}, Anchor: an, DisableAnchor: an != nil}^R^control decisions ignore the rollback anchor (joint DB+ledger rollback)
+M12^CTL^LedgerID: e["BBKD_LEDGER_ID"], Anchor: an, DisableAnchor: noAnchor}^LedgerID: e["BBKD_LEDGER_ID"], Anchor: an, DisableAnchor: an != nil}^R^reconciler ignores the rollback anchor (reconciles a jointly restored DB+ledger)
 M10^CTL^		if clientID(r) != GatewayClient || ca == nil {^		if clientID(r) == "" || ca == nil {^G0^capability endpoint accepts any dev-CA client cert
 T
 )

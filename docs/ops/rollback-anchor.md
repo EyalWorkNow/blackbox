@@ -1,7 +1,7 @@
 # Runbook: revocation-ledger rollback anchor (WORM + KMS checkpoints)
 
 Applies to `services/control/internal/checkpoint`. Design: `docs/security/rollback-resistance.md`, ADR-0010.
-Status: the procedures below are **DESIGNED**. Only the local setup (§2) has been executed. Nothing here has been run against a real cloud account.
+Status: the procedures below are **DESIGNED**. Only the local setup (§1a dev stacks, §2) has been executed. Nothing here has been run against a real cloud account.
 
 ## 1. Configuration (per ledger)
 
@@ -21,9 +21,44 @@ Status: the procedures below are **DESIGNED**. Only the local setup (§2) has be
 | Prefix | must end in `/` | |
 | Public key | pinned PEM in config | Never fetched from the KMS at runtime |
 
-Wiring rule: set **both** `Lifecycle.Anchor` and `Reconciler.Anchor`, preferably the same instance. Without one, decisions and reconciles **fail** unless `DisableAnchor` is set. That flag is for tests and dev tools only, and it means a joint rollback is not detected.
-- `bbkasdecide` currently requires `BBKD_ROLLBACK_ANCHOR=disabled-dev-only` (set in `infra/dev/opentdf/compose.yaml`).
-- Wiring a real anchor there is open.
+Wiring rule: set **both** `Lifecycle.Anchor` and `Reconciler.Anchor`. Without one, decisions and reconciles **fail** unless `DisableAnchor` is set. That flag is for tests and dev tools only, and it means a joint rollback is not detected.
+
+### 1a. Process wiring (ROLLBACK-WIRING, `internal/anchorwire`)
+
+| Process | Anchor | Writer | Chain source |
+|---|---|---|---|
+| `bbkasdecide serve` (key-release decisions) | yes, every decision | no | `checkpoint.HashChain` (holds only the ledger STATE key) |
+| `bbkasdecide reconcile` | yes, every reconcile | **yes**: interval + ledger-head watch | `ledger.Store` with the MAC key |
+| `control reconcile` (Data Pool) | yes, every reconcile | **yes** | `ledger.Store` with the MAC key |
+| `bbkasdecide anchor-bootstrap` / `control anchor-bootstrap` | – | first checkpoint only (one-time human action) | `ledger.Store` |
+| `control` API (Data Pool) | none: it appends to the ledger but makes no `AccessAllowed` decision in Go (see open finding in `ROLLBACK-WIRING.md`) | – | – |
+
+The writer notices appends from **any** process: it polls `max(seq)` on the ledger every `ANCHOR_WATCH` and writes a checkpoint when it moves (plus every `ANCHOR_INTERVAL`).
+
+Environment (`P` = `BBKD_` for bbkasdecide, `BLACKBOX_` for control):
+
+| Variable | Default | Rule |
+|---|---|---|
+| `P`ENV | – (required) | `dev`, `test`, `staging`, `prod`/`production`. Anything else refuses start-up |
+| `P`ROLLBACK_ANCHOR | – (required) | `worm`. `disabled-dev-only` is accepted **only** with ENV `dev`/`test`, and logs an ERROR at start-up |
+| `P`LEDGER_ID | – | required; the checkpoint's ledger identity |
+| `P`ANCHOR_WORM_ENDPOINT | AWS S3 | must be `https` outside dev/test |
+| `P`ANCHOR_WORM_REGION | us-east-1 | |
+| `P`ANCHOR_WORM_BUCKET, `P`ANCHOR_WORM_PREFIX | – | required; prefix ends in `/`. Start-up refuses a bucket without Object Lock |
+| `P`ANCHOR_WORM_ACCESS_KEY_ID, `…_SECRET_ACCESS_KEY` | – | required (static credentials; no AWS default credential chain is wired) |
+| `P`ANCHOR_PUBLIC_KEY | – | required; pinned Ed25519/P-256 key, PEM or base64 DER SPKI |
+| `P`ANCHOR_MAX_AGE / `_MAX_SKEW` / `_REFRESH` / `_TIMEOUT` / `_COLD_START_TIMEOUT` | 60s / 5s / 1s / 2s / 10m | `REFRESH` ≤ `MAX_AGE`/4 |
+| `P`ANCHOR_SIGNER (writer) | – | `openbao-transit`; `dev-ed25519` only in dev/test; `aws-kms`/`gcp-kms` refuse start-up (adapters compile-only, not wired) |
+| `P`ANCHOR_SIGNER_KEY_REF (writer) | – | transit key name, or the 32-byte hex seed (dev only) |
+| `P`ANCHOR_BAO_ADDR / `_BAO_TOKEN` / `_BAO_MOUNT` (writer) | mount `transit` | addr must be `https` outside dev/test |
+| `P`ANCHOR_RETAIN / `_INTERVAL` / `_WATCH` (writer) | 720h / 10s / 1s | `RETAIN` > `MAX_AGE`; `INTERVAL` < `MAX_AGE` |
+| `P`ANCHOR_BOOTSTRAP_HEAD (bootstrap only) | – | the inspected ledger head hash (hex) or `empty`; any other head is refused, and a non-empty prefix is refused |
+
+At start-up a reader waits up to 2 min for the WORM bucket (`GetObjectLockConfiguration`) and refuses to start if it stays unreachable or has no Object Lock. Decisions deny until the first checkpoint verifies (warm-up runs in the background).
+
+Dev stacks run **with** the anchor (LOCAL only: RustFS + DEV Ed25519 seed in an env var, root WORM credentials shared by writer and readers):
+- `infra/dev/opentdf` (`make ent-up`): service `worm`, bucket `bb-anchor`, prefix `ledger/<ledger_id>/`, bootstrap in `up.sh` step 7b. Demo step R shows a joint DB+ledger restore denied at the KAS decision.
+- `infra/dev/datapool/up.sh`: service `worm`, bootstrap once per ledger id, reconciler with the writer.
 
 ## 2. Local / integration (simulation only)
 ```

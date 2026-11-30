@@ -1,0 +1,145 @@
+package anchorwire
+
+import (
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"strings"
+	"testing"
+	"time"
+)
+
+func devKey(t *testing.T) (seedHex, pubB64, pubPEM string) {
+	t.Helper()
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	der, err := x509.MarshalPKIXPublicKey(ed25519.NewKeyFromSeed(seed).Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(seed), base64.StdEncoding.EncodeToString(der), string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+func base(t *testing.T, env string) map[string]string {
+	seed, pub, _ := devKey(t)
+	return map[string]string{
+		"X_ENV": env, "X_ROLLBACK_ANCHOR": "worm", "X_LEDGER_ID": "4b1f6c2e-0000-4000-8000-000000000001",
+		"X_ANCHOR_WORM_ENDPOINT": "http://worm:9000", "X_ANCHOR_WORM_BUCKET": "bb-anchor", "X_ANCHOR_WORM_PREFIX": "ledger/x/",
+		"X_ANCHOR_WORM_ACCESS_KEY_ID": "ak", "X_ANCHOR_WORM_SECRET_ACCESS_KEY": "sk", "X_ANCHOR_PUBLIC_KEY": pub,
+		"X_ANCHOR_SIGNER": "dev-ed25519", "X_ANCHOR_SIGNER_KEY_REF": seed,
+	}
+}
+
+func load(m map[string]string, role Role) (Config, error) {
+	return Load(func(k string) (string, bool) { v, ok := m[k]; return v, ok }, "X_", role)
+}
+
+func with(m map[string]string, kv ...string) map[string]string {
+	out := map[string]string{}
+	for k, v := range m {
+		out[k] = v
+	}
+	for i := 0; i < len(kv); i += 2 {
+		if kv[i+1] == "<unset>" {
+			delete(out, kv[i])
+		} else {
+			out[kv[i]] = kv[i+1]
+		}
+	}
+	return out
+}
+
+// The escape hatch is accepted only in an explicit dev/test environment.
+func TestDisabledOnlyInDevOrTest(t *testing.T) {
+	for _, env := range []string{"dev", "test"} {
+		c, err := load(map[string]string{"X_ENV": env, "X_ROLLBACK_ANCHOR": Disabled}, Reader)
+		if err != nil || !c.Disabled {
+			t.Fatalf("%s: disabled must be accepted: %+v %v", env, c, err)
+		}
+	}
+	for _, env := range []string{"prod", "production", "staging", "", "Dev", "devel"} {
+		c, err := load(map[string]string{"X_ENV": env, "X_ROLLBACK_ANCHOR": Disabled}, Writer)
+		if err == nil || c.Disabled {
+			t.Fatalf("env %q: disabled-dev-only must be refused (got %+v)", env, c)
+		}
+		t.Logf("env %q + disabled: %v", env, err)
+	}
+	for _, mode := range []string{"", "disabled", "off", "none"} {
+		if _, err := load(map[string]string{"X_ENV": "dev", "X_ROLLBACK_ANCHOR": mode}, Reader); err == nil {
+			t.Fatalf("mode %q accepted", mode)
+		}
+	}
+}
+
+func TestValidConfig(t *testing.T) {
+	_, _, pemKey := devKey(t)
+	for _, m := range []map[string]string{base(t, "dev"), with(base(t, "test"), "X_ANCHOR_PUBLIC_KEY", pemKey)} {
+		c, err := load(m, Writer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Disabled || c.MaxAge != time.Minute || c.Refresh != time.Second || c.Retain != 30*24*time.Hour || c.Interval != 10*time.Second || c.signer == nil || c.Pub == nil {
+			t.Fatalf("%+v", c)
+		}
+	}
+	prod := with(base(t, "production"), "X_ANCHOR_WORM_ENDPOINT", "https://s3.example", "X_ANCHOR_SIGNER", "openbao-transit",
+		"X_ANCHOR_SIGNER_KEY_REF", "bb-checkpoint", "X_ANCHOR_BAO_ADDR", "https://bao.example", "X_ANCHOR_BAO_TOKEN", "t")
+	c, err := load(prod, Writer)
+	if err != nil || c.Env != "prod" {
+		t.Fatalf("prod config refused: %v", err)
+	}
+}
+
+// Misconfiguration refuses start-up (each case is a mutation of a valid config).
+func TestMisconfigRefused(t *testing.T) {
+	_, _, pemKey := devKey(t)
+	prod := with(base(t, "prod"), "X_ANCHOR_WORM_ENDPOINT", "https://s3.example", "X_ANCHOR_SIGNER", "openbao-transit",
+		"X_ANCHOR_SIGNER_KEY_REF", "k", "X_ANCHOR_BAO_ADDR", "https://bao.example", "X_ANCHOR_BAO_TOKEN", "t")
+	cases := map[string]struct {
+		m    map[string]string
+		role Role
+		want string
+	}{
+		"no env":                  {with(base(t, "dev"), "X_ENV", "<unset>"), Reader, "ENV must be"},
+		"unknown mode":            {with(base(t, "dev"), "X_ROLLBACK_ANCHOR", "on"), Reader, "ROLLBACK_ANCHOR must be"},
+		"no bucket":               {with(base(t, "dev"), "X_ANCHOR_WORM_BUCKET", ""), Reader, "BUCKET is required"},
+		"no prefix":               {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "<unset>"), Reader, "PREFIX is required"},
+		"prefix without slash":    {with(base(t, "dev"), "X_ANCHOR_WORM_PREFIX", "ledger/x"), Reader, "must end with '/'"},
+		"no ledger id":            {with(base(t, "dev"), "X_LEDGER_ID", ""), Reader, "LEDGER_ID is required"},
+		"no credentials":          {with(base(t, "dev"), "X_ANCHOR_WORM_SECRET_ACCESS_KEY", ""), Reader, "SECRET_ACCESS_KEY is required"},
+		"no pinned key":           {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", ""), Reader, "PUBLIC_KEY is required"},
+		"garbage pinned key":      {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", "bm90IGEga2V5"), Reader, "PUBLIC_KEY"},
+		"rsa-ish pem":             {with(base(t, "dev"), "X_ANCHOR_PUBLIC_KEY", strings.Replace(pemKey, "MCow", "MCox", 1)), Reader, "PUBLIC_KEY"},
+		"bad max age":             {with(base(t, "dev"), "X_ANCHOR_MAX_AGE", "-1s"), Reader, "positive duration"},
+		"refresh too slow":        {with(base(t, "dev"), "X_ANCHOR_REFRESH", "20s"), Reader, "REFRESH must be"},
+		"retain below max age":    {with(base(t, "dev"), "X_ANCHOR_RETAIN", "30s"), Writer, "RETAIN must exceed"},
+		"interval above max age":  {with(base(t, "dev"), "X_ANCHOR_INTERVAL", "2m"), Writer, "INTERVAL must be below"},
+		"no signer":               {with(base(t, "dev"), "X_ANCHOR_SIGNER", ""), Writer, "SIGNER is required"},
+		"unknown signer":          {with(base(t, "dev"), "X_ANCHOR_SIGNER", "hsm"), Writer, "SIGNER must be"},
+		"short dev seed":          {with(base(t, "dev"), "X_ANCHOR_SIGNER_KEY_REF", "abcd"), Writer, "32-byte hex seed"},
+		"aws kms not wired":       {with(prod, "X_ANCHOR_SIGNER", "aws-kms"), Writer, "not wired"},
+		"gcp kms not wired":       {with(prod, "X_ANCHOR_SIGNER", "gcp-kms"), Writer, "not wired"},
+		"prod dev signer":         {with(prod, "X_ANCHOR_SIGNER", "dev-ed25519", "X_ANCHOR_SIGNER_KEY_REF", strings.Repeat("ab", 32)), Writer, "refused outside dev/test"},
+		"staging dev signer":      {with(prod, "X_ENV", "staging", "X_ANCHOR_SIGNER", "dev-ed25519", "X_ANCHOR_SIGNER_KEY_REF", strings.Repeat("ab", 32)), Writer, "refused outside dev/test"},
+		"prod http worm":          {with(prod, "X_ANCHOR_WORM_ENDPOINT", "http://s3.example"), Reader, "must be https"},
+		"prod http bao":           {with(prod, "X_ANCHOR_BAO_ADDR", "http://bao.example"), Writer, "ANCHOR_BAO_ADDR must be"},
+		"prod bao without token":  {with(prod, "X_ANCHOR_BAO_TOKEN", ""), Writer, "BAO_TOKEN is required"},
+		"endpoint not a url":      {with(base(t, "dev"), "X_ANCHOR_WORM_ENDPOINT", "worm:9000"), Reader, "not a URL"},
+		"prod no anchor mode set": {with(prod, "X_ROLLBACK_ANCHOR", "<unset>"), Reader, "ROLLBACK_ANCHOR must be"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := load(c.m, c.role)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want error containing %q, got %v (%+v)", c.want, err, got)
+			}
+			if got.Disabled {
+				t.Fatal("a refused config must not read as disabled")
+			}
+		})
+	}
+}
