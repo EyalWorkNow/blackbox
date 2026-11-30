@@ -145,7 +145,7 @@ Roles: BE,FE,UX · Prerequisites: DATA,STORAGE,INGEST,POLICY
 | Task | Title | Acceptance | State | Evidence |
 |---|---|---|---|---|
 | POOL-01 | Build workspace and catalog | User sees only authorized metadata and counts. | ADVERSARIAL_TESTED (re-run 2026-11-30) · merged #8 | POOL-01.md, POOL.md |
-| POOL-02 | Build upload and version UX | Refresh and retry preserve state without duplicate assets. | NOT_STARTED | — |
+| POOL-02 | Build upload and version UX | Refresh and retry preserve state without duplicate assets. | PARTIALLY_IMPLEMENTED (2026-11-30, #38: protected ciphertext upload/download, INTEGRATION_TESTED) · purge of stored ciphertext in a running deployment NOT_IMPLEMENTED (no storage worker calls `Lifecycle.DeleteObject`) | POOL-UPLOAD.md |
 | POOL-03 | Implement search | Search snippets facets and counts cannot leak foreign assets. | NOT_STARTED | — |
 | POOL-04 | Implement lifecycle controls | Lifecycle tests include index cleanup and backup retention semantics. | NOT_STARTED | — |
 

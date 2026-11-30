@@ -404,8 +404,8 @@ func (s *Service) getAsset(ctx context.Context, tx pgx.Tx, a actor, w http.Respo
 // GET /v1/assets?dataset_id=&folder_id=&tag=&q=&limit=&cursor=  (+ total: the
 // number of matching assets this caller may see, same predicate as the items).
 func (s *Service) listAssets(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
-	if err := requireCatalog(a); err != nil {
-		return err
+	if !a.catalogUser() {
+		return s.listOpenableAssets(ctx, tx, a, w, r)
 	}
 	q := r.URL.Query()
 	ds, folder, tag, name := q.Get("dataset_id"), q.Get("folder_id"), q.Get("tag"), q.Get("q")
@@ -514,5 +514,57 @@ func (s *Service) createGrant(ctx context.Context, tx pgx.Tx, a actor, w http.Re
 		return err
 	}
 	writeJSON(w, http.StatusCreated, g)
+	return nil
+}
+
+// maxOpenableScan bounds the assets checked per guest/auditor listing.
+// ponytail: one online access decision per candidate (ledger + anchor); a
+// page cursor over candidates if guests ever hold more grants than this.
+const maxOpenableScan = 200
+
+// listOpenableAssets: guests and auditors see exactly the assets they can
+// OPEN (visibility == openability): an active asset grant with "view" that
+// passes the same online decision as the download (Lifecycle.AccessAllowedAsTx
+// view: grant + revocation ledger + anchor). A metadata-only grant is not
+// listed. Filters and cursors are not offered (INVALID_REQUEST).
+func (s *Service) listOpenableAssets(ctx context.Context, tx pgx.Tx, a actor, w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	for _, k := range []string{"dataset_id", "folder_id", "tag", "q", "cursor"} {
+		if q.Get(k) != "" {
+			return errInvalid
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT g.asset_id::text FROM bb.grants g JOIN bb.assets a ON a.tenant_id = g.tenant_id AND a.id = g.asset_id
+		WHERE g.membership_id = $1::uuid AND g.created_seq IS NOT NULL AND g.revoked_at IS NULL
+		  AND (g.expires_at IS NULL OR g.expires_at > now()) AND 'view' = ANY (g.actions) AND a.lifecycle = 'active'
+		ORDER BY 1 LIMIT $2`, a.MembershipID, maxOpenableScan)
+	if err != nil {
+		return err
+	}
+	cands, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var ok []string
+	for _, id := range cands {
+		allowed, err := s.Life.AccessAllowedAsTx(ctx, tx, a.TenantID, a.Issuer, a.Subject, id, a.MembershipID, "view")
+		if err != nil {
+			return err
+		}
+		if allowed {
+			ok = append(ok, id)
+		}
+	}
+	items := []Asset{}
+	if len(ok) > 0 {
+		rows, err := tx.Query(ctx, `SELECT `+assetCols+` WHERE a.id = ANY ($1::uuid[]) ORDER BY a.id`, ok)
+		if err != nil {
+			return err
+		}
+		if items, err = pgx.CollectRows(rows, scanAsset); err != nil {
+			return err
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": len(items), "items": items})
 	return nil
 }
