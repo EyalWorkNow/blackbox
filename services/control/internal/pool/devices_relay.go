@@ -69,13 +69,16 @@ func (s *Service) setDeviceState(ctx context.Context, tx pgx.Tx, a actor, w http
 	// (device.state) is the authoritative record of the change; the audit event
 	// written afterwards (allow or deny, new transaction) is the console's record.
 	tenant := a.TenantID
-	a.fx.post = func(ctx context.Context, w http.ResponseWriter) error {
+	a.fx.post = func(reqCtx context.Context, w http.ResponseWriter) error {
+		// Once relayed, the outcome is recorded even if the client goes away:
+		// neither the call nor the audit insert follows the request's cancellation.
+		ctx := context.WithoutCancel(reqCtx)
 		result, err := s.relayDeviceState(ctx, a, tok, tenant, device, state, in.GatewayProof)
 		reason := ""
 		if err != nil {
 			reason = string(errCode(err))
 		}
-		if aerr := s.Scoper.InTenant(context.WithoutCancel(ctx), s.DB, tenant, func(tx pgx.Tx) error {
+		if aerr := s.Scoper.InTenant(ctx, s.DB, tenant, func(tx pgx.Tx) error {
 			return auditEvent(ctx, tx, a, "device.state_change", "device", device, reason)
 		}); aerr != nil {
 			s.Log.Error("device relay: audit event not written (bbkasdecide's ledger holds the change)", "correlation_id", a.Corr, "err", aerr)

@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -70,7 +71,14 @@ func TestPoolDeviceStateRelay(t *testing.T) {
 	var mu sync.Mutex
 	var got struct{ path, token, proof, client string }
 	status := http.StatusOK
+	var onCall func() // runs inside the stand-in before it answers
 	kd := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hook := onCall
+		mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		var in struct {
 			AccessToken string `json:"access_token"`
 			DPoP        string `json:"dpop"`
@@ -164,6 +172,40 @@ func TestPoolDeviceStateRelay(t *testing.T) {
 	mu.Lock()
 	status = http.StatusOK
 	mu.Unlock()
+	// the client disconnects while the device authority applies the change: control still records it
+	reqCtx, cancel := context.WithCancel(ctx)
+	mu.Lock()
+	onCall = func() { cancel(); time.Sleep(300 * time.Millisecond) }
+	mu.Unlock()
+	{
+		b, _ := json.Marshal(map[string]any{"gateway_proof": gwProof})
+		req, _ := http.NewRequestWithContext(reqCtx, "POST", e.srv.URL+path, strings.NewReader(string(b)))
+		req.Header.Set("Authorization", "DPoP "+admin)
+		req.Header.Set("DPoP", dpopProof(t, key, "POST", e.srv.URL+path, admin))
+		req.Header.Set("Content-Type", "application/json")
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+			t.Fatal("request not cancelled")
+		}
+	}
+	mu.Lock()
+	onCall = nil
+	mu.Unlock()
+	countAllow := func() (n int) {
+		for _, ev := range e.outboxEvents(t, acme) {
+			if ev["action"] == "device.state_change" && ev["decision"] == "allow" {
+				n++
+			}
+		}
+		return
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for countAllow() != 2 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if n := countAllow(); n != 2 {
+		t.Fatalf("change applied by the device authority after the client left: %d allow events, want 2", n)
+	}
 	// members cannot; no MFA -> step-up; unknown state -> 400
 	if st, _ := send(mint("acme-analyst", []string{"pwd", "otp"}), path, gwProof); st != 403 {
 		t.Errorf("member relay: %d", st)

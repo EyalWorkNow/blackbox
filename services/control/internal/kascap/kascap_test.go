@@ -359,6 +359,11 @@ func TestDeviceAdminAllowListIsSeparate(t *testing.T) {
 	if _, err := f.a.VerifyUserMethod(ctx, portal, f.proof(f.user, gwURL+capPath(asset), portal, f.nowTime, "c2"), "POST", capPath(asset)); err == nil {
 		t.Fatal("console token accepted by VerifyUserMethod")
 	}
+	// the console CLIENT itself is refused for key release, even with the gateway audience
+	portalGW := f.tokenX(f.idp, idpIss, "bb-portal", "erin", "bb-gateway", 5*time.Minute, jkt(f.user))
+	if _, err := f.a.VerifyUser(ctx, portalGW, f.proof(f.user, gwURL+capPath(asset), portalGW, f.nowTime, "c3"), capPath(asset)); err == nil {
+		t.Fatal("bb-portal token (aud bb-gateway) accepted for a capability (key-release) request")
+	}
 	// the admin audience is bound to the admin clients: a console token for the gateway, or an end-user client token for bb-control, is refused
 	for name, tok := range map[string]string{
 		"bb-portal with aud bb-gateway":  f.tokenX(f.idp, idpIss, "bb-portal", "erin", "bb-gateway", 5*time.Minute, jkt(f.user)),
