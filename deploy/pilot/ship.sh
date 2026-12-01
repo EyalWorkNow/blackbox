@@ -42,7 +42,7 @@ dsn() { # main|ledger role password db
 }
 net() { docker network inspect "$P-net" >/dev/null 2>&1 || docker network create --driver bridge --subnet "$PILOT_SUBNET" "$P-net" >/dev/null; }
 need_owner_files() {
-  for f in supabase-ca.pem main-admin.pw ledger-admin.pw worm-runtime.cred worm-reader.cred; do sec "$f" >/dev/null; done
+  for f in supabase-ca.pem main-admin.pw ledger-admin.pw; do sec "$f" >/dev/null; done
 }
 
 cmd_push() {
@@ -74,7 +74,10 @@ cmd_build() {
 w() { mkdir -p "$(dirname "$1")"; cat >"$1"; chmod 600 "$1"; }
 vol() { # service files... (from $S, same relative name)
   local d="$R/vol/$1"; shift; rm -rf "$d"; mkdir -p "$d"
-  for f in "$@"; do cp "$S/$f" "$d/$(basename "$f")"; done
+  for f in "$@"; do
+    case $f in worm-*) [ -s "$S/$f" ] || continue ;; esac # B2 keys exist only after db-init (prefix = ledger id)
+    cp "$S/$f" "$d/$(basename "$f")"
+  done
 }
 bundle() { # public roots (+ the internal CA for OpenBao, + the local-proof CA) for SSL_CERT_FILE
   local sys
@@ -390,7 +393,7 @@ cmd_db_init() {
 
 # ---------------------------------------------------------------- anchor bootstrap (one-time human action)
 cmd_anchor_bootstrap() {
-  sec worm-bootstrap.cred >/dev/null; sec bao-signer.token >/dev/null
+  sec worm-bootstrap.cred >/dev/null; sec bao-signer.token >/dev/null; sec worm-runtime.cred >/dev/null; sec worm-reader.cred >/dev/null
   cmd_render >/dev/null; load_one admin 65532
   local head
   head=$(printf 'SELECT coalesce((SELECT encode(hash, $$hex$$) FROM entries ORDER BY seq DESC LIMIT 1), $$empty$$);\n' |
@@ -412,6 +415,7 @@ psql_on_ledger_lgw() { # read-only queries on the ledger as the writer role (no 
 
 # ---------------------------------------------------------------- run
 cmd_up() {
+  sec worm-runtime.cred >/dev/null; sec worm-reader.cred >/dev/null
   net; cmd_render; cmd_load
   "${DC[@]}" up -d openbao; sleep 2; cmd_unseal
   "${DC[@]}" up -d --force-recreate keycloak kasdecide reconciler control gateway
@@ -447,8 +451,8 @@ cmd_kc_realm() {
   local aud_gw='{"name":"bb-gateway-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.custom.audience":"bb-gateway","access.token.claim":"true","id.token.claim":"false"}}'
   local aud_ctl='{"name":"bb-control-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.client.audience":"bb-control","access.token.claim":"true","id.token.claim":"false"}}'
   local amr='{"name":"amr","protocol":"openid-connect","protocolMapper":"oidc-amr-mapper","config":{"access.token.claim":"true","id.token.claim":"true","introspection.token.claim":"true"}}'
-  ok "$(kc POST /realms '{"realm":"blackbox","enabled":true,"accessTokenLifespan":300,"bruteForceProtected":true,"failureFactor":10,"registrationAllowed":false,"resetPasswordAllowed":false,"loginWithEmailAllowed":true,"duplicateEmailsAllowed":false,"sslRequired":"all","otpPolicyType":"totp","otpPolicyAlgorithm":"HmacSHA1","otpPolicyDigits":6,"otpPolicyPeriod":30}')" realm
-  ok "$(kc PUT /realms/blackbox '{"bruteForceProtected":true,"sslRequired":"all"}')" realm-update
+  ok "$(kc POST /realms '{"realm":"blackbox","displayName":"BLACKBOX Pilot - synthetic data only, not production-certified","enabled":true,"accessTokenLifespan":300,"bruteForceProtected":true,"failureFactor":10,"registrationAllowed":false,"resetPasswordAllowed":false,"loginWithEmailAllowed":true,"duplicateEmailsAllowed":false,"sslRequired":"all","otpPolicyType":"totp","otpPolicyAlgorithm":"HmacSHA1","otpPolicyDigits":6,"otpPolicyPeriod":30}')" realm
+  ok "$(kc PUT /realms/blackbox '{"bruteForceProtected":true,"sslRequired":"all","displayName":"BLACKBOX Pilot - synthetic data only, not production-certified"}')" realm-update
   ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-control","enabled":true,"publicClient":false,"bearerOnly":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"secret":"'"$(pw kc-control)"'"}')" bb-control
   ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["https://'"$PILOT_HOST"'/"],"webOrigins":["https://'"$PILOT_HOST"'"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true","post.logout.redirect.uris":"https://'"$PILOT_HOST"'/"},"protocolMappers":['"$aud_ctl"','"$amr"']}')" bb-portal
   ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_gw"','"$aud_ctl"','"$amr"']}')" bb-desktop

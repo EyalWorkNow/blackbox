@@ -4,7 +4,7 @@
 #   PILOT_HOME=/opt/blackbox deploy/pilot/gen-secrets.sh
 # Generated: internal CA + TLS leaves (service names only, never a public name), the scope/ledger/state keys,
 # one password per database role, Keycloak admin and client secrets, the KAS RSA key.
-# NOT generated (the owner provides them, RUNBOOK-he.md): supabase-ca.pem, main-admin.pw, ledger-admin.pw,
+# NOT generated (the owner provides them, RUNBOOK-he.md): supabase-ca.pem, main-admin.pw, ledger-admin.pw and, after db-init,
 # worm-runtime.cred, worm-reader.cred, worm-bootstrap.cred (temporary).
 set -euo pipefail
 H=${PILOT_HOME:?set PILOT_HOME}; S="$H/secrets"
@@ -44,5 +44,5 @@ leaf admin-client bb-ent-admin "DNS:bb-ent-admin" clientAuth
 chmod 600 "$S"/*.key "$S"/pw/* "$S"/kas/* "$T"/*
 echo "secrets ready in $S"
 for f in supabase-ca.pem main-admin.pw ledger-admin.pw worm-runtime.cred worm-reader.cred; do
-  [ -s "$S/$f" ] || echo "  still missing (owner provides, RUNBOOK-he.md): $S/$f"
+  [ -s "$S/$f" ] || echo "  still missing (owner provides, RUNBOOK-he.md; B2 keys after db-init): $S/$f"
 done

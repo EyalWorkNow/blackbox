@@ -45,7 +45,6 @@ up() {
   # the owner-provided files, from the stand-ins
   cp "$ST/ca.pem" "$H/secrets/supabase-ca.pem"
   cp "$ST/sb-main.pw" "$H/secrets/main-admin.pw"; cp "$ST/sb-ledger.pw" "$H/secrets/ledger-admin.pw"
-  for k in runtime reader bootstrap; do printf 'access_key_id=%s\nsecret_access_key=%s\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")" >"$H/secrets/worm-$k.cred"; done
   cat >"$H/pilot.env" <<E
 PILOT_HOST=blackbox.pilot.test
 PILOT_KAS_HOST=kas.blackbox.pilot.test
@@ -129,7 +128,9 @@ all() {
   local S="$KIT/ship.sh"
   export PILOT_HOME="$H"
   bash "$S" build && bash "$S" bao-init && bash "$S" db-init
-  local head; head=$(echo x | bash "$S" anchor-bootstrap 2>&1 | sed -n 's/.*head = \([0-9a-f]*\|empty\) .*/\1/p')
+  # the owner creates the B2 keys now (their prefix is the ledger id); here: the stand-in's one key
+  for k in runtime reader bootstrap; do printf 'access_key_id=%s\nsecret_access_key=%s\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")" >"$H/secrets/worm-$k.cred"; done
+  local head; head=$(echo x | bash "$S" anchor-bootstrap 2>&1 | sed -En 's/.*head = ([0-9a-f]+|empty) .*/\1/p')
   echo "$head" | bash "$S" anchor-bootstrap
   bash "$S" up
   PILOT_SMOKE_RESOLVE=127.0.0.1:19443 bash "$KIT/smoke.sh"
