@@ -153,7 +153,7 @@ roundtrip() {
   local t; t=$(bash "$S" tenant "rt-$(openssl rand -hex 3)" $o 2>/dev/null | grep -E '^[0-9a-f-]{36}$')
   bash "$S" member "$t" $v member >/dev/null 2>&1
   local d; d=$(mktemp -d "$H/rt.XXXXXX")
-  (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$(docker info --format '{{.Architecture}}' | sed 's/aarch64/arm64/;s/x86_64/amd64/')" \
+  (cd "$ROOT" && export CGO_ENABLED=0 GOOS=linux GOARCH="$(docker info --format '{{.Architecture}}' | sed 's/aarch64/arm64/;s/x86_64/amd64/')" &&
     go test -c -tags 'e2e pilot' -o "$d/roundtrip.test" ./services/control/e2e && cd services/bbhelper && go build -o "$d/bbent-fixture" ./cmd/bbent-fixture)
   cp "$ST/ca.pem" "$d/ca.pem"; chmod -R a+rX "$d"
   printf 'FROM %s\nCOPY roundtrip.test ca.pem /t/\nCOPY bbent-fixture /bb/\nENTRYPOINT ["/t/roundtrip.test","-test.v","-test.run","TestPilotRoundTrip","-test.timeout","15m"]\n' "$P-tools:$(cat "$H/run/tag")" >"$d/Dockerfile"
