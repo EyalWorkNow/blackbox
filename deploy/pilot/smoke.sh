@@ -36,6 +36,10 @@ for s in openbao keycloak kasdecide reconciler control gateway platform; do
   chk "container $P-$s running" "$(docker inspect -f '{{.State.Running}}' "$P-$s" 2>/dev/null)" true
 done
 chk "OpenBao sealed" "$(docker exec "$P-openbao" bao status -format=json 2>/dev/null | sed -n 's/.*"sealed": *\([a-z]*\).*/\1/p')" false
+gr=$(docker run --rm --network "$P-net" -e CA="$(cat "$H/secrets/tls/ca.pem")" --entrypoint sh "$CURL_IMG" -c \
+  'printf "%s\n" "$CA" >/tmp/ca.pem; exec curl -s -o /dev/null -w "%{http_code}" --max-time 10 --cacert /tmp/ca.pem https://openbao:8200/v1/sys/generate-root/attempt')
+echo "      OpenBao root-generation window: $([ "$gr" = 200 ] && echo OPEN || echo "closed (HTTP $gr)")"
+chk "OpenBao root generation refused without a token (window closed)" "$([ -n "$gr" ] && [ "$gr" != 200 ] && echo refused || echo "OPEN/unknown ($gr)")" refused
 ttl=$(PILOT_HOME="$H" bash "$(dirname "$0")/ship.sh" signer-ttl 2>/dev/null || echo 0)
 chk "OpenBao signer token valid for more than 7 days (ship.sh renew-signer)" "$([ "${ttl:-0}" -gt 604800 ] && echo yes || echo "no (ttl ${ttl}s)")" yes
 for s in kasdecide reconciler control; do

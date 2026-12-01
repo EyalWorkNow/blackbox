@@ -27,7 +27,15 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 H=${PILOT_HOME:?set PILOT_HOME (e.g. /opt/blackbox)}
 S="$H/secrets" R="$H/run"
 [ -f "$H/pilot.env" ] || { echo "missing $H/pilot.env (copy deploy/pilot/pilot.env.example)" >&2; exit 1; }
+GR_ENV=${PILOT_BAO_GENERATE_ROOT:-}; unset PILOT_BAO_GENERATE_ROOT
 set -a; . "$H/pilot.env"; set +a
+[ -z "${PILOT_BAO_GENERATE_ROOT:-}" ] || { echo "[pilot] ERROR: PILOT_BAO_GENERATE_ROOT must never be in pilot.env" >&2; exit 1; }
+# The OpenBao root-generation window opens ONLY for an explicit `PILOT_BAO_GENERATE_ROOT=1 ship.sh bao-restart`.
+BAO_WINDOW=0
+if [ -n "$GR_ENV" ]; then
+  [ "$GR_ENV" = 1 ] && [ "${1:-}" = bao-restart ] || { echo "[pilot] ERROR: PILOT_BAO_GENERATE_ROOT=1 is accepted only with bao-restart" >&2; exit 1; }
+  BAO_WINDOW=1
+fi
 P=$PILOT_PROJECT
 export PILOT_HOME="$H" PILOT_TAG; PILOT_TAG=$(cat "$R/tag" 2>/dev/null || echo local)
 DC=(docker compose -f "$HERE/compose.yaml")
@@ -153,13 +161,11 @@ listener "tcp" {
   tls_cert_file = "/s/openbao.pem"
   tls_key_file = "/s/openbao-key.pem"
   tls_min_version = "tls12"
+  # root generation: closed, except in a recovery window (PILOT_BAO_GENERATE_ROOT=1 ship.sh bao-restart)
+  disable_unauthed_generate_root_endpoints = $([ "$BAO_WINDOW" = 1 ] && echo false || echo true)
 }
 api_addr = "https://openbao:8200"
 E
-  # Root generation is disabled except during a recovery window (rotate-signer): PILOT_BAO_GENERATE_ROOT=1 bao-restart
-  if [ "${PILOT_BAO_GENERATE_ROOT:-0}" = 1 ]; then
-    sed -i.bak 's|^  tls_min_version = "tls12"$|&\n  disable_unauthed_generate_root_endpoints = false|' "$R/vol/openbao/openbao.hcl" && rm -f "$R/vol/openbao/openbao.hcl.bak"
-  fi
   # keycloak (prod mode; DB on the main Supabase project, own role + database)
   vol keycloak tls/keycloak.pem tls/keycloak-key.pem supabase-ca.pem
   (umask 077; printf 'db-password=%s\nbootstrap-admin-password=%s\n' "$(pw bb_keycloak)" "$(pw kc-admin)" >"$R/vol/keycloak/keycloak.conf")
@@ -505,8 +511,17 @@ cmd_rotate_signer() {
   local new; new=$(bao token create -orphan -no-default-policy -policy=bb-anchor-signer -period=768h -format=json | jq -r .auth.client_token)
   [ -n "$new" ] && [ "$new" != null ] || die "creating the signer token FAILED"
   (umask 077; printf '%s' "$new" >"$S/bao-signer.token.new") || die "writing the new token FAILED"
+  ROT_RF=$rf ROT_DONE=0
+  trap 'if [ "$ROT_DONE" != 1 ]; then
+          printf "[pilot] root token in %s is still VALID: revoke it (bao token revoke)\n" "$ROT_RF" >&2
+          if [ -s "$S/bao-signer.token.new" ]; then printf "[pilot] new signer token: %s (not installed)\n" "$S/bao-signer.token.new" >&2
+          else printf "[pilot] new signer token: installed in %s\n" "$S/bao-signer.token" >&2; fi
+        fi; bao_close' EXIT
   if [ -s "$S/bao-signer.token" ]; then # the old one, if it still answers, must not stay valid
-    sec bao-signer.token | bao write auth/token/revoke token=- >/dev/null 2>&1 || true
+    sec bao-signer.token | bao write auth/token/revoke token=- >/dev/null 2>&1 || say "old signer token: revoke not accepted (already expired/revoked?)"
+    if BAO_TOKEN=$(sec bao-signer.token) bao token lookup >/dev/null 2>&1; then
+      say "WARNING: the OLD signer token still answers after the revoke: revoke it by hand"
+    fi
   fi
   mv -f "$S/bao-signer.token.new" "$S/bao-signer.token" || die "replacing $S/bao-signer.token FAILED"
   say "new signer token in place (ttl $(signer_ttl)s)"
@@ -515,7 +530,7 @@ cmd_rotate_signer() {
   say "reconciler restarted with the new token"
   bao token revoke -self >/dev/null || die "revoking the root token FAILED: revoke it by hand now"
   bao token lookup >/dev/null 2>&1 && die "the root token still answers after revoke -self: revoke it by hand now"
-  BAO_TOKEN=
+  BAO_TOKEN=; ROT_DONE=1
   say "root token revoked (verified). Delete $rf."
 }
 # Root token for a recovery (rotate-signer): sys/generate-root with the unseal key (from bao-init.json, on this
@@ -524,7 +539,10 @@ cmd_rotate_signer() {
 cmd_generate_root() {
   local f=${PILOT_ROOT_TOKEN_FILE:?set PILOT_ROOT_TOKEN_FILE to the file to create (0600)}
   [ ! -e "$f" ] || die "$f exists"
-  local c=(docker run --rm -i --network "container:$P-openbao" -v "$P-sec-openbao:/s:ro" "$CURL" -sS --fail-with-body --cacert /s/ca.pem)
+  trap 'bao_close' EXIT # the window never stays open after this command, success or not
+  # only the (public) internal CA certificate goes into the curl container, never the OpenBao volume
+  local c=(docker run --rm -i --network "container:$P-openbao" -e CA="$(cat "$S/tls/ca.pem")" --entrypoint sh "$CURL" -c
+    'printf "%s\n" "$CA" >/tmp/ca.pem; exec curl -sS --fail-with-body --cacert /tmp/ca.pem "$@"' sh)
   local u=https://127.0.0.1:8200/v1/sys/generate-root
   "${c[@]}" -X DELETE "$u/attempt" >/dev/null 2>&1 || true # cancel a stale attempt
   local st; st=$(printf '{}' | "${c[@]}" -X PUT --data-binary @- "$u/attempt") || die "starting root generation FAILED (window closed? PILOT_BAO_GENERATE_ROOT=1 ship.sh bao-restart): $st"
@@ -532,19 +550,30 @@ cmd_generate_root() {
   local up; up=$(jq -nc --arg n "$nonce" --rawfile k <(jq -j '.unseal_keys_b64[0]' "$S/bao-init.json") '{nonce:$n,key:$k}' |
     "${c[@]}" -X PUT --data-binary @- "$u/update") || die "root generation update FAILED"
   jq -e .complete <<<"$up" >/dev/null || die "root generation not complete"
-  (umask 077; { jq -r .encoded_token <<<"$up"; jq -r .otp <<<"$st"; } | python3 -I -c '
+  if ! (umask 077; set -C; { jq -r .encoded_token <<<"$up"; jq -r .otp <<<"$st"; } | python3 -I -c '
 import base64, sys
 enc, otp = sys.stdin.read().split()
 raw = base64.b64decode(enc + "=" * (-len(enc) % 4))
-sys.stdout.write(bytes(a ^ b for a, b in zip(raw, otp.encode())).decode())' >"$f") || die "decoding the root token FAILED"
+sys.stdout.write(bytes(a ^ b for a, b in zip(raw, otp.encode())).decode())' >"$f") || [ ! -s "$f" ]; then
+    [ -e "$f" ] && [ ! -s "$f" ] && rm -f "$f"
+    die "decoding the root token FAILED"
+  fi
   say "root token written to $f (0600). Next: PILOT_ROOT_TOKEN_FILE=$f ship.sh rotate-signer"
+}
+# Unauthenticated probe of the root-generation endpoint from this network: 200 = window OPEN.
+gr_probe() { docker run --rm --network "$P-net" -e CA="$(cat "$S/tls/ca.pem")" --entrypoint sh "$CURL" -c \
+  'printf "%s\n" "$CA" >/tmp/ca.pem; exec curl -s -o /dev/null -w "%{http_code}" --max-time 10 --cacert /tmp/ca.pem https://openbao:8200/v1/sys/generate-root/attempt'; }
+bao_close() { # restart OpenBao with the window closed, unless it already is
+  [ "$(gr_probe 2>/dev/null)" = 200 ] || return 0
+  BAO_WINDOW=0; cmd_bao_restart
+  [ "$(gr_probe 2>/dev/null)" != 200 ] || die "root generation is STILL OPEN: run ship.sh bao-restart now"
 }
 cmd_bao_restart() {
   cmd_render >/dev/null; load_one openbao 100
   "${DC[@]}" up -d --force-recreate openbao >/dev/null 2>&1 || die "restarting OpenBao FAILED"
   local rc; for _ in $(seq 30); do rc=0; bao status >/dev/null 2>&1 || rc=$?; [ $rc = 0 ] || [ $rc = 2 ] && break; sleep 1; done
   cmd_unseal
-  say "OpenBao restarted; root generation $([ "${PILOT_BAO_GENERATE_ROOT:-0}" = 1 ] && echo OPEN || echo closed)"
+  say "OpenBao restarted; root generation $([ "$BAO_WINDOW" = 1 ] && echo "OPEN (close it: ship.sh bao-restart)" || echo closed)"
 }
 signer_ttl() { BAO_TOKEN=$(sec bao-signer.token) bao token lookup -format=json | jq -r .data.ttl; }
 cmd_down() { "${DC[@]}" stop; say "stopped (volumes and secrets kept)"; }
