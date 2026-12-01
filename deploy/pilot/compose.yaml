@@ -28,6 +28,7 @@ volumes:
   sec-openbao: {name: "${PILOT_PROJECT:-bbpilot}-sec-openbao", external: true}
   openbao-data: {name: "${PILOT_PROJECT:-bbpilot}-openbao-data", external: true}
   gw-state: {name: "${PILOT_PROJECT:-bbpilot}-gw-state", external: true}
+  upload-spool: {name: "${PILOT_PROJECT:-bbpilot}-upload-spool", external: true}
 
 services:
   openbao: # anchor signer (transit key bb-anchor); TLS with the internal CA; sealed after every restart (ship.sh unseal)
@@ -78,7 +79,7 @@ services:
     container_name: ${PILOT_PROJECT:-bbpilot}-control
     image: ${PILOT_PROJECT:-bbpilot}-control:${PILOT_TAG:-local}
     env_file: ["${PILOT_HOME:?}/run/control.env"]
-    volumes: ["sec-control:/s:ro"]
+    volumes: ["sec-control:/s:ro", "upload-spool:/spool"]
     tmpfs: ["/tmp"]
     # The OIDC issuer is the PUBLIC origin: reach it through the host's Caddy, not the internet.
     extra_hosts: ["${PILOT_HOST:?}:${PILOT_PUBLIC_ADDR:-host-gateway}"]

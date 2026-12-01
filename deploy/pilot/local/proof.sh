@@ -67,6 +67,9 @@ PILOT_WORM_ENDPOINT=https://s3.pilot.test
 PILOT_WORM_REGION=us-east-1
 PILOT_WORM_BUCKET=bb-pilot-anchor
 PILOT_WORM_BASE=ledger
+PILOT_OBJECT_ENDPOINT=https://s3.pilot.test
+PILOT_OBJECT_REGION=us-east-1
+PILOT_OBJECT_BUCKET=bb-pilot-documents
 PILOT_EXTRA_CA_FILE='$ST/ca.pem'
 E
   PILOT_HOME="$H" bash "$KIT/gen-secrets.sh" >/dev/null
@@ -117,6 +120,9 @@ PY
   curl -sS -o /dev/null -w 'bucket create: %{http_code}\n' --cacert "$ST/ca.pem" --resolve s3.pilot.test:19443:127.0.0.1 \
     --aws-sigv4 "aws:amz:us-east-1:s3" --user "$(cat "$ST/b2.id"):$(cat "$ST/b2.pw")" -X PUT -H 'x-amz-bucket-object-lock-enabled: true' \
     https://s3.pilot.test:19443/bb-pilot-anchor
+  curl -sS -o /dev/null -w 'documents bucket create: %{http_code}\n' --cacert "$ST/ca.pem" --resolve s3.pilot.test:19443:127.0.0.1 \
+    --aws-sigv4 "aws:amz:us-east-1:s3" --user "$(cat "$ST/b2.id"):$(cat "$ST/b2.pw")" -X PUT https://s3.pilot.test:19443/bb-pilot-documents
+  printf 'access_key_id=%s\nsecret_access_key=%s\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")" >"$H/secrets/objects.cred"
   for db in main ledger; do
     for _ in $(seq 60); do docker exec $P-sb-$db pg_isready -q && break; sleep 1; done
   done
@@ -134,5 +140,26 @@ all() {
   echo "$head" | bash "$S" anchor-bootstrap
   bash "$S" up
   PILOT_SMOKE_RESOLVE=127.0.0.1:19443 bash "$KIT/smoke.sh"
+  roundtrip
 }
-case ${1:-} in up) up ;; all) all ;; down) down ;; *) echo "usage: proof.sh up|all|down" >&2; exit 2 ;; esac
+# roundtrip: the Desktop's flow against the running pilot stack (services/control/e2e/pilot_roundtrip_test.go):
+# two users, a company, opaque upload, OpenTDF policy, device approval in the web console, KAS key release, revoke.
+roundtrip() {
+  local S="$KIT/ship.sh" ROOT; ROOT=$(cd "$KIT/../.." && pwd -P); export PILOT_HOME="$H"
+  local o=owner.pilot@example.test v=viewer.pilot@example.test
+  bash "$S" user $o >/dev/null && bash "$S" user $v >/dev/null
+  local t; t=$(bash "$S" tenant "rt-$(openssl rand -hex 3)" $o 2>/dev/null | grep -E '^[0-9a-f-]{36}$')
+  bash "$S" member "$t" $v member >/dev/null 2>&1
+  local d; d=$(mktemp -d "$H/rt.XXXXXX")
+  (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$(docker info --format '{{.Architecture}}' | sed 's/aarch64/arm64/;s/x86_64/amd64/')" \
+    go test -c -tags 'e2e pilot' -o "$d/roundtrip.test" ./services/control/e2e)
+  cp "$ST/ca.pem" "$d/ca.pem"; chmod -R a+rX "$d"
+  printf 'FROM %s\nCOPY roundtrip.test ca.pem /t/\nENTRYPOINT ["/t/roundtrip.test","-test.v","-test.run","TestPilotRoundTrip","-test.timeout","15m"]\n' "$P-tools:$(cat "$H/run/tag")" >"$d/Dockerfile"
+  docker build -q -t $P-roundtrip:local "$d" >/dev/null; rm -rf "$d"
+  local u; u() { cat "$H/run/user-$(printf '%s' "$1" | tr -c 'A-Za-z0-9' _).tmppw"; }
+  docker run --rm --network $P-net --add-host blackbox.pilot.test:$CADDY_IP --add-host kas.blackbox.pilot.test:$CADDY_IP \
+    --env-file <(printf 'PILOT_HOST=blackbox.pilot.test\nPILOT_KAS_HOST=kas.blackbox.pilot.test\nPILOT_CA=/t/ca.pem\nPILOT_TOOLS=/bb\nPILOT_TENANT=%s\nPILOT_OWNER_EMAIL=%s\nPILOT_OWNER_PW=%s\nPILOT_VIEWER_EMAIL=%s\nPILOT_VIEWER_PW=%s\nBB_ADMIN_CLIENT_SECRET=%s\n' \
+      "$t" $o "$(u $o)" $v "$(u $v)" "$(cat "$H/secrets/pw/kc-ent-admin")") \
+    --tmpfs /tmp $P-roundtrip:local
+}
+case ${1:-} in up) up ;; all) all ;; roundtrip) roundtrip ;; down) down ;; *) echo "usage: proof.sh up|all|roundtrip|down" >&2; exit 2 ;; esac

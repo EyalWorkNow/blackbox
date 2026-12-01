@@ -12,6 +12,9 @@
 #   kc-realm             Keycloak realm "blackbox": clients, mappers, amr, MFA, brute-force protection
 #   user <email>         sign-in for <email> (temporary password, TOTP enrolled at first sign-in)
 #   tenant <slug> <email> a company (tenant) whose OWNER is that user (ledgered membership)
+#   member <tenant-id> <email> <role>   add that user to a company (admin|member), through the ledger
+#   provision <tenant-id> <asset-id>... OpenTDF policy for those documents (namespace, attributes, subject
+#                        mappings); idempotent; needed once per new document before it can be opened
 #   smoke                readiness, OIDC discovery, one API call, anchor status
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -64,7 +67,7 @@ cmd_build() {
     tag=$(cat "$root/.commit" 2>/dev/null || echo src); ctx=$root
   fi
   say "building images $P-{control,kasdecide,gateway,keycloak}:$tag for $(docker info --format '{{.Architecture}}')"
-  for t in control kasdecide gateway; do docker build -q --target "$t" -t "$P-$t:$tag" -f "$ctx/deploy/pilot/docker/Dockerfile" "$ctx" >/dev/null; done
+  for t in control kasdecide gateway tools; do docker build -q --target "$t" -t "$P-$t:$tag" -f "$ctx/deploy/pilot/docker/Dockerfile" "$ctx" >/dev/null; done
   docker build -q -t "$P-keycloak:$tag" -f "$ctx/deploy/pilot/docker/Dockerfile.keycloak" "$ctx/deploy/pilot/docker" >/dev/null
   [ "$ctx" = "$root" ] || rm -rf "$ctx"
   mkdir -p "$R"; echo "$tag" >"$R/tag"; say "built $tag"
@@ -75,7 +78,7 @@ w() { mkdir -p "$(dirname "$1")"; cat >"$1"; chmod 600 "$1"; }
 vol() { # service files... (from $S, same relative name)
   local d="$R/vol/$1"; shift; rm -rf "$d"; mkdir -p "$d"
   for f in "$@"; do
-    case $f in worm-*) [ -s "$S/$f" ] || continue ;; esac # B2 keys exist only after db-init (prefix = ledger id)
+    case $f in worm-*|objects.cred) [ -s "$S/$f" ] || continue ;; esac # B2 keys: created by the owner (anchor keys after db-init)
     cp "$S/$f" "$d/$(basename "$f")"
   done
 }
@@ -191,7 +194,7 @@ BBKD_RECONCILE_EVERY=5
 E
     anchor_env BBKD_ writer worm-runtime.cred; } | w "$R/reconciler.env"
   # control: Data Pool API + web app; anchor READER; device relay to kasdecide (admin mTLS identity)
-  vol control supabase-ca.pem scope.key ledger-state.key worm-reader.cred tls/ca.pem tls/admin-client.pem tls/admin-client-key.pem
+  vol control supabase-ca.pem scope.key ledger-state.key worm-reader.cred objects.cred tls/ca.pem tls/admin-client.pem tls/admin-client-key.pem
   bundle "$R/vol/control/ca-bundle.pem"
   { cat <<E
 BLACKBOX_ENV=prod
@@ -218,6 +221,13 @@ BLACKBOX_DEVICE_ADMIN_HTU_BASE=https://$PILOT_KAS_HOST
 BLACKBOX_DEVICE_ADMIN_CA_FILE=/s/ca.pem
 BLACKBOX_DEVICE_ADMIN_CERT_FILE=/s/admin-client.pem
 BLACKBOX_DEVICE_ADMIN_KEY_FILE=/s/admin-client-key.pem
+BLACKBOX_OBJECT_STORE_ENDPOINT=$PILOT_OBJECT_ENDPOINT
+BLACKBOX_OBJECT_STORE_REGION=$PILOT_OBJECT_REGION
+BLACKBOX_OBJECT_STORE_BUCKET=$PILOT_OBJECT_BUCKET
+BLACKBOX_OBJECT_STORE_CREDENTIALS_FILE=/s/objects.cred
+BLACKBOX_TDF_KAS_URLS=https://$PILOT_KAS_HOST
+BLACKBOX_UPLOAD_CLIENTS=bb-desktop
+BLACKBOX_UPLOAD_TMP_DIR=/spool
 E
     anchor_env BLACKBOX_ reader worm-reader.cred; } | w "$R/control.env"
   # gateway + platform (same network namespace)
@@ -280,7 +290,7 @@ state_vol() { # name uid: a writable state volume owned by the service's uid
   docker run --rm --network none -v "$P-$1:/d" "$ALPINE" sh -c "chown $2:$2 /d && chmod 0700 /d"
 }
 cmd_load() {
-  state_vol gw-state 65532
+  state_vol gw-state 65532; state_vol upload-spool 65532; state_vol admin-audit 65532
   load_one openbao 100; load_one keycloak 1000; load_one kasdecide 65532; load_one reconciler 65532
   load_one control 65532; load_one gateway 65532; load_one platform 65532; load_one admin 65532
   say "secret volumes loaded"
@@ -415,7 +425,7 @@ psql_on_ledger_lgw() { # read-only queries on the ledger as the writer role (no 
 
 # ---------------------------------------------------------------- run
 cmd_up() {
-  sec worm-runtime.cred >/dev/null; sec worm-reader.cred >/dev/null
+  sec worm-runtime.cred >/dev/null; sec worm-reader.cred >/dev/null; sec objects.cred >/dev/null
   net; cmd_render; cmd_load
   "${DC[@]}" up -d openbao; sleep 2; cmd_unseal
   "${DC[@]}" up -d --force-recreate keycloak kasdecide reconciler control gateway
@@ -456,6 +466,15 @@ cmd_kc_realm() {
   ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-control","enabled":true,"publicClient":false,"bearerOnly":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"secret":"'"$(pw kc-control)"'"}')" bb-control
   ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["https://'"$PILOT_HOST"'/"],"webOrigins":["https://'"$PILOT_HOST"'"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true","post.logout.redirect.uris":"https://'"$PILOT_HOST"'/"},"protocolMappers":['"$aud_ctl"','"$amr"']}')" bb-portal
   ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_gw"','"$aud_ctl"','"$amr"']}')" bb-desktop
+  # OpenTDF policy administration: the bb-ent-admin service account (realm role bb-grant-admin), DPoP-bound,
+  # audience bb-gateway; the gateway exchanges its token at kasdecide for a short platform-admin token.
+  local r; for r in opentdf-admin opentdf-standard bb-grant-admin; do ok "$(kc POST /realms/blackbox/roles '{"name":"'"$r"'"}')" "role $r"; done
+  ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-ent-admin","enabled":true,"publicClient":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":true,"secret":"'"$(pw kc-ent-admin)"'","attributes":{"dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_gw"']}')" bb-ent-admin
+  local cid said role
+  cid=$(kc GET "/realms/blackbox/clients?clientId=bb-ent-admin" | jq -r '.[0].id')
+  said=$(kc GET "/realms/blackbox/clients/$cid/service-account-user" | jq -r .id)
+  role=$(kc GET /realms/blackbox/roles/bb-grant-admin)
+  ok "$(kc POST "/realms/blackbox/users/$said/role-mappings/realm" "[$role]")" "bb-ent-admin role"
   # amr references for the browser flow (password -> pwd, OTP -> otp, valid 15 min)
   kc GET /realms/blackbox/authentication/flows/browser/executions | jq -r '.[] | select(.providerId=="auth-username-password-form" or .providerId=="auth-otp-form") | "\(.id) \(.providerId) \(.authenticationConfig // "")"' |
   while read -r eid provider cfg; do
@@ -477,8 +496,10 @@ cmd_user() {
   fi
   ok "$(kc PUT "/realms/blackbox/users/$id" '{"emailVerified":true,"enabled":true,"requiredActions":["CONFIGURE_TOTP"]}')" "user actions"
   ok "$(kc PUT "/realms/blackbox/users/$id/reset-password" "$(jq -nc --arg p "$tmp" '{type:"password",value:$p,temporary:true}')")" "password"
-  echo "$id" >"$R/user-$(printf '%s' "$email" | tr -c 'A-Za-z0-9' _).sub"
-  say "user $email (sub $id): temporary password $tmp  -> https://$PILOT_HOST (new password + authenticator app at first sign-in)"
+  local base; base="$R/user-$(printf '%s' "$email" | tr -c 'A-Za-z0-9' _)"
+  echo "$id" >"$base.sub"; (umask 077; printf '%s\n' "$tmp" >"$base.tmppw")
+  say "user $email (sub $id): temporary password in $base.tmppw (0600; give it to the user, then delete the file)"
+  say "  -> https://$PILOT_HOST : new password + authenticator app at first sign-in"
 }
 cmd_tenant() {
   local slug=${1:?usage: ship.sh tenant <slug> <owner-email>} email=${2:?usage: ship.sh tenant <slug> <owner-email>}
@@ -486,6 +507,27 @@ cmd_tenant() {
   [ -s "$f" ] || die "no user $email yet (ship.sh user $email)"
   admin_run -e BLACKBOX_TENANT_SLUG="$slug" -e BLACKBOX_MEMBER_SUBJECT="$(cat "$f")" -e BLACKBOX_MEMBER_DISPLAY_NAME="$email" \
     "$P-control:$PILOT_TAG" tenant-create
+}
+
+sub_of() { local f; f="$R/user-$(printf '%s' "$1" | tr -c 'A-Za-z0-9' _).sub"; [ -s "$f" ] || die "no user $1 yet (ship.sh user $1)"; cat "$f"; }
+cmd_member() {
+  local t=${1:?usage: ship.sh member <tenant-id> <email> <admin|member>} email=${2:?} role=${3:?}
+  case $role in admin|member) ;; *) die "role must be admin or member" ;; esac
+  admin_run -e BLACKBOX_TENANT_ID="$t" -e BLACKBOX_MEMBER_SUBJECT="$(sub_of "$email")" -e BLACKBOX_MEMBER_ROLE="$role" \
+    -e BLACKBOX_MEMBER_DISPLAY_NAME="$email" "$P-control:$PILOT_TAG" member-create
+}
+# OpenTDF policy through the PUBLIC key-gateway URL (DPoP proofs are bound to it), from a container that reaches
+# the shared Caddy like control does; bb-ent-admin client credentials; audit log kept in a volume.
+cmd_provision() {
+  local t=${1:?usage: ship.sh provision <tenant-id> <asset-id>...}; shift; [ $# -ge 1 ] || die "at least one asset id"
+  local a; a=$(IFS=,; echo "$*")
+  docker run --rm --network "$P-net" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    --add-host "$PILOT_KAS_HOST:$PILOT_PUBLIC_ADDR" --add-host "$PILOT_HOST:$PILOT_PUBLIC_ADDR" \
+    -v "$P-sec-admin:/s:ro" -v "$P-admin-audit:/audit" \
+    -e BB_PLATFORM_URL="https://$PILOT_KAS_HOST" -e BB_KAS_URL="https://$PILOT_KAS_HOST" -e BB_CA_FILE=/s/ca-bundle.pem \
+    -e BB_TOKEN_ENDPOINT="$ISSUER/protocol/openid-connect/token" -e BB_AUTH_ENDPOINT="$ISSUER/protocol/openid-connect/auth" \
+    -e BB_ADMIN_CLIENT_ID=bb-ent-admin -e BB_ADMIN_CLIENT_SECRET="$(pw kc-ent-admin)" -e BB_AUDIT_LOG=/audit/admin-audit.jsonl \
+    "$P-tools:$PILOT_TAG" provision --tenants "$t" --assets "$a"
 }
 
 # ---------------------------------------------------------------- smoke
@@ -496,6 +538,7 @@ case $c in
 push) cmd_push "$@" ;; build) cmd_build ;; render) cmd_render ;; load) cmd_load ;;
 bao-init) cmd_bao_init ;; unseal) cmd_unseal ;; db-init) cmd_db_init ;; anchor-bootstrap) cmd_anchor_bootstrap ;;
 up) cmd_up ;; down) cmd_down ;; status) cmd_status ;; kc-realm) cmd_kc_realm ;; user) cmd_user "$@" ;; tenant) cmd_tenant "$@" ;;
+member) cmd_member "$@" ;; provision) cmd_provision "$@" ;;
 smoke) cmd_smoke ;;
-*) sed -n '2,17p' "$0"; exit 2 ;;
+*) sed -n '2,20p' "$0"; exit 2 ;;
 esac
