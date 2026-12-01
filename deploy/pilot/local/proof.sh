@@ -23,6 +23,7 @@ down() {
   docker rm -f $P-sb-main $P-sb-ledger $P-b2 $P-caddy >/dev/null 2>&1 || true
   for v in $(docker volume ls -q --filter name=^$P-); do docker volume rm "$v" >/dev/null; done
   docker network rm $P-net >/dev/null 2>&1 || true
+  rm -rf "${H:?}/run" "${H:?}/secrets" "${H:?}/public" # the next run starts from a fresh host (stand-in CA kept)
   say "down"
 }
 
@@ -73,7 +74,9 @@ E
   PILOT_HOME="$H" bash "$KIT/gen-secrets.sh" >/dev/null
   # network (owned by the pilot compose project), then the stand-ins on it
   docker network inspect $P-net >/dev/null 2>&1 || docker network create --driver bridge --subnet 172.31.250.0/24 $P-net >/dev/null
+  running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
   for db in main ledger; do
+    running $P-sb-$db && continue
     local d; d=$(mktemp -d "$H/img.XXXXXX")
     cp "$ST/pg-$db.pilot.test.pem" "$d/server.pem"; cp "$ST/pg-$db.pilot.test-key.pem" "$d/server-key.pem"
     printf 'local all all trust\nhostssl all all all scram-sha-256\nhostnossl all all all reject\n' >"$d/pg_hba.conf"
@@ -91,8 +94,8 @@ E
       $P-sb-$db:local postgres -c ssl=on -c ssl_cert_file=/bb/server.pem -c ssl_key_file=/bb/server-key.pem -c hba_file=/bb/pg_hba.conf \
       -c password_encryption=scram-sha-256 >/dev/null
   done
-  docker rm -f $P-b2 >/dev/null 2>&1 || true
-  docker run -d --name $P-b2 --network $P-net -e RUSTFS_ACCESS_KEY="$(cat "$ST/b2.id")" -e RUSTFS_SECRET_KEY="$(cat "$ST/b2.pw")" "$RUSTFS" /data >/dev/null
+  running $P-b2 || docker rm -f $P-b2 >/dev/null 2>&1 || true
+  running $P-b2 || docker run -d --name $P-b2 --network $P-net -e RUSTFS_ACCESS_KEY="$(cat "$ST/b2.id")" -e RUSTFS_SECRET_KEY="$(cat "$ST/b2.pw")" "$RUSTFS" /data >/dev/null
   # Caddy: this kit's site blocks; upstreams by service name (a container cannot reach the host's loopback ports)
   local c; c=$(mktemp -d "$H/img.XXXXXX")
   sed -e 's/blackbox\.tevel\.space/blackbox.pilot.test/; s/kas\.blackbox\.tevel\.space/kas.blackbox.pilot.test/' \
@@ -121,4 +124,15 @@ PY
   done
   say "stand-ins up: Supabase x2 (TLS), B2 (Object Lock, HTTPS), Caddy ($CADDY_IP, host 127.0.0.1:19443)"
 }
-case ${1:-} in up) up ;; down) down ;; *) echo "usage: proof.sh up|down" >&2; exit 2 ;; esac
+# all: stand-ins, then the kit's own one-time sequence (the head is approved here as the human would), then smoke
+all() {
+  up
+  local S="$KIT/ship.sh"
+  export PILOT_HOME="$H"
+  bash "$S" build && bash "$S" bao-init && bash "$S" db-init
+  local head; head=$(echo x | bash "$S" anchor-bootstrap 2>&1 | sed -n 's/.*head = \([0-9a-f]*\|empty\) .*/\1/p')
+  echo "$head" | bash "$S" anchor-bootstrap
+  bash "$S" up
+  PILOT_SMOKE_RESOLVE=127.0.0.1:19443 bash "$KIT/smoke.sh"
+}
+case ${1:-} in up) up ;; all) all ;; down) down ;; *) echo "usage: proof.sh up|all|down" >&2; exit 2 ;; esac

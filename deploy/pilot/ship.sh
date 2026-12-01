@@ -414,11 +414,16 @@ cmd_up() {
   "${DC[@]}" up -d openbao; sleep 2; cmd_unseal
   "${DC[@]}" up -d --force-recreate keycloak kasdecide reconciler control gateway
   "${DC[@]}" up -d --force-recreate platform
-  say "waiting for readiness (Keycloak first start creates its schema: minutes)"
+  say "waiting for Keycloak (its first start creates its schema: minutes)"
   local i
-  for i in $(seq 120); do ready >/dev/null 2>&1 && break; sleep 5; done
-  ready
+  for i in $(seq 120); do kc_up && break; sleep 5; done
+  kc_up || die "Keycloak not reachable on $PILOT_BIND_IP:$PILOT_PORT_IDP (docker logs $P-keycloak)"
+  cmd_kc_realm # idempotent
+  say "waiting for control readiness (databases, ledger reconciled, rollback anchor)"
+  for i in $(seq 60); do ready >/dev/null 2>&1 && break; sleep 5; done
+  ready; echo
 }
+kc_up() { curl -fs -o /dev/null --max-time 5 --cacert "$S/tls/ca.pem" --resolve "keycloak:$PILOT_PORT_IDP:$PILOT_BIND_IP" "https://keycloak:$PILOT_PORT_IDP/auth/realms/master"; }
 ready() { # control /readyz (database, ledger, authz, rollback anchor) from inside its own network namespace
   docker run --rm --network "container:$P-control" "$CURL" -fsS --max-time 5 http://127.0.0.1:8081/readyz
 }

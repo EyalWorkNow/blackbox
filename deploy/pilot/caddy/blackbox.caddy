@@ -8,9 +8,9 @@ blackbox.tevel.space {
 		Strict-Transport-Security "max-age=31536000"
 		-Server
 	}
-	@kcadmin path /auth/admin /auth/admin/*
-	respond @kcadmin 404
 	handle /auth/* {
+		@kcadmin path /auth/admin /auth/admin/*
+		respond @kcadmin 404
 		reverse_proxy https://127.0.0.1:19580 {
 			transport http {
 				tls_trusted_ca_certs /opt/blackbox/public/internal-ca.pem
