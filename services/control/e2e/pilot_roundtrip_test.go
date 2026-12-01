@@ -320,7 +320,7 @@ func TestPilotRoundTrip(t *testing.T) {
 	var op openRes
 	_ = json.Unmarshal([]byte(out), &op)
 	dec, _ := base64.StdEncoding.DecodeString(op.ContentB64)
-	e.check("G", err == nil && op.Decision == "allow" && bytes.Equal(dec, plain), "viewer: bbhelper open on the approved device -> decision=%s, KAS key release, plaintext identical (%d bytes): %v", op.Decision, len(dec), bytes.Equal(dec, plain))
+	e.check("G", err == nil && op.Decision == "allow" && bytes.Equal(dec, plain), "viewer: bbhelper open on the approved device -> decision=%s reason=%s, KAS key release, plaintext identical (%d bytes): %v (helper err=%v)", op.Decision, op.ReasonCode, len(dec), bytes.Equal(dec, plain), err)
 
 	code, _ = p.j("POST", "/v1/grants/"+grant+"/revoke", tok, ko, map[string]any{})
 	e.check("H", code == 200, "owner revokes the viewer's grant (ledgered) -> HTTP %d", code)

@@ -17,6 +17,9 @@
 #                        mappings); idempotent; needed once per new document before it can be opened
 #   smoke                readiness, OIDC discovery, one API call, anchor status
 #   renew-signer         renew the OpenBao signer token (periodic, 32 days): run weekly from cron
+#   bao-restart          reload OpenBao's configuration (restart + unseal); PILOT_BAO_GENERATE_ROOT=1 opens the
+#                        root-generation window for rotate-signer, a plain bao-restart closes it
+#   generate-root        (recovery window open) root token from the unseal key into PILOT_ROOT_TOKEN_FILE (0600)
 #   rotate-signer        NEW signer token when the old one expired or was lost: needs a root token made with
 #                        `bao operator generate-root`, in a 0600 file named by PILOT_ROOT_TOKEN_FILE (revoked here)
 set -euo pipefail
@@ -153,6 +156,10 @@ listener "tcp" {
 }
 api_addr = "https://openbao:8200"
 E
+  # Root generation is disabled except during a recovery window (rotate-signer): PILOT_BAO_GENERATE_ROOT=1 bao-restart
+  if [ "${PILOT_BAO_GENERATE_ROOT:-0}" = 1 ]; then
+    sed -i.bak 's|^  tls_min_version = "tls12"$|&\n  disable_unauthed_generate_root_endpoints = false|' "$R/vol/openbao/openbao.hcl" && rm -f "$R/vol/openbao/openbao.hcl.bak"
+  fi
   # keycloak (prod mode; DB on the main Supabase project, own role + database)
   vol keycloak tls/keycloak.pem tls/keycloak-key.pem supabase-ca.pem
   (umask 077; printf 'db-password=%s\nbootstrap-admin-password=%s\n' "$(pw bb_keycloak)" "$(pw kc-admin)" >"$R/vol/keycloak/keycloak.conf")
@@ -485,14 +492,14 @@ cmd_renew_signer() {
 # `bao operator generate-root` (unseal key; RUNBOOK-he.md) into a 0600 file; this creates a new periodic signer
 # token with the same policy, swaps it in atomically, reloads the reconciler, then revokes that root token.
 cmd_rotate_signer() {
-  local f=${PILOT_ROOT_TOKEN_FILE:?set PILOT_ROOT_TOKEN_FILE to the 0600 file holding the generate-root token}
-  [ -f "$f" ] && [ ! -L "$f" ] || die "$f is not a regular file"
-  local mode; mode=$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")
-  [ "$mode" = 600 ] || [ "$mode" = 400 ] || die "$f must be mode 0600 (is $mode)"
-  [ -O "$f" ] || die "$f must be owned by $(id -un)"
+  local rf=${PILOT_ROOT_TOKEN_FILE:?set PILOT_ROOT_TOKEN_FILE to the 0600 file holding the generate-root token}
+  [ -f "$rf" ] && [ ! -L "$rf" ] || die "$rf is not a regular file"
+  local mode; mode=$(stat -c %a "$rf" 2>/dev/null || stat -f %Lp "$rf")
+  [ "$mode" = 600 ] || [ "$mode" = 400 ] || die "$rf must be mode 0600 (is $mode)"
+  [ -O "$rf" ] || die "$rf must be owned by $(id -un)"
   cmd_unseal
-  export BAO_TOKEN; BAO_TOKEN=$(tr -d '\n' <"$f")
-  bao token lookup >/dev/null 2>&1 || die "the token in $f does not answer (expired, revoked or not a root token)"
+  export BAO_TOKEN; BAO_TOKEN=$(tr -d '\n' <"$rf")
+  bao token lookup >/dev/null 2>&1 || die "the token in $rf does not answer (expired, revoked or not a root token)"
   printf 'path "transit/sign/bb-anchor" { capabilities = ["update"] }\npath "auth/token/renew-self" { capabilities = ["update"] }\npath "auth/token/lookup-self" { capabilities = ["read"] }\n' |
     bao policy write bb-anchor-signer - >/dev/null || die "writing the signer policy FAILED"
   local new; new=$(bao token create -orphan -no-default-policy -policy=bb-anchor-signer -period=768h -format=json | jq -r .auth.client_token)
@@ -509,7 +516,35 @@ cmd_rotate_signer() {
   bao token revoke -self >/dev/null || die "revoking the root token FAILED: revoke it by hand now"
   bao token lookup >/dev/null 2>&1 && die "the root token still answers after revoke -self: revoke it by hand now"
   BAO_TOKEN=
-  say "root token revoked (verified). Delete $f."
+  say "root token revoked (verified). Delete $rf."
+}
+# Root token for a recovery (rotate-signer): sys/generate-root with the unseal key (from bao-init.json, on this
+# host), a server-generated OTP, decoded here; written to the 0600 file PILOT_ROOT_TOKEN_FILE. Needs the window
+# opened by PILOT_BAO_GENERATE_ROOT=1 bao-restart. Nothing secret in any argv: bodies via stdin, decode in python.
+cmd_generate_root() {
+  local f=${PILOT_ROOT_TOKEN_FILE:?set PILOT_ROOT_TOKEN_FILE to the file to create (0600)}
+  [ ! -e "$f" ] || die "$f exists"
+  local c=(docker run --rm -i --network "container:$P-openbao" -v "$P-sec-openbao:/s:ro" "$CURL" -sS --fail-with-body --cacert /s/ca.pem)
+  local u=https://127.0.0.1:8200/v1/sys/generate-root
+  "${c[@]}" -X DELETE "$u/attempt" >/dev/null 2>&1 || true # cancel a stale attempt
+  local st; st=$(printf '{}' | "${c[@]}" -X PUT --data-binary @- "$u/attempt") || die "starting root generation FAILED (window closed? PILOT_BAO_GENERATE_ROOT=1 ship.sh bao-restart): $st"
+  local nonce; nonce=$(jq -r .nonce <<<"$st")
+  local up; up=$(jq -nc --arg n "$nonce" --rawfile k <(jq -j '.unseal_keys_b64[0]' "$S/bao-init.json") '{nonce:$n,key:$k}' |
+    "${c[@]}" -X PUT --data-binary @- "$u/update") || die "root generation update FAILED"
+  jq -e .complete <<<"$up" >/dev/null || die "root generation not complete"
+  (umask 077; { jq -r .encoded_token <<<"$up"; jq -r .otp <<<"$st"; } | python3 -I -c '
+import base64, sys
+enc, otp = sys.stdin.read().split()
+raw = base64.b64decode(enc + "=" * (-len(enc) % 4))
+sys.stdout.write(bytes(a ^ b for a, b in zip(raw, otp.encode())).decode())' >"$f") || die "decoding the root token FAILED"
+  say "root token written to $f (0600). Next: PILOT_ROOT_TOKEN_FILE=$f ship.sh rotate-signer"
+}
+cmd_bao_restart() {
+  cmd_render >/dev/null; load_one openbao 100
+  "${DC[@]}" up -d --force-recreate openbao >/dev/null 2>&1 || die "restarting OpenBao FAILED"
+  local rc; for _ in $(seq 30); do rc=0; bao status >/dev/null 2>&1 || rc=$?; [ $rc = 0 ] || [ $rc = 2 ] && break; sleep 1; done
+  cmd_unseal
+  say "OpenBao restarted; root generation $([ "${PILOT_BAO_GENERATE_ROOT:-0}" = 1 ] && echo OPEN || echo closed)"
 }
 signer_ttl() { BAO_TOKEN=$(sec bao-signer.token) bao token lookup -format=json | jq -r .data.ttl; }
 cmd_down() { "${DC[@]}" stop; say "stopped (volumes and secrets kept)"; }
@@ -614,7 +649,7 @@ case $c in
 push) cmd_push "$@" ;; build) cmd_build ;; render) cmd_render ;; load) cmd_load ;;
 bao-init) cmd_bao_init ;; unseal) cmd_unseal ;; db-init) cmd_db_init ;; anchor-bootstrap) cmd_anchor_bootstrap ;;
 up) cmd_up ;; down) cmd_down ;; status) cmd_status ;; kc-realm) cmd_kc_realm ;; user) cmd_user "$@" ;; tenant) cmd_tenant "$@" ;;
-member) cmd_member "$@" ;; provision) cmd_provision "$@" ;; renew-signer) cmd_renew_signer ;; rotate-signer) cmd_rotate_signer ;; signer-ttl) signer_ttl ;;
+member) cmd_member "$@" ;; provision) cmd_provision "$@" ;; renew-signer) cmd_renew_signer ;; rotate-signer) cmd_rotate_signer ;; bao-restart) cmd_bao_restart ;; generate-root) cmd_generate_root ;; signer-ttl) signer_ttl ;;
 smoke) cmd_smoke ;;
-*) sed -n '2,23p' "$0"; exit 2 ;;
+*) sed -n '2,26p' "$0"; exit 2 ;;
 esac

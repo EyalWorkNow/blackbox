@@ -178,15 +178,18 @@ WantedBy=multi-user.target
 (מתוך `secrets/bao-init.json`, השדה `unseal_keys_b64`):
 
 ```bash
-B="docker exec -it bbpilot-openbao bao"
-$B operator generate-root -generate-otp                 # מדפיס OTP — לרשום
-$B operator generate-root -init -otp=<OTP>              # מדפיס Nonce
-$B operator generate-root -nonce=<Nonce>                # מבקש את מפתח ה־unseal (להדביק; לא מופיע על המסך) → Encoded Token
-(umask 077; $B operator generate-root -decode=<Encoded Token> -otp=<OTP> > /opt/blackbox/run/root.token)
-export PILOT_HOME=/opt/blackbox
-PILOT_ROOT_TOKEN_FILE=/opt/blackbox/run/root.token $K/ship.sh rotate-signer
+export PILOT_HOME=/opt/blackbox; K=/opt/blackbox/src/deploy/pilot
+PILOT_BAO_GENERATE_ROOT=1 $K/ship.sh bao-restart                       # פותח חלון ליצירת root (OpenBao נפתח מחדש + unseal)
+PILOT_ROOT_TOKEN_FILE=/opt/blackbox/run/root.token $K/ship.sh generate-root   # root token מקובץ ה־unseal → קובץ 0600
+PILOT_ROOT_TOKEN_FILE=/opt/blackbox/run/root.token $K/ship.sh rotate-signer   # טוקן חתימה חדש; ה־root מבוטל בסוף
 rm -f /opt/blackbox/run/root.token
+$K/ship.sh bao-restart                                                  # סוגר את החלון (חובה!)
+$K/ship.sh smoke
 ```
+מה קורה מאחורי הקלעים (שקול ל־`bao operator generate-root` הרגיל): `generate-root` מתחיל ניסיון ב־`sys/generate-root`
+(OTP נוצר בשרת), שולח את מפתח ה־unseal מתוך `secrets/bao-init.json` ב־stdin, ומפענח את ה־root token מקומית — שום סוד לא
+מופיע בשורת פקודה. בלי `PILOT_BAO_GENERATE_ROOT=1` הנקודה סגורה (OpenBao 2.x: `disable_unauthed_generate_root_endpoints`).
+
 `rotate-signer`: יוצר טוקן חתימה חדש (אותה מדיניות, מחזורי 32 יום), מחליף את `secrets/bao-signer.token` באופן אטומי,
 מבטל את הטוקן הישן אם הוא עוד תקף, טוען אותו ל־reconciler ומפעיל אותו מחדש, ובסוף **מבטל את ה־root token** ובודק שהוא לא עונה.
 הקובץ חייב להיות 0600 ושל המשתמש `blackbox`; הנתיב עובר במשתנה סביבה בלבד. אחר כך: `ship.sh smoke` (חייב לעבור).
