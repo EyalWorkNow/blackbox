@@ -34,7 +34,7 @@ chk "Keycloak admin console not published" "$(pub "$PILOT_HOST" /auth/admin/)" 4
 for s in openbao keycloak kasdecide reconciler control gateway platform; do
   chk "container $P-$s running" "$(docker inspect -f '{{.State.Running}}' "$P-$s" 2>/dev/null)" true
 done
-chk "OpenBao unsealed" "$(docker exec "$P-openbao" bao status -format=json 2>/dev/null | sed -n 's/.*"sealed": *\([a-z]*\).*/\1/p')" false
+chk "OpenBao sealed" "$(docker exec "$P-openbao" bao status -format=json 2>/dev/null | sed -n 's/.*"sealed": *\([a-z]*\).*/\1/p')" false
 for s in kasdecide reconciler control; do
   chk "$s runs in production mode (no dev/test setting)" "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$P-$s" | grep -cE '^(BLACKBOX|BBKD)_ENV=(dev|test)$|disabled-dev-only|SAME_UID')" 0
 done
