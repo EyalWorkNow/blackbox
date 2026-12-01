@@ -116,9 +116,12 @@ cmd_render() {
   vol openbao tls/openbao.pem tls/openbao-key.pem tls/ca.pem
   cat >"$R/vol/openbao/openbao.hcl" <<E
 ui = false
-disable_mlock = true
 max_lease_ttl = "8760h"
-storage "file" { path = "/openbao/data" }
+storage "raft" {
+  path = "/openbao/data"
+  node_id = "bbpilot-1"
+}
+cluster_addr = "https://openbao:8201"
 listener "tcp" {
   address = "0.0.0.0:8200"
   tls_cert_file = "/s/openbao.pem"
@@ -137,6 +140,7 @@ KC_HTTPS_PORT=8443
 KC_HTTPS_CERTIFICATE_FILE=/s/keycloak.pem
 KC_HTTPS_CERTIFICATE_KEY_FILE=/s/keycloak-key.pem
 KC_HTTP_ENABLED=false
+KC_CACHE=local
 KC_DB_URL=jdbc:postgresql://$PILOT_MAIN_DB_HOST:$PILOT_MAIN_DB_PORT/bb_keycloak?sslmode=verify-full&sslrootcert=/s/supabase-ca.pem
 KC_DB_USERNAME=bb_keycloak$PILOT_MAIN_DB_USER_SUFFIX
 KC_DB_PASSWORD=$(pw bb_keycloak)
@@ -235,9 +239,8 @@ BBKASGW_AUDIT_LOG=/state/gateway-audit.jsonl
 E
   vol platform tls/kas.pem tls/kas-key.pem tls/ca.pem supabase-ca.pem kas/kas-r1-private.pem kas/kas-r1-public.pem
   sed -e "s|__DB_HOST__|$PILOT_MAIN_DB_HOST|" -e "s|__DB_PORT__|$PILOT_MAIN_DB_PORT|" -e "s|__DB_USER__|bb_opentdf$PILOT_MAIN_DB_USER_SUFFIX|" \
-      -e "s|__KAS_URL__|https://$PILOT_KAS_HOST|" "$HERE/opentdf.yaml" >"$R/vol/platform/opentdf.yaml"
+      -e "s|__KAS_URL__|https://$PILOT_KAS_HOST|" -e "s|__DB_PASSWORD__|$(pw bb_opentdf)|" "$HERE/opentdf.yaml" >"$R/vol/platform/opentdf.yaml"
   w "$R/platform.env" <<E
-OPENTDF_DB_PASSWORD=$(pw bb_opentdf)
 SSL_CERT_FILE=/s/ca.pem
 PGSSLROOTCERT=/s/supabase-ca.pem
 E
@@ -269,31 +272,38 @@ load_one() { # service uid
   tar -C "$R/vol/$1" -cf - . | docker run --rm -i --network none -v "$P-sec-$1:/s" "$ALPINE" \
     sh -c "find /s -mindepth 1 -delete && tar -x -C /s && chown -R $2:$2 /s && chmod 0500 /s && find /s -type f -exec chmod 0400 {} +"
 }
+state_vol() { # name uid: a writable state volume owned by the service's uid
+  docker volume create "$P-$1" >/dev/null
+  docker run --rm --network none -v "$P-$1:/d" "$ALPINE" sh -c "chown $2:$2 /d && chmod 0700 /d"
+}
 cmd_load() {
+  state_vol gw-state 65532
   load_one openbao 100; load_one keycloak 1000; load_one kasdecide 65532; load_one reconciler 65532
   load_one control 65532; load_one gateway 65532; load_one platform 65532; load_one admin 65532
   say "secret volumes loaded"
 }
 
 # ---------------------------------------------------------------- OpenBao
-bao() { docker exec -i -e BAO_TOKEN="${BAO_TOKEN:-}" "$P-openbao" bao "$@"; }
+bao() { BAO_TOKEN="${BAO_TOKEN:-}" docker exec -i -e BAO_TOKEN "$P-openbao" bao "$@"; }
 openbao_only() { # volume for OpenBao alone (it is needed before the ledger exists)
   mkdir -p "$R/vol"; chmod 700 "$R"
   local L=x; [ -s "$R/ledger.id" ] || { echo 00000000-0000-4000-8000-000000000000 >"$R/ledger.id"; L=tmp; }
   [ -s "$R/anchor.pub" ] || { echo pending >"$R/anchor.pub"; L="$L+pub"; }
   cmd_render >/dev/null; load_one openbao 100
+  docker volume create "$P-openbao-data" >/dev/null
+  docker run --rm --network none -v "$P-openbao-data:/d" "$ALPINE" sh -c 'chown 100:1000 /d && chmod 0700 /d'
   case $L in *tmp*) rm -f "$R/ledger.id";; esac; case $L in *pub*) rm -f "$R/anchor.pub";; esac
 }
 cmd_unseal() {
   local k; k=$(jq -r '.unseal_keys_b64[0]' "$S/bao-init.json")
   bao status >/dev/null 2>&1 && { say "OpenBao unsealed"; return 0; }
-  printf '%s' "$k" | bao operator unseal - >/dev/null && say "OpenBao unsealed"
+  printf '%s' "$k" | bao write -format=json sys/unseal key=- | jq -e '.sealed == false' >/dev/null && say "OpenBao unsealed"
 }
 cmd_bao_init() {
   need_owner_files
   net; openbao_only
   "${DC[@]}" up -d openbao
-  for _ in $(seq 30); do bao status -format=json >/dev/null 2>&1; [ $? -le 2 ] && break; sleep 1; done
+  local rc; for _ in $(seq 30); do rc=0; bao status >/dev/null 2>&1 || rc=$?; [ $rc = 0 ] || [ $rc = 2 ] && break; sleep 1; done
   if [ ! -s "$S/bao-init.json" ]; then
     bao operator init -key-shares=1 -key-threshold=1 -format=json >"$S/bao-init.json"; chmod 600 "$S/bao-init.json"
     say "OpenBao initialised: $S/bao-init.json holds the unseal key and root token. Copy it OFF this host after setup."
@@ -323,17 +333,26 @@ psql_on() { # main|ledger  (SQL on stdin; psql variables as extra args)
   else host=$PILOT_LEDGER_DB_HOST port=$PILOT_LEDGER_DB_PORT sfx=$PILOT_LEDGER_DB_USER_SUFFIX admin=$PILOT_LEDGER_DB_ADMIN pwf=ledger-admin.pw; fi
   shift
   docker run --rm -i --network "$P-net" -e PGPASSWORD="$(sec "$pwf")" -e CA_PEM="$(cat "$S/supabase-ca.pem")" "$PSQL" sh -c \
-    'printf "%s\n" "$CA_PEM" >/tmp/ca.pem; exec psql -X -q -v ON_ERROR_STOP=1 "$@" -f -' sh \
+    'printf "%s\n" "$CA_PEM" >/tmp/ca.pem; exec psql -X -qAt -v ON_ERROR_STOP=1 "$@" -f -' sh \
     "host=$host port=$port dbname=postgres user=$admin$sfx sslmode=verify-full sslrootcert=/tmp/ca.pem" "$@"
 }
 # Roles are created by the admin identity, which then becomes a MEMBER of each (PostgreSQL 16+ needs it for
 # CREATE DATABASE ... OWNER). Runtime roles: NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE, own password.
 ROLE_SQL='SELECT format($f$CREATE ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION$f$, :'"'"'r'"'"') WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'"'"'r'"'"') \gexec
-ALTER ROLE :"r" WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD :'"'"'p'"'"';
-SELECT format($f$GRANT %I TO CURRENT_USER$f$, :'"'"'r'"'"') WHERE NOT pg_has_role(CURRENT_USER, :'"'"'r'"'"', $m$MEMBER$m$) \gexec
+ALTER ROLE :"r" WITH LOGIN PASSWORD :'"'"'p'"'"';
+SELECT (format($f$REFUSED: role %s is SUPERUSER, BYPASSRLS, CREATEDB, CREATEROLE or REPLICATION$f$, rolname))::int FROM pg_roles
+ WHERE rolname = :'"'"'r'"'"' AND (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication);
+SELECT current_setting($s$server_version_num$s$)::int >= 160000 AS pg16 \gset
+\if :pg16
+GRANT :"r" TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+\else
+GRANT :"r" TO CURRENT_USER;
+\endif
 '
 DB_SQL='SELECT format($f$CREATE DATABASE %I OWNER %I$f$, :'"'"'d'"'"', :'"'"'r'"'"') WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'"'"'d'"'"') \gexec
+SET ROLE :"r";
 SELECT format($f$REVOKE ALL ON DATABASE %I FROM PUBLIC$f$, :'"'"'d'"'"') \gexec
+RESET ROLE;
 '
 role_db() { # main|ledger role [db]
   printf '%s' "$ROLE_SQL" | psql_on "$1" -v r="$2" -v p="$(pw "$2")"
@@ -348,10 +367,10 @@ cmd_db_init() {
   net
   say "main project: roles bb_owner, bb_app, bb_keycloak, bb_opentdf; databases blackbox, bb_keycloak, bb_opentdf"
   role_db main bb_owner blackbox; role_db main bb_app; role_db main bb_keycloak bb_keycloak; role_db main bb_opentdf bb_opentdf
-  printf 'GRANT CONNECT ON DATABASE blackbox TO bb_app;\n' | psql_on main
+  printf 'SET ROLE bb_owner;\nGRANT CONNECT ON DATABASE blackbox TO bb_app;\n' | psql_on main
   say "ledger project: roles bb_lgown, bb_lgw; database bb_ledger"
   role_db ledger bb_lgown bb_ledger; role_db ledger bb_lgw
-  printf 'GRANT CONNECT ON DATABASE bb_ledger TO bb_lgw;\n' | psql_on ledger
+  printf 'SET ROLE bb_lgown;\nGRANT CONNECT ON DATABASE bb_ledger TO bb_lgw;\n' | psql_on ledger
   # admin volume without ledger id/anchor yet
   local tmp=0; [ -s "$R/ledger.id" ] || { echo 00000000-0000-4000-8000-000000000000 >"$R/ledger.id"; tmp=1; }
   local tp=0; [ -s "$R/anchor.pub" ] || { echo pending >"$R/anchor.pub"; tp=1; }

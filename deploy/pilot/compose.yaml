@@ -26,8 +26,8 @@ volumes:
   sec-gateway: {name: "${PILOT_PROJECT:-bbpilot}-sec-gateway", external: true}
   sec-platform: {name: "${PILOT_PROJECT:-bbpilot}-sec-platform", external: true}
   sec-openbao: {name: "${PILOT_PROJECT:-bbpilot}-sec-openbao", external: true}
-  openbao-data: {name: "${PILOT_PROJECT:-bbpilot}-openbao-data"}
-  gw-state: {name: "${PILOT_PROJECT:-bbpilot}-gw-state"}
+  openbao-data: {name: "${PILOT_PROJECT:-bbpilot}-openbao-data", external: true}
+  gw-state: {name: "${PILOT_PROJECT:-bbpilot}-gw-state", external: true}
 
 services:
   openbao: # anchor signer (transit key bb-anchor); TLS with the internal CA; sealed after every restart (ship.sh unseal)
