@@ -68,12 +68,11 @@ PILOT_WORM_ENDPOINT=https://s3.pilot.test
 PILOT_WORM_REGION=us-east-1
 PILOT_WORM_BUCKET=bb-pilot-anchor
 PILOT_WORM_BASE=ledger
-PILOT_EXTRA_CA_FILE=$ST/ca.pem
+PILOT_EXTRA_CA_FILE='$ST/ca.pem'
 E
   PILOT_HOME="$H" bash "$KIT/gen-secrets.sh" >/dev/null
   # network (owned by the pilot compose project), then the stand-ins on it
-  (set -a; . "$H/pilot.env"; set +a; PILOT_HOME="$H" docker compose -f "$KIT/compose.yaml" up --no-start openbao >/dev/null 2>&1 || true)
-  docker network inspect $P-net >/dev/null
+  docker network inspect $P-net >/dev/null 2>&1 || docker network create --driver bridge --subnet 172.31.250.0/24 $P-net >/dev/null
   for db in main ledger; do
     local d; d=$(mktemp -d "$H/img.XXXXXX")
     cp "$ST/pg-$db.pilot.test.pem" "$d/server.pem"; cp "$ST/pg-$db.pilot.test-key.pem" "$d/server-key.pem"
@@ -84,7 +83,7 @@ CREATE ROLE supa_admin LOGIN PASSWORD '$(cat "$ST/sb-$db.pw")' NOSUPERUSER CREAT
 CREATE SCHEMA extensions; CREATE EXTENSION pgcrypto SCHEMA extensions;
 ALTER DATABASE postgres SET search_path = "\$user", public, extensions;
 E
-    printf 'FROM %s\nCOPY --chown=postgres:postgres --chmod=0600 server.pem server-key.pem pg_hba.conf /bb/\nCOPY supabase.sql /docker-entrypoint-initdb.d/\n' "$PG" >"$d/Dockerfile"
+    printf 'FROM %s\nCOPY --chown=postgres:postgres server.pem server-key.pem pg_hba.conf /bb/\nRUN chmod 0755 /bb && chmod 0600 /bb/server-key.pem\nCOPY supabase.sql /docker-entrypoint-initdb.d/\n' "$PG" >"$d/Dockerfile"
     chmod -R a+rX "$d"; chmod 0644 "$d"/*
     docker build -q -t $P-sb-$db:local "$d" >/dev/null; rm -rf "$d"
     docker rm -f $P-sb-$db >/dev/null 2>&1 || true

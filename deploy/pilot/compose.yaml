@@ -14,9 +14,9 @@ x-common: &common
   logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
 
 networks:
-  net:
+  net: # created by ship.sh (docker network create --subnet ${PILOT_SUBNET}), only this stack's containers
     name: ${PILOT_PROJECT:-bbpilot}-net
-    ipam: {config: [{subnet: "${PILOT_SUBNET:-172.31.250.0/24}"}]}
+    external: true
 
 volumes:
   sec-keycloak: {name: "${PILOT_PROJECT:-bbpilot}-sec-keycloak", external: true}

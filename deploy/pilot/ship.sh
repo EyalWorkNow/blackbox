@@ -40,6 +40,7 @@ dsn() { # main|ledger role password db
   else host=$PILOT_LEDGER_DB_HOST port=$PILOT_LEDGER_DB_PORT sfx=$PILOT_LEDGER_DB_USER_SUFFIX; fi
   printf 'postgres://%s%s:%s@%s:%s/%s?sslmode=verify-full&sslrootcert=/s/supabase-ca.pem' "$2" "$sfx" "$3" "$host" "$port" "$4"
 }
+net() { docker network inspect "$P-net" >/dev/null 2>&1 || docker network create --driver bridge --subnet "$PILOT_SUBNET" "$P-net" >/dev/null; }
 need_owner_files() {
   for f in supabase-ca.pem main-admin.pw ledger-admin.pw worm-runtime.cred worm-reader.cred; do sec "$f" >/dev/null; done
 }
@@ -290,7 +291,7 @@ cmd_unseal() {
 }
 cmd_bao_init() {
   need_owner_files
-  openbao_only
+  net; openbao_only
   "${DC[@]}" up -d openbao
   for _ in $(seq 30); do bao status -format=json >/dev/null 2>&1; [ $? -le 2 ] && break; sleep 1; done
   if [ ! -s "$S/bao-init.json" ]; then
@@ -344,7 +345,7 @@ admin_run() { # docker-run args... image command  (one-off container with the ad
 }
 cmd_db_init() {
   need_owner_files
-  docker network inspect "$P-net" >/dev/null 2>&1 || "${DC[@]}" up --no-start openbao >/dev/null
+  net
   say "main project: roles bb_owner, bb_app, bb_keycloak, bb_opentdf; databases blackbox, bb_keycloak, bb_opentdf"
   role_db main bb_owner blackbox; role_db main bb_app; role_db main bb_keycloak bb_keycloak; role_db main bb_opentdf bb_opentdf
   printf 'GRANT CONNECT ON DATABASE blackbox TO bb_app;\n' | psql_on main
@@ -390,7 +391,7 @@ psql_on_ledger_lgw() { # read-only queries on the ledger as the writer role (no 
 
 # ---------------------------------------------------------------- run
 cmd_up() {
-  cmd_render; cmd_load
+  net; cmd_render; cmd_load
   "${DC[@]}" up -d openbao; sleep 2; cmd_unseal
   "${DC[@]}" up -d --force-recreate keycloak kasdecide reconciler control gateway
   "${DC[@]}" up -d --force-recreate platform
