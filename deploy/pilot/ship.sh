@@ -485,7 +485,7 @@ kc() { # method path [json]  admin REST on the loopback port (never through Cadd
   local m=$1 p=$2 u="https://keycloak:$PILOT_PORT_IDP/auth"
   local c=(-sS --cacert "$S/tls/ca.pem" --resolve "keycloak:$PILOT_PORT_IDP:$PILOT_BIND_IP")
   [ -n "${KC_TOKEN:-}" ] || KC_TOKEN=$(curl "${c[@]}" -f "$u/realms/master/protocol/openid-connect/token" -d grant_type=password \
-    -d client_id=admin-cli -d username=bb-pilot-admin --data-urlencode "password@<(pw kc-admin)" | jq -r .access_token)
+    -d client_id=admin-cli -d username=bb-pilot-admin --data-urlencode password@<(pw kc-admin) | jq -r .access_token)
   if [ "${3+set}" = set ]; then # write: returns the HTTP status
     curl "${c[@]}" -X "$m" -H @<(printf 'Authorization: Bearer %s\n' "$KC_TOKEN") -o /dev/null -w '%{http_code}' \
       -H 'Content-Type: application/json' --data-binary @<(printf '%s' "$3") "$u/admin$p"
