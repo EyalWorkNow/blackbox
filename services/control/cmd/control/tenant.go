@@ -57,6 +57,7 @@ func tenantCreate(ctx context.Context, lookup func(string) (string, bool)) (stri
 	}
 	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
 	tid := fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+	var mem string
 	err = sc.InTenant(ctx, p, tid, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO bb.tenants(id, slug, product) VALUES ($1, $2, 'data_pool')`, tid, slug); err != nil {
 			return err
@@ -64,17 +65,26 @@ func tenantCreate(ctx context.Context, lookup func(string) (string, bool)) (stri
 		if _, err := tx.Exec(ctx, `INSERT INTO bb.workspaces(tenant_id, name) VALUES ($1, 'main')`, tid); err != nil {
 			return err
 		}
-		_, err := l.CreateMembershipTx(ctx, tx, tid, db.MembershipSpec{Issuer: iss, Subject: sub, Role: "owner", DisplayName: name})
+		var err error
+		mem, err = l.CreateMembershipTx(ctx, tx, tid, db.MembershipSpec{Issuer: iss, Subject: sub, Role: "owner", DisplayName: name})
 		return err
 	})
 	if err != nil {
+		// The membership.create entry may be in the ledger while the transaction did not commit: record its
+		// removal so it can never become effective (as the API handlers do).
+		if mem != "" {
+			if aerr := l.AbandonMembership(context.WithoutCancel(ctx), tid, mem); aerr != nil {
+				return "", fmt.Errorf("%w; abandoning membership %s in the ledger FAILED (%v): its create entry stays in the ledger; record its removal before retrying", err, mem, aerr)
+			}
+			return "", fmt.Errorf("%w; membership %s abandoned in the ledger", err, mem)
+		}
 		return "", err
 	}
 	if _, err := l.CloseAdoption(ctx, tid); err != nil {
-		return tid, fmt.Errorf("tenant %s created; closing grant adoption failed: %w", tid, err)
+		return tid, fmt.Errorf("tenant %s created; closing grant adoption failed: %w; finish it with: control close-adoption -kind grant -tenant %s", tid, err, tid)
 	}
 	if _, err := l.CloseMembershipAdoption(ctx, tid); err != nil {
-		return tid, fmt.Errorf("tenant %s created; closing membership adoption failed: %w", tid, err)
+		return tid, fmt.Errorf("tenant %s created; closing membership adoption failed: %w; finish it with: control close-adoption -kind membership -tenant %s", tid, err, tid)
 	}
 	return tid, nil
 }

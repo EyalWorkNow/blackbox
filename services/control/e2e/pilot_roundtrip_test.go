@@ -181,7 +181,10 @@ func (p *pilot) j(method, path, tok string, key jwk.Key, in any) (int, map[strin
 
 // helper runs the desktop helper (bbhelper) like the viewer: the device key on stdin, the login driven by browse.
 func (p *pilot) helper(u *pilotUser, key jwk.Key, args ...string) (string, error) {
-	cmd := exec.Command(filepath.Join(p.tools, "bbhelper"), append(args, "--session-stdin")...)
+	if args[0] == "open" || args[0] == "enroll" { // the device key (session) goes in on stdin; protect logs in by itself
+		args = append(args, "--session-stdin")
+	}
+	cmd := exec.Command(filepath.Join(p.tools, "bbhelper"), args...)
 	cmd.Stdin = bytes.NewReader(deviceSession(key))
 	cmd.Env = append(os.Environ(), "BB_PLATFORM_URL=https://"+p.kas, "BB_KAS_URL=https://"+p.kas, "BB_KAS_ALLOWLIST=https://"+p.kas,
 		"BB_TOKEN_ENDPOINT="+p.iss+"/protocol/openid-connect/token", "BB_AUTH_ENDPOINT="+p.iss+"/protocol/openid-connect/auth",

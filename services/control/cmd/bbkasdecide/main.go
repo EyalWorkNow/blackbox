@@ -75,6 +75,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/EyalWorkNow/blackbox/services/control/internal/anchorwire"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/checkpoint"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/db"
 	"github.com/EyalWorkNow/blackbox/services/control/internal/kascap"
@@ -124,11 +125,27 @@ func main() {
 	}
 }
 
+// secretKeys are read from <KEY>_FILE outside dev/test (a value in the environment is visible to anyone
+// who can inspect the process or container); the file follows the anchor's secret-file rules.
+var secretKeys = map[string]bool{"BBKD_SCOPE_KEY": true, "BBKD_LEDGER_KEY": true, "BBKD_LEDGER_STATE_KEY": true}
+
 func need(keys ...string) (map[string]string, error) {
 	m := map[string]string{}
 	prod := deployEnv(os.Getenv("BBKD_ENV")) == "prod"
 	for _, k := range keys {
 		v := os.Getenv(k)
+		if f := os.Getenv(k + "_FILE"); f != "" {
+			if v != "" {
+				return nil, fmt.Errorf("set %s or %s_FILE, not both", k, k)
+			}
+			b, err := anchorwire.ReadSecretFile(f)
+			if err != nil {
+				return nil, fmt.Errorf("%s_FILE: %w", k, err)
+			}
+			v = strings.TrimSpace(string(b))
+		} else if prod && secretKeys[k] && v != "" {
+			return nil, fmt.Errorf("%s must be given as %s_FILE (a 0600 file) outside BBKD_ENV=dev|test", k, k)
+		}
 		if v == "" {
 			return nil, fmt.Errorf("missing required configuration %s", k)
 		}

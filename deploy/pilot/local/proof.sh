@@ -71,6 +71,8 @@ PILOT_OBJECT_ENDPOINT=https://s3.pilot.test
 PILOT_OBJECT_REGION=us-east-1
 PILOT_OBJECT_BUCKET=bb-pilot-documents
 PILOT_EXTRA_CA_FILE='$ST/ca.pem'
+PILOT_PROOF_ONLY=1
+PILOT_PROXY_ADDR=$CADDY_IP
 E
   PILOT_HOME="$H" bash "$KIT/gen-secrets.sh" >/dev/null
   # network (owned by the pilot compose project), then the stand-ins on it

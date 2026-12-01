@@ -91,6 +91,10 @@ PILOT_HOME=/opt/blackbox /opt/blackbox/src/deploy/pilot/gen-secrets.sh
    secret_access_key=<applicationKey>
    ```
 4. **מיד אחרי `anchor-bootstrap`**: למחוק את מפתח ה־bootstrap ב־B2 ואת הקובץ `secrets/worm-bootstrap.cred`.
+5. **bucket שני למסמכים המוצפנים** (אפשר מיד): **Create a Bucket** → שם (למשל `bb-pilot-documents`), **Private**,
+   **בלי Object Lock**. מפתח נפרד: **Add a New Application Key** → רק ה־bucket הזה, **Read and Write**, בלי prefix →
+   `secrets/objects.cred` (אותו פורמט). ב־`pilot.env`: `PILOT_OBJECT_ENDPOINT`, `PILOT_OBJECT_REGION`, `PILOT_OBJECT_BUCKET`.
+   השרת שומר שם רק את ה־ciphertext שה־Desktop הצפין אצל המשתמש.
 
 **סיכון שעוד לא נבדק:** כותב ה־checkpoints שולח `If-None-Match: *` ו־checksum SHA-256. אם B2 לא תומך — הכתיבה נכשלת,
 והמערכת **נסגרת** (מסרבת לשחרר מפתחות) אחרי 5 דקות. זה יופיע ב־`ship.sh smoke` (`rollback_anchor`). לעצור ולדווח.
@@ -98,6 +102,7 @@ PILOT_HOME=/opt/blackbox /opt/blackbox/src/deploy/pilot/gen-secrets.sh
 ## 5. Caddy המשותף — בלוק אחד חדש
 
 הקובץ: `/opt/blackbox/src/deploy/pilot/caddy/blackbox.caddy` (שני site blocks: `blackbox.tevel.space`, `kas.blackbox.tevel.space`).
+ה־snippet מפרסם מ־Keycloak **רק** את ה־realm `blackbox` ואת `/auth/resources/` (ה־master realm וה־admin console מחזירים 404).
 1. לבדוק איך Caddy רץ: `systemctl status caddy` (שירות על השרת) או `docker ps | grep -i caddy` (קונטיינר).
 2. **שירות על השרת:** בסוף ה־Caddyfile הקיים להוסיף שורה אחת:
    `import /opt/blackbox/src/deploy/pilot/caddy/blackbox.caddy` → `sudo systemctl reload caddy`.
@@ -113,7 +118,7 @@ PILOT_HOME=/opt/blackbox /opt/blackbox/src/deploy/pilot/gen-secrets.sh
 export PILOT_HOME=/opt/blackbox; K=/opt/blackbox/src/deploy/pilot
 $K/ship.sh build            # images ל־arm64, על השרת (כמה דקות)
 $K/ship.sh bao-init         # OpenBao: מפתח חתימה ed25519 שלא ניתן לייצוא; root token מבוטל בסוף
-#   -> להעתיק את /opt/blackbox/secrets/bao-init.json (מפתח unseal) למקום בטוח מחוץ לשרת!
+#   -> לשמור עותק מוצפן של /opt/blackbox/secrets/bao-init.json מחוץ לשרת (המקור נשאר כאן ל־unseal)
 $K/ship.sh db-init          # roles + databases בשני הפרויקטים, migrations, ledger. מדפיס ledger id
 #   -> עכשיו ליצור את 3 מפתחות B2 (סעיף 4) עם ה־prefix: ledger/<ledger id>/
 $K/ship.sh anchor-bootstrap # מציג את ה־head של ה־ledger ומבקש להקליד אותו (פעולת אדם, פעם אחת)
@@ -122,8 +127,23 @@ $K/ship.sh up               # מעלה הכל; ממתין ל־Keycloak; מגדי
 $K/ship.sh smoke            # חייב להסתיים ב־SMOKE PASSED
 $K/ship.sh user you@example.com          # סיסמה זמנית; בכניסה הראשונה: סיסמה חדשה + אפליקציית אימות
 $K/ship.sh tenant acme you@example.com   # חברה (tenant) שאתה הבעלים שלה, דרך ה־ledger
+$K/ship.sh member <tenant-id> friend@example.com member   # משתמש נוסף (קודם: ship.sh user friend@example.com)
 ```
+הסיסמה הזמנית של כל משתמש נכתבת לקובץ `run/user-*.tmppw` (0600), לא למסך. למסור אותה ולמחוק את הקובץ.
 כניסה: `https://blackbox.tevel.space`.
+
+## 6א. מסמכים מוגנים (Desktop)
+
+1. **בממשק (בעלים):** ב־workspace → מצב קליטה **opaque** (העלאה מוצפנת); dataset; מסמך (asset); הרשאת view למשתמש.
+2. **מדיניות OpenTDF למסמך** (פעם אחת לכל מסמך חדש, אידמפוטנטי):
+   `$K/ship.sh provision <tenant-id> <asset-id>`
+3. **הגדרת ה־Desktop אצל המשתמש:** הקובץ `/opt/blackbox/public/desktop-settings.json` → להעתיק ל־
+   `~/Library/Application Support/dev.blackbox.viewer/settings.json` ולתקן את `ca_file` לנתיב מלא של קובץ PEM עם
+   שורשי Let's Encrypt (ISRG Root X1 + X2 מ־letsencrypt.org). הלקוח: `bb-desktop` (PKCE, DPoP, redirect `http://127.0.0.1/*`).
+4. **אישור מכשיר:** בפתיחה הראשונה ה־Desktop רושם את המכשיר (ממתין). בעלים/מנהל מאשר ב־web: **Security → Devices → Approve**
+   (אי אפשר לאשר מכשיר של עצמך).
+5. העלאה (בעלים/מנהל, מה־Desktop בלבד) → פתיחה (משתמש עם הרשאה, מכשיר מאושר) → שחרור מפתח מה־KAS. ביטול הרשאה ב־web
+   חוסם פתיחה נוספת.
 
 ## 7. אחרי restart של השרת
 
@@ -142,17 +162,23 @@ ExecStart=/opt/blackbox/src/deploy/pilot/ship.sh unseal
 [Install]
 WantedBy=multi-user.target
 ```
-`sudo systemctl enable bbpilot-unseal`. (מפתח ה־unseal נשאר על השרת לשם כך — פשרה של פיילוט, ידועה.)
+`sudo systemctl enable bbpilot-unseal`.
+
+**חשוב:** מפתח ה־unseal (`secrets/bao-init.json`) וטוקן החתימה נשמרים **על השרת** (כדי לפתוח אחרי restart ולחתום).
+מי ששולט בשרת יכול לחתום checkpoints — בפיילוט, אבטחת העוגן = אבטחת השרת. לשמור עותק גיבוי מוצפן מחוץ לשרת.
+
+טוקן החתימה מתחדש כל 32 יום — להוסיף cron שבועי (המשתמש `blackbox`):
+`0 4 * * 1 PILOT_HOME=/opt/blackbox /opt/blackbox/src/deploy/pilot/ship.sh renew-signer`
+(`ship.sh smoke` נכשל אם נשארו פחות מ־7 ימים.)
 
 ## 8. תחזוקה
 
 - סטטוס: `ship.sh status`; לוגים: `docker logs bbpilot-control` (וכו').
 - עצירה: `ship.sh down` (נתונים וסודות נשמרים). עדכון קוד: `push` מהמחשב → `build` → `up`.
-- טוקן החתימה של OpenBao פג אחרי שנה; החלפה: `bao operator generate-root` עם מפתח ה־unseal, ואז `bao-init` מחדש.
-- **גיבוי:** `secrets/` ו־`bao-init.json` מוצפנים מחוץ לשרת. שחזור DB/ledger ישן מה־checkpoint האחרון **ייחסם בכוונה**
+- **גיבוי:** עותק מוצפן של `secrets/` ו־`bao-init.json` מחוץ לשרת (המקור נשאר על השרת). שחזור DB/ledger ישן מה־checkpoint האחרון **ייחסם בכוונה**
   (זה בדיוק מה שהעוגן מגלה) — דורש החלטה אנושית ו־anchor-bootstrap חדש.
 - פרויקטי Supabase בחינם נעצרים אחרי שבוע בלי פעילות → המערכת תיסגר (fail closed). להפעיל מחדש מהדשבורד.
 
 ## מה לא קיים בפיילוט
-סוכנים/sandbox/secrets broker, מסוף Supervisor (kill/audit), העלאה מוצפנת ושחרור מפתחות למסמכים, נתוני דמו אוטומטיים,
+סוכנים/sandbox/secrets broker, מסוף Supervisor (kill/audit), נתוני דמו אוטומטיים,
 באנר בממשק (יש רק שם ה־realm במסך הכניסה). פירוט ב־README.md.

@@ -31,10 +31,13 @@ chk "API GET /v1/workspaces without a token -> refused" "$(pub "$PILOT_HOST" /v1
 chk "  error code" "$(body | sed -n 's/.*"code":"\([A-Z_]*\)".*/\1/p')" AUTH_REQUIRED
 chk "key gateway https://$PILOT_KAS_HOST/healthz" "$(pub "$PILOT_KAS_HOST" /healthz)" 200
 chk "Keycloak admin console not published" "$(pub "$PILOT_HOST" /auth/admin/)" 404
+chk "Keycloak master realm not published" "$(pub "$PILOT_HOST" /auth/realms/master/.well-known/openid-configuration)" 404
 for s in openbao keycloak kasdecide reconciler control gateway platform; do
   chk "container $P-$s running" "$(docker inspect -f '{{.State.Running}}' "$P-$s" 2>/dev/null)" true
 done
 chk "OpenBao sealed" "$(docker exec "$P-openbao" bao status -format=json 2>/dev/null | sed -n 's/.*"sealed": *\([a-z]*\).*/\1/p')" false
+ttl=$(PILOT_HOME="$H" bash "$(dirname "$0")/ship.sh" signer-ttl 2>/dev/null || echo 0)
+chk "OpenBao signer token valid for more than 7 days (ship.sh renew-signer)" "$([ "${ttl:-0}" -gt 604800 ] && echo yes || echo "no (ttl ${ttl}s)")" yes
 for s in kasdecide reconciler control; do
   chk "$s runs in production mode (no dev/test setting)" "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$P-$s" | grep -cE '^(BLACKBOX|BBKD)_ENV=(dev|test)$|disabled-dev-only|SAME_UID')" 0
 done

@@ -12,7 +12,7 @@ no tenant export or offboarding. Synthetic data only. The owner's steps are in [
 | `control` | `Dockerfile` target `control` (Data Pool API + web app) | `BLACKBOX_ENV=prod`, DPoP required, rollback anchor reader |
 | `kasdecide` | target `kasdecide` (`bbkasdecide serve`) | `BBKD_ENV=prod`, device binding required, anchor reader |
 | `reconciler` | target `kasdecide` (`bbkasdecide reconcile`) | prod; the only checkpoint writer (OpenBao transit signer) |
-| `gateway` + `platform` | target `gateway` + OpenTDF platform v0.31.0 | KAS behind the gateway (shared network namespace) |
+| `gateway` + `platform` | target `gateway` + OpenTDF platform v0.31.0 | KAS behind the gateway (shared network namespace). The platform's own port 8080 is reachable from the other containers of `bbpilot-net` (not from the host or Caddy); KAS accepts only capabilities signed by kasdecide |
 | `openbao` | OpenBao 2.7.3, raft storage, TLS | transit key `bb-anchor` (ed25519, not exportable) |
 
 Databases: two Supabase projects (main: `blackbox`, `bb_keycloak`, `bb_opentdf`; ledger: `bb_ledger`), session pooler,
@@ -44,6 +44,47 @@ console and admin API are not published (404).
 `control tenant-create` (new operator command, `services/control/cmd/control/tenant.go`) creates one company
 with its owner membership through the revocation ledger and closes both adoption windows.
 
+## Protected documents (the Desktop flow)
+
+- **Ciphertext store:** a SECOND private B2 bucket, without Object Lock, with its own key scoped to that bucket
+  (`PILOT_OBJECT_*`, `secrets/objects.cred`). It uses control's existing S3 path (`BLACKBOX_OBJECT_STORE_*`).
+  The Desktop encrypts on the client. Uploads are accepted only from `bb-desktop` tokens, only into workspaces in
+  opaque ingestion mode, and only from owners/admins with recent MFA. `BLACKBOX_TDF_KAS_URLS` is the public gateway.
+  Upload bodies spool in the `bbpilot-upload-spool` volume (0700).
+- **OpenTDF policy:** `ship.sh provision <tenant-id> <asset-id>...` (bbent-admin, the `bb-ent-admin` service account,
+  through the PUBLIC gateway URL that DPoP proofs are bound to). It is idempotent, and is needed once per new document
+  before anyone can open it.
+- **Desktop:** `${PILOT_HOME}/public/desktop-settings.json` (written by `ship.sh render`) holds the settings a user
+  copies to `settings.json` (macOS: `~/Library/Application Support/dev.blackbox.viewer/`):
+  - `control_url https://blackbox.tevel.space`, `gateway_url https://kas.blackbox.tevel.space`;
+  - the realm's auth/token endpoints;
+  - `client_id bb-desktop` (realm client: public, PKCE S256, DPoP-bound, redirect `http://127.0.0.1/*`, audiences
+    `bb-gateway` and `bb-control`);
+  - `ca_file`: an absolute path to a PEM bundle that pins the public names. With Let's Encrypt this is ISRG Root X1 +
+    X2 from letsencrypt.org.
+
+  The `BB_*` equivalents (helper/development) are `BB_CONTROL_API`, `BB_KAS_URL`/`BB_PLATFORM_URL`,
+  `BB_AUTH_ENDPOINT`, `BB_TOKEN_ENDPOINT`, `BB_CLIENT_ID=bb-desktop`, `BB_CA_FILE`.
+- **Device approval:** a user's first open enrols the device (pending). An owner/admin of the company approves it in
+  the web console (Security → Devices). The console relays the approval to kasdecide with the admin's own DPoP proof,
+  and an approver may not approve their own device.
+
+## Secrets on the host (pilot trade-off, stated plainly)
+
+- Each service reads its keys, passwords and DSN password files from its own secret volume. The container
+  environment holds no secret: DSNs carry `passfile=/s/pgpass`; bbkasdecide keys come from `BBKD_*_FILE`, and inline
+  keys are refused outside dev/test; Keycloak reads its DB and bootstrap passwords from `KC_CONFIG_FILE`. `ship.sh`
+  passes secrets through stdin, `--env-file <(...)` or `/dev/fd`, never through a command line.
+- The OpenBao **unseal key** (`secrets/bao-init.json`) and the anchor **signer token** live ON the host, so the host
+  can unseal after a reboot and the reconciler can sign. **Whoever controls the host can sign checkpoints: in this
+  pilot, anchor-signer security equals host security.** The root token is revoked after `bao-init`.
+- The signer token is periodic (32 days). Run `ship.sh renew-signer` weekly (cron); `smoke` fails when it has fewer
+  than 7 days left.
+- Trusted proxy: control and Keycloak trust `X-Forwarded-*` only from the docker bridge gateway address of
+  `bbpilot-net`. Every host process that connects to the loopback ports also arrives from that address. **Limit:** a
+  process on the host can set the client address that control logs and rate-limits by. Host access is
+  root-equivalent here (docker group).
+
 ## Not in the pilot (disabled, listed on purpose)
 
 - **Agents, sandbox, secrets broker, workload-identity issuer (`bbidissuer`)**: not deployed. In production the issuer
@@ -51,9 +92,6 @@ with its owner membership through the revocation ledger and closes both adoption
   its own design on the VM.
 - **Supervisor console roles** (kill / audit DSNs, `sup.bind_tenant_role`): not configured. The console's kill and
   agent-audit views report "not configured".
-- **Protected uploads and key release** (`BLACKBOX_OBJECT_STORE_*`, `BLACKBOX_TDF_KAS_URLS`, OpenTDF policy
-  provisioning): not configured. The gateway and KAS run, but no document can be encrypted or opened yet. This needs
-  a second bucket and the policy step (`bbent-admin provision`).
 - **Demo seed** (`demoseed`, `demoprovision`): dev-only by design (they refuse `BLACKBOX_ENV=prod`). Create synthetic
   data through the web app or API.
 - **UI banner**: the web app has no label hook. The sign-in page shows the realm name "BLACKBOX Pilot - synthetic data
