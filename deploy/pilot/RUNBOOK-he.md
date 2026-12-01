@@ -171,6 +171,26 @@ WantedBy=multi-user.target
 `0 4 * * 1 PILOT_HOME=/opt/blackbox /opt/blackbox/src/deploy/pilot/ship.sh renew-signer`
 (`ship.sh smoke` נכשל אם נשארו פחות מ־7 ימים.)
 
+## 7א. שחזור טוקן החתימה (פג תוקף או אבד)
+
+אם ה־cron לא רץ יותר מ־32 יום, או שהטוקן בוטל/אבד, ה־reconciler לא יכול לחתום checkpoints, והמערכת נסגרת (fail closed).
+`renew-signer` לא יעזור — צריך טוקן חדש. ה־root token בוטל ב־bao-init, לכן מייצרים root token זמני בעזרת מפתח ה־unseal
+(מתוך `secrets/bao-init.json`, השדה `unseal_keys_b64`):
+
+```bash
+B="docker exec -it bbpilot-openbao bao"
+$B operator generate-root -generate-otp                 # מדפיס OTP — לרשום
+$B operator generate-root -init -otp=<OTP>              # מדפיס Nonce
+$B operator generate-root -nonce=<Nonce>                # מבקש את מפתח ה־unseal (להדביק; לא מופיע על המסך) → Encoded Token
+(umask 077; $B operator generate-root -decode=<Encoded Token> -otp=<OTP> > /opt/blackbox/run/root.token)
+export PILOT_HOME=/opt/blackbox
+PILOT_ROOT_TOKEN_FILE=/opt/blackbox/run/root.token $K/ship.sh rotate-signer
+rm -f /opt/blackbox/run/root.token
+```
+`rotate-signer`: יוצר טוקן חתימה חדש (אותה מדיניות, מחזורי 32 יום), מחליף את `secrets/bao-signer.token` באופן אטומי,
+מבטל את הטוקן הישן אם הוא עוד תקף, טוען אותו ל־reconciler ומפעיל אותו מחדש, ובסוף **מבטל את ה־root token** ובודק שהוא לא עונה.
+הקובץ חייב להיות 0600 ושל המשתמש `blackbox`; הנתיב עובר במשתנה סביבה בלבד. אחר כך: `ship.sh smoke` (חייב לעבור).
+
 ## 8. תחזוקה
 
 - סטטוס: `ship.sh status`; לוגים: `docker logs bbpilot-control` (וכו').

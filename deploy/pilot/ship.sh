@@ -17,6 +17,8 @@
 #                        mappings); idempotent; needed once per new document before it can be opened
 #   smoke                readiness, OIDC discovery, one API call, anchor status
 #   renew-signer         renew the OpenBao signer token (periodic, 32 days): run weekly from cron
+#   rotate-signer        NEW signer token when the old one expired or was lost: needs a root token made with
+#                        `bao operator generate-root`, in a 0600 file named by PILOT_ROOT_TOKEN_FILE (revoked here)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 H=${PILOT_HOME:?set PILOT_HOME (e.g. /opt/blackbox)}
@@ -479,6 +481,36 @@ cmd_renew_signer() {
   BAO_TOKEN=$(sec bao-signer.token) bao token renew >/dev/null || die "signer token renewal FAILED (expired or OpenBao sealed?)"
   say "signer token renewed: ttl $(signer_ttl)s"
 }
+# Recovery: the signer token expired (missed renewals) or was lost/revoked. The operator makes a root token with
+# `bao operator generate-root` (unseal key; RUNBOOK-he.md) into a 0600 file; this creates a new periodic signer
+# token with the same policy, swaps it in atomically, reloads the reconciler, then revokes that root token.
+cmd_rotate_signer() {
+  local f=${PILOT_ROOT_TOKEN_FILE:?set PILOT_ROOT_TOKEN_FILE to the 0600 file holding the generate-root token}
+  [ -f "$f" ] && [ ! -L "$f" ] || die "$f is not a regular file"
+  local mode; mode=$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")
+  [ "$mode" = 600 ] || [ "$mode" = 400 ] || die "$f must be mode 0600 (is $mode)"
+  [ -O "$f" ] || die "$f must be owned by $(id -un)"
+  cmd_unseal
+  export BAO_TOKEN; BAO_TOKEN=$(tr -d '\n' <"$f")
+  bao token lookup >/dev/null 2>&1 || die "the token in $f does not answer (expired, revoked or not a root token)"
+  printf 'path "transit/sign/bb-anchor" { capabilities = ["update"] }\npath "auth/token/renew-self" { capabilities = ["update"] }\npath "auth/token/lookup-self" { capabilities = ["read"] }\n' |
+    bao policy write bb-anchor-signer - >/dev/null || die "writing the signer policy FAILED"
+  local new; new=$(bao token create -orphan -no-default-policy -policy=bb-anchor-signer -period=768h -format=json | jq -r .auth.client_token)
+  [ -n "$new" ] && [ "$new" != null ] || die "creating the signer token FAILED"
+  (umask 077; printf '%s' "$new" >"$S/bao-signer.token.new") || die "writing the new token FAILED"
+  if [ -s "$S/bao-signer.token" ]; then # the old one, if it still answers, must not stay valid
+    sec bao-signer.token | bao write auth/token/revoke token=- >/dev/null 2>&1 || true
+  fi
+  mv -f "$S/bao-signer.token.new" "$S/bao-signer.token" || die "replacing $S/bao-signer.token FAILED"
+  say "new signer token in place (ttl $(signer_ttl)s)"
+  cmd_render >/dev/null; load_one reconciler 65532; load_one admin 65532
+  "${DC[@]}" up -d --force-recreate reconciler >/dev/null 2>&1 || die "restarting the reconciler FAILED"
+  say "reconciler restarted with the new token"
+  bao token revoke -self >/dev/null || die "revoking the root token FAILED: revoke it by hand now"
+  bao token lookup >/dev/null 2>&1 && die "the root token still answers after revoke -self: revoke it by hand now"
+  BAO_TOKEN=
+  say "root token revoked (verified). Delete $f."
+}
 signer_ttl() { BAO_TOKEN=$(sec bao-signer.token) bao token lookup -format=json | jq -r .data.ttl; }
 cmd_down() { "${DC[@]}" stop; say "stopped (volumes and secrets kept)"; }
 cmd_status() { "${DC[@]}" ps; ready && echo; }
@@ -582,7 +614,7 @@ case $c in
 push) cmd_push "$@" ;; build) cmd_build ;; render) cmd_render ;; load) cmd_load ;;
 bao-init) cmd_bao_init ;; unseal) cmd_unseal ;; db-init) cmd_db_init ;; anchor-bootstrap) cmd_anchor_bootstrap ;;
 up) cmd_up ;; down) cmd_down ;; status) cmd_status ;; kc-realm) cmd_kc_realm ;; user) cmd_user "$@" ;; tenant) cmd_tenant "$@" ;;
-member) cmd_member "$@" ;; provision) cmd_provision "$@" ;; renew-signer) cmd_renew_signer ;; signer-ttl) signer_ttl ;;
+member) cmd_member "$@" ;; provision) cmd_provision "$@" ;; renew-signer) cmd_renew_signer ;; rotate-signer) cmd_rotate_signer ;; signer-ttl) signer_ttl ;;
 smoke) cmd_smoke ;;
-*) sed -n '2,21p' "$0"; exit 2 ;;
+*) sed -n '2,23p' "$0"; exit 2 ;;
 esac
