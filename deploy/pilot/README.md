@@ -100,22 +100,31 @@ with its owner membership through the revocation ledger and closes both adoption
 ## Local proof (what ran green)
 
 `local/proof.sh all` on an arm64 Mac (Docker), from an empty state:
-
-- **Stand-ins**:
-  - two PostgreSQL 17 servers, TLS only with verify-full certificates. Their admin role is shaped like Supabase's
+- **Stand-ins:**
+  - two PostgreSQL 17 servers, TLS only with verify-full certificates; their admin role is shaped like Supabase's
     `postgres` (not a superuser; CREATEROLE, CREATEDB, BYPASSRLS), with pgcrypto in schema `extensions`;
-  - RustFS with Object Lock behind HTTPS;
+  - RustFS with Object Lock behind HTTPS (anchor bucket), plus a plain bucket for documents;
   - Caddy with this kit's site blocks.
-- **Setup steps**: `ship.sh build`, `bao-init`, `db-init`, `anchor-bootstrap` (`head = empty`), `up`. Up provisions
+- **Setup steps:** `ship.sh build`, `bao-init`, `db-init`, `anchor-bootstrap` (`head = empty`), `up`. Up provisions
   the realm itself.
-- **Smoke**: all checks pass, including `/readyz` with `database`, `ledger`, `authz_ready` and `rollback_anchor`
-  all ok, and no dev or test setting in any running container.
-- **Authenticated check** (temporary test, not committed), run from a container on the network through Caddy:
-  - first sign-in by the `ship.sh user` account: password form, then CONFIGURE_TOTP, then UPDATE_PASSWORD;
-  - a DPoP-bound token (`cnf` present);
-  - `GET /v1/workspaces` 200, `POST /v1/datasets` 201, `GET /v1/members` 200, `GET /v1/devices` 200 with `admin_htu`;
-  - audit events recorded;
-  - a replayed DPoP proof gets 401, and the token used as Bearer gets 401.
+- **Smoke:** all checks pass, including:
+  - `/readyz` with database, ledger, authz and rollback anchor all ok;
+  - Keycloak master realm and admin console not published;
+  - signer token TTL above 7 days;
+  - no dev or test setting in any container.
+- **Round trip** (`services/control/e2e/pilot_roundtrip_test.go`, build tags `e2e pilot`), run from a container
+  through the public names:
+
+| Step | Result |
+|---|---|
+| A | owner and viewer first sign-in (TOTP enrolment + new password); owner token: `amr [pwd otp]`, DPoP-bound, azp `bb-desktop` |
+| B | workspace set to opaque ingestion; dataset + confidential asset; view grant to the viewer (ledgered) |
+| C | `bbent-admin provision` (bb-ent-admin service account, through the public gateway) |
+| D | viewer `bbhelper enroll` (pending), then the owner approves the device in the web console (relay to kasdecide) |
+| E | owner `bbhelper protect` (client-side TDF); reserve upload; PUT the ciphertext into the documents bucket |
+| F | viewer downloads the version: byte-identical |
+| G | viewer `bbhelper open` on the approved device: **decision allow, KAS key release, plaintext identical** |
+| H | owner revokes the grant; the viewer's next open: **deny, ACCESS_REVOKED** |
 
 Not emulated locally:
 - the Supabase pooler (Supavisor: `<role>.<ref>` user names, databases other than `postgres`);

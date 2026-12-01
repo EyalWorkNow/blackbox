@@ -46,6 +46,18 @@ var (
 
 type pilotUser struct {
 	email, pw, newPW, secret string
+	lastOTP                  string // Keycloak refuses a TOTP code that was already used: wait for the next one
+}
+
+func (u *pilotUser) otp() string {
+	for {
+		c := totp(u.secret, time.Now())
+		if c != u.lastOTP {
+			u.lastOTP = c
+			return c
+		}
+		time.Sleep(time.Until(time.Unix(time.Now().Unix()/30*30+31, 0)))
+	}
 }
 
 type pilot struct {
@@ -93,10 +105,10 @@ func (p *pilot) browse(u *pilotUser, start string) (string, error) {
 			form.Set("password-confirm", u.newPW)
 		case strings.Contains(s, `name="totpSecret"`):
 			u.secret = form.Get("totpSecret")
-			form.Set("totp", totp(u.secret, time.Now()))
+			form.Set("totp", u.otp())
 			form.Set("userLabel", "pilot-roundtrip")
 		case strings.Contains(s, `name="otp"`):
-			form.Set("otp", totp(u.secret, time.Now()))
+			form.Set("otp", u.otp())
 		case strings.Contains(s, `name="password"`):
 			form.Set("username", u.email)
 			pw := u.pw
@@ -239,7 +251,6 @@ func TestPilotRoundTrip(t *testing.T) {
 	ko := newDeviceKey()
 	p.login(owner, ko)
 	p.login(viewer, newDeviceKey())
-	time.Sleep(time.Until(time.Unix(time.Now().Unix()/30*30+31, 0))) // a fresh TOTP window
 	tok, cl := p.login(owner, ko)
 	e.check("A", fmt.Sprint(cl["amr"]) == "[pwd otp]" && cl["cnf"] != nil, "owner signed in with password + TOTP, DPoP-bound token: amr=%v azp=%v", cl["amr"], cl["azp"])
 
@@ -296,10 +307,9 @@ func TestPilotRoundTrip(t *testing.T) {
 	code, rv := p.j("POST", "/v1/assets/"+asset+"/uploads", tok, ko, map[string]any{"size_bytes": len(ct), "sha256": hex.EncodeToString(h[:]), "format": "tdf3-zip"})
 	upID, _ := rv["upload_id"].(string)
 	e.check("E", code == 201 && upID != "", "reserve upload -> HTTP %d upload=%s", code, upID)
-	code, put, _ := p.api("PUT", "/v1/uploads/"+upID, tok, ko, ct, "application/octet-stream")
+	code, put, _ := p.api("PUT", "/v1/uploads/"+upID, tok, ko, ct, "application/vnd.blackbox+tdf")
 	e.check("E", code == 200 && put["state"] == "available", "upload the ciphertext (%d bytes) to the documents bucket -> HTTP %d %v", len(ct), code, put)
 
-	time.Sleep(time.Until(time.Unix(time.Now().Unix()/30*30+31, 0)))
 	vt, _ := p.login(viewer, kv)
 	seq := fmt.Sprint(put["version_seq"])
 	code, _, dlb := p.api("GET", "/v1/assets/"+asset+"/versions/"+seq+"/content", vt, kv, nil, "")
