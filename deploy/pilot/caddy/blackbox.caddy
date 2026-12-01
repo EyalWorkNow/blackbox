@@ -1,0 +1,34 @@
+# BLACKBOX pilot: the ONE site block pair to add to the host's shared Caddy (import this file, or paste it).
+# Replace nothing else in the shared Caddyfile. Upstreams are this stack's loopback ports (pilot.env).
+# /opt/blackbox/public/internal-ca.pem: the internal CA certificate (public), written by ship.sh render.
+# The Keycloak admin console and admin REST API are NOT published (operator: ship.sh, over loopback).
+blackbox.tevel.space {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	@kcadmin path /auth/admin /auth/admin/*
+	respond @kcadmin 404
+	handle /auth/* {
+		reverse_proxy https://127.0.0.1:19580 {
+			transport http {
+				tls_trusted_ca_certs /opt/blackbox/public/internal-ca.pem
+				tls_server_name keycloak
+			}
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:19530
+	}
+}
+
+kas.blackbox.tevel.space {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy https://127.0.0.1:19500 {
+		transport http {
+			tls_trusted_ca_certs /opt/blackbox/public/internal-ca.pem
+			tls_server_name gateway
+		}
+	}
+}

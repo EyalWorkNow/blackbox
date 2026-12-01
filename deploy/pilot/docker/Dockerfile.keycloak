@@ -1,0 +1,4 @@
+# Keycloak in PRODUCTION mode (`start --optimized`): build-time options fixed here, runtime options in compose.
+FROM ghcr.io/opentdf/keycloak-standard:26.4.0@sha256:5f3fb534cde6bf006d79f5912473e5d2c828c707cdfc52e16972803aca9d43dd
+ENV KC_DB=postgres KC_HTTP_RELATIVE_PATH=/auth KC_HEALTH_ENABLED=true KC_FEATURES=dpop
+RUN /opt/keycloak/bin/kc.sh build

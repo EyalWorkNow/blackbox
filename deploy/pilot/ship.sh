@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# BLACKBOX pilot operator script (PRODUCTION mode, synthetic data only). Runs ON the host as the pilot's user.
+#   PILOT_HOME=/opt/blackbox deploy/pilot/ship.sh <command>
+# One-time order (RUNBOOK-he.md): build, bao-init, db-init, anchor-bootstrap, up, kc-realm, smoke, tenant.
+#   push <ssh-target>    (laptop) git archive HEAD -> <ssh-target>:${PILOT_HOME}/src (no .git, no local files)
+#   build                images for this host's architecture, tagged with the source's commit
+#   render | load        write ${PILOT_HOME}/run/*.env and load one secret volume per service
+#   bao-init | unseal    OpenBao: init (1 key share), transit key bb-anchor, signer policy + token | unseal after restart
+#   db-init              roles + databases on both Supabase projects (admin identity), migrations, ledger
+#   anchor-bootstrap     FIRST rollback-anchor checkpoint over a ledger head a human inspects (one time)
+#   up | down | status   start / stop (volumes kept) / show
+#   kc-realm             Keycloak realm "blackbox": clients, mappers, amr, MFA, brute-force protection
+#   user <email>         sign-in for <email> (temporary password, TOTP enrolled at first sign-in)
+#   tenant <slug> <email> a company (tenant) whose OWNER is that user (ledgered membership)
+#   smoke                readiness, OIDC discovery, one API call, anchor status
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+H=${PILOT_HOME:?set PILOT_HOME (e.g. /opt/blackbox)}
+S="$H/secrets" R="$H/run"
+[ -f "$H/pilot.env" ] || { echo "missing $H/pilot.env (copy deploy/pilot/pilot.env.example)" >&2; exit 1; }
+set -a; . "$H/pilot.env"; set +a
+P=$PILOT_PROJECT
+export PILOT_HOME="$H" PILOT_TAG; PILOT_TAG=$(cat "$R/tag" 2>/dev/null || echo local)
+DC=(docker compose -f "$HERE/compose.yaml")
+ALPINE=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+PSQL=postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+CURL=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+ISSUER="https://$PILOT_HOST/auth/realms/blackbox"
+say() { printf '[pilot] %s\n' "$*"; }
+die() { printf '[pilot] ERROR: %s\n' "$*" >&2; exit 1; }
+sec() { [ -s "$S/$1" ] || die "missing secret $S/$1 (gen-secrets.sh or RUNBOOK-he.md)"; tr -d '\n' <"$S/$1"; }
+pw() { sec "pw/$1"; }
+lid() { [ -s "$R/ledger.id" ] || die "no ledger id yet (run db-init)"; cat "$R/ledger.id"; }
+anchor_pub() { [ -s "$R/anchor.pub" ] || die "no anchor public key yet (run bao-init)"; cat "$R/anchor.pub"; }
+gw_ip() { python3 -I -c 'import ipaddress,sys; print(next(ipaddress.ip_network(sys.argv[1]).hosts()))' "$PILOT_SUBNET"; }
+# DSN for a runtime role on a Supabase project: pooler user <role><suffix>, verify-full against the Supabase root CA.
+dsn() { # main|ledger role password db
+  local host port sfx
+  if [ "$1" = main ]; then host=$PILOT_MAIN_DB_HOST port=$PILOT_MAIN_DB_PORT sfx=$PILOT_MAIN_DB_USER_SUFFIX
+  else host=$PILOT_LEDGER_DB_HOST port=$PILOT_LEDGER_DB_PORT sfx=$PILOT_LEDGER_DB_USER_SUFFIX; fi
+  printf 'postgres://%s%s:%s@%s:%s/%s?sslmode=verify-full&sslrootcert=/s/supabase-ca.pem' "$2" "$sfx" "$3" "$host" "$port" "$4"
+}
+need_owner_files() {
+  for f in supabase-ca.pem main-admin.pw ledger-admin.pw worm-runtime.cred worm-reader.cred; do sec "$f" >/dev/null; done
+}
+
+cmd_push() {
+  local target=${1:?usage: ship.sh push <ssh-target>}
+  git -C "$HERE" rev-parse --short=12 HEAD >/dev/null
+  local sha; sha=$(git -C "$HERE" rev-parse --short=12 HEAD)
+  git -C "$HERE" archive --format=tar HEAD | ssh "$target" "set -e; rm -rf '$H/src.new'; mkdir -p '$H/src.new'; tar -x -C '$H/src.new'; echo $sha >'$H/src.new/.commit'; rm -rf '$H/src'; mv '$H/src.new' '$H/src'"
+  say "pushed $sha to $target:$H/src"
+}
+
+cmd_build() {
+  local root; root=$(cd "$HERE/../.." && pwd -P)
+  local tag ctx
+  if git -C "$root" rev-parse HEAD >/dev/null 2>&1; then
+    tag=$(git -C "$root" rev-parse --short=12 HEAD)
+    [ -z "$(git -C "$root" status --porcelain)" ] || say "WARNING: uncommitted changes are NOT in the image (git archive HEAD)"
+    ctx=$(mktemp -d "$H/build.XXXXXX"); git -C "$root" archive --format=tar HEAD | tar -x -C "$ctx"
+  else
+    tag=$(cat "$root/.commit" 2>/dev/null || echo src); ctx=$root
+  fi
+  say "building images $P-{control,kasdecide,gateway,keycloak}:$tag for $(docker info --format '{{.Architecture}}')"
+  for t in control kasdecide gateway; do docker build -q --target "$t" -t "$P-$t:$tag" -f "$ctx/deploy/pilot/docker/Dockerfile" "$ctx" >/dev/null; done
+  docker build -q -t "$P-keycloak:$tag" -f "$ctx/deploy/pilot/docker/Dockerfile.keycloak" "$ctx/deploy/pilot/docker" >/dev/null
+  [ "$ctx" = "$root" ] || rm -rf "$ctx"
+  mkdir -p "$R"; echo "$tag" >"$R/tag"; say "built $tag"
+}
+
+# ---------------------------------------------------------------- render + load
+w() { mkdir -p "$(dirname "$1")"; cat >"$1"; chmod 600 "$1"; }
+vol() { # service files... (from $S, same relative name)
+  local d="$R/vol/$1"; shift; rm -rf "$d"; mkdir -p "$d"
+  for f in "$@"; do cp "$S/$f" "$d/$(basename "$f")"; done
+}
+bundle() { # public roots (+ the internal CA for OpenBao, + the local-proof CA) for SSL_CERT_FILE
+  local sys
+  for sys in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem; do [ -s "$sys" ] && break; done
+  { cat "$sys"; cat "$S/tls/ca.pem"; [ -z "${PILOT_EXTRA_CA_FILE:-}" ] || cat "$PILOT_EXTRA_CA_FILE"; } >"$1"
+}
+anchor_env() { # prefix role creds
+  cat <<E
+${1}ENV=prod
+${1}ROLLBACK_ANCHOR=worm
+${1}LEDGER_ID=$(lid)
+${1}ANCHOR_WORM_ENDPOINT=$PILOT_WORM_ENDPOINT
+${1}ANCHOR_WORM_REGION=$PILOT_WORM_REGION
+${1}ANCHOR_WORM_BUCKET=$PILOT_WORM_BUCKET
+${1}ANCHOR_WORM_PREFIX=$PILOT_WORM_BASE/$(lid)/
+${1}ANCHOR_WORM_CREDENTIALS_FILE=/s/$3
+${1}ANCHOR_PUBLIC_KEY=$(anchor_pub)
+${1}ANCHOR_MAX_AGE=5m
+${1}ANCHOR_REFRESH=15s
+${1}ANCHOR_TIMEOUT=30s
+E
+  [ "$2" = writer ] && cat <<E
+${1}ANCHOR_SIGNER=openbao-transit
+${1}ANCHOR_SIGNER_KEY_REF=bb-anchor
+${1}ANCHOR_BAO_ADDR=https://openbao:8200
+${1}ANCHOR_BAO_TOKEN_FILE=/s/bao-signer.token
+${1}ANCHOR_INTERVAL=60s
+${1}ANCHOR_WATCH=2s
+${1}ANCHOR_WRITE_TIMEOUT=2m
+${1}ANCHOR_RETAIN=720h
+E
+  return 0
+}
+cmd_render() {
+  need_owner_files
+  mkdir -p "$R"; chmod 700 "$R"
+  local L; L=$(lid)
+  # openbao
+  vol openbao tls/openbao.pem tls/openbao-key.pem tls/ca.pem
+  cat >"$R/vol/openbao/openbao.hcl" <<E
+ui = false
+disable_mlock = true
+max_lease_ttl = "8760h"
+storage "file" { path = "/openbao/data" }
+listener "tcp" {
+  address = "0.0.0.0:8200"
+  tls_cert_file = "/s/openbao.pem"
+  tls_key_file = "/s/openbao-key.pem"
+  tls_min_version = "tls12"
+}
+api_addr = "https://openbao:8200"
+E
+  # keycloak (prod mode; DB on the main Supabase project, own role + database)
+  vol keycloak tls/keycloak.pem tls/keycloak-key.pem supabase-ca.pem
+  w "$R/keycloak.env" <<E
+KC_HOSTNAME=https://$PILOT_HOST/auth
+KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true
+KC_PROXY_HEADERS=xforwarded
+KC_HTTPS_PORT=8443
+KC_HTTPS_CERTIFICATE_FILE=/s/keycloak.pem
+KC_HTTPS_CERTIFICATE_KEY_FILE=/s/keycloak-key.pem
+KC_HTTP_ENABLED=false
+KC_DB_URL=jdbc:postgresql://$PILOT_MAIN_DB_HOST:$PILOT_MAIN_DB_PORT/bb_keycloak?sslmode=verify-full&sslrootcert=/s/supabase-ca.pem
+KC_DB_USERNAME=bb_keycloak$PILOT_MAIN_DB_USER_SUFFIX
+KC_DB_PASSWORD=$(pw bb_keycloak)
+KC_BOOTSTRAP_ADMIN_USERNAME=bb-pilot-admin
+KC_BOOTSTRAP_ADMIN_PASSWORD=$(pw kc-admin)
+JAVA_OPTS_APPEND=-Xms128m -Xmx600m
+E
+  # kasdecide: key release + device admin; anchor READER
+  vol kasdecide tls/kasdecide.pem tls/kasdecide-key.pem tls/ca.pem supabase-ca.pem worm-reader.cred
+  bundle "$R/vol/kasdecide/ca-bundle.pem"
+  { cat <<E
+BBKD_LISTEN=0.0.0.0:8443
+BBKD_PUBLIC_LISTEN=0.0.0.0:8444
+BBKD_TLS_CERT=/s/kasdecide.pem
+BBKD_TLS_KEY=/s/kasdecide-key.pem
+BBKD_CA=/s/ca.pem
+SSL_CERT_FILE=/s/ca-bundle.pem
+BBKD_APP_DSN=$(dsn main bb_app "$(pw bb_app)" blackbox)
+BBKD_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BBKD_LEDGER_STATE_KEY=$(sec ledger-state.key)
+BBKD_SCOPE_KEY=$(sec scope.key)
+BBKD_IDP_ISSUER=$ISSUER
+BBKD_IDP_JWKS=https://keycloak:8443/auth/realms/blackbox/protocol/openid-connect/certs
+BBKD_IDP_AUDIENCE=bb-gateway
+BBKD_IDP_CLIENTS=bb-desktop
+BBKD_ADMIN_IDP_CLIENTS=bb-portal
+BBKD_ADMIN_IDP_AUDIENCE=bb-control
+BBKD_GATEWAY_URL=https://$PILOT_KAS_HOST
+BBKD_CAP_ISSUER=https://kasdecide:8444
+BBKD_KAS_AUDIENCE=bb-kas
+BBKD_DEVICE_BINDING=required
+E
+    anchor_env BBKD_ reader worm-reader.cred; } | w "$R/kasdecide.env"
+  # reconciler: owner pool; the ONLY checkpoint writer (B2 runtime key + OpenBao signer token)
+  vol reconciler supabase-ca.pem worm-runtime.cred
+  [ -s "$S/bao-signer.token" ] && cp "$S/bao-signer.token" "$R/vol/reconciler/"
+  bundle "$R/vol/reconciler/ca-bundle.pem"
+  { cat <<E
+SSL_CERT_FILE=/s/ca-bundle.pem
+BBKD_OWNER_DSN=$(dsn main bb_owner "$(pw bb_owner)" blackbox)
+BBKD_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BBKD_LEDGER_KEY=$(sec ledger.key)
+BBKD_SCOPE_KEY=$(sec scope.key)
+BBKD_RECONCILE_EVERY=5
+E
+    anchor_env BBKD_ writer worm-runtime.cred; } | w "$R/reconciler.env"
+  # control: Data Pool API + web app; anchor READER; device relay to kasdecide (admin mTLS identity)
+  vol control supabase-ca.pem scope.key ledger-state.key worm-reader.cred tls/ca.pem tls/admin-client.pem tls/admin-client-key.pem
+  bundle "$R/vol/control/ca-bundle.pem"
+  { cat <<E
+BLACKBOX_ENV=prod
+SSL_CERT_FILE=/s/ca-bundle.pem
+BLACKBOX_LISTEN_ADDR=0.0.0.0:8080
+BLACKBOX_OPS_LISTEN_ADDR=127.0.0.1:8081
+BLACKBOX_DATAPOOL=enabled
+BLACKBOX_PG_DSN=$(dsn main bb_app "$(pw bb_app)" blackbox)
+BLACKBOX_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BLACKBOX_SCOPE_KEY_FILE=/s/scope.key
+BLACKBOX_LEDGER_STATE_KEY_FILE=/s/ledger-state.key
+BLACKBOX_OIDC_ISSUER=$ISSUER
+BLACKBOX_OIDC_AUDIENCE=bb-control
+BLACKBOX_OIDC_ALLOWED_AZP=bb-portal,bb-desktop
+BLACKBOX_DPOP=required
+BLACKBOX_PUBLIC_URL=https://$PILOT_HOST
+BLACKBOX_TRUSTED_PROXY_CIDRS=$(gw_ip)/32
+BLACKBOX_REDEEM_STEPUP_AMR=otp
+BLACKBOX_REDEEM_STEPUP_MAX_AGE=15m
+BLACKBOX_WEB_DIR=/bb/web
+BLACKBOX_WEB_OIDC_CLIENT_ID=bb-portal
+BLACKBOX_DEVICE_ADMIN_URL=https://kasdecide:8443
+BLACKBOX_DEVICE_ADMIN_HTU_BASE=https://$PILOT_KAS_HOST
+BLACKBOX_DEVICE_ADMIN_CA_FILE=/s/ca.pem
+BLACKBOX_DEVICE_ADMIN_CERT_FILE=/s/admin-client.pem
+BLACKBOX_DEVICE_ADMIN_KEY_FILE=/s/admin-client-key.pem
+E
+    anchor_env BLACKBOX_ reader worm-reader.cred; } | w "$R/control.env"
+  # gateway + platform (same network namespace)
+  vol gateway tls/gateway.pem tls/gateway-key.pem tls/gateway-client.pem tls/gateway-client-key.pem tls/ca.pem
+  w "$R/gateway.env" <<E
+BBKASGW_LISTEN=0.0.0.0:8443
+BBKASGW_PUBLIC_URL=https://$PILOT_KAS_HOST
+BBKASGW_UPSTREAM=https://127.0.0.1:8080
+BBKASGW_TLS_CERT=/s/gateway.pem
+BBKASGW_TLS_KEY=/s/gateway-key.pem
+BBKASGW_CA=/s/ca.pem
+BBKASGW_CONTROL_URL=https://kasdecide:8443
+BBKASGW_CONTROL_CERT=/s/gateway-client.pem
+BBKASGW_CONTROL_KEY=/s/gateway-client-key.pem
+BBKASGW_IDP_ISSUER=$ISSUER
+BBKASGW_IDP_JWKS=https://keycloak:8443/auth/realms/blackbox/protocol/openid-connect/certs
+BBKASGW_IDP_AUDIENCE=bb-gateway
+BBKASGW_KAS_AUDIENCE=bb-kas
+BBKASGW_CAP_ISSUER=https://kasdecide:8444
+BBKASGW_CAP_JWKS=https://kasdecide:8444/v1/kas/jwks
+BBKASGW_AUDIT_LOG=/state/gateway-audit.jsonl
+E
+  vol platform tls/kas.pem tls/kas-key.pem tls/ca.pem supabase-ca.pem kas/kas-r1-private.pem kas/kas-r1-public.pem
+  sed -e "s|__DB_HOST__|$PILOT_MAIN_DB_HOST|" -e "s|__DB_PORT__|$PILOT_MAIN_DB_PORT|" -e "s|__DB_USER__|bb_opentdf$PILOT_MAIN_DB_USER_SUFFIX|" \
+      -e "s|__KAS_URL__|https://$PILOT_KAS_HOST|" "$HERE/opentdf.yaml" >"$R/vol/platform/opentdf.yaml"
+  w "$R/platform.env" <<E
+OPENTDF_DB_PASSWORD=$(pw bb_opentdf)
+SSL_CERT_FILE=/s/ca.pem
+PGSSLROOTCERT=/s/supabase-ca.pem
+E
+  # one-off administration (migrations, ledger, anchor bootstrap, tenants): never a running service
+  vol admin supabase-ca.pem scope.key ledger.key ledger-state.key worm-runtime.cred
+  [ -s "$S/worm-bootstrap.cred" ] && cp "$S/worm-bootstrap.cred" "$R/vol/admin/"
+  [ -s "$S/bao-signer.token" ] && cp "$S/bao-signer.token" "$R/vol/admin/"
+  bundle "$R/vol/admin/ca-bundle.pem"
+  w "$R/admin.env" <<E
+BLACKBOX_ENV=prod
+SSL_CERT_FILE=/s/ca-bundle.pem
+BLACKBOX_PG_OWNER_DSN=$(dsn main bb_owner "$(pw bb_owner)" blackbox)
+BLACKBOX_APP_ROLE=bb_app
+BLACKBOX_LEDGER_OWNER_DSN=$(dsn ledger bb_lgown "$(pw bb_lgown)" bb_ledger)
+BLACKBOX_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BLACKBOX_LEDGER_WRITER_ROLE=bb_lgw
+BLACKBOX_SCOPE_KEY_FILE=/s/scope.key
+BLACKBOX_LEDGER_KEY_FILE=/s/ledger.key
+BLACKBOX_LEDGER_STATE_KEY_FILE=/s/ledger-state.key
+BLACKBOX_MEMBER_ISSUER=$ISSUER
+E
+  chmod -R go-rwx "$R"
+  mkdir -p "$H/public"; chmod 755 "$H/public"; cp "$S/tls/ca.pem" "$H/public/internal-ca.pem"; chmod 644 "$H/public/internal-ca.pem"
+  say "rendered $R (ledger ${L})"
+}
+# Each volume: replaced completely, owned by the service's uid, files 0400.
+load_one() { # service uid
+  docker volume create "$P-sec-$1" >/dev/null
+  tar -C "$R/vol/$1" -cf - . | docker run --rm -i --network none -v "$P-sec-$1:/s" "$ALPINE" \
+    sh -c "find /s -mindepth 1 -delete && tar -x -C /s && chown -R $2:$2 /s && chmod 0500 /s && find /s -type f -exec chmod 0400 {} +"
+}
+cmd_load() {
+  load_one openbao 100; load_one keycloak 1000; load_one kasdecide 65532; load_one reconciler 65532
+  load_one control 65532; load_one gateway 65532; load_one platform 65532; load_one admin 65532
+  say "secret volumes loaded"
+}
+
+# ---------------------------------------------------------------- OpenBao
+bao() { docker exec -i -e BAO_TOKEN="${BAO_TOKEN:-}" "$P-openbao" bao "$@"; }
+openbao_only() { # volume for OpenBao alone (it is needed before the ledger exists)
+  mkdir -p "$R/vol"; chmod 700 "$R"
+  local L=x; [ -s "$R/ledger.id" ] || { echo 00000000-0000-4000-8000-000000000000 >"$R/ledger.id"; L=tmp; }
+  [ -s "$R/anchor.pub" ] || { echo pending >"$R/anchor.pub"; L="$L+pub"; }
+  cmd_render >/dev/null; load_one openbao 100
+  case $L in *tmp*) rm -f "$R/ledger.id";; esac; case $L in *pub*) rm -f "$R/anchor.pub";; esac
+}
+cmd_unseal() {
+  local k; k=$(jq -r '.unseal_keys_b64[0]' "$S/bao-init.json")
+  bao status >/dev/null 2>&1 && { say "OpenBao unsealed"; return 0; }
+  printf '%s' "$k" | bao operator unseal - >/dev/null && say "OpenBao unsealed"
+}
+cmd_bao_init() {
+  need_owner_files
+  openbao_only
+  "${DC[@]}" up -d openbao
+  for _ in $(seq 30); do bao status -format=json >/dev/null 2>&1; [ $? -le 2 ] && break; sleep 1; done
+  if [ ! -s "$S/bao-init.json" ]; then
+    bao operator init -key-shares=1 -key-threshold=1 -format=json >"$S/bao-init.json"; chmod 600 "$S/bao-init.json"
+    say "OpenBao initialised: $S/bao-init.json holds the unseal key and root token. Copy it OFF this host after setup."
+  fi
+  cmd_unseal
+  export BAO_TOKEN; BAO_TOKEN=$(jq -r .root_token "$S/bao-init.json")
+  [ "$BAO_TOKEN" != null ] || die "the root token was revoked after setup; regenerate one (bao operator generate-root) to change OpenBao"
+  bao secrets list -format=json | jq -e '."transit/"' >/dev/null || bao secrets enable transit >/dev/null
+  bao read transit/keys/bb-anchor >/dev/null 2>&1 || bao write -f transit/keys/bb-anchor type=ed25519 exportable=false >/dev/null
+  printf 'path "transit/sign/bb-anchor" { capabilities = ["update"] }\n' | bao policy write bb-anchor-signer - >/dev/null
+  if [ ! -s "$S/bao-signer.token" ]; then
+    bao token create -orphan -no-default-policy -policy=bb-anchor-signer -ttl=8760h -format=json | jq -r .auth.client_token >"$S/bao-signer.token"
+    chmod 600 "$S/bao-signer.token"
+  fi
+  local raw; raw=$(bao read -format=json transit/keys/bb-anchor | jq -r '.data.keys["1"].public_key')
+  { printf '302a300506032b6570032100' | xxd -r -p; printf '%s' "$raw" | base64 -d; } | base64 | tr -d '\n' >"$R/anchor.pub"
+  say "transit key bb-anchor (ed25519, not exportable); signer token can ONLY sign with it (expires in 1 year)"
+  say "anchor public key pinned in $R/anchor.pub"
+  bao token revoke -self >/dev/null && jq '.root_token = null' "$S/bao-init.json" >"$S/bao-init.json.tmp" && mv "$S/bao-init.json.tmp" "$S/bao-init.json"
+  chmod 600 "$S/bao-init.json"; say "root token revoked"
+}
+
+# ---------------------------------------------------------------- databases
+psql_on() { # main|ledger  (SQL on stdin; psql variables as extra args)
+  local host port sfx admin pwf
+  if [ "$1" = main ]; then host=$PILOT_MAIN_DB_HOST port=$PILOT_MAIN_DB_PORT sfx=$PILOT_MAIN_DB_USER_SUFFIX admin=$PILOT_MAIN_DB_ADMIN pwf=main-admin.pw
+  else host=$PILOT_LEDGER_DB_HOST port=$PILOT_LEDGER_DB_PORT sfx=$PILOT_LEDGER_DB_USER_SUFFIX admin=$PILOT_LEDGER_DB_ADMIN pwf=ledger-admin.pw; fi
+  shift
+  docker run --rm -i --network "$P-net" -e PGPASSWORD="$(sec "$pwf")" -e CA_PEM="$(cat "$S/supabase-ca.pem")" "$PSQL" sh -c \
+    'printf "%s\n" "$CA_PEM" >/tmp/ca.pem; exec psql -X -q -v ON_ERROR_STOP=1 "$@" -f -' sh \
+    "host=$host port=$port dbname=postgres user=$admin$sfx sslmode=verify-full sslrootcert=/tmp/ca.pem" "$@"
+}
+# Roles are created by the admin identity, which then becomes a MEMBER of each (PostgreSQL 16+ needs it for
+# CREATE DATABASE ... OWNER). Runtime roles: NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE, own password.
+ROLE_SQL='SELECT format($f$CREATE ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION$f$, :'"'"'r'"'"') WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'"'"'r'"'"') \gexec
+ALTER ROLE :"r" WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD :'"'"'p'"'"';
+SELECT format($f$GRANT %I TO CURRENT_USER$f$, :'"'"'r'"'"') WHERE NOT pg_has_role(CURRENT_USER, :'"'"'r'"'"', $m$MEMBER$m$) \gexec
+'
+DB_SQL='SELECT format($f$CREATE DATABASE %I OWNER %I$f$, :'"'"'d'"'"', :'"'"'r'"'"') WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'"'"'d'"'"') \gexec
+SELECT format($f$REVOKE ALL ON DATABASE %I FROM PUBLIC$f$, :'"'"'d'"'"') \gexec
+'
+role_db() { # main|ledger role [db]
+  printf '%s' "$ROLE_SQL" | psql_on "$1" -v r="$2" -v p="$(pw "$2")"
+  [ -z "${3:-}" ] || printf '%s' "$DB_SQL" | psql_on "$1" -v r="$2" -v d="$3"
+}
+admin_run() { # docker-run args... image command  (one-off container with the admin volume)
+  docker run --rm --network "$P-net" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -v "$P-sec-admin:/s:ro" --env-file "$R/admin.env" "$@"
+}
+cmd_db_init() {
+  need_owner_files
+  docker network inspect "$P-net" >/dev/null 2>&1 || "${DC[@]}" up --no-start openbao >/dev/null
+  say "main project: roles bb_owner, bb_app, bb_keycloak, bb_opentdf; databases blackbox, bb_keycloak, bb_opentdf"
+  role_db main bb_owner blackbox; role_db main bb_app; role_db main bb_keycloak bb_keycloak; role_db main bb_opentdf bb_opentdf
+  printf 'GRANT CONNECT ON DATABASE blackbox TO bb_app;\n' | psql_on main
+  say "ledger project: roles bb_lgown, bb_lgw; database bb_ledger"
+  role_db ledger bb_lgown bb_ledger; role_db ledger bb_lgw
+  printf 'GRANT CONNECT ON DATABASE bb_ledger TO bb_lgw;\n' | psql_on ledger
+  # admin volume without ledger id/anchor yet
+  local tmp=0; [ -s "$R/ledger.id" ] || { echo 00000000-0000-4000-8000-000000000000 >"$R/ledger.id"; tmp=1; }
+  local tp=0; [ -s "$R/anchor.pub" ] || { echo pending >"$R/anchor.pub"; tp=1; }
+  cmd_render >/dev/null; load_one admin 65532
+  [ $tmp = 1 ] && rm -f "$R/ledger.id"; [ $tp = 1 ] && rm -f "$R/anchor.pub"
+  say "ledger schema + keys (control ledger-init as bb_lgown)"
+  admin_run "$P-control:$PILOT_TAG" ledger-init 2>&1 | tee "$R/ledger-init.log" | tail -2
+  local id; id=$(grep -o '"ledger_id":"[0-9a-f-]*"' "$R/ledger-init.log" | tail -1 | cut -d'"' -f4)
+  [ -n "$id" ] || die "ledger-init did not report a ledger id ($R/ledger-init.log)"
+  echo "$id" >"$R/ledger.id"
+  say "main schema migrations (control migrate as bb_owner, NOSUPERUSER NOBYPASSRLS)"
+  admin_run "$P-control:$PILOT_TAG" migrate 2>&1 | tail -2
+  say "ledger id $id"
+}
+
+# ---------------------------------------------------------------- anchor bootstrap (one-time human action)
+cmd_anchor_bootstrap() {
+  sec worm-bootstrap.cred >/dev/null; sec bao-signer.token >/dev/null
+  cmd_render >/dev/null; load_one admin 65532
+  local head
+  head=$(printf 'SELECT coalesce((SELECT encode(hash, $$hex$$) FROM entries ORDER BY seq DESC LIMIT 1), $$empty$$);\n' |
+    psql_on_ledger_lgw)
+  say "ledger $(lid): head = $head (entries: $(printf 'SELECT count(*) FROM entries;\n' | psql_on_ledger_lgw))"
+  printf '[pilot] type the head to approve the FIRST checkpoint over it: '; local typed; read -r typed
+  [ "$typed" = "$head" ] || die "not approved"
+  docker run --rm --network "$P-net" --read-only --cap-drop ALL --security-opt no-new-privileges:true -v "$P-sec-admin:/s:ro" \
+    --env-file <(anchor_env BBKD_ writer worm-bootstrap.cred; printf 'SSL_CERT_FILE=/s/ca-bundle.pem\nBBKD_LEDGER_DSN=%s\nBBKD_LEDGER_KEY=%s\nBBKD_ANCHOR_BOOTSTRAP_HEAD=%s\n' \
+      "$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)" "$(sec ledger.key)" "$head") \
+    "$P-kasdecide:$PILOT_TAG" anchor-bootstrap
+  say "first checkpoint written. Delete the bootstrap B2 key now (RUNBOOK-he.md) and remove $S/worm-bootstrap.cred"
+}
+psql_on_ledger_lgw() { # read-only queries on the ledger as the writer role (no admin password needed)
+  docker run --rm -i --network "$P-net" -e PGPASSWORD="$(pw bb_lgw)" -e CA_PEM="$(cat "$S/supabase-ca.pem")" "$PSQL" sh -c \
+    'printf "%s\n" "$CA_PEM" >/tmp/ca.pem; exec psql -X -qAt -v ON_ERROR_STOP=1 "$1" -f -' sh \
+    "host=$PILOT_LEDGER_DB_HOST port=$PILOT_LEDGER_DB_PORT dbname=bb_ledger user=bb_lgw$PILOT_LEDGER_DB_USER_SUFFIX sslmode=verify-full sslrootcert=/tmp/ca.pem"
+}
+
+# ---------------------------------------------------------------- run
+cmd_up() {
+  cmd_render; cmd_load
+  "${DC[@]}" up -d openbao; sleep 2; cmd_unseal
+  "${DC[@]}" up -d --force-recreate keycloak kasdecide reconciler control gateway
+  "${DC[@]}" up -d --force-recreate platform
+  say "waiting for readiness (Keycloak first start creates its schema: minutes)"
+  local i
+  for i in $(seq 120); do ready >/dev/null 2>&1 && break; sleep 5; done
+  ready
+}
+ready() { # control /readyz (database, ledger, authz, rollback anchor) from inside its own network namespace
+  docker run --rm --network "container:$P-control" "$CURL" -fsS --max-time 5 http://127.0.0.1:8081/readyz
+}
+cmd_down() { "${DC[@]}" stop; say "stopped (volumes and secrets kept)"; }
+cmd_status() { "${DC[@]}" ps; ready && echo; }
+
+# ---------------------------------------------------------------- Keycloak
+kc() { # method path [json]  admin REST on the loopback port (never through Caddy)
+  local m=$1 p=$2 d=${3:-}
+  [ -n "${KC_TOKEN:-}" ] || KC_TOKEN=$(curl -fsS --cacert "$S/tls/ca.pem" --resolve "keycloak:$PILOT_PORT_IDP:$PILOT_BIND_IP" \
+    "https://keycloak:$PILOT_PORT_IDP/auth/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli \
+    -d username=bb-pilot-admin --data-urlencode "password=$(pw kc-admin)" | jq -r .access_token)
+  local a=(-sS --cacert "$S/tls/ca.pem" --resolve "keycloak:$PILOT_PORT_IDP:$PILOT_BIND_IP" -X "$m" -H "Authorization: Bearer $KC_TOKEN")
+  if [ -n "$d" ]; then curl "${a[@]}" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$d" "https://keycloak:$PILOT_PORT_IDP/auth/admin$p"
+  else curl "${a[@]}" -f "https://keycloak:$PILOT_PORT_IDP/auth/admin$p"; fi
+}
+ok() { case "$1" in 2*|409) ;; *) die "keycloak: HTTP $1 ($2)";; esac; }
+cmd_kc_realm() {
+  local aud_gw='{"name":"bb-gateway-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.custom.audience":"bb-gateway","access.token.claim":"true","id.token.claim":"false"}}'
+  local aud_ctl='{"name":"bb-control-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","config":{"included.client.audience":"bb-control","access.token.claim":"true","id.token.claim":"false"}}'
+  local amr='{"name":"amr","protocol":"openid-connect","protocolMapper":"oidc-amr-mapper","config":{"access.token.claim":"true","id.token.claim":"true","introspection.token.claim":"true"}}'
+  ok "$(kc POST /realms '{"realm":"blackbox","enabled":true,"accessTokenLifespan":300,"bruteForceProtected":true,"failureFactor":10,"registrationAllowed":false,"resetPasswordAllowed":false,"loginWithEmailAllowed":true,"duplicateEmailsAllowed":false,"sslRequired":"all","otpPolicyType":"totp","otpPolicyAlgorithm":"HmacSHA1","otpPolicyDigits":6,"otpPolicyPeriod":30}')" realm
+  ok "$(kc PUT /realms/blackbox '{"bruteForceProtected":true,"sslRequired":"all"}')" realm-update
+  ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-control","enabled":true,"publicClient":false,"bearerOnly":false,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"secret":"'"$(pw kc-control)"'"}')" bb-control
+  ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-portal","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["https://'"$PILOT_HOST"'/"],"webOrigins":["https://'"$PILOT_HOST"'"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true","post.logout.redirect.uris":"https://'"$PILOT_HOST"'/"},"protocolMappers":['"$aud_ctl"','"$amr"']}')" bb-portal
+  ok "$(kc POST /realms/blackbox/clients '{"clientId":"bb-desktop","enabled":true,"publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"implicitFlowEnabled":false,"redirectUris":["http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256","dpop.bound.access.tokens":"true"},"protocolMappers":['"$aud_gw"','"$aud_ctl"','"$amr"']}')" bb-desktop
+  # amr references for the browser flow (password -> pwd, OTP -> otp, valid 15 min)
+  kc GET /realms/blackbox/authentication/flows/browser/executions | jq -r '.[] | select(.providerId=="auth-username-password-form" or .providerId=="auth-otp-form") | "\(.id) \(.providerId) \(.authenticationConfig // "")"' |
+  while read -r eid provider cfg; do
+    [ -n "$cfg" ] && continue
+    local ref=pwd; [ "$provider" = auth-otp-form ] && ref=otp
+    ok "$(kc POST "/realms/blackbox/authentication/executions/$eid/config" '{"alias":"amr-'"$ref"'","config":{"default.reference.value":"'"$ref"'","default.reference.maxAge":"900"}}')" "amr $ref"
+  done
+  say "realm blackbox provisioned (clients bb-control, bb-portal, bb-desktop; brute-force protection; TLS required)"
+}
+cmd_user() {
+  local email=${1:?usage: ship.sh user <email>}
+  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "not an e-mail address: $email"
+  local tmp; tmp=$(openssl rand -base64 12 | tr -d '/+=')
+  local q; q=$(jq -rn --arg e "$email" '$e|@uri')
+  local id; id=$(kc GET "/realms/blackbox/users?exact=true&email=$q" | jq -r '.[0].id // empty')
+  if [ -z "$id" ]; then
+    ok "$(kc POST /realms/blackbox/users "$(jq -nc --arg e "$email" '{username:$e,email:$e,emailVerified:true,enabled:true,firstName:"Pilot",lastName:"User"}')")" "user"
+    id=$(kc GET "/realms/blackbox/users?exact=true&email=$q" | jq -r '.[0].id')
+  fi
+  ok "$(kc PUT "/realms/blackbox/users/$id" '{"emailVerified":true,"enabled":true,"requiredActions":["CONFIGURE_TOTP"]}')" "user actions"
+  ok "$(kc PUT "/realms/blackbox/users/$id/reset-password" "$(jq -nc --arg p "$tmp" '{type:"password",value:$p,temporary:true}')")" "password"
+  echo "$id" >"$R/user-$(printf '%s' "$email" | tr -c 'A-Za-z0-9' _).sub"
+  say "user $email (sub $id): temporary password $tmp  -> https://$PILOT_HOST (new password + authenticator app at first sign-in)"
+}
+cmd_tenant() {
+  local slug=${1:?usage: ship.sh tenant <slug> <owner-email>} email=${2:?usage: ship.sh tenant <slug> <owner-email>}
+  local f; f="$R/user-$(printf '%s' "$email" | tr -c 'A-Za-z0-9' _).sub"
+  [ -s "$f" ] || die "no user $email yet (ship.sh user $email)"
+  admin_run -e BLACKBOX_TENANT_SLUG="$slug" -e BLACKBOX_MEMBER_SUBJECT="$(cat "$f")" -e BLACKBOX_MEMBER_DISPLAY_NAME="$email" \
+    "$P-control:$PILOT_TAG" tenant-create
+}
+
+# ---------------------------------------------------------------- smoke
+cmd_smoke() { bash "$HERE/smoke.sh"; }
+
+c=${1:-}; shift || true
+case $c in
+push) cmd_push "$@" ;; build) cmd_build ;; render) cmd_render ;; load) cmd_load ;;
+bao-init) cmd_bao_init ;; unseal) cmd_unseal ;; db-init) cmd_db_init ;; anchor-bootstrap) cmd_anchor_bootstrap ;;
+up) cmd_up ;; down) cmd_down ;; status) cmd_status ;; kc-realm) cmd_kc_realm ;; user) cmd_user "$@" ;; tenant) cmd_tenant "$@" ;;
+smoke) cmd_smoke ;;
+*) sed -n '2,17p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# LOCAL PROOF of the pilot kit (deploy/pilot) on a developer machine: the SAME compose file, images, ship.sh and
+# smoke.sh, in PRODUCTION mode, against local stand-ins for what the owner provides:
+#   Supabase x2  -> two PostgreSQL 17 containers, TLS only (verify-full certificates from a stand-in root CA), an admin
+#                   role shaped like Supabase's "postgres" (NOSUPERUSER, CREATEROLE, CREATEDB, BYPASSRLS), pgcrypto in
+#                   schema "extensions"; no pooler (user suffix empty)
+#   Backblaze B2 -> RustFS with Object Lock behind HTTPS (one key for runtime/reader/bootstrap: key scoping NOT emulated)
+#   shared Caddy -> a Caddy container with this kit's site blocks (stand-in certificates instead of Let's Encrypt)
+#   DNS          -> blackbox.pilot.test, kas.blackbox.pilot.test (container network only; the host uses --resolve)
+#   PILOT_HOME=<dir> deploy/pilot/local/proof.sh up|down
+# Nothing here is used on the pilot host.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd -P); KIT=$(cd "$HERE/.." && pwd -P)
+H=${PILOT_HOME:?}; ST="$H/standins"; P=bbpilot
+PG=postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+RUSTFS=rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+CADDY=caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+CADDY_IP=172.31.250.250
+say() { printf '[proof] %s\n' "$*"; }
+
+down() {
+  docker compose -f "$KIT/compose.yaml" -p $P down -v 2>/dev/null || true
+  docker rm -f $P-sb-main $P-sb-ledger $P-b2 $P-caddy >/dev/null 2>&1 || true
+  for v in $(docker volume ls -q --filter name=^$P-); do docker volume rm "$v" >/dev/null; done
+  docker network rm $P-net >/dev/null 2>&1 || true
+  say "down"
+}
+
+up() {
+  umask 077; mkdir -p "$ST" "$H/secrets"
+  # stand-in root CA: plays Supabase's root CA, Let's Encrypt and Backblaze's public CA
+  if [ ! -f "$ST/ca.pem" ]; then
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$ST/ca-key.pem" 2>/dev/null
+    openssl req -x509 -new -key "$ST/ca-key.pem" -sha256 -days 30 -subj "/CN=BLACKBOX pilot LOCAL stand-in root" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out "$ST/ca.pem" 2>/dev/null
+    for n in pg-main.pilot.test pg-ledger.pilot.test s3.pilot.test blackbox.pilot.test kas.blackbox.pilot.test; do
+      openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$ST/$n-key.pem" 2>/dev/null
+      openssl req -new -key "$ST/$n-key.pem" -subj "/CN=$n" -out "$ST/$n.csr" 2>/dev/null
+      printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$n" >"$ST/$n.ext"
+      openssl x509 -req -in "$ST/$n.csr" -CA "$ST/ca.pem" -CAkey "$ST/ca-key.pem" -CAcreateserial -days 30 -sha256 -extfile "$ST/$n.ext" -out "$ST/$n.pem" 2>/dev/null
+      rm -f "$ST/$n.csr" "$ST/$n.ext"
+    done
+    openssl rand -hex 16 >"$ST/sb-main.pw"; openssl rand -hex 16 >"$ST/sb-ledger.pw"; openssl rand -hex 10 >"$ST/b2.id"; openssl rand -hex 20 >"$ST/b2.pw"
+  fi
+  # the owner-provided files, from the stand-ins
+  cp "$ST/ca.pem" "$H/secrets/supabase-ca.pem"
+  cp "$ST/sb-main.pw" "$H/secrets/main-admin.pw"; cp "$ST/sb-ledger.pw" "$H/secrets/ledger-admin.pw"
+  for k in runtime reader bootstrap; do printf 'access_key_id=%s\nsecret_access_key=%s\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")" >"$H/secrets/worm-$k.cred"; done
+  cat >"$H/pilot.env" <<E
+PILOT_HOST=blackbox.pilot.test
+PILOT_KAS_HOST=kas.blackbox.pilot.test
+PILOT_PROJECT=$P
+PILOT_BIND_IP=127.0.0.1
+PILOT_PORT_WEB=19530
+PILOT_PORT_IDP=19580
+PILOT_PORT_KAS=19500
+PILOT_SUBNET=172.31.250.0/24
+PILOT_PUBLIC_ADDR=$CADDY_IP
+PILOT_MAIN_DB_HOST=pg-main.pilot.test
+PILOT_MAIN_DB_PORT=5432
+PILOT_MAIN_DB_USER_SUFFIX=
+PILOT_MAIN_DB_ADMIN=supa_admin
+PILOT_LEDGER_DB_HOST=pg-ledger.pilot.test
+PILOT_LEDGER_DB_PORT=5432
+PILOT_LEDGER_DB_USER_SUFFIX=
+PILOT_LEDGER_DB_ADMIN=supa_admin
+PILOT_WORM_ENDPOINT=https://s3.pilot.test
+PILOT_WORM_REGION=us-east-1
+PILOT_WORM_BUCKET=bb-pilot-anchor
+PILOT_WORM_BASE=ledger
+PILOT_EXTRA_CA_FILE=$ST/ca.pem
+E
+  PILOT_HOME="$H" bash "$KIT/gen-secrets.sh" >/dev/null
+  # network (owned by the pilot compose project), then the stand-ins on it
+  (set -a; . "$H/pilot.env"; set +a; PILOT_HOME="$H" docker compose -f "$KIT/compose.yaml" up --no-start openbao >/dev/null 2>&1 || true)
+  docker network inspect $P-net >/dev/null
+  for db in main ledger; do
+    local d; d=$(mktemp -d "$H/img.XXXXXX")
+    cp "$ST/pg-$db.pilot.test.pem" "$d/server.pem"; cp "$ST/pg-$db.pilot.test-key.pem" "$d/server-key.pem"
+    printf 'local all all trust\nhostssl all all all scram-sha-256\nhostnossl all all all reject\n' >"$d/pg_hba.conf"
+    cat >"$d/supabase.sql" <<E
+-- shaped like Supabase's "postgres" role: NOT a superuser
+CREATE ROLE supa_admin LOGIN PASSWORD '$(cat "$ST/sb-$db.pw")' NOSUPERUSER CREATEROLE CREATEDB REPLICATION BYPASSRLS;
+CREATE SCHEMA extensions; CREATE EXTENSION pgcrypto SCHEMA extensions;
+ALTER DATABASE postgres SET search_path = "\$user", public, extensions;
+E
+    printf 'FROM %s\nCOPY --chown=postgres:postgres --chmod=0600 server.pem server-key.pem pg_hba.conf /bb/\nCOPY supabase.sql /docker-entrypoint-initdb.d/\n' "$PG" >"$d/Dockerfile"
+    chmod -R a+rX "$d"; chmod 0644 "$d"/*
+    docker build -q -t $P-sb-$db:local "$d" >/dev/null; rm -rf "$d"
+    docker rm -f $P-sb-$db >/dev/null 2>&1 || true
+    docker run -d --name $P-sb-$db --network $P-net --network-alias pg-$db.pilot.test -e POSTGRES_PASSWORD="$(openssl rand -hex 16)" \
+      $P-sb-$db:local postgres -c ssl=on -c ssl_cert_file=/bb/server.pem -c ssl_key_file=/bb/server-key.pem -c hba_file=/bb/pg_hba.conf \
+      -c password_encryption=scram-sha-256 >/dev/null
+  done
+  docker rm -f $P-b2 >/dev/null 2>&1 || true
+  docker run -d --name $P-b2 --network $P-net -e RUSTFS_ACCESS_KEY="$(cat "$ST/b2.id")" -e RUSTFS_SECRET_KEY="$(cat "$ST/b2.pw")" "$RUSTFS" /data >/dev/null
+  # Caddy: this kit's site blocks; upstreams by service name (a container cannot reach the host's loopback ports)
+  local c; c=$(mktemp -d "$H/img.XXXXXX")
+  sed -e 's/blackbox\.tevel\.space/blackbox.pilot.test/; s/kas\.blackbox\.tevel\.space/kas.blackbox.pilot.test/' \
+      -e 's|https://127.0.0.1:19580|https://keycloak:8443|; s|127.0.0.1:19530|control:8080|; s|https://127.0.0.1:19500|https://gateway:8443|' \
+      -e 's|/opt/blackbox/public/internal-ca.pem|/bb/internal-ca.pem|' "$KIT/caddy/blackbox.caddy" >"$c/Caddyfile"
+  printf '\ns3.pilot.test {\n\ttls /bb/s3.pilot.test.pem /bb/s3.pilot.test-key.pem\n\treverse_proxy %s-b2:9000\n}\n' $P >>"$c/Caddyfile"
+  python3 -I - "$c/Caddyfile" <<'PY'
+import sys
+p=sys.argv[1]; s=open(p).read()
+for h in ("blackbox.pilot.test", "kas.blackbox.pilot.test"):
+    s=s.replace(h+" {\n", h+" {\n\ttls /bb/"+h+".pem /bb/"+h+"-key.pem\n",1)
+open(p,"w").write("{\n\tauto_https disable_redirects\n}\n"+s)
+PY
+  cp "$ST"/*.pilot.test*.pem "$c/"; cp "$H/secrets/tls/ca.pem" "$c/internal-ca.pem"; chmod -R a+rX "$c"
+  printf 'FROM %s\nCOPY Caddyfile /etc/caddy/Caddyfile\nCOPY *.pem /bb/\n' "$CADDY" >"$c/Dockerfile"
+  docker build -q -t $P-caddy:local "$c" >/dev/null; rm -rf "$c"
+  docker rm -f $P-caddy >/dev/null 2>&1 || true
+  docker run -d --name $P-caddy --network $P-net --ip $CADDY_IP --network-alias s3.pilot.test -p 127.0.0.1:19443:443 $P-caddy:local >/dev/null
+  # Object Lock bucket (the owner creates it in B2; here via the S3 API)
+  for _ in $(seq 30); do curl -s -o /dev/null --cacert "$ST/ca.pem" --resolve s3.pilot.test:19443:127.0.0.1 https://s3.pilot.test:19443/ && break; sleep 1; done
+  curl -sS -o /dev/null -w 'bucket create: %{http_code}\n' --cacert "$ST/ca.pem" --resolve s3.pilot.test:19443:127.0.0.1 \
+    --aws-sigv4 "aws:amz:us-east-1:s3" --user "$(cat "$ST/b2.id"):$(cat "$ST/b2.pw")" -X PUT -H 'x-amz-bucket-object-lock-enabled: true' \
+    https://s3.pilot.test:19443/bb-pilot-anchor
+  for db in main ledger; do
+    for _ in $(seq 60); do docker exec $P-sb-$db pg_isready -q && break; sleep 1; done
+  done
+  say "stand-ins up: Supabase x2 (TLS), B2 (Object Lock, HTTPS), Caddy ($CADDY_IP, host 127.0.0.1:19443)"
+}
+case ${1:-} in up) up ;; down) down ;; *) echo "usage: proof.sh up|down" >&2; exit 2 ;; esac

@@ -191,6 +191,12 @@ func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
 		if id, err = memberCreate(ctx, os.LookupEnv); err == nil {
 			log.Info("membership created through the ledger", "membership_id", id)
 		}
+	case "tenant-create":
+		var id string
+		if id, err = tenantCreate(ctx, os.LookupEnv); err == nil {
+			log.Info("tenant created with its owner membership through the ledger", "tenant_id", id)
+			fmt.Println(id)
+		}
 	case "sup-grant":
 		if err = supGrant(ctx, os.LookupEnv); err == nil {
 			log.Info("supervisor role privileges set")
@@ -203,7 +209,7 @@ func simpleCmd(ctx context.Context, cmd string, log *slog.Logger) (err error) {
 			err = nil
 		}
 	default:
-		err = errors.New("unknown command (migrate | ledger-init | member-create | sup-grant | adopt | close-adoption | reconcile | anchor-bootstrap | config check)")
+		err = errors.New("unknown command (migrate | ledger-init | member-create | tenant-create | sup-grant | adopt | close-adoption | reconcile | anchor-bootstrap | config check)")
 	}
 	return err
 }

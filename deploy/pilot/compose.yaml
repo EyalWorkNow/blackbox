@@ -1,0 +1,110 @@
+# BLACKBOX pilot (deploy/pilot): PRODUCTION mode (BLACKBOX_ENV=prod, BBKD_ENV=prod), synthetic data only.
+# Own compose project + own network; the only published ports bind ${PILOT_BIND_IP} (default 127.0.0.1)
+# for the host's shared Caddy (caddy/blackbox.caddy). Databases: two Supabase projects (main, ledger).
+# Rollback anchor: Backblaze B2 Object Lock (COMPLIANCE) + OpenBao transit signer (this file).
+# Configuration and secrets: ${PILOT_HOME}/run/*.env (0600, rendered by ship.sh) and one secret volume per
+# service (loaded by ship.sh, never a bind mount of the secrets directory). Nothing here is a secret.
+name: ${PILOT_PROJECT:-bbpilot}
+
+x-common: &common
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  cap_drop: ["ALL"]
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
+
+networks:
+  net:
+    name: ${PILOT_PROJECT:-bbpilot}-net
+    ipam: {config: [{subnet: "${PILOT_SUBNET:-172.31.250.0/24}"}]}
+
+volumes:
+  sec-keycloak: {name: "${PILOT_PROJECT:-bbpilot}-sec-keycloak", external: true}
+  sec-control: {name: "${PILOT_PROJECT:-bbpilot}-sec-control", external: true}
+  sec-kasdecide: {name: "${PILOT_PROJECT:-bbpilot}-sec-kasdecide", external: true}
+  sec-reconciler: {name: "${PILOT_PROJECT:-bbpilot}-sec-reconciler", external: true}
+  sec-gateway: {name: "${PILOT_PROJECT:-bbpilot}-sec-gateway", external: true}
+  sec-platform: {name: "${PILOT_PROJECT:-bbpilot}-sec-platform", external: true}
+  sec-openbao: {name: "${PILOT_PROJECT:-bbpilot}-sec-openbao", external: true}
+  openbao-data: {name: "${PILOT_PROJECT:-bbpilot}-openbao-data"}
+  gw-state: {name: "${PILOT_PROJECT:-bbpilot}-gw-state"}
+
+services:
+  openbao: # anchor signer (transit key bb-anchor); TLS with the internal CA; sealed after every restart (ship.sh unseal)
+    <<: *common
+    container_name: ${PILOT_PROJECT:-bbpilot}-openbao
+    image: openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    entrypoint: ["bao", "server", "-config=/s/openbao.hcl"]
+    environment: {BAO_ADDR: "https://127.0.0.1:8200", BAO_CACERT: /s/ca.pem, SKIP_SETCAP: "true"}
+    volumes: ["sec-openbao:/s:ro", "openbao-data:/openbao/data"]
+    tmpfs: ["/tmp"]
+    networks: [net]
+    mem_limit: 256m
+
+  keycloak:
+    <<: *common
+    container_name: ${PILOT_PROJECT:-bbpilot}-keycloak
+    image: ${PILOT_PROJECT:-bbpilot}-keycloak:${PILOT_TAG:-local}
+    command: ["start", "--optimized"]
+    read_only: false # Keycloak writes its Quarkus cache under /opt/keycloak/data
+    env_file: ["${PILOT_HOME:?}/run/keycloak.env"]
+    volumes: ["sec-keycloak:/s:ro"]
+    ports: ["${PILOT_BIND_IP:-127.0.0.1}:${PILOT_PORT_IDP:-19580}:8443"]
+    networks: [net]
+    mem_limit: 1g
+
+  kasdecide: # key-release authority (capabilities, device admin), reader of the rollback anchor
+    <<: *common
+    container_name: ${PILOT_PROJECT:-bbpilot}-kasdecide
+    image: ${PILOT_PROJECT:-bbpilot}-kasdecide:${PILOT_TAG:-local}
+    command: ["serve"]
+    env_file: ["${PILOT_HOME:?}/run/kasdecide.env"]
+    volumes: ["sec-kasdecide:/s:ro"]
+    networks: [net]
+    mem_limit: 128m
+
+  reconciler: # replays the revocation ledger; the ONLY checkpoint writer (OpenBao transit signer)
+    <<: *common
+    container_name: ${PILOT_PROJECT:-bbpilot}-reconciler
+    image: ${PILOT_PROJECT:-bbpilot}-kasdecide:${PILOT_TAG:-local}
+    command: ["reconcile"]
+    env_file: ["${PILOT_HOME:?}/run/reconciler.env"]
+    volumes: ["sec-reconciler:/s:ro"]
+    networks: [net]
+    mem_limit: 128m
+
+  control: # Data Pool API + web app (plain HTTP behind Caddy on ${PILOT_BIND_IP}; ops/readiness on its own 127.0.0.1)
+    <<: *common
+    container_name: ${PILOT_PROJECT:-bbpilot}-control
+    image: ${PILOT_PROJECT:-bbpilot}-control:${PILOT_TAG:-local}
+    env_file: ["${PILOT_HOME:?}/run/control.env"]
+    volumes: ["sec-control:/s:ro"]
+    tmpfs: ["/tmp"]
+    # The OIDC issuer is the PUBLIC origin: reach it through the host's Caddy, not the internet.
+    extra_hosts: ["${PILOT_HOST:?}:${PILOT_PUBLIC_ADDR:-host-gateway}"]
+    ports: ["${PILOT_BIND_IP:-127.0.0.1}:${PILOT_PORT_WEB:-19530}:8080"]
+    networks: [net]
+    mem_limit: 256m
+
+  gateway: # KAS gateway: the only way to the OpenTDF platform (same network namespace)
+    <<: *common
+    container_name: ${PILOT_PROJECT:-bbpilot}-gateway
+    image: ${PILOT_PROJECT:-bbpilot}-gateway:${PILOT_TAG:-local}
+    env_file: ["${PILOT_HOME:?}/run/gateway.env"]
+    volumes: ["sec-gateway:/s:ro", "gw-state:/state"]
+    ports: ["${PILOT_BIND_IP:-127.0.0.1}:${PILOT_PORT_KAS:-19500}:8443"]
+    networks: [net]
+    mem_limit: 128m
+
+  platform:
+    <<: *common
+    container_name: ${PILOT_PROJECT:-bbpilot}-platform
+    image: registry.opentdf.io/platform:v0.31.0@sha256:02e5356aecad0dba6d76a243ea9f76d5fb671837b252cb5e4d3e1c6cc4e9f0d7
+    network_mode: service:gateway
+    command: ["start", "--config-file", "/s/opentdf.yaml"]
+    env_file: ["${PILOT_HOME:?}/run/platform.env"]
+    volumes: ["sec-platform:/s:ro"]
+    tmpfs: ["/tmp"]
+    depends_on: [gateway, kasdecide]
+    restart: on-failure:20
+    mem_limit: 384m
