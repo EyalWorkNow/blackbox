@@ -19,8 +19,7 @@ CADDY_IP=172.31.250.250
 say() { printf '[proof] %s\n' "$*"; }
 
 down() {
-  docker compose -f "$KIT/compose.yaml" -p $P down -v 2>/dev/null || true
-  docker rm -f $P-sb-main $P-sb-ledger $P-b2 $P-caddy >/dev/null 2>&1 || true
+  local c; for c in platform gateway control kasdecide reconciler keycloak openbao sb-main sb-ledger b2 caddy; do docker rm -f "$P-$c" >/dev/null 2>&1 || true; done
   for v in $(docker volume ls -q --filter name=^$P-); do docker volume rm "$v" >/dev/null; done
   docker network rm $P-net >/dev/null 2>&1 || true
   rm -rf "${H:?}/run" "${H:?}/secrets" "${H:?}/public" # the next run starts from a fresh host (stand-in CA kept)
