@@ -583,7 +583,10 @@ func TestSandboxMutations(t *testing.T) {
 		scopedWant = denied
 	}
 	t.Logf("landlock: %s", e.landlockReport)
-	big := func(l *Limits) { l.MemoryMB, l.CPUs, l.Timeout = 1536, 4, 180*time.Second }
+	// ponytail: CPU headroom capped at the host's count (docker refuses --cpus above it; CI runners vary 2-4).
+	big := func(l *Limits) {
+		l.MemoryMB, l.CPUs, l.Timeout = 1536, float64(min(4, runtime.NumCPU())), 180*time.Second
+	}
 	rows := []struct {
 		id, attack string
 		mutate     func([]string) []string
