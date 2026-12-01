@@ -297,7 +297,9 @@ openbao_only() { # volume for OpenBao alone (it is needed before the ledger exis
 cmd_unseal() {
   local k; k=$(jq -r '.unseal_keys_b64[0]' "$S/bao-init.json")
   bao status >/dev/null 2>&1 && { say "OpenBao unsealed"; return 0; }
-  printf '%s' "$k" | bao write -format=json sys/unseal key=- | jq -e '.sealed == false' >/dev/null && say "OpenBao unsealed"
+  printf '%s' "$k" | bao write -format=json sys/unseal key=- >/dev/null || true
+  for _ in $(seq 20); do bao status >/dev/null 2>&1 && { say "OpenBao unsealed"; return 0; }; sleep 1; done
+  bao status >&2 || true; die "OpenBao still sealed"
 }
 cmd_bao_init() {
   need_owner_files
