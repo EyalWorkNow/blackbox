@@ -1,0 +1,5 @@
+# Keycloak in PRODUCTION mode (`start --optimized`), single node (local cache): build-time options fixed here,
+# runtime options in run/keycloak.env (ship.sh render).
+FROM ghcr.io/opentdf/keycloak-standard:26.4.0@sha256:5f3fb534cde6bf006d79f5912473e5d2c828c707cdfc52e16972803aca9d43dd
+ENV KC_CACHE=local KC_DB=postgres KC_HTTP_RELATIVE_PATH=/auth KC_HEALTH_ENABLED=true KC_FEATURES=dpop
+RUN /opt/keycloak/bin/kc.sh build

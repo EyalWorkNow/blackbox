@@ -255,6 +255,10 @@ func Load(lookup func(string) (string, bool), p string, role Role) (Config, erro
 	return c, nil
 }
 
+// ReadSecretFile reads a secret file with the same rules as the anchor's own
+// (regular file, not a symlink, mode 0600 or stricter, owned by this process's user).
+func ReadSecretFile(path string) ([]byte, error) { return readSecretFile(path) }
+
 // ReadCredentials reads an S3 credentials file in the same format (used by
 // control's protected-upload object store).
 func ReadCredentials(path string) (id, secret string, err error) { return readCredentials(path) }

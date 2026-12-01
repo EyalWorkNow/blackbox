@@ -1,0 +1,44 @@
+# OpenTDF platform v0.31.0 for the BLACKBOX pilot (rendered by ship.sh into the platform's secret volume).
+# Same deliberate deviations as infra/dev/opentdf/opentdf.yaml (capability issuer = kasdecide, DPoP enforced,
+# claims-mode ERS, no entitlement cache). The DB password is filled in only in the platform's secret volume.
+logger: {level: info, type: json, output: stdout}
+mode: all
+db:
+  host: __DB_HOST__
+  port: __DB_PORT__
+  user: __DB_USER__
+  database: bb_opentdf
+  password: __DB_PASSWORD__
+  sslmode: verify-full
+services:
+  kas:
+    registered_kas_uri: __KAS_URL__
+    key_management: false
+    preview: {ec_tdf_enabled: false, hybrid_tdf_enabled: false}
+    keyring:
+      - {kid: r1, alg: "rsa:2048"}
+  entityresolution: {mode: claims}
+  authorization:
+    entitlement_policy_cache: {enabled: false}
+server:
+  public_hostname: localhost
+  port: 8080
+  tls: {enabled: true, cert: /s/kas.pem, key: /s/kas-key.pem}
+  auth:
+    enabled: true
+    issuer: https://kasdecide:8444
+    audience: bb-kas
+    skew: 5s
+    dpopskew: 60s
+    dpop: {enforce: true}
+    policy:
+      extension: |
+        g, opentdf-admin, role:admin
+        g, opentdf-standard, role:standard
+  cors: {enabled: false}
+  grpc: {reflectionEnabled: false}
+  cryptoProvider:
+    type: standard
+    standard:
+      keys:
+        - {kid: r1, alg: "rsa:2048", private: /s/kas-r1-private.pem, cert: /s/kas-r1-public.pem}
