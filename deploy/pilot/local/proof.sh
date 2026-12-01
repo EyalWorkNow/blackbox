@@ -130,7 +130,7 @@ all() {
   bash "$S" build && bash "$S" bao-init && bash "$S" db-init
   # the owner creates the B2 keys now (their prefix is the ledger id); here: the stand-in's one key
   for k in runtime reader bootstrap; do printf 'access_key_id=%s\nsecret_access_key=%s\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")" >"$H/secrets/worm-$k.cred"; done
-  local head; head=$(echo x | bash "$S" anchor-bootstrap 2>&1 | sed -En 's/.*head = ([0-9a-f]+|empty) .*/\1/p')
+  local head; head=$(echo x | bash "$S" anchor-bootstrap 2>&1 | sed -En 's/.*head = ([0-9a-f]+|empty) .*/\1/p') || true
   echo "$head" | bash "$S" anchor-bootstrap
   bash "$S" up
   PILOT_SMOKE_RESOLVE=127.0.0.1:19443 bash "$KIT/smoke.sh"
