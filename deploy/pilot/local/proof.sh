@@ -98,7 +98,7 @@ E
       -c password_encryption=scram-sha-256 >/dev/null
   done
   running $P-b2 || docker rm -f $P-b2 >/dev/null 2>&1 || true
-  running $P-b2 || docker run -d --name $P-b2 --network $P-net -e RUSTFS_ACCESS_KEY="$(cat "$ST/b2.id")" -e RUSTFS_SECRET_KEY="$(cat "$ST/b2.pw")" "$RUSTFS" /data >/dev/null
+  running $P-b2 || docker run -d --name $P-b2 --network $P-net --env-file <(printf 'RUSTFS_ACCESS_KEY=%s\nRUSTFS_SECRET_KEY=%s\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")") "$RUSTFS" /data >/dev/null
   # Caddy: this kit's site blocks; upstreams by service name (a container cannot reach the host's loopback ports)
   local c; c=$(mktemp -d "$H/img.XXXXXX")
   sed -e 's/blackbox\.tevel\.space/blackbox.pilot.test/; s/kas\.blackbox\.tevel\.space/kas.blackbox.pilot.test/' \
@@ -120,10 +120,10 @@ PY
   # Object Lock bucket (the owner creates it in B2; here via the S3 API)
   for _ in $(seq 30); do curl -s -o /dev/null --cacert "$ST/ca.pem" --resolve s3.pilot.test:19443:127.0.0.1 https://s3.pilot.test:19443/ && break; sleep 1; done
   curl -sS -o /dev/null -w 'bucket create: %{http_code}\n' --cacert "$ST/ca.pem" --resolve s3.pilot.test:19443:127.0.0.1 \
-    --aws-sigv4 "aws:amz:us-east-1:s3" --user "$(cat "$ST/b2.id"):$(cat "$ST/b2.pw")" -X PUT -H 'x-amz-bucket-object-lock-enabled: true' \
+    --aws-sigv4 "aws:amz:us-east-1:s3" -K <(printf 'user = "%s:%s"\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")") -X PUT -H 'x-amz-bucket-object-lock-enabled: true' \
     https://s3.pilot.test:19443/bb-pilot-anchor
   curl -sS -o /dev/null -w 'documents bucket create: %{http_code}\n' --cacert "$ST/ca.pem" --resolve s3.pilot.test:19443:127.0.0.1 \
-    --aws-sigv4 "aws:amz:us-east-1:s3" --user "$(cat "$ST/b2.id"):$(cat "$ST/b2.pw")" -X PUT https://s3.pilot.test:19443/bb-pilot-documents
+    --aws-sigv4 "aws:amz:us-east-1:s3" -K <(printf 'user = "%s:%s"\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")") -X PUT https://s3.pilot.test:19443/bb-pilot-documents
   printf 'access_key_id=%s\nsecret_access_key=%s\n' "$(cat "$ST/b2.id")" "$(cat "$ST/b2.pw")" >"$H/secrets/objects.cred"
   for db in main ledger; do
     for _ in $(seq 60); do docker exec $P-sb-$db pg_isready -q && break; sleep 1; done
@@ -154,9 +154,9 @@ roundtrip() {
   bash "$S" member "$t" $v member >/dev/null 2>&1
   local d; d=$(mktemp -d "$H/rt.XXXXXX")
   (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$(docker info --format '{{.Architecture}}' | sed 's/aarch64/arm64/;s/x86_64/amd64/')" \
-    go test -c -tags 'e2e pilot' -o "$d/roundtrip.test" ./services/control/e2e)
+    go test -c -tags 'e2e pilot' -o "$d/roundtrip.test" ./services/control/e2e && cd services/bbhelper && go build -o "$d/bbent-fixture" ./cmd/bbent-fixture)
   cp "$ST/ca.pem" "$d/ca.pem"; chmod -R a+rX "$d"
-  printf 'FROM %s\nCOPY roundtrip.test ca.pem /t/\nENTRYPOINT ["/t/roundtrip.test","-test.v","-test.run","TestPilotRoundTrip","-test.timeout","15m"]\n' "$P-tools:$(cat "$H/run/tag")" >"$d/Dockerfile"
+  printf 'FROM %s\nCOPY roundtrip.test ca.pem /t/\nCOPY bbent-fixture /bb/\nENTRYPOINT ["/t/roundtrip.test","-test.v","-test.run","TestPilotRoundTrip","-test.timeout","15m"]\n' "$P-tools:$(cat "$H/run/tag")" >"$d/Dockerfile"
   docker build -q -t $P-roundtrip:local "$d" >/dev/null; rm -rf "$d"
   local u; u() { cat "$H/run/user-$(printf '%s' "$1" | tr -c 'A-Za-z0-9' _).tmppw"; }
   docker run --rm --network $P-net --add-host blackbox.pilot.test:$CADDY_IP --add-host kas.blackbox.pilot.test:$CADDY_IP \

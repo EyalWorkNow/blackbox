@@ -16,7 +16,7 @@ ENV CGO_ENABLED=0 GOOS=linux GOFLAGS=-trimpath
 RUN go build -o /out/control ./services/control/cmd/control && \
     go build -o /out/bbkasdecide ./services/control/cmd/bbkasdecide && \
     cd services/bbhelper && go build -o /out/bbkasgw ./cmd/bbkasgw && \
-    go build -o /out/bbent-admin ./cmd/bbent-admin && go build -o /out/bbhelper . && go build -o /out/bbent-fixture ./cmd/bbent-fixture
+    go build -o /out/bbent-admin ./cmd/bbent-admin && go build -o /out/bbhelper .
 
 FROM ${NODE_IMAGE} AS web
 WORKDIR /web
@@ -39,5 +39,5 @@ COPY --from=go /out/bbkasgw /bb/bbkasgw
 ENTRYPOINT ["/bb/bbkasgw"]
 
 FROM ${RUNTIME_IMAGE} AS tools
-COPY --from=go /out/bbent-admin /out/bbhelper /out/bbent-fixture /bb/
+COPY --from=go /out/bbent-admin /out/bbhelper /bb/
 ENTRYPOINT ["/bb/bbent-admin"]

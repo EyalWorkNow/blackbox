@@ -47,7 +47,7 @@ gw_ip() { python3 -I -c 'import ipaddress,sys; print(next(ipaddress.ip_network(s
 # The password is NOT in the DSN (container env is visible to `docker inspect`): it is in /s/pgpass (pgx passfile).
 dbhost() { if [ "$1" = main ]; then echo "$PILOT_MAIN_DB_HOST $PILOT_MAIN_DB_PORT $PILOT_MAIN_DB_USER_SUFFIX"
   else echo "$PILOT_LEDGER_DB_HOST $PILOT_LEDGER_DB_PORT $PILOT_LEDGER_DB_USER_SUFFIX"; fi; }
-dsn() { # main|ledger role password(unused, kept for call sites) db
+dsn() { # main|ledger role - db   (the password is never passed: it is in /s/pgpass)
   local host port sfx; read -r host port sfx <<<"$(dbhost "$1")"
   printf 'postgres://%s%s@%s:%s/%s?sslmode=verify-full&sslrootcert=/s/supabase-ca.pem&passfile=/s/pgpass' "$2" "$sfx" "$host" "$port" "$4"
 }
@@ -180,8 +180,8 @@ BBKD_TLS_CERT=/s/kasdecide.pem
 BBKD_TLS_KEY=/s/kasdecide-key.pem
 BBKD_CA=/s/ca.pem
 SSL_CERT_FILE=/s/ca-bundle.pem
-BBKD_APP_DSN=$(dsn main bb_app "$(pw bb_app)" blackbox)
-BBKD_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BBKD_APP_DSN=$(dsn main bb_app - blackbox)
+BBKD_LEDGER_DSN=$(dsn ledger bb_lgw - bb_ledger)
 BBKD_LEDGER_STATE_KEY_FILE=/s/ledger-state.key
 BBKD_SCOPE_KEY_FILE=/s/scope.key
 BBKD_IDP_ISSUER=$ISSUER
@@ -203,8 +203,8 @@ E
   bundle "$R/vol/reconciler/ca-bundle.pem"
   { cat <<E
 SSL_CERT_FILE=/s/ca-bundle.pem
-BBKD_OWNER_DSN=$(dsn main bb_owner "$(pw bb_owner)" blackbox)
-BBKD_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BBKD_OWNER_DSN=$(dsn main bb_owner - blackbox)
+BBKD_LEDGER_DSN=$(dsn ledger bb_lgw - bb_ledger)
 BBKD_LEDGER_KEY_FILE=/s/ledger.key
 BBKD_SCOPE_KEY_FILE=/s/scope.key
 BBKD_RECONCILE_EVERY=5
@@ -219,8 +219,8 @@ SSL_CERT_FILE=/s/ca-bundle.pem
 BLACKBOX_LISTEN_ADDR=0.0.0.0:8080
 BLACKBOX_OPS_LISTEN_ADDR=127.0.0.1:8081
 BLACKBOX_DATAPOOL=enabled
-BLACKBOX_PG_DSN=$(dsn main bb_app "$(pw bb_app)" blackbox)
-BLACKBOX_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BLACKBOX_PG_DSN=$(dsn main bb_app - blackbox)
+BLACKBOX_LEDGER_DSN=$(dsn ledger bb_lgw - bb_ledger)
 BLACKBOX_SCOPE_KEY_FILE=/s/scope.key
 BLACKBOX_LEDGER_STATE_KEY_FILE=/s/ledger-state.key
 BLACKBOX_OIDC_ISSUER=$ISSUER
@@ -268,13 +268,17 @@ BBKASGW_CAP_JWKS=https://kasdecide:8444/v1/kas/jwks
 BBKASGW_AUDIT_LOG=/state/gateway-audit.jsonl
 E
   vol platform tls/kas.pem tls/kas-key.pem tls/ca.pem supabase-ca.pem kas/kas-r1-private.pem kas/kas-r1-public.pem
+  # the password is read by awk from a file descriptor (never an argument)
   sed -e "s|__DB_HOST__|$PILOT_MAIN_DB_HOST|" -e "s|__DB_PORT__|$PILOT_MAIN_DB_PORT|" -e "s|__DB_USER__|bb_opentdf$PILOT_MAIN_DB_USER_SUFFIX|" \
-      -e "s|__KAS_URL__|https://$PILOT_KAS_HOST|" -e "s|__DB_PASSWORD__|$(pw bb_opentdf)|" "$HERE/opentdf.yaml" >"$R/vol/platform/opentdf.yaml"
+      -e "s|__KAS_URL__|https://$PILOT_KAS_HOST|" "$HERE/opentdf.yaml" |
+    awk 'NR == FNR { pw = $0; next } { sub(/__DB_PASSWORD__/, pw); print }' <(pw bb_opentdf; echo) - >"$R/vol/platform/opentdf.yaml"
   w "$R/platform.env" <<E
 SSL_CERT_FILE=/s/ca.pem
 PGSSLROOTCERT=/s/supabase-ca.pem
 E
   # one-off administration (migrations, ledger, anchor bootstrap, tenants): never a running service
+  # the tools container (OpenTDF policy) gets the public trust bundle only; its client secret comes via --env-file
+  mkdir -p "$R/vol/tools"; bundle "$R/vol/tools/ca-bundle.pem"
   vol admin supabase-ca.pem scope.key ledger.key ledger-state.key worm-runtime.cred
   [ -s "$S/worm-bootstrap.cred" ] && cp "$S/worm-bootstrap.cred" "$R/vol/admin/"
   [ -s "$S/bao-signer.token" ] && cp "$S/bao-signer.token" "$R/vol/admin/"
@@ -283,10 +287,10 @@ E
   w "$R/admin.env" <<E
 BLACKBOX_ENV=prod
 SSL_CERT_FILE=/s/ca-bundle.pem
-BLACKBOX_PG_OWNER_DSN=$(dsn main bb_owner "$(pw bb_owner)" blackbox)
+BLACKBOX_PG_OWNER_DSN=$(dsn main bb_owner - blackbox)
 BLACKBOX_APP_ROLE=bb_app
-BLACKBOX_LEDGER_OWNER_DSN=$(dsn ledger bb_lgown "$(pw bb_lgown)" bb_ledger)
-BLACKBOX_LEDGER_DSN=$(dsn ledger bb_lgw "$(pw bb_lgw)" bb_ledger)
+BLACKBOX_LEDGER_OWNER_DSN=$(dsn ledger bb_lgown - bb_ledger)
+BLACKBOX_LEDGER_DSN=$(dsn ledger bb_lgw - bb_ledger)
 BLACKBOX_LEDGER_WRITER_ROLE=bb_lgw
 BLACKBOX_SCOPE_KEY_FILE=/s/scope.key
 BLACKBOX_LEDGER_KEY_FILE=/s/ledger.key
@@ -314,7 +318,7 @@ state_vol() { # name uid: a writable state volume owned by the service's uid
 cmd_load() {
   state_vol gw-state 65532; state_vol upload-spool 65532; state_vol admin-audit 65532
   load_one openbao 100; load_one keycloak 1000; load_one kasdecide 65532; load_one reconciler 65532
-  load_one control 65532; load_one gateway 65532; load_one platform 65532; load_one admin 65532
+  load_one control 65532; load_one gateway 65532; load_one platform 65532; load_one admin 65532; load_one tools 65532
   say "secret volumes loaded"
 }
 
@@ -535,7 +539,7 @@ cmd_user() {
     ok "$(kc DELETE "/realms/blackbox/users/$id/credentials/$cr" '')" "reset authenticator" # a reset re-enrols TOTP
   done
   ok "$(kc PUT "/realms/blackbox/users/$id" '{"emailVerified":true,"enabled":true,"requiredActions":["CONFIGURE_TOTP"]}')" "user actions"
-  ok "$(kc PUT "/realms/blackbox/users/$id/reset-password" "$(jq -nc --arg p "$tmp" '{type:"password",value:$p,temporary:true}')")" "password"
+  ok "$(kc PUT "/realms/blackbox/users/$id/reset-password" "$(printf '{"type":"password","value":"%s","temporary":true}' "$tmp")")" "password" # printf: a builtin, no argv
   local base; base="$R/user-$(printf '%s' "$email" | tr -c 'A-Za-z0-9' _)"
   echo "$id" >"$base.sub"; (umask 077; printf '%s\n' "$tmp" >"$base.tmppw")
   say "user $email (sub $id): temporary password in $base.tmppw (0600; give it to the user, then delete the file)"
@@ -563,7 +567,7 @@ cmd_provision() {
   local a; a=$(IFS=,; echo "$*")
   docker run --rm --network "$P-net" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --add-host "$PILOT_KAS_HOST:$PILOT_PUBLIC_ADDR" --add-host "$PILOT_HOST:$PILOT_PUBLIC_ADDR" \
-    -v "$P-sec-admin:/s:ro" -v "$P-admin-audit:/audit" \
+    -v "$P-sec-tools:/s:ro" -v "$P-admin-audit:/audit" \
     -e BB_PLATFORM_URL="https://$PILOT_KAS_HOST" -e BB_KAS_URL="https://$PILOT_KAS_HOST" -e BB_CA_FILE=/s/ca-bundle.pem \
     -e BB_TOKEN_ENDPOINT="$ISSUER/protocol/openid-connect/token" -e BB_AUTH_ENDPOINT="$ISSUER/protocol/openid-connect/auth" \
     -e BB_ADMIN_CLIENT_ID=bb-ent-admin --env-file <(printf 'BB_ADMIN_CLIENT_SECRET=%s\n' "$(pw kc-ent-admin)") -e BB_AUDIT_LOG=/audit/admin-audit.jsonl \

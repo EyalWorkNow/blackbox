@@ -57,8 +57,11 @@ func tenantCreate(ctx context.Context, lookup func(string) (string, bool)) (stri
 	}
 	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
 	tid := fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
-	var mem string
+	var mem, xid string
 	err = sc.InTenant(ctx, p, tid, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT pg_catalog.pg_current_xact_id()::text`).Scan(&xid); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO bb.tenants(id, slug, product) VALUES ($1, $2, 'data_pool')`, tid, slug); err != nil {
 			return err
 		}
@@ -69,15 +72,16 @@ func tenantCreate(ctx context.Context, lookup func(string) (string, bool)) (stri
 		mem, err = l.CreateMembershipTx(ctx, tx, tid, db.MembershipSpec{Issuer: iss, Subject: sub, Role: "owner", DisplayName: name})
 		return err
 	})
-	if err != nil {
-		// The membership.create entry may be in the ledger while the transaction did not commit: record its
-		// removal so it can never become effective (as the API handlers do).
-		if mem != "" {
-			if aerr := l.AbandonMembership(context.WithoutCancel(ctx), tid, mem); aerr != nil {
-				return "", fmt.Errorf("%w; abandoning membership %s in the ledger FAILED (%v): its create entry stays in the ledger; record its removal before retrying", err, mem, aerr)
-			}
-			return "", fmt.Errorf("%w; membership %s abandoned in the ledger", err, mem)
+	if err != nil && mem != "" {
+		// The membership.create entry is in the ledger. Ask the database what the transaction became (a COMMIT
+		// whose reply was lost created the tenant: abandoning its owner would lock it out for good); abandon only
+		// when it aborted. Same rule as the API handlers (Lifecycle.SettleLost).
+		if serr := l.SettleLost(ctx, tid, xid, []string{mem}, nil, err); serr != nil {
+			return "", serr
 		}
+		err = nil // committed: only the reply was lost
+	}
+	if err != nil {
 		return "", err
 	}
 	if _, err := l.CloseAdoption(ctx, tid); err != nil {
